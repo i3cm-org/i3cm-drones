@@ -7,7 +7,7 @@
 //! * files: a queue of files in, `md`, `mdplain` and records into a directory;
 //! * core:  objects of a dms filter by lock, results through `dms:render`.
 //!
-//! usage: i3cm-drone --queue Q.jsonl --out DIR --worker ocrmypdf|docling
+//! usage: i3cm-drone --queue Q.jsonl --out DIR --worker ocrmypdf|docling|convert|text
 //!                   --runner HOST:HTTPPORT,HOST:RAWPORT [--runner ...]
 //!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
 //!        i3cm-drone --core URL --token-file F --filter @dms:needsMdOcr --out DIR
@@ -162,6 +162,7 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
         "docling" => Arc::new(worker::Docling { ocr_lang: "de,en".into(), threads: a.jobs, th }),
         "text" => Arc::new(worker::Text { th }),
+        "convert" => Arc::new(worker::Convert { th }),
         w => die(&format!("unknown worker {w}")),
     }
 }

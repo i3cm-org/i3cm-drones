@@ -119,8 +119,12 @@ pub fn timeout_for(bytes: u64) -> f64 {
 
 /// Uploads `input` and places it as `<job>/in.pdf`.
 fn stage(runner: &Runner, input: &Path, job: &str) -> Result<String, InfraError> {
+    stage_as(runner, input, job, "in.pdf")
+}
+
+fn stage_as(runner: &Runner, input: &Path, job: &str, name: &str) -> Result<String, InfraError> {
     let (id, _) = runner.upload(input)?;
-    let dest = format!("{job}/in.pdf");
+    let dest = format!("{job}/{name}");
     runner.place(&id, &dest)?;
     Ok(dest)
 }
@@ -132,6 +136,9 @@ pub struct OcrMyPdf {
     pub jobs: u32,
     pub th: Thresholds,
 }
+
+/// Image files the OCR family takes; they are turned into a PDF first.
+pub const IMAGE_EXTS: &[&str] = &["tif", "tiff", "jpg", "jpeg", "png", "webp", "bmp", "gif"];
 
 const OCR_SKIPPED: &str = "[OCR skipped on page";
 /// What the sidecar holds for a page whose OCR did not finish (for example
@@ -238,7 +245,21 @@ impl Worker for OcrMyPdf {
 
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-        stage(runner, input, job)?;
+        let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "pdf".into());
+        if IMAGE_EXTS.contains(&ext.as_str()) {
+            // Images (multi-page TIFF too) become a PDF first; img2pdf ships
+            // with OCRmyPDF and keeps the pixels as they are.
+            let name = format!("in.{ext}");
+            stage_as(runner, input, job, &name)?;
+            let c = runner.run(&Task::new("img2pdf", &[name.as_str(), "-o", "in.pdf"], job, timeout_for(size)))?;
+            if c.exit_code != Some(0) {
+                let r = Rendition::failed("img2pdf", version, short(&c), c.duration_ms);
+                runner.remove(job)?;
+                return Ok(r);
+            }
+        } else {
+            stage(runner, input, job)?;
+        }
         let jobs = self.jobs.to_string();
         // Tesseract's own limit per page (default 180 s) lost pages under
         // load; the task deadline is the real bound.
@@ -297,10 +318,12 @@ pub struct Docling {
 }
 
 impl Docling {
-    pub fn args<'a>(&'a self, threads: &'a str, timeout: &'a str) -> Vec<&'a str> {
+    /// `format` is the docling input format and the file extension: `pdf`,
+    /// `docx`, `pptx`, `xlsx`.
+    pub fn args<'a>(&'a self, format: &'a str, input: &'a str, threads: &'a str, timeout: &'a str) -> Vec<&'a str> {
         vec![
-            "--from", "pdf", "--to", "md", "--image-export-mode", "referenced", "--ocr-lang", &self.ocr_lang,
-            "--num-threads", threads, "--document-timeout", timeout, "--output", "out", "in.pdf",
+            "--from", format, "--to", "md", "--image-export-mode", "referenced", "--ocr-lang", &self.ocr_lang,
+            "--num-threads", threads, "--document-timeout", timeout, "--output", "out", input,
         ]
     }
 }
@@ -317,11 +340,17 @@ impl Worker for Docling {
 
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-        stage(runner, input, job)?;
+        let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "pdf".into());
+        let format = match ext.as_str() {
+            "pdf" | "docx" | "pptx" | "xlsx" => ext.clone(),
+            other => return Ok(Rendition::skipped("docling", version, format!("not a docling format: .{other}"))),
+        };
+        let name = format!("in.{format}");
+        stage_as(runner, input, job, &name)?;
         let timeout = timeout_for(size);
         let threads = self.threads.to_string();
         let doc_timeout = format!("{}", (timeout - 30.0).max(60.0) as u64);
-        let t = Task::new("docling", &self.args(&threads, &doc_timeout), job, timeout);
+        let t = Task::new("docling", &self.args(&format, &name, &threads, &doc_timeout), job, timeout);
         let o = runner.run(&t)?;
         let ms = o.duration_ms;
         let md_file = o.files.iter().find(|f| f.path.starts_with("out/") && f.path.ends_with(".md")).map(|f| f.path.clone());
@@ -334,7 +363,13 @@ impl Worker for Docling {
                     job,
                     60.0,
                 );
-                let pages = runner.run(&pt).ok().and_then(|p| p.stdout.trim().parse().ok()).unwrap_or(1);
+                // Pages: from the PDF; for Office formats from docling's page
+                // markers, else one.
+                let pages = if format == "pdf" {
+                    runner.run(&pt).ok().and_then(|p| p.stdout.trim().parse().ok()).unwrap_or(1)
+                } else {
+                    (md.matches("<!-- page").count() as u32).max(1)
+                };
                 let mut r = Rendition::from_md("docling", version, "docling", md, pages, &self.th, ms);
                 r.images = o.files.iter().filter(|f| f.path.contains("_artifacts/")).map(|f| f.path.clone()).collect();
                 if r.outcome == RenditionOutcome::Ok {
@@ -347,6 +382,78 @@ impl Worker for Docling {
                 r
             }
             _ => Rendition::failed("docling", version, short(&o), ms),
+        };
+        runner.remove(job)?;
+        Ok(r)
+    }
+}
+
+// ---------------------------------------------------------------- convert
+
+/// ODF and old Office formats (ODT, ODS, ODP, DOC, XLS, PPT, RTF) through
+/// LibreOffice headless: converted to HTML, which keeps tables, then to
+/// Markdown with `htmd` in the drone. A private profile directory per job
+/// keeps parallel runs apart; `soffice` comes from the tool image.
+pub struct Convert {
+    pub th: Thresholds,
+}
+
+/// File extensions the convert family takes.
+pub const CONVERT_EXTS: &[&str] = &["odt", "ods", "odp", "doc", "xls", "ppt", "rtf"];
+
+impl Convert {
+    pub fn args(job: &str, input: &str) -> Vec<String> {
+        vec![
+            format!("-env:UserInstallation=file://{job}/profile"),
+            "--headless".into(),
+            "--norestore".into(),
+            "--convert-to".into(),
+            "html".into(),
+            "--outdir".into(),
+            "out".into(),
+            input.into(),
+        ]
+    }
+}
+
+impl Worker for Convert {
+    fn name(&self) -> &str {
+        "convert"
+    }
+
+    fn tool_version(&self, runner: &Runner) -> Result<String, InfraError> {
+        let o = runner.run(&Task::new("soffice", &["--version"], "/tmp", 120.0))?;
+        Ok(first_line(&o.stdout))
+    }
+
+    fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
+        let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !CONVERT_EXTS.contains(&ext.as_str()) {
+            return Ok(Rendition::skipped("soffice", version, format!("not a convert format: .{ext}")));
+        }
+        let name = format!("in.{ext}");
+        stage_as(runner, input, job, &name)?;
+        let args = Convert::args(job, &name);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = runner.run(&Task::new("soffice", &refs, job, timeout_for(size)))?;
+        let ms = o.duration_ms;
+        let html = o.files.iter().find(|f| f.path.starts_with("out/") && f.path.ends_with(".html")).map(|f| f.path.clone());
+        let r = match (o.exit_code, html) {
+            (Some(0), Some(h)) => {
+                let text = decode_text(&runner.fetch(&format!("{job}/{h}"))?);
+                match htmd::convert(&text) {
+                    Ok(md) => {
+                        // Images LibreOffice writes next to the HTML are not taken
+                        // (yet); their references are dropped by mdplain.
+                        let mut r = Rendition::from_md("soffice", version, "convert", md, 1, &self.th, ms);
+                        r.tool = "soffice+htmd".into();
+                        r
+                    }
+                    Err(e) => Rendition::failed("soffice", version, format!("htmd: {e}"), ms),
+                }
+            }
+            _ => Rendition::failed("soffice", version, short(&o), ms),
         };
         runner.remove(job)?;
         Ok(r)
@@ -482,6 +589,14 @@ mod tests {
     }
 
     #[test]
+    fn convert_uses_private_profile_and_html() {
+        let a = Convert::args("/work/job-1", "in.odt");
+        assert_eq!(a[0], "-env:UserInstallation=file:///work/job-1/profile");
+        assert!(a.windows(2).any(|w| w[0] == "--convert-to" && w[1] == "html"));
+        assert_eq!(a.last().unwrap(), "in.odt");
+    }
+
+    #[test]
     fn csv_becomes_a_table() {
         let md = csv_to_md("Datum;Betrag;Text\n2026-01-02;12,50;Miete|Nov\n2026-01-03;3\n");
         assert_eq!(md, "| Datum | Betrag | Text |\n| --- | --- | --- |\n| 2026-01-02 | 12,50 | Miete\\|Nov |\n| 2026-01-03 | 3 |  |\n");
@@ -520,10 +635,12 @@ mod tests {
     #[test]
     fn docling_uses_cli_with_referenced_images() {
         let d = Docling { ocr_lang: "de,en".into(), threads: 4, th: Thresholds::default() };
-        let a = d.args("4", "600");
+        let a = d.args("pdf", "in.pdf", "4", "600");
         let s = a.join(" ");
         assert!(s.contains("--image-export-mode referenced"));
-        assert!(s.contains("--to md"));
+        assert!(s.contains("--from pdf --to md"));
         assert!(s.ends_with("in.pdf"));
+        let s = d.args("docx", "in.docx", "4", "600").join(" ");
+        assert!(s.contains("--from docx") && s.ends_with("in.docx"));
     }
 }
