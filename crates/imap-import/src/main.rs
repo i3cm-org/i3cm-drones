@@ -6,10 +6,10 @@
 //! UIDVALIDITY and every UID it handled, so a second run (after an abort as
 //! well) skips what is done. One importer per state file (lock file).
 //!
-//! Target: `--target-mailbox ID` (mail 0.3: `{mailbox, base64, receivedAt,
-//! folder, flags}`) or `--room ID` (mail 0.2: `{room, base64, receivedAt}`).
-//! Messages above the base64 limit of the target wait as `deferred` until mail
-//! takes uploads with parts; they are tried again on every run.
+//! Target: `--target-mailbox ID` (mail 0.3c: `{mailbox, upload, receivedAt,
+//! folder, flags}`; above 16 MiB also `stripped` and `parts`, see [`big`]) or
+//! `--room ID` (mail 0.2: `{room, base64, receivedAt}`). Messages above the
+//! limit of the target wait as `deferred` and are tried again on every run.
 //!
 //! The password is read from a secrets file by reference and never printed.
 //!
@@ -18,17 +18,24 @@
 //!                  --server URL --token-file FILE (--target-mailbox ID | --room ID)
 //!                  --state FILE [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run]
 
+mod big;
+
 use base64::Engine;
-use i3cm_core_client::{check_private, idempotency_key, write_private, Client, Error, StateLock};
+use i3cm_core_client::{check_private, idempotency_key, sha256_file, write_private, Client, Error, StateLock};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// mail 0.2 refuses originals above 25 MiB; mail 0.3a takes base64 up to 16 MiB.
+/// mail 0.2 refuses originals above 25 MiB; mail 0.3c takes uploads, larger
+/// mails cut into `stripped` and `parts`. The importer holds one message in
+/// memory, so it stops somewhere.
 const LIMIT_V02: u64 = 25 << 20;
-const LIMIT_V03: u64 = 16 << 20;
+const LIMIT_V03: u64 = 512 << 20;
+/// Messages fetched together hold at most this many bytes (one larger
+/// message is fetched alone).
+const FETCH_BYTES: u64 = 64 << 20;
 /// Five failures in a row with the same error: the cause is not the message.
 const SAME_FAILURE_STOP: u32 = 5;
 
@@ -211,7 +218,8 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
 /// imports twice, and a new target (0.2 room → 0.3 mailbox) gets new keys
 /// instead of `idempotency.conflict`.
 fn message_key(target: &str, mailbox: &str, folder: &str, uid_validity: u32, uid: u32) -> String {
-    idempotency_key(&["i3cm-imap", "v2", target, mailbox, folder, &uid_validity.to_string(), &uid.to_string()])
+    // v3: mail 0.3c takes the original as an upload (another request body).
+    idempotency_key(&["i3cm-imap", "v3", target, mailbox, folder, &uid_validity.to_string(), &uid.to_string()])
 }
 
 /// UIDs not yet handled (failed and deferred ones are tried again), ascending.
@@ -263,16 +271,72 @@ fn skip_folder(attrs: &[imap_proto::NameAttribute], name: &str, include_trash: b
     special || matches!(l.as_str(), "trash" | "papierkorb" | "spam" | "junk" | "junk-e-mail" | "deleted items" | "gelöschte elemente")
 }
 
+/// The body of `mail:import`. For a mailbox the original goes as upload
+/// handle `upload` (and `stripped`/`parts` for a large one, filled by
+/// [`upload_message`]); for a room of mail 0.2 as base64.
 fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &str, flags: &[String]) -> serde_json::Value {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
     let mut body = match target {
-        Target::Mailbox(id) => json!({"mailbox": id, "base64": b64, "folder": folder, "flags": flags}),
-        Target::Room(id) => json!({"room": id, "base64": b64}),
+        Target::Mailbox(id) => json!({"mailbox": id, "folder": folder, "flags": flags}),
+        Target::Room(id) => json!({"room": id, "base64": base64::engine::general_purpose::STANDARD.encode(raw)}),
     };
     if let Some(r) = received {
         body["receivedAt"] = serde_json::Value::String(r);
     }
     body
+}
+
+/// Uploads one file of a message from memory through a private temporary
+/// file next to the state; returns the completed handle.
+fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], key: &str) -> Result<(String, String), Error> {
+    write_private(tmp, bytes).map_err(|e| Error::Infra(format!("{}: {e}", tmp.display())))?;
+    let r = sha256_file(tmp).map_err(|e| Error::Infra(e.to_string())).and_then(|sha| c.upload(tmp, &sha, key, None, &mut |_| {}).map(|u| (u.id, sha)));
+    let _ = std::fs::remove_file(tmp);
+    r
+}
+
+/// Uploads the original (and for a mail above 16 MiB the stripped copy and
+/// its large parts) and puts the handles into `body`. Keys derive from the
+/// message key, so a repeat after a break gets the same handles back.
+fn upload_message(c: &Client, tmp: &Path, mkey: &str, raw: &[u8], body: &mut serde_json::Value) -> Result<(), Error> {
+    let (id, _) = upload_bytes(c, tmp, raw, &idempotency_key(&[mkey, "original"]))?;
+    body["upload"] = json!(id);
+    if raw.len() <= big::ORIGINAL_LIMIT {
+        return Ok(());
+    }
+    let cut = big::cut(raw, big::PART_LIMIT);
+    if cut.parts.is_empty() {
+        return Ok(()); // nothing to cut: mail answers mail.too_large
+    }
+    let (sid, _) = upload_bytes(c, tmp, &cut.stripped, &idempotency_key(&[mkey, "stripped"]))?;
+    body["stripped"] = json!(sid);
+    let mut parts = Vec::new();
+    for p in &cut.parts {
+        let (pid, sha) = upload_bytes(c, tmp, &p.decoded, &idempotency_key(&[mkey, "part", &p.path]))?;
+        parts.push(json!({"part": p.path, "upload": pid, "size": p.decoded.len(), "sha256": sha}));
+    }
+    body["parts"] = json!(parts);
+    Ok(())
+}
+
+/// Groups UIDs (ascending) so that one fetch holds at most [`FETCH_BYTES`]
+/// and at most `batch` messages.
+fn fetch_groups(uids: &[u32], sizes: &BTreeMap<u32, u64>, batch: usize) -> Vec<Vec<u32>> {
+    let mut out: Vec<Vec<u32>> = Vec::new();
+    let mut sum = 0;
+    for &u in uids {
+        let s = sizes.get(&u).copied().unwrap_or(0);
+        match out.last_mut() {
+            Some(g) if g.len() < batch.max(1) && sum + s <= FETCH_BYTES => {
+                g.push(u);
+                sum += s;
+            }
+            _ => {
+                out.push(vec![u]);
+                sum = s;
+            }
+        }
+    }
+    out
 }
 
 enum Import {
@@ -379,60 +443,71 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
         let (fit, big): (Vec<u32>, Vec<u32>) = chunk.iter().partition(|u| sizes.get(u).copied().unwrap_or(0) <= limit);
         for uid in big {
             let size = sizes.get(&uid).copied().unwrap_or(0);
-            book(state, folder, uid, Entry { status: Status::Deferred, mail: None, attachments: 0, bytes: size, ms: 0, note: format!("larger than {} MiB; waits for uploads with parts", limit >> 20) }, a, t);
+            book(state, folder, uid, Entry { status: Status::Deferred, mail: None, attachments: 0, bytes: size, ms: 0, note: format!("larger than {} MiB; more than the importer holds", limit >> 20) }, a, t);
         }
-        if fit.is_empty() {
-            continue;
-        }
-        let set: Vec<String> = fit.iter().map(|u| u.to_string()).collect();
-        let fetched = match session.uid_fetch(set.join(","), "(UID INTERNALDATE FLAGS BODY.PEEK[])") {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("i3cm-imap: fetch failed ({e}); stopping, state is saved");
-                t.infra = true;
-                return;
-            }
-        };
-        let mut by_uid: BTreeMap<u32, Fetched> = BTreeMap::new();
-        for f in fetched.iter() {
-            if let (Some(uid), Some(body)) = (f.uid, f.body()) {
-                let flags = f.flags().iter().map(|fl| fl.to_string()).collect();
-                by_uid.insert(uid, (body.to_vec(), f.internal_date().map(|d| d.to_rfc3339()), flags));
-            }
-        }
-        for uid in fit {
-            let Some((raw, received, flags)) = by_uid.remove(&uid) else {
-                eprintln!("{folder} uid {uid}: not returned by the server");
-                continue;
-            };
-            if t.bytes + raw.len() as u64 > a.max_bytes {
-                eprintln!("i3cm-imap: byte limit reached; stopping");
-                t.stopped = true;
-                return;
-            }
-            let entry = match c {
-                None => Entry { status: Status::Skipped, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "dry run".into() },
-                Some(c) => {
-                    let body = import_body(&target, &raw, received, folder, &flags);
-                    match import(c, &body, &message_key(&tkey, &def.name, folder, uv, uid), raw.len() as u64) {
-                        Import::Done(e) => e,
-                        Import::Infra(m) => {
-                            eprintln!("i3cm-imap: {folder} uid {uid}: server unreachable ({m}); stopping, state is saved");
-                            t.infra = true;
-                            return;
-                        }
-                        Import::Stop(m) => {
-                            eprintln!("i3cm-imap: {folder} uid {uid}: refused ({m}); stopping, state is saved");
-                            t.stopped = true;
-                            return;
-                        }
-                    }
+        for group in fetch_groups(&fit, &sizes, a.batch) {
+            let set: Vec<String> = group.iter().map(|u| u.to_string()).collect();
+            let fetched = match session.uid_fetch(set.join(","), "(UID INTERNALDATE FLAGS BODY.PEEK[])") {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("i3cm-imap: fetch failed ({e}); stopping, state is saved");
+                    t.infra = true;
+                    return;
                 }
             };
-            t.bytes += raw.len() as u64;
-            book(state, folder, uid, entry, a, t);
-            if t.stopped {
-                return;
+            let mut by_uid: BTreeMap<u32, Fetched> = BTreeMap::new();
+            for f in fetched.iter() {
+                if let (Some(uid), Some(body)) = (f.uid, f.body()) {
+                    let flags = f.flags().iter().map(|fl| fl.to_string()).collect();
+                    by_uid.insert(uid, (body.to_vec(), f.internal_date().map(|d| d.to_rfc3339()), flags));
+                }
+            }
+            drop(fetched);
+            for uid in group {
+                let Some((raw, received, flags)) = by_uid.remove(&uid) else {
+                    eprintln!("{folder} uid {uid}: not returned by the server");
+                    continue;
+                };
+                if t.bytes + raw.len() as u64 > a.max_bytes {
+                    eprintln!("i3cm-imap: byte limit reached; stopping");
+                    t.stopped = true;
+                    return;
+                }
+                let entry = match c {
+                    None => Entry { status: Status::Skipped, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "dry run".into() },
+                    Some(c) => {
+                        let mkey = message_key(&tkey, &def.name, folder, uv, uid);
+                        let mut body = import_body(&target, &raw, received, folder, &flags);
+                        let up = match target {
+                            Target::Mailbox(_) => upload_message(c, &a.state.with_extension("upload.tmp"), &mkey, &raw, &mut body),
+                            Target::Room(_) => Ok(()),
+                        };
+                        let done = match up {
+                            Ok(()) => import(c, &body, &mkey, raw.len() as u64),
+                            Err(Error::Infra(m)) => Import::Infra(m),
+                            Err(e @ Error::Auth { .. }) => Import::Stop(e.to_string()),
+                            Err(e) => Import::Done(Entry { status: Status::Failed, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: format!("upload: {}", e.to_string().chars().take(380).collect::<String>()) }),
+                        };
+                        match done {
+                            Import::Done(e) => e,
+                            Import::Infra(m) => {
+                                eprintln!("i3cm-imap: {folder} uid {uid}: server unreachable ({m}); stopping, state is saved");
+                                t.infra = true;
+                                return;
+                            }
+                            Import::Stop(m) => {
+                                eprintln!("i3cm-imap: {folder} uid {uid}: refused ({m}); stopping, state is saved");
+                                t.stopped = true;
+                                return;
+                            }
+                        }
+                    }
+                };
+                t.bytes += raw.len() as u64;
+                book(state, folder, uid, entry, a, t);
+                if t.stopped {
+                    return;
+                }
             }
         }
     }
@@ -594,8 +669,10 @@ mod tests {
         assert_eq!(b["mailbox"], "m1");
         assert_eq!(b["folder"], "INBOX/Rechnungen");
         assert_eq!(b["flags"][0], "\\Seen");
+        assert!(b.get("base64").is_none(), "mail 0.3c: the original goes as upload");
         let b = import_body(&Target::Room("r1".into()), b"x", None, "INBOX", &[]);
         assert_eq!(b["room"], "r1");
+        assert_eq!(b["base64"], "eA==");
         assert!(b.get("folder").is_none() && b.get("flags").is_none(), "mail 0.2 shape");
     }
 
@@ -646,5 +723,48 @@ mod tests {
         assert!(d.tls, "TLS unless the definition says otherwise");
         let d: MailboxDef = serde_json::from_str(r#"{"name":"n","server":"s","port":143,"account":"a","secretRef":"r","tls":false}"#).unwrap();
         assert!(!d.tls);
+    }
+
+    #[test]
+    fn fetch_groups_bound_bytes_and_count() {
+        let sizes: BTreeMap<u32, u64> = [(1, 10 << 20), (2, 50 << 20), (3, 100 << 20), (4, 1), (5, 1), (6, 1)].into_iter().collect();
+        let g = fetch_groups(&[1, 2, 3, 4, 5, 6], &sizes, 2);
+        assert_eq!(g, vec![vec![1, 2], vec![3], vec![4, 5], vec![6]]);
+    }
+
+    #[test]
+    fn small_message_goes_as_one_upload() {
+        let m = Mock::start();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        let tmp = std::env::temp_dir().join(format!("imap-up-{}.tmp", std::process::id()));
+        let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
+        upload_message(&c, &tmp, "k", b"Subject: x\r\n\r\nhi", &mut body).unwrap();
+        assert!(body["upload"].as_str().unwrap().starts_with("upl_"));
+        assert!(body.get("stripped").is_none() && body.get("parts").is_none());
+        assert!(!tmp.exists(), "temporary file removed");
+    }
+
+    #[test]
+    fn large_message_goes_with_stripped_and_parts() {
+        let m = Mock::start();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        let tmp = std::env::temp_dir().join(format!("imap-big-{}.tmp", std::process::id()));
+        let data: Vec<u8> = (0..(13usize << 20)).map(|i| (i % 253) as u8).collect();
+        let enc = base64::engine::general_purpose::STANDARD.encode(&data);
+        let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
+        assert!(raw.len() > big::ORIGINAL_LIMIT);
+        let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
+        upload_message(&c, &tmp, "k", raw.as_bytes(), &mut body).unwrap();
+        let parts = body["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["part"], "2");
+        assert_eq!(parts[0]["size"], data.len());
+        let sid = body["stripped"].as_str().unwrap();
+        let stripped = m.assembled(sid);
+        assert!(stripped.len() < 200, "stripped keeps headers only: {}", stripped.len());
+        assert_eq!(m.assembled(parts[0]["upload"].as_str().unwrap()), data);
+        assert_eq!(m.assembled(body["upload"].as_str().unwrap()).len(), raw.len());
     }
 }
