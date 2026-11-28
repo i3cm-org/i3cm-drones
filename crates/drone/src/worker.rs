@@ -39,6 +39,10 @@ pub struct Rendition {
     pub mdplain: String,
     /// Images the tool extracted, referenced from `md` (never embedded).
     pub images: Vec<String>,
+    /// Their bytes, fetched before the job directory is removed, keyed by
+    /// the path `md` uses. Only for `ok` (dms takes images only then).
+    #[serde(skip)]
+    pub image_data: Vec<(String, Vec<u8>)>,
     pub tool_ms: u64,
 }
 
@@ -54,6 +58,7 @@ impl Rendition {
             md: String::new(),
             mdplain: String::new(),
             images: vec![],
+            image_data: vec![],
             tool_ms,
         }
     }
@@ -80,6 +85,7 @@ impl Rendition {
             md,
             mdplain,
             images: vec![],
+            image_data: vec![],
             tool_ms,
         }
     }
@@ -331,6 +337,13 @@ impl Worker for Docling {
                 let pages = runner.run(&pt).ok().and_then(|p| p.stdout.trim().parse().ok()).unwrap_or(1);
                 let mut r = Rendition::from_md("docling", version, "docling", md, pages, &self.th, ms);
                 r.images = o.files.iter().filter(|f| f.path.contains("_artifacts/")).map(|f| f.path.clone()).collect();
+                if r.outcome == RenditionOutcome::Ok {
+                    for p in &r.images {
+                        let bytes = runner.fetch(&format!("{job}/{p}"))?;
+                        // md refers to images relative to the output directory.
+                        r.image_data.push((p.strip_prefix("out/").unwrap_or(p).to_string(), bytes));
+                    }
+                }
                 r
             }
             _ => Rendition::failed("docling", version, short(&o), ms),

@@ -99,8 +99,8 @@ impl State {
     }
 }
 
-/// One importer per mailbox (mail SPEC-003 §4.6 no. 5: check and write are
-/// not atomic). A lock file next to the state file holds the owner's pid; a
+/// One importer per mailbox (the module mail checks for duplicates and
+/// writes in two steps, not atomically). A lock file next to the state file holds the owner's pid; a
 /// lock whose process is gone is taken over.
 struct StateLock(PathBuf);
 

@@ -1,0 +1,448 @@
+//! The drone against the i3cm core and the module dms.
+//!
+//! * [`CoreSource`] takes objects of a dms filter by lock (`POST /v1/locks
+//!   {"filter"}`), each with its own lock, downloads the content into a work
+//!   directory and keeps the locks alive while the workers run. With nothing
+//!   to do it long-polls the filter's events.
+//! * [`CoreSink`] hands the result to `dms:render` with the lock and
+//!   `I3cm-Lock-Release: true`; images are uploaded first and renamed
+//!   (`images/<name>/<name>`). Infrastructure trouble frees the lock and
+//!   writes nothing, so the try never counts.
+
+use crate::images;
+use crate::queue::{Item, Record, Sink, Source};
+use crate::worker::{Rendition, RenditionOutcome};
+use i3cm_core_client::{idempotency_key, Client, Error};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Locks held: object id → lock id.
+pub type Held = Arc<Mutex<HashMap<String, String>>>;
+
+/// Where the verdict's numbers go until dms has fields for them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Metrics {
+    /// `pages`, `chars`, `tables` as fields of `dms:render` (dms 0.2.b).
+    Fields,
+    /// `pages=…; chars=…; tables=…` in the note (until then).
+    Note,
+}
+
+pub struct CoreSource {
+    client: Arc<Client>,
+    filter: String,
+    ttl: u32,
+    batch: u32,
+    work: PathBuf,
+    until: Instant,
+    stop: Arc<AtomicBool>,
+    buf: Mutex<VecDeque<Item>>,
+    fetching: Mutex<Option<String>>,
+    held: Held,
+}
+
+impl CoreSource {
+    pub fn new(client: Arc<Client>, filter: &str, ttl: u32, batch: u32, work: PathBuf, until: Instant, stop: Arc<AtomicBool>) -> std::io::Result<Arc<Self>> {
+        std::fs::create_dir_all(&work)?;
+        let s = Arc::new(CoreSource {
+            client,
+            filter: filter.to_string(),
+            ttl: ttl.clamp(10, 3600),
+            batch: batch.max(1),
+            work,
+            until,
+            stop,
+            buf: Mutex::new(VecDeque::new()),
+            fetching: Mutex::new(None),
+            held: Arc::new(Mutex::new(HashMap::new())),
+        });
+        // Keep the locks alive at half their time.
+        let me = Arc::downgrade(&s);
+        std::thread::spawn(move || loop {
+            let Some(s) = me.upgrade() else { break };
+            let pause = Duration::from_secs((s.ttl / 2).max(5) as u64);
+            if s.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            drop(s);
+            std::thread::sleep(pause);
+            let Some(s) = me.upgrade() else { break };
+            s.refresh_all();
+        });
+        Ok(s)
+    }
+
+    pub fn held(&self) -> Held {
+        self.held.clone()
+    }
+
+    fn refresh_all(&self) {
+        let locks: Vec<(String, String)> = self.held.lock().unwrap().iter().map(|(o, l)| (o.clone(), l.clone())).collect();
+        for (obj, lock) in locks {
+            match self.client.refresh_lock(&lock, self.ttl) {
+                Ok(()) => {}
+                Err(Error::Infra(m)) => eprintln!("core: refresh {lock} for {obj}: {m} (will retry)"),
+                Err(e) => {
+                    // Expired or broken: the object is no longer ours.
+                    eprintln!("core: lock {lock} for {obj} lost: {e}");
+                    self.held.lock().unwrap().remove(&obj);
+                }
+            }
+        }
+    }
+
+    /// Downloads one granted object into the work directory.
+    fn prepare(&self, object: &str, lock: &str) -> Result<Item, Error> {
+        let o = self.client.get(&format!("/v1/objects/{object}"))?.body;
+        let c = o.get("content").cloned().unwrap_or(Value::Null);
+        let s = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (sha, mt, filename) = (s("sha256"), s("mediaType"), s("filename"));
+        let ext = match mt.as_str() {
+            "application/pdf" => "pdf",
+            "image/tiff" => "tif",
+            "image/jpeg" => "jpg",
+            "image/png" => "png",
+            _ => filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("bin"),
+        };
+        let path = self.work.join(format!("{object}.{ext}"));
+        let mut f = std::fs::File::create(&path).map_err(|e| Error::Infra(format!("work file: {e}")))?;
+        self.client.download(object, &mut f)?;
+        let mut tags = serde_json::Map::new();
+        tags.insert("lock".into(), json!(lock));
+        tags.insert("sha256".into(), json!(sha));
+        tags.insert("mediaType".into(), json!(mt));
+        tags.insert("filename".into(), json!(filename));
+        Ok(Item { key: object.to_string(), path, tags })
+    }
+
+    fn take_more(&self) -> Result<usize, Error> {
+        let granted = self.client.lock_by_filter(&self.filter, self.batch, self.ttl)?;
+        let mut n = 0;
+        for g in granted {
+            self.held.lock().unwrap().insert(g.object.clone(), g.lock.clone());
+            match self.prepare(&g.object, &g.lock) {
+                Ok(item) => {
+                    self.buf.lock().unwrap().push_back(item);
+                    n += 1;
+                }
+                Err(e) => {
+                    eprintln!("core: {}: cannot fetch ({e}); lock released", g.object);
+                    self.free(&g.object);
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    fn free(&self, object: &str) {
+        self.held.lock().unwrap().remove(object);
+        if let Err(e) = self.client.release_locks(&[object]) {
+            eprintln!("core: release {object}: {e} (expires by itself)");
+        }
+    }
+}
+
+impl Source for CoreSource {
+    fn next(&self) -> Option<Item> {
+        loop {
+            if self.stop.load(Ordering::Relaxed) || Instant::now() >= self.until {
+                return None;
+            }
+            if let Some(i) = self.buf.lock().unwrap().pop_front() {
+                return Some(i);
+            }
+            // One thread asks the core at a time; the others wait for its catch.
+            let mut last_event = self.fetching.lock().unwrap();
+            if !self.buf.lock().unwrap().is_empty() {
+                continue;
+            }
+            match self.take_more() {
+                Ok(n) if n > 0 => continue,
+                Ok(_) => {
+                    let left = self.until.saturating_duration_since(Instant::now()).as_secs().min(55) as u32;
+                    if left == 0 {
+                        return None;
+                    }
+                    match self.client.wait_events(&self.filter, last_event.as_deref(), left) {
+                        Ok(ev) => {
+                            if let Some(e) = ev.last() {
+                                *last_event = Some(e.id.clone());
+                            }
+                        }
+                        Err(Error::Auth { .. }) => {
+                            self.stop.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                        // Events not there (yet): poll again after a pause.
+                        Err(_) => std::thread::sleep(Duration::from_secs(left.min(30) as u64)),
+                    }
+                }
+                Err(e @ Error::Auth { .. }) => {
+                    eprintln!("core: {e}; stopping");
+                    self.stop.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                Err(e) => {
+                    eprintln!("core: lock by filter {}: {e}; retry in 30 s", self.filter);
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+            }
+        }
+    }
+
+    fn requeue(&self, item: Item) {
+        // Infrastructure failure in the worker: free the object at once.
+        self.free(&item.key);
+        let _ = std::fs::remove_file(&item.path);
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.lock().unwrap().len()
+    }
+}
+
+pub struct CoreSink {
+    client: Arc<Client>,
+    held: Held,
+    metrics: Metrics,
+    stop: Arc<AtomicBool>,
+}
+
+impl CoreSink {
+    pub fn new(client: Arc<Client>, held: Held, metrics: Metrics, stop: Arc<AtomicBool>) -> Self {
+        CoreSink { client, held, metrics, stop }
+    }
+}
+
+/// Werkzeugfamilie in `dms:Rendition.mdStage` for a worker.
+pub fn stage_of(worker: &str) -> &'static str {
+    match worker {
+        "docling" => "docling",
+        "ocrmypdf" => "ocr",
+        "convert" => "convert",
+        _ => "text",
+    }
+}
+
+fn outcome_str(o: RenditionOutcome) -> &'static str {
+    match o {
+        RenditionOutcome::Ok => "ok",
+        RenditionOutcome::Poor => "poor",
+        RenditionOutcome::Empty => "empty",
+        RenditionOutcome::Skipped => "skipped",
+        RenditionOutcome::Failed => "failed",
+    }
+}
+
+/// The body of `dms:render` without images (they need uploads first).
+pub fn render_body(object: &str, worker: &str, r: &Rendition, md: Option<&str>, metrics: Metrics) -> Value {
+    let mut note = r.note.chars().take(500).collect::<String>();
+    let mut b = json!({
+        "id": object, "stage": stage_of(worker), "outcome": outcome_str(r.outcome),
+        "tool": r.tool, "toolVersion": r.tool_version,
+    });
+    if let Some(v) = &r.verdict {
+        match metrics {
+            Metrics::Fields => {
+                b["pages"] = json!(v.pages);
+                b["chars"] = json!(v.chars);
+                b["tables"] = json!(v.tables);
+            }
+            Metrics::Note => {
+                let m = format!("pages={}; chars={}; tables={}", v.pages, v.chars, v.tables);
+                note = if note.is_empty() { m } else { format!("{m}; {note}") };
+            }
+        }
+    }
+    if !note.is_empty() {
+        b["note"] = json!(note);
+    }
+    if r.outcome == RenditionOutcome::Ok {
+        b["md"] = json!(md.unwrap_or(&r.md));
+        b["mdplain"] = json!(r.mdplain);
+    }
+    b
+}
+
+impl Sink for CoreSink {
+    fn is_done(&self, _key: &str) -> bool {
+        false // the filter decides
+    }
+
+    fn write(&self, rec: &Record, r: &Rendition) -> std::io::Result<()> {
+        let object = rec.key.as_str();
+        let _ = std::fs::remove_file(&rec.path);
+        let lock = self.held.lock().unwrap().remove(object).or_else(|| rec.tags.get("lock").and_then(|l| l.as_str()).map(String::from));
+        let sha = rec.tags.get("sha256").and_then(|s| s.as_str()).unwrap_or("");
+        let free = |why: &str| {
+            eprintln!("core: {object}: {why}; lock released, nothing written");
+            let _ = self.client.release_locks(&[object]);
+        };
+        let mut body;
+        if r.outcome == RenditionOutcome::Ok {
+            let (md, named) = images::rename(&r.md, &r.image_data);
+            body = render_body(object, &rec.worker, r, Some(&md), self.metrics);
+            let mut list = Vec::new();
+            for img in named {
+                let tmp = std::env::temp_dir().join(format!("i3cm-drone-{object}-{}", img.name));
+                if let Err(e) = std::fs::write(&tmp, &img.bytes) {
+                    free(&format!("image {}: {e}", img.name));
+                    return Ok(());
+                }
+                let isha = i3cm_core_client::sha256_file(&tmp).unwrap_or_default();
+                let key = idempotency_key(&["i3cm-drone", "image", object, sha, &img.name, &isha]);
+                let up = self.client.upload(&tmp, &isha, &key, None, &mut |_| {});
+                let _ = std::fs::remove_file(&tmp);
+                match up {
+                    Ok(u) => list.push(json!({"upload": u.id, "mediaType": img.media_type, "name": img.name})),
+                    Err(e @ Error::Auth { .. }) => {
+                        self.stop.store(true, Ordering::Relaxed);
+                        return Err(std::io::Error::other(e.to_string()));
+                    }
+                    Err(e) => {
+                        free(&format!("image upload: {e}"));
+                        return Ok(());
+                    }
+                }
+            }
+            if !list.is_empty() {
+                body["images"] = Value::Array(list);
+            }
+        } else {
+            body = render_body(object, &rec.worker, r, None, self.metrics);
+        }
+        let key = idempotency_key(&["i3cm-drone", object, sha, &r.tool, &r.tool_version]);
+        let res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
+        match res {
+            Ok(rep) => {
+                let tries = rep.body.get("tries").and_then(|t| t.as_u64()).unwrap_or(0);
+                eprintln!("core: {object}: rendered {} (try {tries}){}", outcome_str(r.outcome), if rep.replay { " [replay]" } else { "" });
+                Ok(())
+            }
+            Err(e @ Error::Auth { .. }) => {
+                self.stop.store(true, Ordering::Relaxed);
+                Err(std::io::Error::other(e.to_string()))
+            }
+            Err(Error::Infra(m)) => {
+                free(&format!("dms:render unreachable ({m})"));
+                Ok(())
+            }
+            Err(e) => {
+                // dms.md_present, dms.render_mail, lock.expired …: the object is
+                // not ours to write; log and go on.
+                free(&format!("dms:render refused: {e}"));
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i3cm_core_client::mock::Mock;
+
+    fn client(m: &Mock) -> Arc<Client> {
+        let mut c = Client::new(&m.base(), "tok");
+        c.backoff = Duration::ZERO;
+        Arc::new(c)
+    }
+
+    fn rendition(outcome: RenditionOutcome, md: &str) -> Rendition {
+        let mut r: Rendition = serde_json::from_value(json!({
+            "outcome": outcome, "tool": "docling", "tool_version": "2.1", "source": "docling", "note": "",
+            "verdict": {"grade": "ok", "pages": 2, "chars": 900, "chars_per_page": 450.0, "replacement_chars": 0, "replacement_ratio": 0.0, "tables": 3},
+            "images": [], "tool_ms": 5
+        }))
+        .unwrap();
+        r.md = md.into();
+        r.mdplain = "plain".into();
+        r
+    }
+
+    fn record(object: &str, lock: &str) -> Record {
+        let mut tags = serde_json::Map::new();
+        tags.insert("lock".into(), json!(lock));
+        tags.insert("sha256".into(), json!("abc"));
+        serde_json::from_value(json!({
+            "key": object, "path": "/nonexistent", "tags": tags, "worker": "docling", "runner": "r1",
+            "started": "t", "duration_ms": 1, "bytes": 1, "outcome": "ok",
+            "rendition": {"outcome": "ok", "tool": "docling", "tool_version": "2.1", "source": "", "note": "", "verdict": null, "images": [], "tool_ms": 1}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn body_carries_metrics_in_note_or_fields() {
+        let r = rendition(RenditionOutcome::Ok, "# md");
+        let b = render_body("o1", "docling", &r, None, Metrics::Note);
+        assert_eq!(b["stage"], "docling");
+        assert_eq!(b["note"], "pages=2; chars=900; tables=3");
+        assert!(b.get("tables").is_none());
+        let b = render_body("o1", "ocrmypdf", &r, None, Metrics::Fields);
+        assert_eq!((b["stage"].as_str(), b["tables"].as_u64()), (Some("ocr"), Some(3)));
+        let r = rendition(RenditionOutcome::Poor, "x");
+        let b = render_body("o1", "docling", &r, None, Metrics::Fields);
+        assert!(b.get("md").is_none() && b.get("mdplain").is_none(), "no texts without ok");
+    }
+
+    #[test]
+    fn source_takes_by_filter_and_downloads() {
+        let m = Mock::start();
+        m.answer("POST /v1/locks", 200, r#"{"items":[{"object":"o1","lock":"lck_1"}]}"#, false);
+        m.answer("GET /v1/objects/o1", 200, r#"{"id":"o1","content":{"sha256":"s1","mediaType":"application/pdf","size":9,"filename":"a.pdf"}}"#, false);
+        m.answer("GET /v1/objects/o1/content", 200, "%PDF-1.4 x", false);
+        let work = std::env::temp_dir().join(format!("drone-core-{}", std::process::id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", 600, 2, work, Instant::now() + Duration::from_secs(5), stop).unwrap();
+        let item = src.next().unwrap();
+        assert_eq!(item.key, "o1");
+        assert_eq!(std::fs::read(&item.path).unwrap(), b"%PDF-1.4 x");
+        assert_eq!(item.tags["lock"], "lck_1");
+        assert_eq!(src.held().lock().unwrap().get("o1").map(String::as_str), Some("lck_1"));
+        let lock_body: Value = serde_json::from_slice(&m.bodies("POST /v1/locks")[0]).unwrap();
+        assert_eq!((lock_body["filter"].as_str(), lock_body["limit"].as_u64(), lock_body["mode"].as_str()), (Some("@dms:needsMdOcr"), Some(2), Some("write")));
+        // Infrastructure failure: the lock is freed.
+        src.requeue(item);
+        assert!(src.held().lock().unwrap().is_empty());
+        assert_eq!(m.bodies("POST /v1/locks/release").len(), 1);
+    }
+
+    #[test]
+    fn sink_uploads_images_and_renders_with_lock() {
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        let held: Held = Arc::new(Mutex::new(HashMap::from([("o1".to_string(), "lck_1".to_string())])));
+        let sink = CoreSink::new(client(&m), held.clone(), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        let mut r = rendition(RenditionOutcome::Ok, "# T\n\n![p](in_artifacts/image_0.png)\n");
+        r.image_data = vec![("in_artifacts/image_0.png".into(), b"\x89PNG\r\n\x1a\nzz".to_vec())];
+        sink.write(&record("o1", "lck_1"), &r).unwrap();
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("POST /v1/uploads?single=1")).count(), 1);
+        let last = m.log().pop().unwrap();
+        assert!(last.contains("lock=lck_1") && last.contains("release=true"), "{last}");
+        let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/render")[0]).unwrap();
+        assert_eq!(b["images"][0]["name"], "img-001.png");
+        assert_eq!(b["images"][0]["mediaType"], "image/png");
+        assert!(b["md"].as_str().unwrap().contains("](images/img-001.png/img-001.png)"));
+        assert_eq!(b["mdplain"], "plain");
+        assert!(held.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sink_frees_the_lock_on_refusal_and_infra() {
+        let m = Mock::start();
+        let held: Held = Arc::new(Mutex::new(HashMap::new()));
+        let sink = CoreSink::new(client(&m), held, Metrics::Note, Arc::new(AtomicBool::new(false)));
+        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.md_present"}"#, false);
+        sink.write(&record("o1", "lck_1"), &rendition(RenditionOutcome::Poor, "")).unwrap();
+        m.answer("POST /v1/modules/dms/ops/render", 503, "", false);
+        sink.write(&record("o2", "lck_2"), &rendition(RenditionOutcome::Poor, "")).unwrap();
+        assert_eq!(m.bodies("POST /v1/locks/release").len(), 2);
+        m.answer("POST /v1/modules/dms/ops/render", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
+        assert!(sink.write(&record("o3", "lck_3"), &rendition(RenditionOutcome::Poor, "")).is_err());
+    }
+}

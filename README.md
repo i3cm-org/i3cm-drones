@@ -17,10 +17,19 @@ Status: 0.1 (first version, no tags yet). Licensed under Apache-2.0.
 |---|---|
 | `crates/runner` | `i3cm-runner`, static (musl), amd64 and arm64 |
 | `crates/mdplain` | `md` → `mdplain` cutter and the verdict on a rendition (characters per page, replacement characters, empty) |
-| `crates/drone` | `i3cm-drone`: queue → worker → `md`, `mdplain`, record |
+| `crates/drone` | `i3cm-drone`: queue → worker → `md`, `mdplain`, record; or objects of a dms filter by lock → worker → `dms:render` |
 | `crates/core-client` | client for the i3cm core as drones use it: uploads with resume, idempotent calls, error classes, locks by filter, events |
 | `crates/scan-import` | `i3cm-scan`: scan folder → upload → `dms:import`; read-only with a state file, or with a receipt folder |
 | `crates/imap-import` | `i3cm-imap`: mailbox folders, read-only (EXAMINE, BODY.PEEK) → `mail:import`; resumes after an abort |
+
+## Drone against the core
+
+```sh
+i3cm-drone --core https://i3cm.example --token-file ~/.config/i3cm/drone.token \
+           --filter @dms:needsMdOcr --worker ocrmypdf --runner runner:8700,runner:8701 --out /var/lib/i3cm-drone
+```
+
+The drone takes objects of the filter by lock (each with its own lock, kept alive at half its time), downloads the content, runs the worker and hands the result to `dms:render` with `I3cm-Lock` and `I3cm-Lock-Release: true`. Images are uploaded first and referenced as `images/<name>/<name>`. When a worker or runner fails on infrastructure, the lock is freed at once and nothing is written, so the attempt does not count. One drone per tool family (`needsMdDocling`, `needsMdOcr`, …): the ladder comes from the filters of dms, not from the drone. `--metrics fields` sends `pages`, `chars`, `tables` as fields; the default `note` puts them into the note.
 
 ## Importers
 

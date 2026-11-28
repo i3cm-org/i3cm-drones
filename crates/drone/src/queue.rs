@@ -1,9 +1,7 @@
 //! Where work comes from and where results go.
 //!
-//! First version: a file queue and a directory sink, without the core.
-//! The core binding (named filter, lease, upload, order with idempotency
-//! key, drone account) comes with core 0.9; it implements the same two
-//! traits. See `CoreBinding` for the mapping, deliberately not built yet.
+//! Here: a file queue and a directory sink. The core binding implements the
+//! same two traits in `core.rs`.
 
 use crate::worker::{Rendition, RenditionOutcome};
 use serde::{Deserialize, Serialize};
@@ -36,7 +34,7 @@ pub trait Sink: Send + Sync {
     fn write(&self, rec: &Record, r: &Rendition) -> std::io::Result<()>;
 }
 
-/// The record of one attempt (the `dms:Rendition` of DEC-166 point 4).
+/// The record of one attempt (what `dms:Rendition` keeps).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub key: String,
@@ -136,19 +134,6 @@ impl Sink for DirSink {
     }
 }
 
-/// Mapping onto core 0.9 (SPEC-008 §1.4), kept as documentation until
-/// the core ships it. Not implemented on purpose: no guessing at an API.
-///
-/// - `Source::next`  → `POST /v1/leases {"filter": "@dms:needsMd", "limit": n, "ttl": s}`,
-///   then `GET /v1/objects/{id}/content` (streamed); renew while working.
-/// - `Source::requeue` → `POST /v1/leases/{id}/release`.
-/// - wake-up instead of polling → `GET /v1/filters/{name}/events` (SSE, `Last-Event-ID`).
-/// - `Sink::write`   → `POST /v1/uploads` for images, then one `POST /v1/orders`
-///   with `text md`, `text mdplain`, `attach/update dms:Rendition` and the lease id,
-///   header `Idempotency-Key = sha256(object id, content hash, tool, version)`.
-/// - identity → a drone account per tenant with profile `dms:renderer`.
-#[allow(dead_code)]
-pub struct CoreBinding;
 
 #[cfg(test)]
 mod tests {

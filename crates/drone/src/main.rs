@@ -1,13 +1,20 @@
-//! i3cm-drone: the drone frame, first version, without the core.
+//! i3cm-drone: the drone frame.
 //!
-//! Reads a queue of files, feeds a worker through one or more runners,
-//! writes `md`, `mdplain` and a record per attempt (outcome, tool, version,
-//! duration, error). Infrastructure failures never count as an attempt.
+//! Feeds a worker through one or more runners and records each attempt
+//! (outcome, tool, version, verdict, duration, error). Infrastructure
+//! failures never count as an attempt. Two modes:
+//!
+//! * files: a queue of files in, `md`, `mdplain` and records into a directory;
+//! * core:  objects of a dms filter by lock, results through `dms:render`.
 //!
 //! usage: i3cm-drone --queue Q.jsonl --out DIR --worker ocrmypdf|docling
 //!                   --runner HOST:HTTPPORT,HOST:RAWPORT [--runner ...]
 //!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
+//!        i3cm-drone --core URL --token-file F --filter @dms:needsMdOcr --out DIR
+//!                   --worker ... --runner ... [--lock-ttl 600] [--metrics note|fields]
 
+mod core;
+mod images;
 mod queue;
 mod runner;
 mod worker;
@@ -32,6 +39,11 @@ struct Args {
     max_minutes: f64,
     langs: String,
     jobs: u32,
+    core: Option<String>,
+    token_file: PathBuf,
+    filter: String,
+    lock_ttl: u32,
+    metrics: core::Metrics,
 }
 
 fn parse_args() -> Args {
@@ -43,6 +55,11 @@ fn parse_args() -> Args {
         max_minutes: f64::INFINITY,
         langs: "deu+eng".into(),
         jobs: 2,
+        core: None,
+        token_file: PathBuf::new(),
+        filter: String::new(),
+        lock_ttl: 600,
+        metrics: core::Metrics::Note,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -59,16 +76,32 @@ fn parse_args() -> Args {
             "--max-minutes" => a.max_minutes = val.parse().unwrap_or_else(|_| die("--max-minutes N")),
             "--langs" => a.langs = val,
             "--jobs" => a.jobs = val.parse().unwrap_or(2),
+            "--core" => a.core = Some(val),
+            "--token-file" => a.token_file = val.into(),
+            "--filter" => a.filter = val,
+            "--lock-ttl" => a.lock_ttl = val.parse().unwrap_or_else(|_| die("--lock-ttl SECONDS")),
+            "--metrics" => {
+                a.metrics = match val.as_str() {
+                    "fields" => core::Metrics::Fields,
+                    "note" => core::Metrics::Note,
+                    _ => die("--metrics note|fields"),
+                }
+            }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(11).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(15).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
         }
         i += 2;
     }
-    if a.queue.as_os_str().is_empty() || a.out.as_os_str().is_empty() || a.runners.is_empty() {
-        die("--queue, --out and at least one --runner are required");
+    if a.out.as_os_str().is_empty() || a.runners.is_empty() {
+        die("--out and at least one --runner are required");
+    }
+    match &a.core {
+        None if a.queue.as_os_str().is_empty() => die("--queue (files) or --core (core) is required"),
+        Some(_) if a.filter.is_empty() || a.token_file.as_os_str().is_empty() => die("--core needs --filter and --token-file"),
+        _ => {}
     }
     a
 }
@@ -129,15 +162,31 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
 
 fn main() {
     let a = parse_args();
-    let sink: Arc<dyn Sink> = Arc::new(DirSink::open(&a.out).unwrap_or_else(|e| die(&format!("out: {e}"))));
-    let src: Arc<dyn Source> = Arc::new(FileQueue::load(&a.queue, sink.as_ref()).unwrap_or_else(|e| die(&format!("queue: {e}"))));
     let wk = make_worker(&a);
     let started = Instant::now();
     let deadline = started + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9));
     let stop = Arc::new(AtomicBool::new(false));
+    let (src, sink): (Arc<dyn Source>, Arc<dyn Sink>) = match &a.core {
+        None => {
+            let sink: Arc<dyn Sink> = Arc::new(DirSink::open(&a.out).unwrap_or_else(|e| die(&format!("out: {e}"))));
+            let src: Arc<dyn Source> = Arc::new(FileQueue::load(&a.queue, sink.as_ref()).unwrap_or_else(|e| die(&format!("queue: {e}"))));
+            (src, sink)
+        }
+        Some(url) => {
+            std::fs::create_dir_all(&a.out).unwrap_or_else(|e| die(&format!("out: {e}")));
+            let client = Arc::new(i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|_| die("token file unreadable")));
+            let cs = core::CoreSource::new(client.clone(), &a.filter, a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
+                .unwrap_or_else(|e| die(&format!("work dir: {e}")));
+            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()));
+            (cs as Arc<dyn Source>, sink)
+        }
+    };
     let stats = Arc::new(Mutex::new(Stats { started: now_utc(), ..Default::default() }));
     let stats_path = a.out.join("stats.json");
-    eprintln!("i3cm-drone: {} items queued, worker {}, {} runner(s)", src.remaining(), wk.name(), a.runners.len());
+    match &a.core {
+        None => eprintln!("i3cm-drone: {} items queued, worker {}, {} runner(s)", src.remaining(), wk.name(), a.runners.len()),
+        Some(_) => eprintln!("i3cm-drone: filter {}, worker {}, {} runner(s)", a.filter, wk.name(), a.runners.len()),
+    }
 
     let mut handles = vec![];
     for (n, (http, raw)) in a.runners.iter().enumerate() {

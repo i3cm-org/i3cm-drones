@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct State {
     log: Vec<String>,
+    bodies: Vec<(String, Vec<u8>)>,
     canned: BTreeMap<String, (u16, String, bool)>,
     uploads: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
     complete: BTreeMap<String, Vec<u8>>,
@@ -44,6 +45,11 @@ impl Mock {
 
     pub fn log(&self) -> Vec<String> {
         self.st.lock().unwrap().log.clone()
+    }
+
+    /// Bodies of all requests to "METHOD /path" (query ignored), in order.
+    pub fn bodies(&self, route: &str) -> Vec<Vec<u8>> {
+        self.st.lock().unwrap().bodies.iter().filter(|(r, _)| r == route).map(|(_, b)| b.clone()).collect()
     }
 
     /// A fixed answer for every request to "METHOD /path" (query ignored).
@@ -101,6 +107,7 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
     let (status, out, replay) = {
         let mut s = st.lock().unwrap();
         s.log.push(entry);
+        s.bodies.push((format!("{method} {path}"), body.clone()));
         handle(&mut s, &method, &target, &path, &body)
     };
     let reason = if status < 400 { "OK" } else { "ERR" };

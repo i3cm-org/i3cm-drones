@@ -3,7 +3,7 @@
 //! `mdplain` is cut from `md`, never produced anew: images, image
 //! placeholders, HTML comments and raw HTML tags are removed, links keep
 //! their text, control characters other than newline and tab are dropped
-//! (DEC-166 point 1), everything else (headings, lists, tables) stays.
+//! (as the core requires for this text type), everything else (headings, lists, tables) stays.
 //!
 //! The verdict looks only at the produced text, never at a tool's exit
 //! code: characters per page, share of replacement characters, empty.
