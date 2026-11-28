@@ -1,0 +1,26 @@
+# Example: an unmodified official tool image driven by i3cm-runner.
+# No port is published; the drone joins the same network.
+services:
+  ocrmypdf:
+    image: jbarlow83/ocrmypdf:v17.14.2
+    entrypoint: ["/i3cm/i3cm-runner"]
+    volumes:
+      - ./bin/i3cm-runner:/i3cm/i3cm-runner:ro
+    tmpfs:
+      - /work:size=3g,uid=1000,gid=1000
+    environment:
+      I3CM_RUNNER_SPOOL: /work/spool
+    networks: [tools]
+  docling:
+    image: ghcr.io/docling-project/docling-serve-cpu:v1.40.0
+    entrypoint: ["/i3cm/i3cm-runner"]
+    volumes:
+      - ./bin/i3cm-runner:/i3cm/i3cm-runner:ro
+    tmpfs:
+      - /work:size=3g,uid=1001,gid=0
+    environment:
+      I3CM_RUNNER_SPOOL: /work/spool
+    networks: [tools]
+networks:
+  tools:
+    internal: true

@@ -1,0 +1,17 @@
+[package]
+name = "i3cm-drone"
+description = "Drone frame: feeds a worker from a queue and records each rendition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "i3cm-drone"
+path = "src/main.rs"
+
+[dependencies]
+i3cm-mdplain = { path = "../mdplain" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json"] }
+sha2 = "0.10"

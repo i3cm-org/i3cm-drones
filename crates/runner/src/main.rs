@@ -1,0 +1,280 @@
+//! i3cm-runner: a static, tool-agnostic task runner.
+//!
+//! It is mounted read-only into an unmodified official tool image and set
+//! as the entrypoint. It knows nothing about the tool: the caller says which
+//! command runs with which arguments.
+//!
+//! Port A (HTTP, internal network only):
+//!   GET  /health                      liveness and state
+//!   POST /run     {Task}              run one task, answer with its Outcome (409 while busy)
+//!   POST /place   {"id","path"}       move an upload from port B to `path`
+//!   GET  /file?path=/abs/path         fetch a result file
+//!   GET  /list?path=/abs/dir          list files below a directory
+//!   POST /remove  {"path"}            delete a file or directory tree
+//! Port B (raw TCP): see `files.rs`.
+//!
+//! There is no authentication of any kind. Never publish these ports
+//! outside a protected network.
+
+mod exec;
+mod files;
+
+use serde::Deserialize;
+use serde_json::json;
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_JSON_BODY: u64 = 4 << 20;
+const SPOOL_TTL: Duration = Duration::from_secs(3600);
+
+struct State {
+    started: Instant,
+    spool: Arc<files::Spool>,
+    /// Held while a task runs; `try_lock` decides busy or not.
+    task: Mutex<()>,
+    current: Mutex<Option<(String, Instant)>>,
+    tasks_done: AtomicU64,
+}
+
+struct Config {
+    http: String,
+    raw: String,
+    spool: String,
+}
+
+fn config() -> Config {
+    let mut c = Config {
+        http: std::env::var("I3CM_RUNNER_HTTP").unwrap_or_else(|_| "0.0.0.0:8700".into()),
+        raw: std::env::var("I3CM_RUNNER_RAW").unwrap_or_else(|_| "0.0.0.0:8701".into()),
+        spool: std::env::var("I3CM_RUNNER_SPOOL").unwrap_or_else(|_| "/tmp/i3cm-runner/spool".into()),
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "--http" => c.http = v,
+            "--raw" => c.raw = v,
+            "--spool" => c.spool = v,
+            "--version" => {
+                println!("i3cm-runner {VERSION}");
+                std::process::exit(0);
+            }
+            "-h" | "--help" => {
+                println!("i3cm-runner {VERSION}\nusage: i3cm-runner [--http ADDR] [--raw ADDR] [--spool DIR]");
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("i3cm-runner: unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 2;
+    }
+    c
+}
+
+extern "C" fn on_term(_: libc::c_int) {
+    // SAFETY: async-signal-safe exit.
+    unsafe { libc::_exit(0) }
+}
+
+fn json_response(status: u16, v: serde_json::Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_data(serde_json::to_vec(&v).unwrap())
+        .with_status_code(status)
+        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+}
+
+fn error(status: u16, msg: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
+    json_response(status, json!({ "error": msg.into() }))
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(req: &mut Request) -> Result<T, String> {
+    if req.body_length().unwrap_or(0) as u64 > MAX_JSON_BODY {
+        return Err("body too large".into());
+    }
+    let mut body = Vec::new();
+    std::io::Read::take(req.as_reader(), MAX_JSON_BODY).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&body).map_err(|e| format!("bad json: {e}"))
+}
+
+use std::io::Read as _;
+
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let q = url.split_once('?')?.1;
+    q.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[derive(Deserialize)]
+struct PlaceReq {
+    id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct PathReq {
+    path: String,
+}
+
+fn handle(st: &State, mut req: Request) {
+    let url = req.url().to_string();
+    let path = url.split('?').next().unwrap_or("").to_string();
+    let method = req.method().clone();
+    let resp = match (method, path.as_str()) {
+        (Method::Get, "/health") => {
+            let cur = st.current.lock().unwrap().as_ref().map(|(c, t)| json!({"cmd": c, "running_s": t.elapsed().as_secs()}));
+            json_response(
+                200,
+                json!({
+                    "ok": true,
+                    "version": VERSION,
+                    "uptime_s": st.started.elapsed().as_secs(),
+                    "busy": cur.is_some(),
+                    "current": cur,
+                    "tasks_done": st.tasks_done.load(Ordering::Relaxed),
+                }),
+            )
+        }
+        (Method::Post, "/run") => match read_json::<exec::Task>(&mut req) {
+            Err(e) => error(400, e),
+            Ok(task) => match st.task.try_lock() {
+                Err(_) => error(409, "busy: one task at a time"),
+                Ok(_guard) => {
+                    *st.current.lock().unwrap() = Some((task.cmd.clone(), Instant::now()));
+                    let out = exec::run(&task);
+                    *st.current.lock().unwrap() = None;
+                    st.tasks_done.fetch_add(1, Ordering::Relaxed);
+                    json_response(200, serde_json::to_value(out).unwrap())
+                }
+            },
+        },
+        (Method::Post, "/place") => match read_json::<PlaceReq>(&mut req) {
+            Err(e) => error(400, e),
+            Ok(p) => match st.spool.place(&p.id, Path::new(&p.path)) {
+                Ok(size) => json_response(200, json!({"path": p.path, "size": size})),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => error(404, format!("unknown id {}", p.id)),
+                Err(e) => error(400, e.to_string()),
+            },
+        },
+        (Method::Get, "/file") => match query_param(&url, "path") {
+            None => error(400, "missing path"),
+            Some(p) => match std::fs::File::open(&p) {
+                Ok(f) => {
+                    let _ = req.respond(Response::from_file(f));
+                    return;
+                }
+                Err(e) => error(404, format!("{p}: {e}")),
+            },
+        },
+        (Method::Get, "/list") => match query_param(&url, "path") {
+            None => error(400, "missing path"),
+            Some(p) => json_response(200, json!({ "files": exec::list_files(Path::new(&p)) })),
+        },
+        (Method::Post, "/remove") => match read_json::<PathReq>(&mut req) {
+            Err(e) => error(400, e),
+            Ok(p) if p.path.trim_end_matches('/').is_empty() => error(400, "refusing to remove /"),
+            Ok(p) => {
+                let pp = Path::new(&p.path);
+                let r = if pp.is_dir() { std::fs::remove_dir_all(pp) } else { std::fs::remove_file(pp) };
+                match r {
+                    Ok(()) => json_response(200, json!({"removed": p.path})),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => json_response(200, json!({"removed": null})),
+                    Err(e) => error(400, e.to_string()),
+                }
+            }
+        },
+        _ => error(404, "unknown endpoint"),
+    };
+    let _ = req.respond(resp);
+}
+
+fn main() {
+    let cfg = config();
+    // SAFETY: installing a plain handler for SIGTERM/SIGINT (we may be PID 1).
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
+    }
+    let spool = match files::Spool::new(cfg.spool.clone().into()) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("i3cm-runner: spool {}: {e}", cfg.spool);
+            std::process::exit(1);
+        }
+    };
+    let raw = TcpListener::bind(&cfg.raw).unwrap_or_else(|e| {
+        eprintln!("i3cm-runner: raw port {}: {e}", cfg.raw);
+        std::process::exit(1);
+    });
+    let server = Server::http(&cfg.http).unwrap_or_else(|e| {
+        eprintln!("i3cm-runner: http port {}: {e}", cfg.http);
+        std::process::exit(1);
+    });
+    exec::spawn_reaper();
+    {
+        let sp = spool.clone();
+        thread::spawn(move || files::serve(raw, sp));
+        let sp = spool.clone();
+        thread::spawn(move || loop {
+            sp.expire(SPOOL_TTL);
+            thread::sleep(Duration::from_secs(300));
+        });
+    }
+    eprintln!("i3cm-runner {VERSION}: http {} raw {} spool {}", cfg.http, cfg.raw, cfg.spool);
+    let st = Arc::new(State {
+        started: Instant::now(),
+        spool,
+        task: Mutex::new(()),
+        current: Mutex::new(None),
+        tasks_done: AtomicU64::new(0),
+    });
+    for req in server.incoming_requests() {
+        let st = st.clone();
+        thread::spawn(move || handle(&st, req));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_query() {
+        assert_eq!(query_param("/file?path=%2Fwork%2Fa%20b.md", "path").unwrap(), "/work/a b.md");
+        assert_eq!(query_param("/file?x=1&path=/w/x", "path").unwrap(), "/w/x");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert!(query_param("/file", "path").is_none());
+    }
+}

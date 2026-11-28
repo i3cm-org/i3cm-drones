@@ -1,0 +1,82 @@
+# i3cm-drones
+
+Helpers for [i3cm](https://github.com/i3cm-org): a static runner that drives unmodified official tool images, a generic drone frame, and workers for tools such as OCRmyPDF and docling.
+
+Status: 0.1 (first version, no tags yet). Licensed under Apache-2.0.
+
+## Terms
+
+- **Tool:** a program that knows nothing about i3cm (docling, OCRmyPDF, Typst, ...). It is always called directly and synchronously, never through a queue of its own.
+- **Worker:** task in, rendition out. It knows its tool's command line. The target form is a WebAssembly component; this first version is native Rust (see *Limits*).
+- **Drone:** a frame outside the core that finds work, feeds a worker, and writes results back.
+- **Runner:** `i3cm-runner`, a static binary mounted read-only into the official tool image and set as its entrypoint. It has no tool logic.
+
+## Crates
+
+| Crate | What |
+|---|---|
+| `crates/runner` | `i3cm-runner`, static (musl), amd64 and arm64 |
+| `crates/mdplain` | `md` → `mdplain` cutter and the verdict on a rendition (characters per page, replacement characters, empty) |
+| `crates/drone` | `i3cm-drone`: queue → worker → `md`, `mdplain`, record |
+
+## Runner protocol
+
+Port A (HTTP, default `:8700`) takes one task at a time:
+
+| Call | Body | Answer |
+|---|---|---|
+| `GET /health` | | `ok`, `version`, `busy`, `current`, `tasks_done`, `uptime_s` |
+| `POST /run` | `{"cmd", "args", "cwd", "env", "timeout_s", "max_output", "list_files"}` | `exit_code`, `signal`, `timed_out`, `duration_ms`, `stdout`, `stderr` (head and tail, bounded), byte counts, `files` below `cwd`, `error`. `409` while busy. |
+| `POST /place` | `{"id", "path"}` | moves an upload to `path` (parents created); an id is used once |
+| `GET /file?path=` | | the file's bytes |
+| `GET /list?path=` | | files below a directory |
+| `POST /remove` | `{"path"}` | deletes a file or tree |
+
+Each task runs as a fresh process in its own process group. When the deadline passes, the whole group gets `SIGTERM`, then `SIGKILL` after 3 s. After the leader exits, anything left in the group is killed as well. The runner reaps orphans, so it can run as PID 1.
+
+Port B (raw TCP, default `:8701`) takes one file per connection. Send the bytes, half-close, read one line `<id> <size> <sha256>`:
+
+```sh
+nc -q 5 runner 8701 < document.pdf      # or: nc -N ...
+```
+
+Unplaced uploads expire after one hour.
+
+**There is no authentication at all.** Put the tool container in its own network with the drone that drives it and publish no port to the outside.
+
+Configuration: `--http ADDR`, `--raw ADDR`, `--spool DIR` or `I3CM_RUNNER_HTTP`, `I3CM_RUNNER_RAW`, `I3CM_RUNNER_SPOOL`.
+
+## Build
+
+```sh
+cargo test --workspace
+cargo build --release -p i3cm-runner --target x86_64-unknown-linux-musl
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release -p i3cm-runner --target aarch64-unknown-linux-musl
+```
+
+## Deployment
+
+See `deploy/compose.example.yml`: the official image unchanged, the runner as a read-only volume and entrypoint, a scratch `tmpfs`, no published ports.
+
+## Drone
+
+```sh
+i3cm-drone --queue queue.jsonl --out out/ --worker ocrmypdf \
+  --runner runner1:8700,runner1:8701 --runner runner2:8700,runner2:8701 --max-minutes 240
+```
+
+The queue holds one JSON object per line: `{"key", "path", "tags"}`. The drone writes `out/md/<key>.md`, `out/mdplain/<key>.md`, `out/records.jsonl` (one record per attempt: outcome, tool, version, source, verdict, duration, error) and `out/stats.json`. It resumes where it stopped. Transport or runner failures never count as an attempt.
+
+Outcomes: `ok`, `poor` (text produced, verdict below threshold: the next rung of the ladder should try), `empty`, `skipped` (e.g. encrypted), `failed`.
+
+Workers:
+
+- `ocrmypdf`: `ocrmypdf --skip-text --sidecar ... --output-type none`; pages that already carry text are taken from the text layer via `pdf2txt.py` (pdfminer, shipped in the same image).
+- `docling`: the docling command line (`--to md --image-export-mode referenced`), never the docling-serve queue. Images stay references, never embedded.
+
+## Limits
+
+- Workers are native in 0.1; the WebAssembly form follows.
+- The binding to the i3cm core (named filters, leases, upload, orders with idempotency keys, drone accounts) is not built yet; `Source` and `Sink` are the seams for it.
+- Verdict thresholds (100 visible characters per page, 1 % replacement characters, 20 characters in total) are starting values.

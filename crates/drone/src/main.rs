@@ -1,0 +1,266 @@
+//! i3cm-drone: the drone frame, first version, without the core.
+//!
+//! Reads a queue of files, feeds a worker through one or more runners,
+//! writes `md`, `mdplain` and a record per attempt (outcome, tool, version,
+//! duration, error). Infrastructure failures never count as an attempt.
+//!
+//! usage: i3cm-drone --queue Q.jsonl --out DIR --worker ocrmypdf|docling
+//!                   --runner HOST:HTTPPORT,HOST:RAWPORT [--runner ...]
+//!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
+
+mod queue;
+mod runner;
+mod worker;
+
+use queue::{DirSink, FileQueue, Record, Sink, Source};
+use runner::Runner;
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use worker::{RenditionOutcome, Worker};
+
+const INFRA_RETRIES: u32 = 3;
+
+struct Args {
+    queue: PathBuf,
+    out: PathBuf,
+    worker: String,
+    runners: Vec<(String, String)>,
+    max_minutes: f64,
+    langs: String,
+    jobs: u32,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        queue: PathBuf::new(),
+        out: PathBuf::new(),
+        worker: "ocrmypdf".into(),
+        runners: vec![],
+        max_minutes: f64::INFINITY,
+        langs: "deu+eng".into(),
+        jobs: 2,
+    };
+    let v: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < v.len() {
+        let val = v.get(i + 1).cloned().unwrap_or_default();
+        match v[i].as_str() {
+            "--queue" => a.queue = val.into(),
+            "--out" => a.out = val.into(),
+            "--worker" => a.worker = val,
+            "--runner" => {
+                let (h, r) = val.split_once(',').unwrap_or_else(|| die("--runner HOST:HTTP,HOST:RAW"));
+                a.runners.push((h.into(), r.into()));
+            }
+            "--max-minutes" => a.max_minutes = val.parse().unwrap_or_else(|_| die("--max-minutes N")),
+            "--langs" => a.langs = val,
+            "--jobs" => a.jobs = val.parse().unwrap_or(2),
+            "-h" | "--help" => {
+                println!("{}", include_str!("main.rs").lines().take(11).collect::<Vec<_>>().join("\n"));
+                std::process::exit(0);
+            }
+            o => die(&format!("unknown argument {o}")),
+        }
+        i += 2;
+    }
+    if a.queue.as_os_str().is_empty() || a.out.as_os_str().is_empty() || a.runners.is_empty() {
+        die("--queue, --out and at least one --runner are required");
+    }
+    a
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("i3cm-drone: {msg}");
+    std::process::exit(2)
+}
+
+/// UTC timestamp, RFC 3339, seconds.
+fn now_utc() -> String {
+    let s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
+    // Civil from days (Howard Hinnant).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[derive(Default, serde::Serialize)]
+struct Stats {
+    started: String,
+    updated: String,
+    elapsed_s: u64,
+    processed: u64,
+    ok: u64,
+    poor: u64,
+    empty: u64,
+    skipped: u64,
+    failed: u64,
+    infra_errors: u64,
+    infra_given_up: u64,
+    pages: u64,
+    bytes: u64,
+    tool_ms: u64,
+    remaining: usize,
+    docs_per_hour: f64,
+    pages_per_hour: f64,
+    runners_down: Vec<String>,
+}
+
+fn make_worker(a: &Args) -> Arc<dyn Worker> {
+    let th = i3cm_mdplain::Thresholds::default();
+    match a.worker.as_str() {
+        "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
+        "docling" => Arc::new(worker::Docling { ocr_lang: "de,en".into(), threads: a.jobs, th }),
+        w => die(&format!("unknown worker {w}")),
+    }
+}
+
+fn main() {
+    let a = parse_args();
+    let sink: Arc<dyn Sink> = Arc::new(DirSink::open(&a.out).unwrap_or_else(|e| die(&format!("out: {e}"))));
+    let src: Arc<dyn Source> = Arc::new(FileQueue::load(&a.queue, sink.as_ref()).unwrap_or_else(|e| die(&format!("queue: {e}"))));
+    let wk = make_worker(&a);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stats = Arc::new(Mutex::new(Stats { started: now_utc(), ..Default::default() }));
+    let stats_path = a.out.join("stats.json");
+    eprintln!("i3cm-drone: {} items queued, worker {}, {} runner(s)", src.remaining(), wk.name(), a.runners.len());
+
+    let mut handles = vec![];
+    for (n, (http, raw)) in a.runners.iter().enumerate() {
+        let (src, sink, wk, stop, stats, stats_path) = (src.clone(), sink.clone(), wk.clone(), stop.clone(), stats.clone(), stats_path.clone());
+        let rn = Runner::new(http, raw);
+        let label = format!("runner-{}", n + 1);
+        handles.push(thread::spawn(move || {
+            let mut version = String::new();
+            let mut seq = 0u64;
+            let mut infra_tries: std::collections::HashMap<String, u32> = Default::default();
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if version.is_empty() {
+                    match wk.tool_version(&rn) {
+                        Ok(v) => version = v,
+                        Err(e) => {
+                            eprintln!("{label}: not reachable ({e}), retry in 30 s");
+                            mark_down(&stats, &label, true);
+                            thread::sleep(Duration::from_secs(30));
+                            continue;
+                        }
+                    }
+                    mark_down(&stats, &label, false);
+                    eprintln!("{label}: {} {version}", wk.name());
+                }
+                let Some(item) = src.next() else { break };
+                seq += 1;
+                let job = format!("/work/job-{}-{seq}", n + 1);
+                let t0 = Instant::now();
+                let ts = now_utc();
+                let bytes = std::fs::metadata(&item.path).map(|m| m.len()).unwrap_or(0);
+                match wk.render(&rn, &item.path, &job, &version) {
+                    Ok(r) => {
+                        let rec = Record {
+                            key: item.key.clone(),
+                            path: item.path.to_string_lossy().into(),
+                            tags: item.tags.clone(),
+                            worker: wk.name().into(),
+                            runner: label.clone(),
+                            started: ts,
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                            bytes,
+                            outcome: r.outcome,
+                            rendition: r.clone(),
+                        };
+                        if let Err(e) = sink.write(&rec, &r) {
+                            eprintln!("{label}: sink: {e}; stopping");
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        let pages = r.verdict.as_ref().map(|v| v.pages).unwrap_or(0);
+                        eprintln!(
+                            "{label}: {:?} {} p={} {:.1}s {}",
+                            r.outcome,
+                            item.key,
+                            pages,
+                            t0.elapsed().as_secs_f64(),
+                            if r.note.is_empty() { String::new() } else { r.note.chars().take(160).collect() }
+                        );
+                        count(&stats, &r, pages, bytes, src.remaining(), started, &stats_path);
+                    }
+                    Err(e) => {
+                        let tries = infra_tries.entry(item.key.clone()).or_insert(0);
+                        *tries += 1;
+                        eprintln!("{label}: infra error on {} (try {}): {e}", item.key, tries);
+                        {
+                            let mut s = stats.lock().unwrap();
+                            s.infra_errors += 1;
+                        }
+                        if *tries >= INFRA_RETRIES {
+                            stats.lock().unwrap().infra_given_up += 1;
+                            eprintln!("{label}: giving up on {} for this run (not recorded as an attempt)", item.key);
+                        } else {
+                            src.requeue(item);
+                        }
+                        version.clear(); // re-check the runner before the next item
+                        let _ = rn.remove(&job);
+                        thread::sleep(Duration::from_secs(5));
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let s = stats.lock().unwrap();
+    write_stats(&s, &stats_path);
+    eprintln!("i3cm-drone: done: {}", serde_json::to_string(&*s).unwrap());
+}
+
+fn mark_down(stats: &Mutex<Stats>, label: &str, down: bool) {
+    let mut s = stats.lock().unwrap();
+    s.runners_down.retain(|l| l != label);
+    if down {
+        s.runners_down.push(label.into());
+    }
+}
+
+fn count(stats: &Mutex<Stats>, r: &worker::Rendition, pages: u32, bytes: u64, remaining: usize, started: Instant, path: &std::path::Path) {
+    let mut s = stats.lock().unwrap();
+    s.processed += 1;
+    match r.outcome {
+        RenditionOutcome::Ok => s.ok += 1,
+        RenditionOutcome::Poor => s.poor += 1,
+        RenditionOutcome::Empty => s.empty += 1,
+        RenditionOutcome::Skipped => s.skipped += 1,
+        RenditionOutcome::Failed => s.failed += 1,
+    }
+    s.pages += pages as u64;
+    s.bytes += bytes;
+    s.tool_ms += r.tool_ms;
+    s.remaining = remaining;
+    s.elapsed_s = started.elapsed().as_secs();
+    let h = (started.elapsed().as_secs_f64() / 3600.0).max(1e-9);
+    s.docs_per_hour = (s.processed as f64 / h).round();
+    s.pages_per_hour = (s.pages as f64 / h).round();
+    s.updated = now_utc();
+    write_stats(&s, path);
+}
+
+fn write_stats(s: &Stats, path: &std::path::Path) {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::to_vec_pretty(&json!(s)).unwrap()).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+

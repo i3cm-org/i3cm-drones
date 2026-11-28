@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/runner", "crates/mdplain", "crates/drone"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/i3cm-org/i3cm-drones"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
