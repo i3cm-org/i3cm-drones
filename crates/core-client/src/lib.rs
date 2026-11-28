@@ -196,13 +196,20 @@ pub struct Granted {
     pub expires_at: String,
 }
 
-/// One filter event.
+/// One filter event: `{"seq", "kind", "id", "filter"}` (`id` is the object).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
-    pub id: String,
+    pub seq: String,
     pub object: String,
     /// `enter` or `leave`.
     pub kind: String,
+}
+
+/// An answer of the long poll: the events and the cursor to continue from.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Events {
+    pub events: Vec<Event>,
+    pub next: Option<String>,
 }
 
 pub struct Client {
@@ -419,14 +426,19 @@ impl Client {
         self.delete(&format!("/v1/locks/{lock}")).map(|_| ())
     }
 
-    /// Long-poll for filter events after `last` (core 0.9.d2). An empty list
-    /// means the wait ran out.
-    pub fn wait_events(&self, filter: &str, last: Option<&str>, wait_s: u32) -> Result<Vec<Event>, Error> {
+    /// Long poll for events of a named filter:
+    /// `GET /v1/filters/{ns:name}/events?after=<seq>&wait=<s>` (wait at most 60).
+    /// Without `after` the answer starts at the current end (no events, only
+    /// `next`). An old cursor is refused with `events.gone`: start again
+    /// without `after` and read the filter.
+    pub fn wait_events(&self, filter: &str, after: Option<&str>, wait_s: u32) -> Result<Events, Error> {
         let name = filter.trim_start_matches('@');
-        let mut r = self.req("GET", &format!("/v1/filters/{name}/events?wait={wait_s}")).timeout(Duration::from_secs(wait_s as u64 + 30));
-        if let Some(l) = last {
-            r = r.set("Last-Event-ID", l);
+        let wait_s = wait_s.min(60);
+        let mut path = format!("/v1/filters/{name}/events?wait={wait_s}");
+        if let Some(a) = after {
+            path.push_str(&format!("&after={a}"));
         }
+        let r = self.req("GET", &path).timeout(Duration::from_secs(wait_s as u64 + 30));
         match r.call() {
             Ok(resp) => Ok(events_of(&resp.into_json().unwrap_or(Value::Null))),
             Err(ureq::Error::Status(code, resp)) => Err(classify(code, &resp.into_string().unwrap_or_default())),
@@ -476,14 +488,15 @@ fn granted_of(body: &Value) -> Vec<Granted> {
         .collect()
 }
 
-fn events_of(body: &Value) -> Vec<Event> {
-    let list = body.as_array().or_else(|| body.get("events").and_then(|v| v.as_array())).cloned().unwrap_or_default();
-    list.iter()
-        .filter_map(|e| {
-            let s = |k: &str| e.get(k).and_then(|v| v.as_str()).map(String::from);
-            Some(Event { id: s("id").unwrap_or_default(), object: s("object")?, kind: s("kind").or_else(|| s("event")).unwrap_or_default() })
-        })
-        .collect()
+fn events_of(body: &Value) -> Events {
+    // `seq` and `next` are numbers; kept as text, they go back into the URL as they came.
+    let text = |v: Option<&Value>| v.and_then(|x| x.as_str().map(String::from).or_else(|| x.as_u64().map(|n| n.to_string())));
+    let list = body.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let events = list
+        .iter()
+        .filter_map(|e| Some(Event { seq: text(e.get("seq")).unwrap_or_default(), object: text(e.get("id"))?, kind: text(e.get("kind")).unwrap_or_default() }))
+        .collect();
+    Events { events, next: text(body.get("next")) }
 }
 
 #[cfg(test)]
@@ -640,5 +653,19 @@ mod tests {
         c.module_op("dms", "render", &json!({}), "k", Some(("lck_1", true))).unwrap();
         let last = m.log().pop().unwrap();
         assert!(last.contains("lock=lck_1") && last.contains("release=true"), "{last}");
+    }
+
+    #[test]
+    fn events_long_poll() {
+        let m = Mock::start();
+        let c = client(&m);
+        m.answer("GET /v1/filters/dms:needsMdOcr/events", 200, r#"{"events":[{"seq":41,"kind":"enter","id":"o1","filter":"dms:needsMdOcr"}],"next":42}"#, false);
+        let e = c.wait_events("@dms:needsMdOcr", Some("40"), 90).unwrap();
+        assert_eq!(e.next.as_deref(), Some("42"));
+        assert_eq!((e.events[0].seq.as_str(), e.events[0].object.as_str(), e.events[0].kind.as_str()), ("41", "o1", "enter"));
+        let last = m.log().pop().unwrap();
+        assert!(last.contains("wait=60") && last.contains("after=40"), "{last}");
+        m.answer("GET /v1/filters/dms:needsMdOcr/events", 400, r#"{"error_id":"events.gone"}"#, false);
+        assert_eq!(c.wait_events("@dms:needsMdOcr", Some("1"), 5).unwrap_err().error_id(), "events.gone");
     }
 }

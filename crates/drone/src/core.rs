@@ -219,12 +219,20 @@ impl Source for CoreSource {
                     }
                     match self.client.wait_events(&self.filter, last_event.as_deref(), left) {
                         Ok(ev) => {
-                            if let Some(e) = ev.last() {
-                                *last_event = Some(e.id.clone());
+                            if ev.next.is_some() {
+                                *last_event = ev.next;
+                            }
+                            if !ev.events.is_empty() {
                                 // Let a burst of events settle; another drone may be quicker.
                                 std::thread::sleep(Duration::from_secs(2));
+                            } else if last_event.is_none() {
+                                // No cursor to go on with: do not spin.
+                                std::thread::sleep(Duration::from_secs(left.min(30) as u64));
                             }
                         }
+                        // Cursor older than the core keeps events: start at the end
+                        // again; the next round reads the filter anyway.
+                        Err(e) if e.error_id() == "events.gone" => *last_event = None,
                         Err(Error::Auth { .. }) => {
                             self.stop.store(true, Ordering::Relaxed);
                             return None;
