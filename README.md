@@ -46,7 +46,7 @@ i3cm-imap --mailboxes mailboxes.json --secrets secrets.json --mailbox <name> --f
           --target-mailbox <mail:Mailbox id> --state imap.json
 ```
 
-`mailboxes.json` lists `{name, server, port, account, secretRef}`; the password is looked up by `secretRef` in `secrets.json` and never printed. With `--target-mailbox` every original goes as an upload; a message above 16 MiB also as a `stripped` copy (the bodies of leaf parts above 4 MiB left empty) and those parts decoded, by their MIME path in IMAP style (`1`, `1.2`, `2.1.3`). Messages are fetched in groups of at most 64 MiB; one above 512 MiB is kept as `deferred`. With `--room` (mail 0.2) the original goes as base64 up to 25 MiB.
+`mailboxes.json` lists `{name, server, port, account, secretRef}`; the password is looked up by `secretRef` in `secrets.json` and never printed. With `--target-mailbox` every original goes as an upload; a message above 16 MiB also as a `stripped` copy (the bodies of leaf parts above 4 MiB left empty) and those parts decoded, by their MIME path in IMAP style (`1`, `1.2`, `2.1.3`); a large part inside an attached mail cuts the whole attached mail. The `stripped` handle is deleted after the import. Messages are fetched in groups of at most 64 MiB; one above 512 MiB is kept as `deferred`. With `--room` (mail 0.2) the original goes as base64 up to 25 MiB.
 
 ## Runner protocol
 

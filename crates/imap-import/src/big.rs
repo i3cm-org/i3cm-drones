@@ -12,6 +12,9 @@
 //! In `stripped` every header stays as it is (with its
 //! `Content-Transfer-Encoding`); a cut body is empty: the blank line after the
 //! part's headers is followed directly by the line break before the boundary.
+//!
+//! A large part inside an attached mail (`message/rfc822`) cuts the whole
+//! attached mail: mail stores an attached mail only from complete bytes.
 
 use base64::Engine;
 
@@ -180,7 +183,11 @@ fn walk(raw: &[u8], start: usize, end: usize, n: String, limit: usize, out: &mut
     if h.ctype == "message/rfc822" && identity && h.body < end {
         let inner = head(raw, h.body, end);
         let mp = inner.ctype.starts_with("multipart/") && inner.boundary.is_some();
-        walk(raw, h.body, end, if mp { own } else { format!("{own}.1") }, limit, out, depth + 1);
+        let mut found = Vec::new();
+        walk(raw, h.body, end, if mp { own.clone() } else { format!("{own}.1") }, limit, &mut found, depth + 1);
+        if !found.is_empty() {
+            out.push((h.body, end, own, h.cte));
+        }
         return;
     }
     if end - h.body > limit {
@@ -259,18 +266,19 @@ mod tests {
         );
         let c = cut(raw.as_bytes(), 1000);
         let paths: Vec<&str> = c.parts.iter().map(|p| p.path.as_str()).collect();
-        assert_eq!(paths, ["3.2", "4"]);
-        assert_eq!(c.parts[0].decoded, img);
+        assert_eq!(paths, ["3", "4"], "a large part inside an attached mail cuts the whole mail");
+        let inner = String::from_utf8(c.parts[0].decoded.clone()).unwrap();
+        assert!(inner.starts_with("Subject: inner\r\n") && inner.contains(&img64) && inner.ends_with("--in--"));
         assert_eq!(c.parts[1].decoded, pdf);
         let s = String::from_utf8(c.stripped).unwrap();
         assert!(s.contains("Content-Transfer-Encoding: base64\r\n\r\n\r\n--outer--"), "empty body before the boundary");
-        assert!(s.contains("image/png\r\nContent-Transfer-Encoding: base64\r\n\r\n\r\n--in--"));
-        assert!(s.contains("hello") && s.contains("inner text") && s.contains("<p>x</p>"), "small parts stay");
-        assert_eq!(s.len(), raw.len() - img64.len() - pdf64.len());
+        assert!(s.contains("message/rfc822\r\n\r\n\r\n--outer\r\n"));
+        assert!(s.contains("hello") && !s.contains("inner text") && s.contains("<p>x</p>"), "small parts stay");
+        let _ = img;
     }
 
     #[test]
-    fn single_part_mail_is_path_1_and_nested_single_is_n_1() {
+    fn single_part_mail_is_path_1_and_attached_mail_is_cut_whole() {
         let (data, enc) = b64(900);
         let raw = format!("Subject: x\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}");
         let c = cut(raw.as_bytes(), 100);
@@ -278,8 +286,8 @@ mod tests {
         assert!(c.stripped.ends_with(b"base64\r\n\r\n"));
         let raw = format!("Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nhi\n--b\nContent-Type: message/rfc822\n\nSubject: in\nContent-Type: application/pdf\nContent-Transfer-Encoding: base64\n\n{enc}\n--b--\n");
         let c = cut(raw.as_bytes(), 100);
-        assert_eq!(c.parts[0].path, "2.1");
-        assert_eq!(c.parts[0].decoded, data);
+        assert_eq!(c.parts[0].path, "2");
+        assert!(c.parts[0].decoded.starts_with(b"Subject: in\n"));
     }
 
     #[test]
