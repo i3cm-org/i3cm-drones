@@ -393,10 +393,14 @@ impl Worker for Docling {
 /// ODF and old Office formats (ODT, ODS, ODP, DOC, XLS, PPT, RTF) through
 /// LibreOffice headless: converted to HTML, which keeps tables, then to
 /// Markdown with `htmd` in the drone. A private profile directory per job
-/// keeps parallel runs apart; `soffice` comes from the tool image.
+/// keeps parallel runs apart; `soffice` comes from the tool image (by
+/// default the LibreOffice core in the official `collabora/code` image).
 pub struct Convert {
+    pub soffice: String,
     pub th: Thresholds,
 }
+
+pub const DEFAULT_SOFFICE: &str = "/opt/collaboraoffice/program/soffice";
 
 /// File extensions the convert family takes.
 pub const CONVERT_EXTS: &[&str] = &["odt", "ods", "odp", "doc", "xls", "ppt", "rtf"];
@@ -422,7 +426,7 @@ impl Worker for Convert {
     }
 
     fn tool_version(&self, runner: &Runner) -> Result<String, InfraError> {
-        let o = runner.run(&Task::new("soffice", &["--version"], "/tmp", 120.0))?;
+        let o = runner.run(&Task::new(&self.soffice, &["--version"], "/tmp", 120.0))?;
         Ok(first_line(&o.stdout))
     }
 
@@ -436,7 +440,7 @@ impl Worker for Convert {
         stage_as(runner, input, job, &name)?;
         let args = Convert::args(job, &name);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let o = runner.run(&Task::new("soffice", &refs, job, timeout_for(size)))?;
+        let o = runner.run(&Task::new(&self.soffice, &refs, job, timeout_for(size)))?;
         let ms = o.duration_ms;
         let html = o.files.iter().find(|f| f.path.starts_with("out/") && f.path.ends_with(".html")).map(|f| f.path.clone());
         let r = match (o.exit_code, html) {

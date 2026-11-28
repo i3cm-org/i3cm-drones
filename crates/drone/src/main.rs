@@ -12,6 +12,7 @@
 //!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
 //!        i3cm-drone --core URL --token-file F --filter @dms:needsMdOcr --out DIR
 //!                   --worker ... --runner ... [--lock-ttl 600] [--metrics note|fields]
+//!        --worker convert takes [--soffice PATH] (default: collabora/code image)
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
 
 mod core;
@@ -45,6 +46,7 @@ struct Args {
     filter: String,
     lock_ttl: u32,
     metrics: core::Metrics,
+    soffice: String,
 }
 
 fn parse_args() -> Args {
@@ -61,6 +63,7 @@ fn parse_args() -> Args {
         filter: String::new(),
         lock_ttl: 600,
         metrics: core::Metrics::Note,
+        soffice: worker::DEFAULT_SOFFICE.into(),
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -78,6 +81,7 @@ fn parse_args() -> Args {
             "--langs" => a.langs = val,
             "--jobs" => a.jobs = val.parse().unwrap_or(2),
             "--core" => a.core = Some(val),
+            "--soffice" => a.soffice = val,
             "--token-file" => a.token_file = val.into(),
             "--filter" => a.filter = val,
             "--lock-ttl" => a.lock_ttl = val.parse().unwrap_or_else(|_| die("--lock-ttl SECONDS")),
@@ -89,7 +93,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(16).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(17).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -162,7 +166,7 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
         "docling" => Arc::new(worker::Docling { ocr_lang: "de,en".into(), threads: a.jobs, th }),
         "text" => Arc::new(worker::Text { th }),
-        "convert" => Arc::new(worker::Convert { th }),
+        "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
         w => die(&format!("unknown worker {w}")),
     }
 }
