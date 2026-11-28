@@ -52,7 +52,8 @@ fn targets(md: &str) -> Vec<(usize, usize)> {
                 }
             }
         }
-        if md[i..].starts_with("<img") {
+        // Compare bytes: `i` may sit inside a multi-byte character.
+        if b[i..].starts_with(b"<img") {
             if let Some(src) = md[i..].find("src=\"") {
                 let start = i + src + 5;
                 if let Some(end_rel) = md[start..].find('"') {
@@ -195,6 +196,15 @@ mod tests {
         assert_eq!(named.len(), MAX_IMAGES);
         assert!(!out.contains("p51.png") && !out.contains("![i52]"));
         assert!(out.contains(&format!("images/img-0{MAX_IMAGES}.png")));
+    }
+
+    #[test]
+    fn non_ascii_text_around_images() {
+        let md = "Prüfung für Gebühren äöü ß — ![Bild ä](a.png) Straße <img src=\"a.png\"> Ende ✓";
+        let (out, named) = rename(md, &[("a.png".into(), PNG.to_vec())]);
+        assert_eq!(named.len(), 1);
+        assert!(out.contains("![Bild ä](images/img-001.png/img-001.png)") && out.contains("Ende ✓"));
+        assert_eq!(strip_unsafe_links("ä [x](javascript:ä) ö"), "ä x ö");
     }
 
     #[test]
