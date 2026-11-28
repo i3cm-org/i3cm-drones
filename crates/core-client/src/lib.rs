@@ -6,9 +6,11 @@
 //!   facts ([`idempotency_key`]), so a retry after a break carries the same key;
 //! * error classes: decided on `error_id`, never on the HTTP status alone
 //!   ([`Error`]);
-//! * locks by filter and events (core 0.9.d): the calls follow the published
-//!   contract; the shape of their answers is read tolerantly until the core
-//!   ships them.
+//! * locks (leases) by filter: one lock per object (`limit: 1`), presented with
+//!   `I3cm-Lock`, released on commit or with `DELETE /v1/locks/{id}`;
+//! * filter events (long-poll): the call follows the published contract and
+//!   its answer is read tolerantly until the core ships it; until then the
+//!   drone polls the filter after a pause.
 //!
 //! Synchronous on purpose (`ureq`): a drone does one thing at a time per
 //! thread, and a blocking client keeps it simple to reason about.
@@ -92,7 +94,7 @@ pub fn classify(status: u16, body: &str) -> Error {
     if hint.is_empty() {
         hint = err.pointer("/params/hint").and_then(|x| x.as_str()).unwrap_or("").to_string();
     }
-    if error_id == "server.busy" || error_id == "order.retry" || status >= 500 || status == 408 || status == 429 {
+    if error_id == "server.busy" || error_id == "order.retry" || error_id == "tenant.busy" || status >= 500 || status == 408 || status == 429 {
         return Error::Infra(format!("HTTP {status} {error_id} {description}").trim().to_string());
     }
     if status == 401 || status == 403 || STOP_IDS.contains(&error_id.as_str()) {
@@ -385,20 +387,36 @@ impl Client {
         Err(Error::Infra(format!("download {object}: no answer")))
     }
 
-    /// `POST /v1/locks {"filter", "limit", "mode": "write", "ttl"}`: objects of
-    /// a filter, each with its own lock (core 0.9.d2).
+    /// `POST /v1/locks {"filter", "limit": 1, "mode": "write", "ttl"}`, up to
+    /// `limit` times: one lock per object, so that releasing one object when
+    /// its result is written (`I3cm-Lock-Release`) leaves the others held.
+    /// Stops early when the filter has nothing more to give.
     pub fn lock_by_filter(&self, filter: &str, limit: u32, ttl_s: u32) -> Result<Vec<Granted>, Error> {
-        let r = self.post("/v1/locks", &json!({"filter": filter, "limit": limit, "mode": "write", "ttl": ttl_s}), None)?;
-        Ok(granted_of(&r.body))
+        let mut out = Vec::new();
+        for _ in 0..limit.max(1) {
+            let r = match self.post("/v1/locks", &json!({"filter": filter, "limit": 1, "mode": "write", "ttl": ttl_s}), None) {
+                Ok(r) => r,
+                Err(e) if out.is_empty() => return Err(e),
+                Err(_) => break,
+            };
+            let got = granted_of(&r.body);
+            // Nothing free (or, defensively, an object granted twice): done.
+            if got.is_empty() || got.iter().any(|g| out.iter().any(|o: &Granted| o.object == g.object)) {
+                break;
+            }
+            out.extend(got);
+        }
+        Ok(out)
     }
 
     pub fn refresh_lock(&self, lock: &str, ttl_s: u32) -> Result<(), Error> {
         self.post(&format!("/v1/locks/{lock}/refresh"), &json!({"ttl": ttl_s}), None).map(|_| ())
     }
 
-    /// Frees locks without writing (the work failed on infrastructure).
-    pub fn release_locks(&self, objects: &[&str]) -> Result<(), Error> {
-        self.post("/v1/locks/release", &json!({"ids": objects}), None).map(|_| ())
+    /// Frees a lock without writing (`DELETE /v1/locks/{id}`), e.g. when the
+    /// work failed on infrastructure.
+    pub fn release_lock(&self, lock: &str) -> Result<(), Error> {
+        self.delete(&format!("/v1/locks/{lock}")).map(|_| ())
     }
 
     /// Long-poll for filter events after `last` (core 0.9.d2). An empty list
@@ -439,22 +457,21 @@ fn parts_of(body: &Value) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-/// Reads the granted objects tolerantly: a list, or `{items|locks|objects: [...]}`,
-/// each with `object`/`id` and `lock`/`lockId`.
+/// Reads a lock grant: `{"lock", "mode", "objects": ["<id>", ...], "expires"}`
+/// (an empty `lock` means nothing was free). Object entries may also be
+/// `{"id"|"object", "lock"?}`, and a bare list of such entries is accepted.
 fn granted_of(body: &Value) -> Vec<Granted> {
-    let list = body
-        .as_array()
-        .or_else(|| ["items", "locks", "objects"].iter().find_map(|k| body.get(*k).and_then(|v| v.as_array())))
-        .cloned()
-        .unwrap_or_default();
+    let s = |v: &Value, ks: &[&str]| ks.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str())).filter(|x| !x.is_empty()).map(String::from);
+    let lock = s(body, &["lock", "lockId"]);
+    let expires = s(body, &["expires", "expiresAt"]).unwrap_or_default();
+    let list = body.as_array().or_else(|| ["objects", "items", "locks"].iter().find_map(|k| body.get(*k).and_then(|v| v.as_array()))).cloned().unwrap_or_default();
     list.iter()
         .filter_map(|g| {
-            let s = |ks: &[&str]| ks.iter().find_map(|k| g.get(*k).and_then(|v| v.as_str())).map(String::from);
-            Some(Granted {
-                object: s(&["object", "objectId", "id"])?,
-                lock: s(&["lock", "lockId", "lock_id"])?,
-                expires_at: s(&["expiresAt", "expires_at", "expires"]).unwrap_or_default(),
-            })
+            let (object, own_lock, own_exp) = match g.as_str() {
+                Some(id) => (id.to_string(), None, None),
+                None => (s(g, &["object", "objectId", "id"])?, s(g, &["lock", "lockId"]), s(g, &["expires", "expiresAt"])),
+            };
+            Some(Granted { object, lock: own_lock.or_else(|| lock.clone())?, expires_at: own_exp.unwrap_or_else(|| expires.clone()) })
         })
         .collect()
 }
@@ -486,6 +503,7 @@ mod tests {
         assert!(matches!(classify(409, r#"{"error":{"error_id":"lock.held"}}"#), Error::Refused { error_id, .. } if error_id == "lock.held"));
         assert!(matches!(classify(503, r#"{"error_id":"server.busy"}"#), Error::Infra(_)));
         assert!(matches!(classify(409, r#"{"error_id":"order.retry"}"#), Error::Infra(_)));
+        assert!(matches!(classify(409, r#"{"error_id":"tenant.busy"}"#), Error::Infra(_)));
         assert!(matches!(classify(502, "bad gateway"), Error::Infra(_)));
         assert!(matches!(classify(401, r#"{"error_id":"auth.invalid_token"}"#), Error::Auth { status: 401, .. }));
         let e = classify(400, r#"{"error_id":"dms.duplicate","params":{"hint":"nothing to do"}}"#);
@@ -608,10 +626,16 @@ mod tests {
     fn lock_header_and_grants() {
         let m = Mock::start();
         let c = client(&m);
-        m.answer("POST /v1/locks", 200, r#"{"items":[{"object":"o1","lock":"lck_1","expiresAt":"t"},{"id":"o2","lockId":"lck_2"}]}"#, false);
-        let g = c.lock_by_filter("@dms:needsMdOcr", 2, 600).unwrap();
-        assert_eq!(g.len(), 2);
-        assert_eq!((g[1].object.as_str(), g[1].lock.as_str()), ("o2", "lck_2"));
+        m.answer("POST /v1/locks", 200, r#"{"lock":"lk_1","mode":"write","objects":["o1"],"expires":"t"}"#, false);
+        let g = c.lock_by_filter("@dms:needsMdOcr", 3, 600).unwrap();
+        assert_eq!(g.len(), 1, "an object granted again ends the round");
+        assert_eq!((g[0].object.as_str(), g[0].lock.as_str(), g[0].expires_at.as_str()), ("o1", "lk_1", "t"));
+        let body: Value = serde_json::from_slice(&m.bodies("POST /v1/locks")[0]).unwrap();
+        assert_eq!(body["limit"], 1, "one lock per object");
+        m.answer("POST /v1/locks", 200, r#"{"lock":"","mode":"write","objects":[],"expires":"t"}"#, false);
+        assert!(c.lock_by_filter("@dms:needsMdOcr", 3, 600).unwrap().is_empty());
+        c.release_lock("lk_1").ok();
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lk_1")));
         m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
         c.module_op("dms", "render", &json!({}), "k", Some(("lck_1", true))).unwrap();
         let last = m.log().pop().unwrap();

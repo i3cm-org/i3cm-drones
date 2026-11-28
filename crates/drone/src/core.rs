@@ -127,7 +127,7 @@ impl CoreSource {
                 Ok(_) => eprintln!("core: {object}: {size} bytes, skipped"),
                 Err(e) => {
                     eprintln!("core: {object}: skipped not recorded ({e})");
-                    let _ = self.client.release_locks(&[object]);
+                    let _ = self.client.release_lock(lock);
                 }
             }
             return Ok(None);
@@ -189,9 +189,9 @@ impl CoreSource {
     }
 
     fn free(&self, object: &str) {
-        self.held.lock().unwrap().remove(object);
-        if let Err(e) = self.client.release_locks(&[object]) {
-            eprintln!("core: release {object}: {e} (expires by itself)");
+        let Some(lock) = self.held.lock().unwrap().remove(object) else { return };
+        if let Err(e) = self.client.release_lock(&lock) {
+            eprintln!("core: release {lock} for {object}: {e} (expires by itself)");
         }
     }
 }
@@ -334,7 +334,9 @@ impl Sink for CoreSink {
         let version = rec.tags.get("version").and_then(|s| s.as_str()).unwrap_or("");
         let free = |why: &str| {
             eprintln!("core: {object}: {why}; lock released, nothing written");
-            let _ = self.client.release_locks(&[object]);
+            if let Some(l) = &lock {
+                let _ = self.client.release_lock(l);
+            }
         };
         let mut body;
         if r.outcome == RenditionOutcome::Ok {
@@ -449,7 +451,7 @@ mod tests {
     #[test]
     fn source_takes_by_filter_and_downloads() {
         let m = Mock::start();
-        m.answer("POST /v1/locks", 200, r#"{"items":[{"object":"o1","lock":"lck_1"}]}"#, false);
+        m.answer("POST /v1/locks", 200, r#"{"lock":"lck_1","mode":"write","objects":["o1"],"expires":"t"}"#, false);
         m.answer("GET /v1/objects/o1", 200, r#"{"id":"o1","content":{"sha256":"s1","mediaType":"application/pdf","size":9,"filename":"a.pdf"}}"#, false);
         m.answer("GET /v1/objects/o1/content", 200, "%PDF-1.4 x", false);
         let work = std::env::temp_dir().join(format!("drone-core-{}", std::process::id()));
@@ -461,17 +463,17 @@ mod tests {
         assert_eq!(item.tags["lock"], "lck_1");
         assert_eq!(src.held().lock().unwrap().get("o1").map(String::as_str), Some("lck_1"));
         let lock_body: Value = serde_json::from_slice(&m.bodies("POST /v1/locks")[0]).unwrap();
-        assert_eq!((lock_body["filter"].as_str(), lock_body["limit"].as_u64(), lock_body["mode"].as_str()), (Some("@dms:needsMdOcr"), Some(2), Some("write")));
+        assert_eq!((lock_body["filter"].as_str(), lock_body["limit"].as_u64(), lock_body["mode"].as_str()), (Some("@dms:needsMdOcr"), Some(1), Some("write")));
         // Infrastructure failure: the lock is freed.
         src.requeue(item);
         assert!(src.held().lock().unwrap().is_empty());
-        assert_eq!(m.bodies("POST /v1/locks/release").len(), 1);
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/lck_1")).count(), 1);
     }
 
     #[test]
     fn oversized_content_is_skipped_without_download() {
         let m = Mock::start();
-        m.answer("POST /v1/locks", 200, r#"{"items":[{"object":"o9","lock":"lck_9"}]}"#, false);
+        m.answer("POST /v1/locks", 200, r#"{"lock":"lck_9","mode":"write","objects":["o9"],"expires":"t"}"#, false);
         m.answer("GET /v1/objects/o9", 200, r#"{"id":"o9","_version":7,"content":{"sha256":"s","mediaType":"application/pdf","size":99999999999,"filename":"x.pdf"}}"#, false);
         m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o9","tries":1}"#, false);
         let work = std::env::temp_dir().join(format!("drone-big-{}", std::process::id()));
@@ -528,7 +530,7 @@ mod tests {
         sink.write(&record("o1", "lck_1"), &rendition(RenditionOutcome::Poor, "")).unwrap();
         m.answer("POST /v1/modules/dms/ops/render", 503, "", false);
         sink.write(&record("o2", "lck_2"), &rendition(RenditionOutcome::Poor, "")).unwrap();
-        assert_eq!(m.bodies("POST /v1/locks/release").len(), 2);
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/lck_")).count(), 2);
         m.answer("POST /v1/modules/dms/ops/render", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
         assert!(sink.write(&record("o3", "lck_3"), &rendition(RenditionOutcome::Poor, "")).is_err());
     }
