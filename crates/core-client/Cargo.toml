@@ -1,0 +1,12 @@
+[package]
+name = "i3cm-core-client"
+description = "Client for the i3cm core as drones use it: uploads with resume, idempotent calls, error classes, locks and events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
+sha2 = "0.10"

@@ -1,0 +1,537 @@
+//! Client for the i3cm core, cut to what drones need.
+//!
+//! * uploads: one request up to [`SINGLE_LIMIT`], above that open, parts,
+//!   complete; an interrupted upload resumes with the missing parts only;
+//! * idempotent calls: every write carries a key derived from business
+//!   facts ([`idempotency_key`]), so a retry after a break carries the same key;
+//! * error classes: decided on `error_id`, never on the HTTP status alone
+//!   ([`Error`]);
+//! * locks by filter and events (core 0.9.d): the calls follow the published
+//!   contract; the shape of their answers is read tolerantly until the core
+//!   ships them.
+//!
+//! Synchronous on purpose (`ureq`): a drone does one thing at a time per
+//! thread, and a blocking client keeps it simple to reason about.
+
+// The closures hand back `ureq::Error`, which is large; it is ureq's type.
+#![allow(clippy::result_large_err)]
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::Duration;
+
+#[cfg(test)]
+mod mock;
+
+/// Files up to this size go in one request (`?single=1`).
+pub const SINGLE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Part size for larger files.
+pub const PART_SIZE: u64 = 16 * 1024 * 1024;
+/// Attempts for one call when the trouble is the network or the server.
+pub const RETRIES: u32 = 3;
+
+/// Why a call did not succeed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// Network, 5xx, 408, 429, `server.busy`: nothing is known to be
+    /// written; try again later. Never counts against the item.
+    Infra(String),
+    /// 401/403: token or rights. The same for every item; stop the drone.
+    Auth { status: u16, error_id: String, description: String },
+    /// A refusal of this very request (4xx with an `error_id`, or without one).
+    Refused { status: u16, error_id: String, description: String, params: Value, hint: String },
+}
+
+impl Error {
+    /// The `error_id` of a refusal or auth error, empty otherwise.
+    pub fn error_id(&self) -> &str {
+        match self {
+            Error::Infra(_) => "",
+            Error::Auth { error_id, .. } | Error::Refused { error_id, .. } => error_id,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Infra(m) => write!(f, "infrastructure: {m}"),
+            Error::Auth { status, error_id, description } => write!(f, "HTTP {status} {error_id}: {description}"),
+            Error::Refused { status, error_id, description, hint, .. } => {
+                write!(f, "HTTP {status} {error_id}: {description}")?;
+                if !hint.is_empty() {
+                    write!(f, " ({hint})")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Classifies an HTTP error answer. Module errors come as 400 with an
+/// `error_id`, flat or under `error`; the class follows the id first.
+pub fn classify(status: u16, body: &str) -> Error {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
+    let s = |k: &str| err.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let error_id = s("error_id");
+    let description = if error_id.is_empty() { body.chars().take(300).collect() } else { s("description") };
+    let mut hint = s("hint");
+    if hint.is_empty() {
+        hint = err.pointer("/params/hint").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    }
+    if error_id == "server.busy" || error_id == "order.retry" || status >= 500 || status == 408 || status == 429 {
+        return Error::Infra(format!("HTTP {status} {error_id} {description}").trim().to_string());
+    }
+    if status == 401 || status == 403 {
+        return Error::Auth { status, error_id, description };
+    }
+    Error::Refused { status, error_id, description, params: err.get("params").cloned().unwrap_or(Value::Null), hint }
+}
+
+/// Idempotency key from business facts: 32 hex characters of SHA-256 over
+/// the parts joined with NUL. Same facts, same key, also after a restart.
+pub fn idempotency_key(parts: &[&str]) -> String {
+    let h = Sha256::digest(parts.join("\0"));
+    h.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// SHA-256 of a file as hex, streamed.
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Answer of a successful call.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+    /// `Idempotent-Replay: true`: the core answered from its store.
+    pub replay: bool,
+}
+
+/// A completed upload, ready to be assigned once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Uploaded {
+    pub id: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// One object handed out with its own lock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Granted {
+    pub object: String,
+    pub lock: String,
+    pub expires_at: String,
+}
+
+/// One filter event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub id: String,
+    pub object: String,
+    /// `enter` or `leave`.
+    pub kind: String,
+}
+
+pub struct Client {
+    base: String,
+    token: String,
+    agent: ureq::Agent,
+    /// Pause before retry n is `backoff * 2^n`; tests set it to zero.
+    pub backoff: Duration,
+    pub part_size: u64,
+    pub single_limit: u64,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The token never shows up in logs.
+        f.debug_struct("Client").field("base", &self.base).finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    pub fn new(base: &str, token: &str) -> Self {
+        Client {
+            base: base.trim_end_matches('/').to_string(),
+            token: token.trim().to_string(),
+            agent: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(600)).build(),
+            backoff: Duration::from_secs(2),
+            part_size: PART_SIZE,
+            single_limit: SINGLE_LIMIT,
+        }
+    }
+
+    /// Reads the token from a file (mode 600 expected; never from argv).
+    pub fn from_token_file(base: &str, path: &Path) -> std::io::Result<Self> {
+        Ok(Client::new(base, &std::fs::read_to_string(path)?))
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base, path)
+    }
+
+    fn req(&self, method: &str, path: &str) -> ureq::Request {
+        self.agent.request(method, &self.url(path)).set("Authorization", &format!("Bearer {}", self.token))
+    }
+
+    /// Runs `send` up to [`RETRIES`] times while the trouble is infrastructure
+    /// or `idempotency.in_progress`; anything else is final.
+    fn with_retries(&self, mut send: impl FnMut() -> Result<ureq::Response, ureq::Error>) -> Result<Reply, Error> {
+        let mut last = Error::Infra("no attempt".into());
+        for attempt in 0..RETRIES {
+            if attempt > 0 {
+                std::thread::sleep(self.backoff * (1 << attempt));
+            }
+            match send() {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let replay = resp.header("Idempotent-Replay").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false);
+                    let text = resp.into_string().map_err(|e| Error::Infra(format!("read answer: {e}")))?;
+                    let body = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
+                    return Ok(Reply { status, body, replay });
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let e = classify(code, &resp.into_string().unwrap_or_default());
+                    match &e {
+                        Error::Infra(_) => last = e,
+                        Error::Refused { error_id, .. } if error_id == "idempotency.in_progress" => last = e,
+                        _ => return Err(e),
+                    }
+                }
+                Err(e) => last = Error::Infra(e.to_string().chars().take(300).collect()),
+            }
+        }
+        Err(last)
+    }
+
+    /// GET returning JSON.
+    pub fn get(&self, path: &str) -> Result<Reply, Error> {
+        self.with_retries(|| self.req("GET", path).call())
+    }
+
+    /// POST with a JSON body and an optional idempotency key.
+    pub fn post(&self, path: &str, body: &Value, key: Option<&str>) -> Result<Reply, Error> {
+        self.with_retries(|| {
+            let mut r = self.req("POST", path);
+            if let Some(k) = key {
+                r = r.set("Idempotency-Key", k);
+            }
+            r.send_json(body.clone())
+        })
+    }
+
+    pub fn delete(&self, path: &str) -> Result<Reply, Error> {
+        self.with_retries(|| self.req("DELETE", path).call())
+    }
+
+    /// `POST /v1/modules/{module}/ops/{op}` with a key; `lock` goes as
+    /// `I3cm-Lock` header (open question K-D1 to the core).
+    pub fn module_op(&self, module: &str, op: &str, body: &Value, key: &str, lock: Option<(&str, bool)>) -> Result<Reply, Error> {
+        let path = format!("/v1/modules/{module}/ops/{op}");
+        self.with_retries(|| {
+            let mut r = self.req("POST", &path).set("Idempotency-Key", key);
+            if let Some((l, release)) = lock {
+                r = r.set("I3cm-Lock", l);
+                if release {
+                    r = r.set("I3cm-Lock-Release", "true");
+                }
+            }
+            r.send_json(body.clone())
+        })
+    }
+
+    /// Uploads a file and returns the completed handle. `resume` is the id of
+    /// an earlier, interrupted upload of the same file: only the parts the
+    /// core lacks are sent. `key` is the idempotency key for open/single and
+    /// complete (derived from the caller's facts, e.g. source and sha256).
+    pub fn upload(&self, path: &Path, sha256: &str, key: &str, resume: Option<&str>, on_open: &mut dyn FnMut(&str)) -> Result<Uploaded, Error> {
+        let size = std::fs::metadata(path).map_err(|e| Error::Infra(format!("{}: {e}", path.display())))?.len();
+        if size <= self.single_limit && resume.is_none() {
+            let bytes = std::fs::read(path).map_err(|e| Error::Infra(format!("{}: {e}", path.display())))?;
+            let r = self.with_retries(|| self.req("POST", "/v1/uploads?single=1").set("Idempotency-Key", key).send_bytes(&bytes))?;
+            return uploaded_of(&r.body, sha256, size);
+        }
+        let part = self.part_size.max(1);
+        let parts = size.div_ceil(part).max(1);
+        // Open, or look up what an earlier attempt already sent.
+        let (id, have) = match resume {
+            Some(id) => match self.get(&format!("/v1/uploads/{id}")) {
+                Ok(r) => match r.body.get("state").and_then(|s| s.as_str()) {
+                    Some("complete") => return uploaded_of(&r.body, sha256, size),
+                    Some("open") => (id.to_string(), parts_of(&r.body)),
+                    _ => self.open_upload(sha256, key, on_open)?,
+                },
+                Err(Error::Refused { .. }) => self.open_upload(sha256, key, on_open)?,
+                Err(e) => return Err(e),
+            },
+            None => self.open_upload(sha256, key, on_open)?,
+        };
+        let mut f = std::fs::File::open(path).map_err(|e| Error::Infra(e.to_string()))?;
+        let mut buf = Vec::with_capacity(part as usize);
+        for n in 1..=parts {
+            if have.contains(&n) {
+                continue;
+            }
+            buf.clear();
+            f.seek(SeekFrom::Start((n - 1) * part)).map_err(|e| Error::Infra(e.to_string()))?;
+            (&mut f).take(part).read_to_end(&mut buf).map_err(|e| Error::Infra(e.to_string()))?;
+            let p = format!("/v1/uploads/{id}/parts/{n}");
+            self.with_retries(|| self.req("PUT", &p).send_bytes(&buf))?;
+        }
+        let r = self.post(&format!("/v1/uploads/{id}/complete"), &json!({"parts": parts, "sha256": sha256}), Some(&format!("{key}-complete")))?;
+        uploaded_of(&r.body, sha256, size)
+    }
+
+    fn open_upload(&self, sha256: &str, key: &str, on_open: &mut dyn FnMut(&str)) -> Result<(String, Vec<u64>), Error> {
+        let r = self.post("/v1/uploads", &json!({"sha256": sha256}), Some(key))?;
+        let id = r.body.get("id").and_then(|x| x.as_str()).ok_or_else(|| Error::Infra("upload: no id in answer".into()))?.to_string();
+        on_open(&id);
+        Ok((id, Vec::new()))
+    }
+
+    /// Streams the content of an object into `out`; returns the bytes written.
+    pub fn download(&self, object: &str, out: &mut dyn Write) -> Result<u64, Error> {
+        let path = format!("/v1/objects/{object}/content");
+        for attempt in 0..RETRIES {
+            if attempt > 0 {
+                std::thread::sleep(self.backoff * (1 << attempt));
+            }
+            match self.req("GET", &path).call() {
+                Ok(resp) => {
+                    return std::io::copy(&mut resp.into_reader(), out).map_err(|e| Error::Infra(format!("download: {e}")));
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let e = classify(code, &resp.into_string().unwrap_or_default());
+                    if !matches!(e, Error::Infra(_)) {
+                        return Err(e);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        Err(Error::Infra(format!("download {object}: no answer")))
+    }
+
+    /// `POST /v1/locks {"filter", "limit", "mode": "write", "ttl"}`: objects of
+    /// a filter, each with its own lock (core 0.9.d2).
+    pub fn lock_by_filter(&self, filter: &str, limit: u32, ttl_s: u32) -> Result<Vec<Granted>, Error> {
+        let r = self.post("/v1/locks", &json!({"filter": filter, "limit": limit, "mode": "write", "ttl": ttl_s}), None)?;
+        Ok(granted_of(&r.body))
+    }
+
+    pub fn refresh_lock(&self, lock: &str, ttl_s: u32) -> Result<(), Error> {
+        self.post(&format!("/v1/locks/{lock}/refresh"), &json!({"ttl": ttl_s}), None).map(|_| ())
+    }
+
+    /// Frees locks without writing (the work failed on infrastructure).
+    pub fn release_locks(&self, objects: &[&str]) -> Result<(), Error> {
+        self.post("/v1/locks/release", &json!({"ids": objects}), None).map(|_| ())
+    }
+
+    /// Long-poll for filter events after `last` (core 0.9.d2). An empty list
+    /// means the wait ran out.
+    pub fn wait_events(&self, filter: &str, last: Option<&str>, wait_s: u32) -> Result<Vec<Event>, Error> {
+        let name = filter.trim_start_matches('@');
+        let mut r = self.req("GET", &format!("/v1/filters/{name}/events?wait={wait_s}")).timeout(Duration::from_secs(wait_s as u64 + 30));
+        if let Some(l) = last {
+            r = r.set("Last-Event-ID", l);
+        }
+        match r.call() {
+            Ok(resp) => Ok(events_of(&resp.into_json().unwrap_or(Value::Null))),
+            Err(ureq::Error::Status(code, resp)) => Err(classify(code, &resp.into_string().unwrap_or_default())),
+            Err(e) => Err(Error::Infra(e.to_string())),
+        }
+    }
+}
+
+fn uploaded_of(body: &Value, sha256: &str, size: u64) -> Result<Uploaded, Error> {
+    let id = body.get("id").and_then(|x| x.as_str()).ok_or_else(|| Error::Infra("upload: no id in answer".into()))?;
+    let got = body.get("sha256").and_then(|x| x.as_str()).unwrap_or(sha256);
+    if !sha256.is_empty() && got != sha256 {
+        return Err(Error::Refused {
+            status: 200,
+            error_id: "upload.checksum_mismatch".into(),
+            description: format!("core has {got}, file has {sha256}"),
+            params: Value::Null,
+            hint: String::new(),
+        });
+    }
+    Ok(Uploaded { id: id.to_string(), sha256: got.to_string(), size: body.get("size").and_then(|x| x.as_u64()).unwrap_or(size) })
+}
+
+fn parts_of(body: &Value) -> Vec<u64> {
+    body.get("parts")
+        .and_then(|p| p.as_array())
+        .map(|a| a.iter().filter_map(|p| p.get("part").and_then(|n| n.as_u64())).collect())
+        .unwrap_or_default()
+}
+
+/// Reads the granted objects tolerantly: a list, or `{items|locks|objects: [...]}`,
+/// each with `object`/`id` and `lock`/`lockId`.
+fn granted_of(body: &Value) -> Vec<Granted> {
+    let list = body
+        .as_array()
+        .or_else(|| ["items", "locks", "objects"].iter().find_map(|k| body.get(*k).and_then(|v| v.as_array())))
+        .cloned()
+        .unwrap_or_default();
+    list.iter()
+        .filter_map(|g| {
+            let s = |ks: &[&str]| ks.iter().find_map(|k| g.get(*k).and_then(|v| v.as_str())).map(String::from);
+            Some(Granted {
+                object: s(&["object", "objectId", "id"])?,
+                lock: s(&["lock", "lockId", "lock_id"])?,
+                expires_at: s(&["expiresAt", "expires_at", "expires"]).unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn events_of(body: &Value) -> Vec<Event> {
+    let list = body.as_array().or_else(|| body.get("events").and_then(|v| v.as_array())).cloned().unwrap_or_default();
+    list.iter()
+        .filter_map(|e| {
+            let s = |k: &str| e.get(k).and_then(|v| v.as_str()).map(String::from);
+            Some(Event { id: s("id").unwrap_or_default(), object: s("object")?, kind: s("kind").or_else(|| s("event")).unwrap_or_default() })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mock::Mock;
+    use super::*;
+
+    fn client(m: &Mock) -> Client {
+        let mut c = Client::new(&m.base(), "t0ken");
+        c.backoff = Duration::ZERO;
+        c
+    }
+
+    #[test]
+    fn classify_follows_error_id_first() {
+        assert!(matches!(classify(400, r#"{"error_id":"mail.duplicate","params":{"existing":"m1"}}"#), Error::Refused { error_id, .. } if error_id == "mail.duplicate"));
+        assert!(matches!(classify(409, r#"{"error":{"error_id":"lock.held"}}"#), Error::Refused { error_id, .. } if error_id == "lock.held"));
+        assert!(matches!(classify(503, r#"{"error_id":"server.busy"}"#), Error::Infra(_)));
+        assert!(matches!(classify(409, r#"{"error_id":"order.retry"}"#), Error::Infra(_)));
+        assert!(matches!(classify(502, "bad gateway"), Error::Infra(_)));
+        assert!(matches!(classify(401, r#"{"error_id":"auth.invalid_token"}"#), Error::Auth { status: 401, .. }));
+        let e = classify(400, r#"{"error_id":"dms.duplicate","params":{"hint":"nothing to do"}}"#);
+        assert_eq!(e.error_id(), "dms.duplicate");
+        assert!(e.to_string().contains("nothing to do"));
+    }
+
+    #[test]
+    fn keys_are_stable_and_distinct() {
+        let a = idempotency_key(&["i3cm-scan", "src", "abc"]);
+        assert_eq!(a.len(), 32);
+        assert_eq!(a, idempotency_key(&["i3cm-scan", "src", "abc"]));
+        assert_ne!(a, idempotency_key(&["i3cm-scan", "srcabc", ""]));
+    }
+
+    #[test]
+    fn token_stays_out_of_debug() {
+        assert!(!format!("{:?}", Client::new("http://x", "secret-token")).contains("secret"));
+    }
+
+    #[test]
+    fn small_file_goes_in_one_request() {
+        let m = Mock::start();
+        let dir = std::env::temp_dir().join(format!("cc-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.pdf");
+        std::fs::write(&f, b"%PDF-1.4 small").unwrap();
+        let sha = sha256_file(&f).unwrap();
+        let u = client(&m).upload(&f, &sha, "k1", None, &mut |_| {}).unwrap();
+        assert_eq!((u.sha256.as_str(), u.size), (sha.as_str(), 14));
+        let log = m.log();
+        assert_eq!(log.iter().filter(|r| r.starts_with("POST /v1/uploads?single=1")).count(), 1);
+        assert!(log[0].contains("idem=k1"));
+        assert!(log[0].contains("auth=Bearer t0ken"));
+    }
+
+    #[test]
+    fn large_file_resumes_with_missing_parts_only() {
+        let m = Mock::start();
+        let dir = std::env::temp_dir().join(format!("cc-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("big.bin");
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&f, &data).unwrap();
+        let sha = sha256_file(&f).unwrap();
+        let mut c = client(&m);
+        c.single_limit = 1000;
+        c.part_size = 3000; // 4 parts
+        // First attempt dies after part 2.
+        m.fail_put_after(2);
+        let mut opened = String::new();
+        let e = c.upload(&f, &sha, "k2", None, &mut |id| opened = id.to_string()).unwrap_err();
+        assert!(matches!(e, Error::Infra(_)), "{e:?}");
+        assert!(!opened.is_empty());
+        m.fail_put_after(u32::MAX);
+        let u = c.upload(&f, &sha, "k2", Some(&opened), &mut |_| panic!("must not reopen")).unwrap();
+        assert_eq!((u.id.as_str(), u.size), (opened.as_str(), 10_000));
+        let puts: Vec<String> = m.log().into_iter().filter(|r| r.starts_with("PUT")).collect();
+        // parts 1, 2 once; part 3 failed RETRIES times; then 3 and 4 once more.
+        assert_eq!(puts.iter().filter(|r| r.contains("/parts/1 ")).count(), 1);
+        assert_eq!(puts.iter().filter(|r| r.contains("/parts/2 ")).count(), 1);
+        assert_eq!(puts.iter().filter(|r| r.contains("/parts/4 ")).count(), 1);
+        assert_eq!(m.assembled(&opened), data);
+    }
+
+    #[test]
+    fn replay_is_success_and_refusal_is_final() {
+        let m = Mock::start();
+        let c = client(&m);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"d1"}"#, true);
+        let r = c.module_op("dms", "import", &json!({"upload": "u"}), "k", None).unwrap();
+        assert!(r.replay);
+        assert_eq!(r.body["id"], "d1");
+        m.answer("POST /v1/modules/dms/ops/import", 400, r#"{"error_id":"dms.duplicate","description":"x"}"#, false);
+        let e = c.module_op("dms", "import", &json!({}), "k", None).unwrap_err();
+        assert_eq!(e.error_id(), "dms.duplicate");
+        // A refusal is not retried.
+        assert_eq!(m.log().iter().filter(|r| r.starts_with("POST /v1/modules/dms/ops/import")).count(), 2);
+    }
+
+    #[test]
+    fn infra_is_retried_then_given_up() {
+        let m = Mock::start();
+        let c = client(&m);
+        m.answer("POST /v1/modules/mail/ops/import", 503, r#"{"error_id":"server.busy"}"#, false);
+        let e = c.module_op("mail", "import", &json!({}), "k", None).unwrap_err();
+        assert!(matches!(e, Error::Infra(_)));
+        assert_eq!(m.log().len(), RETRIES as usize);
+    }
+
+    #[test]
+    fn lock_header_and_grants() {
+        let m = Mock::start();
+        let c = client(&m);
+        m.answer("POST /v1/locks", 200, r#"{"items":[{"object":"o1","lock":"lck_1","expiresAt":"t"},{"id":"o2","lockId":"lck_2"}]}"#, false);
+        let g = c.lock_by_filter("@dms:needsMdOcr", 2, 600).unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[1].object.as_str(), g[1].lock.as_str()), ("o2", "lck_2"));
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        c.module_op("dms", "render", &json!({}), "k", Some(("lck_1", true))).unwrap();
+        let last = m.log().pop().unwrap();
+        assert!(last.contains("lock=lck_1") && last.contains("release=true"), "{last}");
+    }
+}
