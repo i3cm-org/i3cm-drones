@@ -1,0 +1,18 @@
+[package]
+name = "i3cm-imap"
+description = "IMAP importer drone: fetches a mailbox read-only and hands each message to mail:import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "i3cm-imap"
+path = "src/main.rs"
+
+[dependencies]
+imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json"] }
+sha2 = "0.10"
+base64 = "0.22"
