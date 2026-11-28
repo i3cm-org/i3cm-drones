@@ -2,11 +2,13 @@
 //!
 //! `mdplain` is cut from `md`, never produced anew: images, image
 //! placeholders, HTML comments and raw HTML tags are removed, links keep
-//! their text, everything else (headings, lists, tables) stays.
+//! their text, control characters other than newline and tab are dropped
+//! (DEC-166 point 1), everything else (headings, lists, tables) stays.
 //!
 //! The verdict looks only at the produced text, never at a tool's exit
 //! code: characters per page, share of replacement characters, empty.
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 /// Cuts `mdplain` out of `md`.
@@ -14,7 +16,7 @@ pub fn to_mdplain(md: &str) -> String {
     let no_comments = strip_html_comments(md);
     let mut out = String::with_capacity(no_comments.len());
     for line in no_comments.lines() {
-        let l = strip_inline(line);
+        let l: String = strip_inline(line).chars().filter(|c| !c.is_control() || *c == '\t').collect();
         out.push_str(l.trim_end());
         out.push('\n');
     }
@@ -117,7 +119,8 @@ fn collapse_blank_lines(s: &str) -> String {
 }
 
 /// Thresholds of the verdict. Defaults are an agent decision, to be confirmed.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Thresholds {
     /// Below this many visible characters per page the result is `poor`.
     pub min_chars_per_page: f64,
@@ -133,15 +136,16 @@ impl Default for Thresholds {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(rename_all = "lowercase"))]
 pub enum Grade {
     Ok,
     Poor,
     Empty,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Verdict {
     pub grade: Grade,
     pub pages: u32,
@@ -216,6 +220,11 @@ mod tests {
     #[test]
     fn removes_simple_tags() {
         assert_eq!(to_mdplain("x<br>y <span class=\"q\">z</span>\n"), "xy z\n");
+    }
+
+    #[test]
+    fn drops_control_characters_but_keeps_tab() {
+        assert_eq!(to_mdplain("a\u{0C}b\tc\u{7}d\r\ne\u{1B}[0m\n"), "ab\tcd\ne[0m\n");
     }
 
     #[test]

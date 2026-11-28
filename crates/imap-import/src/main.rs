@@ -159,6 +159,19 @@ fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, max: usize) -> Vec<u32> {
         .collect()
 }
 
+/// The existing mail's id if the answer is `409 mail.duplicate`.
+fn duplicate_of(code: u16, body: &str) -> Option<String> {
+    if code != 409 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
+    if err.get("error_id").and_then(|e| e.as_str()) != Some("mail.duplicate") {
+        return None;
+    }
+    Some(err.pointer("/params/existing").and_then(|e| e.as_str()).unwrap_or("").to_string())
+}
+
 enum Import {
     Done(Entry),
     /// Network or server trouble: stop the run, nothing recorded.
@@ -202,7 +215,20 @@ fn import(agent: &ureq::Agent, a: &Args, token: &str, raw: &[u8], received: Opti
                 });
             }
             Err(ureq::Error::Status(code, resp)) if (400..500).contains(&code) && code != 408 && code != 429 => {
-                let text: String = resp.into_string().unwrap_or_default().chars().take(400).collect();
+                let full = resp.into_string().unwrap_or_default();
+                // mail 0.3: a duplicate in the same mailbox is 409 `mail.duplicate`
+                // with `params.existing`; for the importer that means "already there".
+                if let Some(existing) = duplicate_of(code, &full) {
+                    return Import::Done(Entry {
+                        status: Status::Duplicate,
+                        mail: Some(existing),
+                        attachments: 0,
+                        bytes: raw.len() as u64,
+                        ms,
+                        note: "mail.duplicate".into(),
+                    });
+                }
+                let text: String = full.chars().take(400).collect();
                 return Import::Done(Entry {
                     status: Status::Failed,
                     mail: None,
@@ -363,6 +389,16 @@ mod tests {
         assert_ne!(k, idempotency_key("m", "INBOX", 7, 43));
         assert_ne!(k, idempotency_key("m", "INBOX", 8, 42));
         assert_eq!(k.len(), 32);
+    }
+
+    #[test]
+    fn recognises_duplicate_answer() {
+        let b = r#"{"error_id":"mail.duplicate","description":"…","params":{"existing":"obj_1"},"hint":"…"}"#;
+        assert_eq!(duplicate_of(409, b).as_deref(), Some("obj_1"));
+        let wrapped = r#"{"error":{"error_id":"mail.duplicate","params":{"existing":"obj_2"}}}"#;
+        assert_eq!(duplicate_of(409, wrapped).as_deref(), Some("obj_2"));
+        assert!(duplicate_of(409, r#"{"error_id":"lock.held"}"#).is_none());
+        assert!(duplicate_of(400, b).is_none());
     }
 
     #[test]
