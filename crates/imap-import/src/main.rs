@@ -75,6 +75,41 @@ impl State {
     }
 }
 
+/// One importer per mailbox folder (mail §4.6 no. 5: check and write are not
+/// atomic). A lock file next to the state file holds the owner's pid; a lock
+/// whose process is gone is taken over.
+struct StateLock(PathBuf);
+
+impl StateLock {
+    fn take(state: &Path) -> Result<StateLock, String> {
+        let p = state.with_extension("lock");
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(StateLock(p));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let pid: u32 = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                    if pid != 0 && Path::new(&format!("/proc/{pid}")).exists() {
+                        return Err(format!("another importer (pid {pid}) works on this state file"));
+                    }
+                    let _ = std::fs::remove_file(&p);
+                }
+                Err(e) => return Err(format!("lock {}: {e}", p.display())),
+            }
+        }
+        Err("cannot take the lock".into())
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 struct Args {
     mailboxes: PathBuf,
     secrets: PathBuf,
@@ -159,17 +194,25 @@ fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, max: usize) -> Vec<u32> {
         .collect()
 }
 
-/// The existing mail's id if the answer is `409 mail.duplicate`.
-fn duplicate_of(code: u16, body: &str) -> Option<String> {
-    if code != 409 {
-        return None;
-    }
+/// `error_id` and the error object of a refusal, flat or under `error`.
+fn error_of(body: &str) -> Option<(String, serde_json::Value)> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
-    if err.get("error_id").and_then(|e| e.as_str()) != Some("mail.duplicate") {
-        return None;
-    }
-    Some(err.pointer("/params/existing").and_then(|e| e.as_str()).unwrap_or("").to_string())
+    let err = v.get("error").filter(|e| e.is_object()).cloned().unwrap_or(v);
+    let id = err.get("error_id")?.as_str()?.to_string();
+    Some((id, err))
+}
+
+/// The existing mail's id if the answer is `mail.duplicate` (whatever the
+/// HTTP status: the core sends module errors as 400 today).
+fn duplicate_of(body: &str) -> Option<String> {
+    let (id, err) = error_of(body)?;
+    (id == "mail.duplicate").then(|| err.pointer("/params/existing").and_then(|e| e.as_str()).unwrap_or("").to_string())
+}
+
+/// Refusals that are final for this message: book as skipped, never retry.
+fn is_final_refusal(body: &str) -> Option<String> {
+    let (id, _) = error_of(body)?;
+    matches!(id.as_str(), "mail.too_many_parts" | "mail.too_large").then_some(id)
 }
 
 enum Import {
@@ -218,7 +261,7 @@ fn import(agent: &ureq::Agent, a: &Args, token: &str, raw: &[u8], received: Opti
                 let full = resp.into_string().unwrap_or_default();
                 // mail 0.3: a duplicate in the same mailbox is 409 `mail.duplicate`
                 // with `params.existing`; for the importer that means "already there".
-                if let Some(existing) = duplicate_of(code, &full) {
+                if let Some(existing) = duplicate_of(&full) {
                     return Import::Done(Entry {
                         status: Status::Duplicate,
                         mail: Some(existing),
@@ -226,6 +269,16 @@ fn import(agent: &ureq::Agent, a: &Args, token: &str, raw: &[u8], received: Opti
                         bytes: raw.len() as u64,
                         ms,
                         note: "mail.duplicate".into(),
+                    });
+                }
+                if let Some(id) = is_final_refusal(&full) {
+                    return Import::Done(Entry {
+                        status: Status::Skipped,
+                        mail: None,
+                        attachments: 0,
+                        bytes: raw.len() as u64,
+                        ms,
+                        note: id,
                     });
                 }
                 let text: String = full.chars().take(400).collect();
@@ -259,6 +312,7 @@ fn main() {
         std::fs::read_to_string(&a.token_file).unwrap_or_else(|_| die("token file unreadable")).trim().to_string()
     };
 
+    let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
     let mut state = State::load(&a.state);
     let client = imap::ClientBuilder::new(def.server.as_str(), def.port)
         .tls_kind(imap::TlsKind::Rust)
@@ -394,11 +448,25 @@ mod tests {
     #[test]
     fn recognises_duplicate_answer() {
         let b = r#"{"error_id":"mail.duplicate","description":"…","params":{"existing":"obj_1"},"hint":"…"}"#;
-        assert_eq!(duplicate_of(409, b).as_deref(), Some("obj_1"));
+        assert_eq!(duplicate_of(b).as_deref(), Some("obj_1"));
         let wrapped = r#"{"error":{"error_id":"mail.duplicate","params":{"existing":"obj_2"}}}"#;
-        assert_eq!(duplicate_of(409, wrapped).as_deref(), Some("obj_2"));
-        assert!(duplicate_of(409, r#"{"error_id":"lock.held"}"#).is_none());
-        assert!(duplicate_of(400, b).is_none());
+        assert_eq!(duplicate_of(wrapped).as_deref(), Some("obj_2"));
+        assert!(duplicate_of(r#"{"error_id":"lock.held"}"#).is_none());
+        assert!(duplicate_of("not json").is_none());
+        assert_eq!(is_final_refusal(r#"{"error_id":"mail.too_many_parts"}"#).as_deref(), Some("mail.too_many_parts"));
+        assert!(is_final_refusal(r#"{"error_id":"mail.unparsable"}"#).is_none());
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_stale_lock_is_taken_over() {
+        let p = std::env::temp_dir().join(format!("i3cm-imap-lock-{}.json", std::process::id()));
+        let l = StateLock::take(&p).unwrap();
+        assert!(StateLock::take(&p).is_err(), "second importer must be refused");
+        drop(l);
+        std::fs::write(p.with_extension("lock"), "999999999").unwrap();
+        let l2 = StateLock::take(&p).unwrap();
+        drop(l2);
+        assert!(!p.with_extension("lock").exists());
     }
 
     #[test]
