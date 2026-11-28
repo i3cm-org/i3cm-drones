@@ -209,6 +209,17 @@ fn duplicate_of(body: &str) -> Option<String> {
     (id == "mail.duplicate").then(|| err.pointer("/params/existing").and_then(|e| e.as_str()).unwrap_or("").to_string())
 }
 
+/// After this many messages failing with the same error in a row the cause
+/// is not the message (module inactive, wrong room): stop.
+const SAME_FAILURE_STOP: u32 = 5;
+
+/// What identifies a failure for the streak: the `error_id` if the note
+/// carries one, else the HTTP status part.
+fn failure_id(note: &str) -> String {
+    let body = note.splitn(2, ": ").nth(1).unwrap_or("");
+    error_of(body).map(|(id, _)| id).unwrap_or_else(|| note.split(':').next().unwrap_or("").to_string())
+}
+
 /// Refusals that are final for this message: book as skipped, never retry.
 fn is_final_refusal(body: &str) -> Option<String> {
     let (id, _) = error_of(body)?;
@@ -219,6 +230,8 @@ enum Import {
     Done(Entry),
     /// Network or server trouble: stop the run, nothing recorded.
     Infra(String),
+    /// Refused for reasons that hold for every message (token, rights).
+    Stop(String),
 }
 
 fn import(agent: &ureq::Agent, a: &Args, token: &str, raw: &[u8], received: Option<String>, key: &str) -> Import {
@@ -256,6 +269,12 @@ fn import(agent: &ureq::Agent, a: &Args, token: &str, raw: &[u8], received: Opti
                     ms,
                     note: String::new(),
                 });
+            }
+            Err(ureq::Error::Status(code, resp)) if code == 401 || code == 403 => {
+                // Token or rights: the same for every message; stop instead of
+                // booking the whole mailbox as failed.
+                let text: String = resp.into_string().unwrap_or_default().chars().take(300).collect();
+                return Import::Stop(format!("HTTP {code}: {text}"));
             }
             Err(ureq::Error::Status(code, resp)) if (400..500).contains(&code) && code != 408 && code != 429 => {
                 let full = resp.into_string().unwrap_or_default();
@@ -346,6 +365,7 @@ fn main() {
     let started = Instant::now();
     let (mut n, mut bytes_total) = (0u64, 0u64);
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let (mut last_failure, mut streak, mut stopped): (Option<String>, u32, bool) = (None, 0, false);
     'outer: for chunk in todo.chunks(a.batch.max(1)) {
         let set: Vec<String> = chunk.iter().map(|u| u.to_string()).collect();
         let fetched = match session.uid_fetch(set.join(","), "(UID RFC822.SIZE INTERNALDATE BODY.PEEK[])") {
@@ -383,6 +403,11 @@ fn main() {
                         eprintln!("i3cm-imap: uid {uid}: server unreachable ({msg}); stopping, state is saved");
                         break 'outer;
                     }
+                    Import::Stop(msg) => {
+                        eprintln!("i3cm-imap: uid {uid}: refused ({msg}); stopping, state is saved");
+                        stopped = true;
+                        break 'outer;
+                    }
                 }
             };
             n += 1;
@@ -396,11 +421,20 @@ fn main() {
                 t0.elapsed().as_secs_f64(),
                 entry.note
             );
+            let failed_id = (entry.status == Status::Failed).then(|| failure_id(&entry.note));
+            let same_failure = failed_id.is_some() && failed_id == last_failure;
+            last_failure = failed_id;
+            streak = if same_failure { streak + 1 } else if last_failure.is_some() { 1 } else { 0 };
             if !a.dry_run {
                 state.done.insert(*uid, entry);
                 if let Err(e) = state.save(&a.state) {
                     die(&format!("cannot save state: {e}"));
                 }
+            }
+            if streak >= SAME_FAILURE_STOP {
+                eprintln!("i3cm-imap: {streak} messages in a row failed the same way; stopping, state is saved");
+                stopped = true;
+                break 'outer;
             }
         }
     }
@@ -412,9 +446,12 @@ fn main() {
             "mailbox": def.name, "folder": a.folder, "messages": all.len(), "handled_now": n,
             "bytes": bytes_total, "seconds": (secs * 10.0).round() / 10.0,
             "per_minute": ((n as f64 / secs * 60.0) * 10.0).round() / 10.0,
-            "counts": counts, "handled_total": state.done.len(),
+            "counts": counts, "handled_total": state.done.len(), "stopped": stopped,
         })
     );
+    if stopped {
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +504,12 @@ mod tests {
         let l2 = StateLock::take(&p).unwrap();
         drop(l2);
         assert!(!p.with_extension("lock").exists());
+    }
+
+    #[test]
+    fn failure_id_prefers_error_id() {
+        assert_eq!(failure_id(r#"HTTP 400: {"error_id":"module.inactive","params":{}}"#), "module.inactive");
+        assert_eq!(failure_id("HTTP 404: not found"), "HTTP 404");
     }
 
     #[test]
