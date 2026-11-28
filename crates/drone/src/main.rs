@@ -185,8 +185,8 @@ fn main() {
         }
         Some(url) => {
             std::fs::create_dir_all(&a.out).unwrap_or_else(|e| die(&format!("out: {e}")));
-            let client = Arc::new(i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|_| die("token file unreadable")));
-            let cs = core::CoreSource::new(client.clone(), &a.filter, a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
+            let client = Arc::new(i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))));
+            let cs = core::CoreSource::new(client.clone(), &a.filter, &a.worker, a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
                 .unwrap_or_else(|e| die(&format!("work dir: {e}")));
             let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()));
             (cs as Arc<dyn Source>, sink)

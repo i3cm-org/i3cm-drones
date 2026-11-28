@@ -118,7 +118,7 @@ fn collapse_blank_lines(s: &str) -> String {
     out.trim_matches('\n').to_string() + "\n"
 }
 
-/// Thresholds of the verdict. Defaults are an agent decision, to be confirmed.
+/// Thresholds of the verdict. The defaults are starting values; set them per deployment.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Thresholds {

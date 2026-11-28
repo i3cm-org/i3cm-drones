@@ -40,7 +40,9 @@ pub enum Error {
     /// Network, 5xx, 408, 429, `server.busy`: nothing is known to be
     /// written; try again later. Never counts against the item.
     Infra(String),
-    /// 401/403: token or rights. The same for every item; stop the drone.
+    /// 401/403, and refusals that hold for every item (`rights.denied` comes
+    /// as 404, `module.inactive`, `module.unknown_operation`): stop the drone,
+    /// book nothing.
     Auth { status: u16, error_id: String, description: String },
     /// A refusal of this very request (4xx with an `error_id`, or without one).
     Refused { status: u16, error_id: String, description: String, params: Value, hint: String },
@@ -74,6 +76,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Refusals that say nothing about the item but about the drone's account or
+/// setup; the core sends `rights.denied` as 404.
+pub const STOP_IDS: &[&str] = &["rights.denied", "module.inactive", "module.unknown_operation", "auth.invalid_token", "auth.expired"];
+
 /// Classifies an HTTP error answer. Module errors come as 400 with an
 /// `error_id`, flat or under `error`; the class follows the id first.
 pub fn classify(status: u16, body: &str) -> Error {
@@ -89,7 +95,7 @@ pub fn classify(status: u16, body: &str) -> Error {
     if error_id == "server.busy" || error_id == "order.retry" || status >= 500 || status == 408 || status == 429 {
         return Error::Infra(format!("HTTP {status} {error_id} {description}").trim().to_string());
     }
-    if status == 401 || status == 403 {
+    if status == 401 || status == 403 || STOP_IDS.contains(&error_id.as_str()) {
         return Error::Auth { status, error_id, description };
     }
     Error::Refused { status, error_id, description, params: err.get("params").cloned().unwrap_or(Value::Null), hint }
@@ -115,6 +121,52 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Refuses a secrets or token file that group or others can access.
+pub fn check_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is readable by others (mode {:o}); run: chmod 600 {}", path.display(), mode & 0o777, path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Writes a file atomically (temp file, rename) with mode 600.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+/// One worker per state file: an exclusive `flock(2)` on `<state>.lock`.
+/// The kernel drops it when the process ends in any way (also SIGKILL, also
+/// as PID 1 in a container), so there is no stale lock to take over.
+pub struct StateLock {
+    _file: std::fs::File,
+}
+
+impl StateLock {
+    pub fn take(state: &Path) -> Result<StateLock, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let p = state.with_extension("lock");
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&p).map_err(|e| format!("lock {}: {e}", p.display()))?;
+        // SAFETY: flock on a file descriptor we own.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(format!("another importer works on {} (lock {})", state.display(), p.display()));
+        }
+        Ok(StateLock { _file: f })
+    }
 }
 
 /// Answer of a successful call.
@@ -180,8 +232,10 @@ impl Client {
         }
     }
 
-    /// Reads the token from a file (mode 600 expected; never from argv).
+    /// Reads the token from a file that only its owner can read (mode 600 or
+    /// stricter); never from argv.
     pub fn from_token_file(base: &str, path: &Path) -> std::io::Result<Self> {
+        check_private(path)?;
         Ok(Client::new(base, &std::fs::read_to_string(path)?))
     }
 
@@ -437,6 +491,34 @@ mod tests {
         let e = classify(400, r#"{"error_id":"dms.duplicate","params":{"hint":"nothing to do"}}"#);
         assert_eq!(e.error_id(), "dms.duplicate");
         assert!(e.to_string().contains("nothing to do"));
+    }
+
+    #[test]
+    fn account_level_refusals_stop() {
+        assert!(matches!(classify(404, r#"{"error_id":"rights.denied"}"#), Error::Auth { status: 404, .. }));
+        assert!(matches!(classify(400, r#"{"error_id":"module.inactive"}"#), Error::Auth { .. }));
+        assert!(matches!(classify(404, r#"{"error_id":"object.not_found"}"#), Error::Refused { .. }));
+    }
+
+    #[test]
+    fn private_files_and_flock() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("cc-priv-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("token");
+        std::fs::write(&f, "t").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Client::from_token_file("http://x", &f).is_err());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Client::from_token_file("http://x", &f).is_ok());
+        let st = d.join("state.json");
+        write_private(&st, b"{}").unwrap();
+        assert_eq!(std::fs::metadata(&st).unwrap().permissions().mode() & 0o777, 0o600);
+        let l = StateLock::take(&st).unwrap();
+        assert!(StateLock::take(&st).is_err(), "second taker refused");
+        drop(l);
+        // A lock file left behind by a dead process does not block.
+        assert!(StateLock::take(&st).is_ok());
     }
 
     #[test]

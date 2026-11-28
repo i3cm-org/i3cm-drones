@@ -13,7 +13,7 @@
 //! for every file (token, rights, five equal failures in a row), 2 on bad
 //! arguments or an unusable state.
 
-use i3cm_core_client::{idempotency_key, sha256_file, Client, Error};
+use i3cm_core_client::{idempotency_key, sha256_file, write_private, Client, Error, StateLock};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -23,6 +23,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Five failures in a row with the same error: the cause is not the file.
 const SAME_FAILURE_STOP: u32 = 5;
+/// Refusals that will not change on a retry: booked as skipped.
+const FINAL_IDS: &[&str] = &["upload.too_large", "dms.bad_params", "dms.unsupported_media_type", "content.bad_media_type"];
+/// The core's limit for one file.
+const MAX_FILE: u64 = 16 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -62,44 +66,7 @@ impl State {
         std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
     fn save(&self, p: &Path) -> std::io::Result<()> {
-        let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, p)
-    }
-}
-
-/// One importer per state file: a lock file with our PID; a stale lock (its
-/// process is gone) is taken over.
-struct StateLock(PathBuf);
-
-impl StateLock {
-    fn take(state: &Path) -> Result<StateLock, String> {
-        let p = state.with_extension("lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(StateLock(p));
-                }
-                Err(_) => {
-                    let pid: i32 = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-                    // SAFETY: kill with signal 0 only checks that the process exists.
-                    let alive = pid > 0 && unsafe { libc::kill(pid, 0) } == 0;
-                    if alive {
-                        return Err(format!("another importer (pid {pid}) holds {}", p.display()));
-                    }
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
-        Err(format!("cannot take {}", p.display()))
-    }
-}
-
-impl Drop for StateLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        write_private(p, &serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -288,6 +255,12 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
     let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
     let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let base = Entry { size, mtime, sha256: String::new(), status: Status::Skipped, document: None, duplicate_of: None, upload: None, note: String::new() };
+    if size == 0 {
+        return Outcome::Done(Entry { note: "empty file".into(), ..base });
+    }
+    if size > MAX_FILE {
+        return Outcome::Done(Entry { note: "larger than 16 GiB".into(), ..base });
+    }
     let Some(mt) = media_type(&name, &head[..n]) else {
         return Outcome::Done(Entry { note: "unknown media type".into(), ..base });
     };
@@ -306,6 +279,7 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
         Ok(u) => u,
         Err(Error::Infra(m)) => return Outcome::Infra(m, opened.or(resume)),
         Err(e @ Error::Auth { .. }) => return Outcome::Stop(e.to_string()),
+        Err(e) if FINAL_IDS.contains(&e.error_id()) => return Outcome::Done(Entry { status: Status::Skipped, note: e.to_string(), ..base }),
         Err(e) => return Outcome::Done(Entry { status: Status::Failed, note: e.to_string(), ..base }),
     };
     let body = json!({"upload": up.id, "mediaType": mt, "filename": name, "source": a.source});
@@ -327,18 +301,37 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
             note: "dms.duplicate".into(),
             ..base
         },
+        Err(e) if FINAL_IDS.contains(&e.error_id()) => Entry { status: Status::Skipped, note: e.to_string().chars().take(400).collect(), ..base },
         Err(e) => Entry { status: Status::Failed, note: e.to_string().chars().take(400).collect(), ..base },
     };
     Outcome::Done(entry)
 }
 
 /// Moves an imported file into the receipt folder, keeping its relative path.
-fn receipt(dir: &Path, rel: &str, to: &Path) -> std::io::Result<()> {
-    let dst = to.join(rel);
+/// An existing file there is never overwritten: the name gets a suffix.
+fn receipt(dir: &Path, rel: &str, to: &Path) -> std::io::Result<PathBuf> {
+    let mut dst = to.join(rel);
     if let Some(p) = dst.parent() {
         std::fs::create_dir_all(p)?;
     }
-    std::fs::rename(dir.join(rel), dst)
+    let mut n = 1;
+    while dst.exists() {
+        let stem = Path::new(rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = Path::new(rel).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        dst = to.join(rel).with_file_name(format!("{stem}.{n}{ext}"));
+        n += 1;
+    }
+    std::fs::rename(dir.join(rel), &dst)?;
+    Ok(dst)
+}
+
+/// `rename` only works within one file system; checked at start.
+fn same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev(),
+        _ => false,
+    }
 }
 
 struct RoundResult {
@@ -428,10 +421,16 @@ fn main() {
     if !a.dir.is_dir() {
         die(&format!("{} is not a directory", a.dir.display()));
     }
+    if let Some(r) = &a.receipt {
+        std::fs::create_dir_all(r).unwrap_or_else(|e| die(&format!("receipt folder: {e}")));
+        if !same_filesystem(&a.dir, r) {
+            die("--receipt must be on the same file system as --dir (files are moved by rename)");
+        }
+    }
     let client = if a.dry_run {
         None
     } else {
-        Some(Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|_| die("token file unreadable")))
+        Some(Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))))
     };
     let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
     let mut state = State::load(&a.state);
@@ -588,7 +587,7 @@ mod tests {
         for i in 0..8 {
             std::fs::write(dir.join(format!("{i}.pdf")), format!("%PDF-1.4 {i}")).unwrap();
         }
-        m.answer("POST /v1/modules/dms/ops/import", 400, r#"{"error_id":"module.inactive","description":"dms is not active"}"#, false);
+        m.answer("POST /v1/modules/dms/ops/import", 400, r#"{"error_id":"dms.source_unknown","description":"no such scan source"}"#, false);
         let mut state = State::default();
         let r = round(Some(&client(&m)), &args(&dir, &st, &m.base()), &mut state);
         assert!(r.stopped.is_some());
@@ -621,12 +620,41 @@ mod tests {
     }
 
     #[test]
-    fn stale_lock_is_taken_over() {
-        let st = tmp("lock").join("state.json");
-        std::fs::write(st.with_extension("lock"), "999999999").unwrap();
-        let l = StateLock::take(&st).unwrap();
-        assert!(StateLock::take(&st).is_err(), "held by us now");
-        drop(l);
-        assert!(!st.with_extension("lock").exists());
+    fn receipt_never_overwrites() {
+        let dir = tmp("coll");
+        let done = tmp("coll-done");
+        std::fs::write(dir.join("a.pdf"), b"new").unwrap();
+        std::fs::write(done.join("a.pdf"), b"old").unwrap();
+        let dst = receipt(&dir, "a.pdf", &done).unwrap();
+        assert_eq!(dst, done.join("a.1.pdf"));
+        assert_eq!(std::fs::read(done.join("a.pdf")).unwrap(), b"old");
+        assert!(same_filesystem(&dir, &done));
+    }
+
+    #[test]
+    fn final_refusals_and_empty_files_are_skipped() {
+        let m = Mock::start();
+        let dir = tmp("final");
+        let st = tmp("final-state").join("state.json");
+        std::fs::write(dir.join("a.pdf"), b"%PDF-1.4 a").unwrap();
+        std::fs::write(dir.join("empty.pdf"), b"").unwrap();
+        m.answer("POST /v1/modules/dms/ops/import", 400, r#"{"error_id":"dms.bad_params"}"#, false);
+        let mut state = State::default();
+        let r = round(Some(&client(&m)), &args(&dir, &st, &m.base()), &mut state);
+        assert_eq!(r.counts.get("skipped"), Some(&2));
+        assert_eq!(state.files["empty.pdf"].note, "empty file");
+    }
+
+    #[test]
+    fn rights_denied_stops() {
+        let m = Mock::start();
+        let dir = tmp("denied");
+        let st = tmp("denied-state").join("state.json");
+        std::fs::write(dir.join("a.pdf"), b"%PDF-1.4 a").unwrap();
+        m.answer("POST /v1/modules/dms/ops/import", 404, r#"{"error_id":"rights.denied"}"#, false);
+        let mut state = State::default();
+        let r = round(Some(&client(&m)), &args(&dir, &st, &m.base()), &mut state);
+        assert!(r.stopped.is_some());
+        assert!(state.files.is_empty());
     }
 }

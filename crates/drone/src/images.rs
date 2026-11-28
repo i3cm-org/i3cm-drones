@@ -24,9 +24,8 @@ fn media_type(name: &str, bytes: &[u8]) -> Option<(&'static str, &'static str)> 
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some(("image/webp", "webp"));
     }
-    if name.to_ascii_lowercase().ends_with(".svg") {
-        return Some(("image/svg+xml", "svg"));
-    }
+    // No SVG: it can carry scripts, and dms shows images as they are.
+    let _ = name;
     None
 }
 
@@ -68,6 +67,57 @@ fn targets(md: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// At most this many images per document (the core allows 100 open uploads
+/// per account); further references are removed from `md`.
+pub const MAX_IMAGES: usize = 50;
+
+/// Index of the `)` that closes a link target, counting nested parentheses.
+fn closing_paren(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Removes links and images whose target is a `data:` or `javascript:` URI
+/// (dms refuses inline images; scripts have no place in `md`). The text of
+/// a link stays, an image disappears.
+pub fn strip_unsafe_links(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut rest = md;
+    while let Some(p) = rest.find("](") {
+        let tstart = p + 2;
+        let target = rest[tstart..].trim_start().to_ascii_lowercase();
+        let unsafe_target = target.starts_with("data:") || target.starts_with("javascript:") || target.starts_with("vbscript:");
+        let close = closing_paren(&rest[tstart..]).map(|c| tstart + c);
+        let open = rest[..p].rfind('[');
+        match (unsafe_target, close, open) {
+            (true, Some(close), Some(open)) => {
+                let is_image = open > 0 && rest.as_bytes()[open - 1] == b'!';
+                let text = &rest[open + 1..p];
+                out.push_str(&rest[..if is_image { open - 1 } else { open }]);
+                if !is_image {
+                    out.push_str(text);
+                }
+                rest = &rest[close + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..tstart]);
+                rest = &rest[tstart..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Renames the images and rewrites `md`. `images` holds (path as `md` refers
 /// to it, bytes). References to unknown paths stay as they are; `data:` URIs
 /// are never produced (the workers export images as files).
@@ -82,6 +132,14 @@ pub fn rename(md: &str, images: &[(String, Vec<u8>)]) -> (String, Vec<NamedImage
         let Some((path, bytes)) = found else { continue };
         let name = match named.iter().find(|(p, _)| p == path) {
             Some((_, n)) => n.name.clone(),
+            None if named.len() >= MAX_IMAGES => {
+                // Over the limit: drop the whole image construct `![alt](…)`.
+                if let Some(bang) = md[last..s].rfind("![") {
+                    out.push_str(&md[last..last + bang]);
+                    last = md[e..].find(')').map(|c| e + c + 1).unwrap_or(e);
+                }
+                continue;
+            }
             None => {
                 let Some((mt, ext)) = media_type(path, bytes) else { continue };
                 let n = NamedImage { name: format!("img-{:03}.{ext}", named.len() + 1), media_type: mt, bytes: bytes.clone() };
@@ -117,6 +175,26 @@ mod tests {
         assert!(out.contains("![x](images/img-002.png/img-002.png \"t\")"));
         assert!(out.contains("![again](images/img-001.jpg/img-001.jpg)"));
         assert!(!out.contains("artifacts"));
+    }
+
+    #[test]
+    fn unsafe_links_are_removed() {
+        let md = "a ![x](data:image/png;base64,AAA) b [klick](javascript:alert(1)) c [ok](https://e.org)";
+        assert_eq!(strip_unsafe_links(md), "a  b klick c [ok](https://e.org)");
+    }
+
+    #[test]
+    fn images_over_the_limit_are_dropped() {
+        let mut md = String::new();
+        let mut imgs = Vec::new();
+        for i in 0..(MAX_IMAGES + 3) {
+            md.push_str(&format!("![i{i}](p{i}.png) "));
+            imgs.push((format!("p{i}.png"), PNG.to_vec()));
+        }
+        let (out, named) = rename(&md, &imgs);
+        assert_eq!(named.len(), MAX_IMAGES);
+        assert!(!out.contains("p51.png") && !out.contains("![i52]"));
+        assert!(out.contains(&format!("images/img-0{MAX_IMAGES}.png")));
     }
 
     #[test]

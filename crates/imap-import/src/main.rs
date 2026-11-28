@@ -19,7 +19,7 @@
 //!                  --state FILE [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run]
 
 use base64::Engine;
-use i3cm_core_client::{idempotency_key, Client, Error};
+use i3cm_core_client::{check_private, idempotency_key, write_private, Client, Error, StateLock};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -40,6 +40,13 @@ struct MailboxDef {
     account: String,
     #[serde(rename = "secretRef")]
     secret_ref: String,
+    /// IMAPS only; a definition with `"tls": false` is refused.
+    #[serde(default = "yes")]
+    tls: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -93,44 +100,7 @@ impl State {
     }
 
     fn save(&self, path: &Path) -> std::io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, path)
-    }
-}
-
-/// One importer per mailbox (the module mail checks for duplicates and
-/// writes in two steps, not atomically). A lock file next to the state file holds the owner's pid; a
-/// lock whose process is gone is taken over.
-struct StateLock(PathBuf);
-
-impl StateLock {
-    fn take(state: &Path) -> Result<StateLock, String> {
-        let p = state.with_extension("lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(StateLock(p));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let pid: u32 = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-                    if pid != 0 && Path::new(&format!("/proc/{pid}")).exists() {
-                        return Err(format!("another importer (pid {pid}) works on this state file"));
-                    }
-                    let _ = std::fs::remove_file(&p);
-                }
-                Err(e) => return Err(format!("lock {}: {e}", p.display())),
-            }
-        }
-        Err("cannot take the lock".into())
-    }
-}
-
-impl Drop for StateLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        write_private(path, &serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -494,6 +464,10 @@ fn main() {
     let defs: Vec<MailboxDef> = serde_json::from_slice(&std::fs::read(&a.mailboxes).unwrap_or_else(|e| die(&format!("mailboxes: {e}"))))
         .unwrap_or_else(|e| die(&format!("mailboxes: {e}")));
     let def = defs.into_iter().find(|d| d.name == a.mailbox).unwrap_or_else(|| die("mailbox not found"));
+    if !def.tls {
+        die("mailbox without TLS refused: only IMAPS with certificate check is supported");
+    }
+    check_private(&a.secrets).unwrap_or_else(|e| die(&e.to_string()));
     let secrets: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(&a.secrets).unwrap_or_else(|_| die("secrets unreadable")))
         .unwrap_or_else(|_| die("secrets malformed"));
     let password = secrets.get(&def.secret_ref).cloned().unwrap_or_else(|| die("secretRef not found"));
@@ -501,7 +475,7 @@ fn main() {
     let client = if a.dry_run {
         None
     } else {
-        Some(Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|_| die("token file unreadable")))
+        Some(Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))))
     };
 
     let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
@@ -667,12 +641,10 @@ mod tests {
     }
 
     #[test]
-    fn lock_is_exclusive_and_stale_lock_is_taken_over() {
-        let p = std::env::temp_dir().join(format!("imap-lock-{}.json", std::process::id()));
-        std::fs::write(p.with_extension("lock"), "999999999").unwrap();
-        let l = StateLock::take(&p).unwrap();
-        assert!(StateLock::take(&p).is_err());
-        drop(l);
-        assert!(!p.with_extension("lock").exists());
+    fn plain_imap_is_refused_by_default_definition() {
+        let d: MailboxDef = serde_json::from_str(r#"{"name":"n","server":"s","port":993,"account":"a","secretRef":"r"}"#).unwrap();
+        assert!(d.tls, "TLS unless the definition says otherwise");
+        let d: MailboxDef = serde_json::from_str(r#"{"name":"n","server":"s","port":143,"account":"a","secretRef":"r","tls":false}"#).unwrap();
+        assert!(!d.tls);
     }
 }

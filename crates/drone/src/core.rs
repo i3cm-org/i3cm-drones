@@ -43,10 +43,19 @@ pub struct CoreSource {
     buf: Mutex<VecDeque<Item>>,
     fetching: Mutex<Option<String>>,
     held: Held,
+    /// Larger contents are not downloaded; dms gets `skipped`.
+    pub max_bytes: u64,
+    /// Stage and tool for that `skipped` (the worker is not involved).
+    stage: String,
+    tool: String,
 }
 
+/// Default limit for one content: the runner's scratch space is a tmpfs.
+pub const MAX_BYTES: u64 = 2 << 30;
+
 impl CoreSource {
-    pub fn new(client: Arc<Client>, filter: &str, ttl: u32, batch: u32, work: PathBuf, until: Instant, stop: Arc<AtomicBool>) -> std::io::Result<Arc<Self>> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(client: Arc<Client>, filter: &str, worker: &str, ttl: u32, batch: u32, work: PathBuf, until: Instant, stop: Arc<AtomicBool>) -> std::io::Result<Arc<Self>> {
         std::fs::create_dir_all(&work)?;
         let s = Arc::new(CoreSource {
             client,
@@ -59,6 +68,9 @@ impl CoreSource {
             buf: Mutex::new(VecDeque::new()),
             fetching: Mutex::new(None),
             held: Arc::new(Mutex::new(HashMap::new())),
+            max_bytes: MAX_BYTES,
+            stage: stage_of(worker).to_string(),
+            tool: worker.to_string(),
         });
         // Keep the locks alive at half their time.
         let me = Arc::downgrade(&s);
@@ -95,12 +107,31 @@ impl CoreSource {
         }
     }
 
-    /// Downloads one granted object into the work directory.
-    fn prepare(&self, object: &str, lock: &str) -> Result<Item, Error> {
+    /// Downloads one granted object into the work directory. `Ok(None)`: too
+    /// large, already answered with `skipped`.
+    fn prepare(&self, object: &str, lock: &str) -> Result<Option<Item>, Error> {
         let o = self.client.get(&format!("/v1/objects/{object}"))?.body;
         let c = o.get("content").cloned().unwrap_or(Value::Null);
         let s = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let (sha, mt, filename) = (s("sha256"), s("mediaType"), s("filename"));
+        // The object's state when we took it: part of the render key, so each
+        // new try gets a new key and a repeat of the same try the same one.
+        let version = o.get("_version").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
+        let size = c.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        if size > self.max_bytes {
+            let body = json!({"id": object, "stage": self.stage, "outcome": "skipped", "tool": self.tool,
+                              "note": format!("content of {size} bytes exceeds the drone's limit of {}", self.max_bytes)});
+            let key = idempotency_key(&["i3cm-drone", object, &sha, &self.stage, &version, "skipped-size"]);
+            self.held.lock().unwrap().remove(object);
+            match self.client.module_op("dms", "render", &body, &key, Some((lock, true))) {
+                Ok(_) => eprintln!("core: {object}: {size} bytes, skipped"),
+                Err(e) => {
+                    eprintln!("core: {object}: skipped not recorded ({e})");
+                    let _ = self.client.release_locks(&[object]);
+                }
+            }
+            return Ok(None);
+        }
         let ext = match mt.as_str() {
             "application/pdf" => "pdf",
             "image/tiff" => "tif",
@@ -133,7 +164,8 @@ impl CoreSource {
         tags.insert("sha256".into(), json!(sha));
         tags.insert("mediaType".into(), json!(mt));
         tags.insert("filename".into(), json!(filename));
-        Ok(Item { key: object.to_string(), path, tags })
+        tags.insert("version".into(), json!(version));
+        Ok(Some(Item { key: object.to_string(), path, tags }))
     }
 
     fn take_more(&self) -> Result<usize, Error> {
@@ -142,10 +174,11 @@ impl CoreSource {
         for g in granted {
             self.held.lock().unwrap().insert(g.object.clone(), g.lock.clone());
             match self.prepare(&g.object, &g.lock) {
-                Ok(item) => {
+                Ok(Some(item)) => {
                     self.buf.lock().unwrap().push_back(item);
                     n += 1;
                 }
+                Ok(None) => {}
                 Err(e) => {
                     eprintln!("core: {}: cannot fetch ({e}); lock released", g.object);
                     self.free(&g.object);
@@ -188,6 +221,8 @@ impl Source for CoreSource {
                         Ok(ev) => {
                             if let Some(e) = ev.last() {
                                 *last_event = Some(e.id.clone());
+                                // Let a burst of events settle; another drone may be quicker.
+                                std::thread::sleep(Duration::from_secs(2));
                             }
                         }
                         Err(Error::Auth { .. }) => {
@@ -296,13 +331,14 @@ impl Sink for CoreSink {
         let _ = std::fs::remove_file(&rec.path);
         let lock = self.held.lock().unwrap().remove(object).or_else(|| rec.tags.get("lock").and_then(|l| l.as_str()).map(String::from));
         let sha = rec.tags.get("sha256").and_then(|s| s.as_str()).unwrap_or("");
+        let version = rec.tags.get("version").and_then(|s| s.as_str()).unwrap_or("");
         let free = |why: &str| {
             eprintln!("core: {object}: {why}; lock released, nothing written");
             let _ = self.client.release_locks(&[object]);
         };
         let mut body;
         if r.outcome == RenditionOutcome::Ok {
-            let (md, named) = images::rename(&r.md, &r.image_data);
+            let (md, named) = images::rename(&images::strip_unsafe_links(&r.md), &r.image_data);
             body = render_body(object, &rec.worker, r, Some(&md), self.metrics);
             let mut list = Vec::new();
             for img in named {
@@ -333,7 +369,9 @@ impl Sink for CoreSink {
         } else {
             body = render_body(object, &rec.worker, r, None, self.metrics);
         }
-        let key = idempotency_key(&["i3cm-drone", object, sha, &r.tool, &r.tool_version]);
+        // Same try (network break) → same key → replay; a new try starts from a
+        // new object version → new key (no 24-h replay of an old answer).
+        let key = idempotency_key(&["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version]);
         let res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
         match res {
             Ok(rep) => {
@@ -416,7 +454,7 @@ mod tests {
         m.answer("GET /v1/objects/o1/content", 200, "%PDF-1.4 x", false);
         let work = std::env::temp_dir().join(format!("drone-core-{}", std::process::id()));
         let stop = Arc::new(AtomicBool::new(false));
-        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", 600, 2, work, Instant::now() + Duration::from_secs(5), stop).unwrap();
+        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", 600, 2, work, Instant::now() + Duration::from_secs(5), stop).unwrap();
         let item = src.next().unwrap();
         assert_eq!(item.key, "o1");
         assert_eq!(std::fs::read(&item.path).unwrap(), b"%PDF-1.4 x");
@@ -428,6 +466,37 @@ mod tests {
         src.requeue(item);
         assert!(src.held().lock().unwrap().is_empty());
         assert_eq!(m.bodies("POST /v1/locks/release").len(), 1);
+    }
+
+    #[test]
+    fn oversized_content_is_skipped_without_download() {
+        let m = Mock::start();
+        m.answer("POST /v1/locks", 200, r#"{"items":[{"object":"o9","lock":"lck_9"}]}"#, false);
+        m.answer("GET /v1/objects/o9", 200, r#"{"id":"o9","_version":7,"content":{"sha256":"s","mediaType":"application/pdf","size":99999999999,"filename":"x.pdf"}}"#, false);
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o9","tries":1}"#, false);
+        let work = std::env::temp_dir().join(format!("drone-big-{}", std::process::id()));
+        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", 600, 1, work, Instant::now() + Duration::from_millis(300), Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(src.take_more().unwrap() == 0);
+        assert!(!m.log().iter().any(|l| l.contains("/content")), "not downloaded");
+        let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/render")[0]).unwrap();
+        assert_eq!((b["outcome"].as_str(), b["stage"].as_str()), (Some("skipped"), Some("ocr")));
+        assert!(m.log().last().unwrap().contains("lock=lck_9"));
+    }
+
+    #[test]
+    fn render_key_changes_with_the_object_version() {
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        let mut rec = record("o1", "l");
+        rec.tags.insert("version".into(), json!("3"));
+        sink.write(&rec, &rendition(RenditionOutcome::Failed, "")).unwrap();
+        sink.write(&rec, &rendition(RenditionOutcome::Failed, "")).unwrap();
+        rec.tags.insert("version".into(), json!("4"));
+        sink.write(&rec, &rendition(RenditionOutcome::Failed, "")).unwrap();
+        let keys: Vec<String> = m.log().iter().filter(|l| l.contains("/ops/render")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(keys[0], keys[1], "same try, same key");
+        assert_ne!(keys[1], keys[2], "next try, new key");
     }
 
     #[test]

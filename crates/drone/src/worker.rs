@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Outcome of one attempt, as the rendition record keeps it.
-/// `poor` is an agent decision, to be confirmed: the tool produced text,
+/// `poor`: the tool produced text,
 /// but the verdict says it is not good enough; the gap stays open for the
 /// next rung of the ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,7 +446,7 @@ impl Worker for Convert {
         let r = match (o.exit_code, html) {
             (Some(0), Some(h)) => {
                 let text = decode_text(&runner.fetch(&format!("{job}/{h}"))?);
-                match htmd::convert(&text) {
+                match html_to_md(&text) {
                     Ok(md) => {
                         // Images LibreOffice writes next to the HTML are not taken
                         // (yet); their references are dropped by mdplain.
@@ -475,10 +475,22 @@ pub struct Text {
 }
 
 fn decode_text(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
+    let s = match std::str::from_utf8(bytes) {
         Ok(s) => s.trim_start_matches('\u{FEFF}').to_string(),
         Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
-    }
+    };
+    s.replace('\0', "")
+}
+
+/// Larger text files are skipped: the conversion runs inside the drone.
+pub const TEXT_MAX_BYTES: u64 = 32 << 20;
+
+/// HTML → Markdown without active or invisible content.
+pub fn html_to_md(html: &str) -> std::io::Result<String> {
+    htmd::HtmlToMarkdown::builder()
+        .skip_tags(vec!["script", "style", "iframe", "object", "embed", "noscript", "head", "template", "svg", "form"])
+        .build()
+        .convert(html)
 }
 
 /// CSV → Markdown table; the delimiter is the most frequent of `;`, `,` and
@@ -516,11 +528,15 @@ impl Worker for Text {
 
     fn render(&self, _runner: &Runner, input: &Path, _job: &str, version: &str) -> Result<Rendition, InfraError> {
         let t0 = std::time::Instant::now();
+        let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        if size > TEXT_MAX_BYTES {
+            return Ok(Rendition::skipped("text", version, format!("{size} bytes, larger than {} MiB", TEXT_MAX_BYTES >> 20)));
+        }
         let bytes = std::fs::read(input).map_err(|e| InfraError(format!("read {}: {e}", input.display())))?;
         let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         let text = decode_text(&bytes);
         let (tool, md) = match ext.as_str() {
-            "html" | "htm" => match htmd::convert(&text) {
+            "html" | "htm" => match html_to_md(&text) {
                 Ok(md) => ("htmd", md),
                 Err(e) => return Ok(Rendition::failed("htmd", version, format!("htmd: {e}"), t0.elapsed().as_millis() as u64)),
             },
@@ -528,6 +544,7 @@ impl Worker for Text {
             "txt" | "md" | "markdown" => ("copy", text),
             other => return Ok(Rendition::skipped("text", version, format!("not a text format: .{other}"))),
         };
+        let md = crate::images::strip_unsafe_links(&md);
         let mut r = Rendition::from_md(tool, version, "text", md, 1, &self.th, t0.elapsed().as_millis() as u64);
         r.tool = format!("i3cm-drone/{tool}");
         Ok(r)
@@ -598,6 +615,14 @@ mod tests {
         assert_eq!(a[0], "-env:UserInstallation=file:///work/job-1/profile");
         assert!(a.windows(2).any(|w| w[0] == "--convert-to" && w[1] == "html"));
         assert_eq!(a.last().unwrap(), "in.odt");
+    }
+
+    #[test]
+    fn html_drops_active_content() {
+        let md = html_to_md("<p>Text</p><script>alert(1)</script><style>p{}</style><iframe src=x></iframe><a href=\"javascript:x()\">k</a>").unwrap();
+        let md = crate::images::strip_unsafe_links(&md);
+        assert!(md.contains("Text") && !md.contains("alert") && !md.contains("p{}") && !md.contains("javascript"), "{md}");
+        assert_eq!(decode_text(b"a\0b"), "ab");
     }
 
     #[test]
