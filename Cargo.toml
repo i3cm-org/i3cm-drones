@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/runner", "crates/mdplain", "crates/drone", "crates/imap-import", "crates/core-client"]
+members = ["crates/runner", "crates/mdplain", "crates/drone", "crates/imap-import", "crates/core-client", "crates/scan-import"]
 
 [workspace.package]
 version = "0.1.0"

@@ -23,8 +23,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
-#[cfg(test)]
-mod mock;
+/// Stand-in for the core for tests of this crate and of the drones.
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;
 
 /// Files up to this size go in one request (`?single=1`).
 pub const SINGLE_LIMIT: u64 = 64 * 1024 * 1024;
