@@ -128,26 +128,80 @@ pub struct OcrMyPdf {
 }
 
 const OCR_SKIPPED: &str = "[OCR skipped on page";
+/// What the sidecar holds for a page whose OCR did not finish (for example
+/// when tesseract hits its own time limit).
+const OCR_PAGE_LOST: &str = "[skipped page]";
+
+/// Page numbers named by a marker like `[OCR skipped on page(s) 1-3,5]`.
+/// OCRmyPDF folds a run of skipped pages into one sidecar entry.
+fn skipped_pages(marker: &str) -> Vec<usize> {
+    let Some(start) = marker.find(OCR_SKIPPED) else { return Vec::new() };
+    let rest = &marker[start + OCR_SKIPPED.len()..];
+    let rest = rest.trim_start_matches("(s)").trim_start();
+    let list = rest.split(']').next().unwrap_or("");
+    let mut out = Vec::new();
+    for part in list.split(',') {
+        let part = part.trim();
+        let mut ends = part.splitn(2, '-').map(|x| x.trim().parse::<usize>());
+        match (ends.next(), ends.next()) {
+            (Some(Ok(a)), None) => out.push(a),
+            (Some(Ok(a)), Some(Ok(b))) if b >= a && b - a < 100_000 => out.extend(a..=b),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Result of joining sidecar and text layer.
+#[derive(Debug, PartialEq)]
+pub struct Merged {
+    pub md: String,
+    pub pages: u32,
+    pub source: &'static str,
+    /// Pages whose OCR was lost (`[skipped page]`); they count as empty.
+    pub lost: u32,
+}
 
 /// Joins OCR pages and text-layer pages: a page OCRmyPDF skipped (it has
 /// text already) is taken from the text layer.
-pub fn merge_pages(sidecar: &str, textlayer: Option<&str>) -> (String, u32, &'static str) {
+pub fn merge_pages(sidecar: &str, textlayer: Option<&str>) -> Merged {
     let mut ocr: Vec<&str> = sidecar.split('\u{0C}').collect();
     // A trailing form feed leaves an empty last element.
     if ocr.len() > 1 && ocr.last().map(|p| p.trim().is_empty()).unwrap_or(false) {
         ocr.pop();
     }
     let layer: Vec<&str> = textlayer.map(|t| t.split('\u{0C}').collect()).unwrap_or_default();
-    let mut pages = Vec::new();
-    let (mut from_ocr, mut from_layer) = (0, 0);
-    for (i, p) in ocr.iter().enumerate() {
+    let mut pages: Vec<String> = Vec::new();
+    let (mut from_ocr, mut from_layer, mut lost) = (0, 0, 0);
+    for p in ocr.iter() {
         if p.contains(OCR_SKIPPED) {
-            pages.push(layer.get(i).copied().unwrap_or("").trim().to_string());
-            from_layer += 1;
+            let named = skipped_pages(p);
+            // Unreadable marker: assume it stands for the next page only.
+            let named = if named.is_empty() { vec![pages.len() + 1] } else { named };
+            for n in named {
+                // Page numbers are 1-based and follow each other; fill any gap.
+                while pages.len() + 1 < n {
+                    pages.push(String::new());
+                }
+                pages.push(layer.get(n - 1).copied().unwrap_or("").trim().to_string());
+                from_layer += 1;
+            }
+        } else if p.trim() == OCR_PAGE_LOST {
+            pages.push(String::new());
+            lost += 1;
         } else {
             pages.push(p.trim().to_string());
             from_ocr += 1;
         }
+    }
+    // An empty last OCR page leaves no sidecar entry; the text layer knows
+    // the real page count.
+    let mut layer_pages = layer.len();
+    if layer_pages > 0 && layer[layer_pages - 1].trim().is_empty() {
+        layer_pages -= 1;
+    }
+    while pages.len() < layer_pages {
+        pages.push(String::new());
     }
     let n = pages.len().max(1) as u32;
     let source = match (from_ocr > 0, from_layer > 0) {
@@ -163,7 +217,7 @@ pub fn merge_pages(sidecar: &str, textlayer: Option<&str>) -> (String, u32, &'st
         md.push_str(p);
     }
     md.push('\n');
-    (md, n, source)
+    Merged { md, pages: n, source, lost }
 }
 
 impl Worker for OcrMyPdf {
@@ -180,9 +234,13 @@ impl Worker for OcrMyPdf {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
         stage(runner, input, job)?;
         let jobs = self.jobs.to_string();
+        // Tesseract's own limit per page (default 180 s) lost pages under
+        // load; the task deadline is the real bound.
+        let tess = timeout_for(size).to_string();
         let t = Task::new(
             "ocrmypdf",
-            &["--skip-text", "--sidecar", "out.txt", "-l", &self.langs, "--output-type", "none", "--jobs", &jobs, "in.pdf", "-"],
+            &["--skip-text", "--sidecar", "out.txt", "-l", &self.langs, "--output-type", "none", "--jobs", &jobs,
+              "--tesseract-timeout", &tess, "in.pdf", "-"],
             job,
             timeout_for(size),
         );
@@ -203,10 +261,13 @@ impl Worker for OcrMyPdf {
                 } else {
                     None
                 };
-                let (md, pages, source) = merge_pages(&side, layer.as_deref());
-                let mut r = Rendition::from_md("ocrmypdf", version, source, md, pages, &self.th, ms);
-                if source != "ocr" {
+                let m = merge_pages(&side, layer.as_deref());
+                let mut r = Rendition::from_md("ocrmypdf", version, m.source, m.md, m.pages, &self.th, ms);
+                if m.source != "ocr" {
                     r.tool = "ocrmypdf+pdfminer".into();
+                }
+                if m.lost > 0 {
+                    r.note = format!("ocr lost on {} page(s)", m.lost);
                 }
                 r
             }
@@ -287,7 +348,7 @@ mod tests {
     fn merges_ocr_and_text_layer() {
         let side = "Seite eins OCR\n\u{0C}[OCR skipped on page(s) 2]\n\u{0C}Seite drei\n\u{0C}";
         let layer = "x\n\u{0C}Seite zwei aus der Textschicht\n\u{0C}y\n\u{0C}";
-        let (md, pages, source) = merge_pages(side, Some(layer));
+        let Merged { md, pages, source, .. } = merge_pages(side, Some(layer));
         assert_eq!(pages, 3);
         assert_eq!(source, "mixed");
         assert!(md.contains("Seite eins OCR"));
@@ -298,9 +359,43 @@ mod tests {
 
     #[test]
     fn pure_ocr_pages() {
-        let (md, pages, source) = merge_pages("a\u{0C}b\u{0C}", None);
+        let Merged { md, pages, source, .. } = merge_pages("a\u{0C}b\u{0C}", None);
         assert_eq!((pages, source), (2, "ocr"));
         assert_eq!(md, "a\n\n<!-- page 2 -->\n\nb\n");
+    }
+
+    #[test]
+    fn folded_skip_marker_covers_a_range() {
+        // As OCRmyPDF 17 writes it: six text pages in one entry, then a scan.
+        let side = "[OCR skipped on page(s) 1-6]\u{0C}Scan text\n\u{0C}";
+        let layer: String = (1..=7).map(|i| format!("layer {i}\n\u{0C}")).collect();
+        let m = merge_pages(side, Some(&layer));
+        assert_eq!((m.pages, m.source, m.lost), (7, "mixed", 0));
+        assert!(m.md.starts_with("layer 1"));
+        assert!(m.md.contains("<!-- page 6 -->\n\nlayer 6"));
+        assert!(m.md.contains("<!-- page 7 -->\n\nScan text"));
+        assert!(!m.md.contains("layer 7"));
+    }
+
+    #[test]
+    fn empty_last_scan_page_still_counts() {
+        let layer: String = (1..=3).map(|i| format!("layer {i}\n\u{0C}")).collect();
+        let m = merge_pages("[OCR skipped on page(s) 1-2]\u{0C}", Some(&layer));
+        assert_eq!((m.pages, m.source), (3, "textlayer"));
+    }
+
+    #[test]
+    fn skip_marker_lists() {
+        assert_eq!(skipped_pages("[OCR skipped on page 4]"), vec![4]);
+        assert_eq!(skipped_pages("[OCR skipped on page(s) 1-3, 5]"), vec![1, 2, 3, 5]);
+        assert_eq!(skipped_pages("[OCR skipped on page(s) x]"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn lost_ocr_page_counts_as_empty() {
+        let m = merge_pages("[skipped page]\u{0C}text\u{0C}", None);
+        assert_eq!((m.pages, m.lost), (2, 1));
+        assert!(!m.md.contains("skipped"));
     }
 
     #[test]
