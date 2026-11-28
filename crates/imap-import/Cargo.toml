@@ -11,8 +11,11 @@ path = "src/main.rs"
 
 [dependencies]
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
+imap-proto = "0.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "2", default-features = false, features = ["json"] }
-sha2 = "0.10"
+i3cm-core-client = { path = "../core-client" }
 base64 = "0.22"
+
+[dev-dependencies]
+i3cm-core-client = { path = "../core-client", features = ["mock"] }

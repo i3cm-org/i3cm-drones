@@ -18,6 +18,24 @@ Status: 0.1 (first version, no tags yet). Licensed under Apache-2.0.
 | `crates/runner` | `i3cm-runner`, static (musl), amd64 and arm64 |
 | `crates/mdplain` | `md` → `mdplain` cutter and the verdict on a rendition (characters per page, replacement characters, empty) |
 | `crates/drone` | `i3cm-drone`: queue → worker → `md`, `mdplain`, record |
+| `crates/core-client` | client for the i3cm core as drones use it: uploads with resume, idempotent calls, error classes, locks by filter, events |
+| `crates/scan-import` | `i3cm-scan`: scan folder → upload → `dms:import`; read-only with a state file, or with a receipt folder |
+| `crates/imap-import` | `i3cm-imap`: mailbox folders, read-only (EXAMINE, BODY.PEEK) → `mail:import`; resumes after an abort |
+
+## Importers
+
+Both importers keep a state file and a lock file next to it (one importer per state file; a stale lock is taken over). Every write carries an idempotency key derived from business facts, so a retry after a break never imports twice. They stop with exit code 1 on `401`/`403` and after five equal failures in a row; network and server trouble end the round with nothing booked.
+
+```sh
+i3cm-scan --dir /srv/scans --source <scan source id> --server https://i3cm.example \
+          --token-file ~/.config/i3cm/drone.token --state scan.json [--receipt /srv/scans-done] [--watch 60]
+
+i3cm-imap --mailboxes mailboxes.json --secrets secrets.json --mailbox <name> --folders all \
+          --server https://i3cm.example --token-file ~/.config/i3cm/drone.token \
+          --target-mailbox <mail:Mailbox id> --state imap.json
+```
+
+`mailboxes.json` lists `{name, server, port, account, secretRef}`; the password is looked up by `secretRef` in `secrets.json` and never printed. Messages above the base64 limit of the target are kept as `deferred` and tried again on every run until the core takes uploads with parts.
 
 ## Runner protocol
 

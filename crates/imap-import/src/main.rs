@@ -1,27 +1,36 @@
-//! i3cm-imap: an IMAP importer drone, first version.
+//! i3cm-imap: the IMAP importer drone.
 //!
-//! Opens one folder of one mailbox **read-only** (EXAMINE, BODY.PEEK: no
-//! flags are set, nothing is moved or deleted), and hands every message to
-//! the operation `mail:import` of an i3cm instance. It remembers per
-//! folder the UIDVALIDITY and every UID it handled, so a second run (after
-//! an abort as well) skips what is done.
+//! Opens the folders of one mailbox **read-only** (EXAMINE, BODY.PEEK: no
+//! flags are set, nothing is moved or deleted) and hands every message to the
+//! operation `mail:import` of an i3cm instance. It remembers per folder the
+//! UIDVALIDITY and every UID it handled, so a second run (after an abort as
+//! well) skips what is done. One importer per state file (lock file).
+//!
+//! Target: `--target-mailbox ID` (mail 0.3: `{mailbox, base64, receivedAt,
+//! folder, flags}`) or `--room ID` (mail 0.2: `{room, base64, receivedAt}`).
+//! Messages above the base64 limit of the target wait as `deferred` until mail
+//! takes uploads with parts; they are tried again on every run.
 //!
 //! The password is read from a secrets file by reference and never printed.
 //!
-//! usage: i3cm-imap --mailboxes FILE --secrets FILE --mailbox NAME [--folder INBOX]
-//!                  --server URL --token-file FILE --room ROOM_ID
+//! usage: i3cm-imap --mailboxes FILE --secrets FILE --mailbox NAME
+//!                  [--folder F]... | [--folders all [--include-trash]]
+//!                  --server URL --token-file FILE (--target-mailbox ID | --room ID)
 //!                  --state FILE [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run]
 
 use base64::Engine;
+use i3cm_core_client::{idempotency_key, Client, Error};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-/// mail 0.2 refuses originals above 25 MiB.
-const MAIL_MAX_BYTES: u64 = 25 << 20;
-const HTTP_RETRIES: u32 = 3;
+/// mail 0.2 refuses originals above 25 MiB; mail 0.3a takes base64 up to 16 MiB.
+const LIMIT_V02: u64 = 25 << 20;
+const LIMIT_V03: u64 = 16 << 20;
+/// Five failures in a row with the same error: the cause is not the message.
+const SAME_FAILURE_STOP: u32 = 5;
 
 #[derive(Deserialize)]
 struct MailboxDef {
@@ -39,6 +48,8 @@ enum Status {
     Imported,
     Duplicate,
     Skipped,
+    /// Too large for the target today; tried again on every run.
+    Deferred,
     Failed,
 }
 
@@ -56,16 +67,29 @@ struct Entry {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct State {
-    mailbox: String,
-    folder: String,
+struct FolderState {
     uid_validity: u32,
     done: BTreeMap<u32, Entry>,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    #[serde(default)]
+    version: u32,
+    mailbox: String,
+    /// `mailbox:<id>` or `room:<id>`; part of every idempotency key.
+    target: String,
+    folders: BTreeMap<String, FolderState>,
+}
+
 impl State {
-    fn load(path: &Path) -> State {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fn load(path: &Path) -> Result<State, String> {
+        let Ok(b) = std::fs::read(path) else { return Ok(State { version: 2, ..Default::default() }) };
+        let v: serde_json::Value = serde_json::from_slice(&b).map_err(|e| format!("state file: {e}"))?;
+        if v.get("done").is_some() {
+            return Err("state file has the format of the first version (one folder); use a new state file".into());
+        }
+        serde_json::from_value(v).map_err(|e| format!("state file: {e}"))
     }
 
     fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -75,9 +99,9 @@ impl State {
     }
 }
 
-/// One importer per mailbox folder (mail §4.6 no. 5: check and write are not
-/// atomic). A lock file next to the state file holds the owner's pid; a lock
-/// whose process is gone is taken over.
+/// One importer per mailbox (mail SPEC-003 §4.6 no. 5: check and write are
+/// not atomic). A lock file next to the state file holds the owner's pid; a
+/// lock whose process is gone is taken over.
 struct StateLock(PathBuf);
 
 impl StateLock {
@@ -110,14 +134,37 @@ impl Drop for StateLock {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Mailbox(String),
+    Room(String),
+}
+
+impl Target {
+    fn key_part(&self) -> String {
+        match self {
+            Target::Mailbox(id) => format!("mailbox:{id}"),
+            Target::Room(id) => format!("room:{id}"),
+        }
+    }
+    fn limit(&self) -> u64 {
+        match self {
+            Target::Mailbox(_) => LIMIT_V03,
+            Target::Room(_) => LIMIT_V02,
+        }
+    }
+}
+
 struct Args {
     mailboxes: PathBuf,
     secrets: PathBuf,
     mailbox: String,
-    folder: String,
+    folders: Vec<String>,
+    all_folders: bool,
+    include_trash: bool,
     server: String,
     token_file: PathBuf,
-    room: String,
+    target: Option<Target>,
     state: PathBuf,
     max: usize,
     batch: usize,
@@ -130,100 +177,132 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
-fn parse_args() -> Args {
+fn parse_args(v: &[String]) -> Result<Args, String> {
     let mut a = Args {
         mailboxes: PathBuf::new(),
         secrets: PathBuf::new(),
         mailbox: String::new(),
-        folder: "INBOX".into(),
+        folders: Vec::new(),
+        all_folders: false,
+        include_trash: false,
         server: String::new(),
         token_file: PathBuf::new(),
-        room: String::new(),
+        target: None,
         state: PathBuf::new(),
         max: usize::MAX,
         batch: 20,
         max_bytes: u64::MAX,
         dry_run: false,
     };
-    let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < v.len() {
         let val = v.get(i + 1).cloned().unwrap_or_default();
+        let num = |s: &str| s.parse::<u64>().map_err(|_| format!("{} needs a number", v[i]));
         let mut step = 2;
         match v[i].as_str() {
             "--mailboxes" => a.mailboxes = val.into(),
             "--secrets" => a.secrets = val.into(),
             "--mailbox" => a.mailbox = val,
-            "--folder" => a.folder = val,
+            "--folder" => a.folders.push(val),
+            "--folders" if val == "all" => a.all_folders = true,
+            "--include-trash" => {
+                a.include_trash = true;
+                step = 1;
+            }
             "--server" => a.server = val.trim_end_matches('/').into(),
             "--token-file" => a.token_file = val.into(),
-            "--room" => a.room = val,
+            "--target-mailbox" => a.target = Some(Target::Mailbox(val)),
+            "--room" => a.target = Some(Target::Room(val)),
             "--state" => a.state = val.into(),
-            "--max" => a.max = val.parse().unwrap_or_else(|_| die("--max N")),
-            "--batch" => a.batch = val.parse().unwrap_or_else(|_| die("--batch N")),
-            "--max-bytes" => a.max_bytes = val.parse().unwrap_or_else(|_| die("--max-bytes N")),
+            "--max" => a.max = num(&val)? as usize,
+            "--batch" => a.batch = num(&val)?.max(1) as usize,
+            "--max-bytes" => a.max_bytes = num(&val)?,
             "--dry-run" => {
                 a.dry_run = true;
                 step = 1;
             }
-            o => die(&format!("unknown argument {o}")),
+            o => return Err(format!("unknown argument {o}")),
         }
         i += step;
     }
     if a.mailbox.is_empty() || a.state.as_os_str().is_empty() {
-        die("--mailbox and --state are required");
+        return Err("--mailbox and --state are required".into());
     }
-    if !a.dry_run && (a.server.is_empty() || a.room.is_empty() || a.token_file.as_os_str().is_empty()) {
-        die("--server, --room and --token-file are required unless --dry-run");
+    if a.folders.is_empty() && !a.all_folders {
+        a.folders.push("INBOX".into());
     }
-    a
+    if !a.dry_run && (a.server.is_empty() || a.target.is_none() || a.token_file.as_os_str().is_empty()) {
+        return Err("--server, --token-file and --target-mailbox or --room are required unless --dry-run".into());
+    }
+    Ok(a)
 }
 
-/// Stable key per message: retries after a network break never import twice.
-fn idempotency_key(mailbox: &str, folder: &str, uid_validity: u32, uid: u32) -> String {
-    let h = Sha256::digest(format!("i3cm-imap\0{mailbox}\0{folder}\0{uid_validity}\0{uid}"));
-    h.iter().take(16).map(|b| format!("{b:02x}")).collect()
+/// Stable key per message and target: a retry after a network break never
+/// imports twice, and a new target (0.2 room → 0.3 mailbox) gets new keys
+/// instead of `idempotency.conflict`.
+fn message_key(target: &str, mailbox: &str, folder: &str, uid_validity: u32, uid: u32) -> String {
+    idempotency_key(&["i3cm-imap", "v2", target, mailbox, folder, &uid_validity.to_string(), &uid.to_string()])
 }
 
-/// UIDs not yet handled (failed ones are tried again), ascending, at most `max`.
-fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, max: usize) -> Vec<u32> {
+/// UIDs not yet handled (failed and deferred ones are tried again), ascending.
+fn pending(all: &[u32], done: &BTreeMap<u32, Entry>) -> Vec<u32> {
     all.iter()
         .copied()
-        .filter(|u| done.get(u).map(|e| e.status == Status::Failed).unwrap_or(true))
-        .take(max)
+        .filter(|u| done.get(u).map(|e| matches!(e.status, Status::Failed | Status::Deferred)).unwrap_or(true))
         .collect()
 }
 
-/// `error_id` and the error object of a refusal, flat or under `error`.
-fn error_of(body: &str) -> Option<(String, serde_json::Value)> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let err = v.get("error").filter(|e| e.is_object()).cloned().unwrap_or(v);
-    let id = err.get("error_id")?.as_str()?.to_string();
-    Some((id, err))
+/// IMAP modified UTF-7 (RFC 3501 §5.1.3) to UTF-8; the hierarchy delimiter
+/// becomes `/` (contract with mail: folder names decoded, separator `/`).
+fn folder_name(raw: &str, delimiter: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(p) = rest.find('&') {
+        out.push_str(&rest[..p]);
+        rest = &rest[p + 1..];
+        let end = rest.find('-').unwrap_or(rest.len());
+        let chunk = &rest[..end];
+        if chunk.is_empty() {
+            out.push('&');
+        } else {
+            let b64 = chunk.replace(',', "/");
+            let bytes = base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64.trim_end_matches('=')).unwrap_or_default();
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
+            out.push_str(&String::from_utf16_lossy(&units));
+        }
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    out.push_str(rest);
+    match delimiter {
+        Some(d) if d != "/" && !d.is_empty() => out.replace(d, "/"),
+        _ => out,
+    }
 }
 
-/// The existing mail's id if the answer is `mail.duplicate` (whatever the
-/// HTTP status: the core sends module errors as 400 today).
-fn duplicate_of(body: &str) -> Option<String> {
-    let (id, err) = error_of(body)?;
-    (id == "mail.duplicate").then(|| err.pointer("/params/existing").and_then(|e| e.as_str()).unwrap_or("").to_string())
+/// Folders a full run leaves out unless asked: not selectable, trash, junk.
+fn skip_folder(attrs: &[imap_proto::NameAttribute], name: &str, include_trash: bool) -> bool {
+    use imap_proto::NameAttribute as A;
+    if attrs.iter().any(|a| matches!(a, A::NoSelect)) {
+        return true;
+    }
+    if include_trash {
+        return false;
+    }
+    let special = attrs.iter().any(|a| matches!(a, A::Trash | A::Junk));
+    let l = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    special || matches!(l.as_str(), "trash" | "papierkorb" | "spam" | "junk" | "junk-e-mail" | "deleted items" | "gelöschte elemente")
 }
 
-/// After this many messages failing with the same error in a row the cause
-/// is not the message (module inactive, wrong room): stop.
-const SAME_FAILURE_STOP: u32 = 5;
-
-/// What identifies a failure for the streak: the `error_id` if the note
-/// carries one, else the HTTP status part.
-fn failure_id(note: &str) -> String {
-    let body = note.splitn(2, ": ").nth(1).unwrap_or("");
-    error_of(body).map(|(id, _)| id).unwrap_or_else(|| note.split(':').next().unwrap_or("").to_string())
-}
-
-/// Refusals that are final for this message: book as skipped, never retry.
-fn is_final_refusal(body: &str) -> Option<String> {
-    let (id, _) = error_of(body)?;
-    matches!(id.as_str(), "mail.too_many_parts" | "mail.too_large").then_some(id)
+fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &str, flags: &[String]) -> serde_json::Value {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+    let mut body = match target {
+        Target::Mailbox(id) => json!({"mailbox": id, "base64": b64, "folder": folder, "flags": flags}),
+        Target::Room(id) => json!({"room": id, "base64": b64}),
+    };
+    if let Some(r) = received {
+        body["receivedAt"] = serde_json::Value::String(r);
+    }
+    body
 }
 
 enum Import {
@@ -234,90 +313,184 @@ enum Import {
     Stop(String),
 }
 
-fn import(agent: &ureq::Agent, a: &Args, token: &str, raw: &[u8], received: Option<String>, key: &str) -> Import {
+/// Refusals that are final for this message: booked as skipped.
+fn final_refusal(error_id: &str) -> bool {
+    matches!(error_id, "mail.too_many_parts" | "mail.too_large")
+}
+
+fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import {
     let t0 = Instant::now();
-    let mut body = serde_json::json!({
-        "room": a.room,
-        "base64": base64::engine::general_purpose::STANDARD.encode(raw),
-    });
-    if let Some(r) = received {
-        body["receivedAt"] = serde_json::Value::String(r);
-    }
-    let url = format!("{}/v1/modules/mail/ops/import", a.server);
-    let mut last = String::new();
-    for attempt in 0..HTTP_RETRIES {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_secs(2 << attempt));
+    let r = c.module_op("mail", "import", body, key, None);
+    let ms = t0.elapsed().as_millis() as u64;
+    let entry = |status, mail: Option<String>, attachments, note: String| Import::Done(Entry { status, mail, attachments, bytes, ms, note });
+    match r {
+        Ok(rep) => {
+            let v = rep.body.get("result").unwrap_or(&rep.body);
+            let dup = v.get("duplicate").and_then(|d| d.as_bool()).unwrap_or(false);
+            entry(
+                if dup { Status::Duplicate } else { Status::Imported },
+                v.get("mail").and_then(|m| m.as_str()).map(String::from),
+                v.get("attachments").and_then(|x| x.as_array()).map(|x| x.len()).unwrap_or(0),
+                if rep.replay { "replay".into() } else { String::new() },
+            )
         }
-        let r = agent
-            .post(&url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Idempotency-Key", key)
-            .timeout(Duration::from_secs(300))
-            .send_json(&body);
-        let ms = t0.elapsed().as_millis() as u64;
-        match r {
-            Ok(resp) => {
-                let v: serde_json::Value = resp.into_json().unwrap_or_default();
-                let res = v.get("result").unwrap_or(&v);
-                let dup = res.get("duplicate").and_then(|d| d.as_bool()).unwrap_or(false);
-                return Import::Done(Entry {
-                    status: if dup { Status::Duplicate } else { Status::Imported },
-                    mail: res.get("mail").and_then(|m| m.as_str()).map(String::from),
-                    attachments: res.get("attachments").and_then(|x| x.as_array()).map(|x| x.len()).unwrap_or(0),
-                    bytes: raw.len() as u64,
-                    ms,
-                    note: String::new(),
-                });
+        Err(Error::Infra(m)) => Import::Infra(m),
+        Err(e @ Error::Auth { .. }) => Import::Stop(e.to_string()),
+        Err(Error::Refused { error_id, params, .. }) if error_id == "mail.duplicate" => {
+            entry(Status::Duplicate, params.get("existing").and_then(|e| e.as_str()).map(String::from), 0, error_id)
+        }
+        Err(Error::Refused { ref error_id, .. }) if final_refusal(error_id) => entry(Status::Skipped, None, 0, error_id.clone()),
+        Err(e) => entry(Status::Failed, None, 0, e.to_string().chars().take(400).collect()),
+    }
+}
+
+#[derive(Default)]
+struct Totals {
+    n: u64,
+    bytes: u64,
+    counts: BTreeMap<String, u64>,
+    stopped: bool,
+    infra: bool,
+    last_failure: Option<String>,
+    streak: u32,
+}
+
+type ImapSession = imap::Session<imap::Connection>;
+/// A fetched message: raw bytes, INTERNALDATE, flags.
+type Fetched = (Vec<u8>, Option<String>, Vec<String>);
+
+/// What every folder of a run shares.
+struct Run<'a> {
+    client: Option<&'a Client>,
+    args: &'a Args,
+    def: &'a MailboxDef,
+}
+
+fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &str, state: &mut State, t: &mut Totals) {
+    let (c, a, def) = (run.client, run.args, run.def);
+    let mb = match session.examine(folder_raw) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("i3cm-imap: examine {folder}: {e}; folder left out");
+            return;
+        }
+    };
+    let uv = mb.uid_validity.unwrap_or(0);
+    let fs = state.folders.entry(folder.to_string()).or_default();
+    if fs.uid_validity != 0 && fs.uid_validity != uv {
+        eprintln!("i3cm-imap: {folder}: UIDVALIDITY changed ({} → {uv}); the folder starts again", fs.uid_validity);
+        fs.done.clear();
+    }
+    fs.uid_validity = uv;
+    let mut all: Vec<u32> = match session.uid_search("ALL") {
+        Ok(s) => s.into_iter().collect(),
+        Err(e) => {
+            eprintln!("i3cm-imap: search {folder}: {e}; folder left out");
+            return;
+        }
+    };
+    all.sort_unstable();
+    let todo: Vec<u32> = pending(&all, &fs.done).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
+    eprintln!("i3cm-imap: {} / {folder}: {} messages, {} handled before, {} to do now{}", def.name, all.len(), fs.done.len(), todo.len(), if a.dry_run { " (dry run)" } else { "" });
+    let target = a.target.clone().unwrap_or(Target::Mailbox(String::new()));
+    let limit = target.limit();
+    let tkey = target.key_part();
+    for chunk in todo.chunks(a.batch) {
+        let set: Vec<String> = chunk.iter().map(|u| u.to_string()).collect();
+        // Sizes first: oversized messages are not downloaded at all.
+        let sizes: BTreeMap<u32, u64> = match session.uid_fetch(set.join(","), "(UID RFC822.SIZE)") {
+            Ok(f) => f.iter().filter_map(|m| Some((m.uid?, m.size? as u64))).collect(),
+            Err(e) => {
+                eprintln!("i3cm-imap: fetch sizes failed ({e}); stopping, state is saved");
+                t.infra = true;
+                return;
             }
-            Err(ureq::Error::Status(code, resp)) if code == 401 || code == 403 => {
-                // Token or rights: the same for every message; stop instead of
-                // booking the whole mailbox as failed.
-                let text: String = resp.into_string().unwrap_or_default().chars().take(300).collect();
-                return Import::Stop(format!("HTTP {code}: {text}"));
+        };
+        let (fit, big): (Vec<u32>, Vec<u32>) = chunk.iter().partition(|u| sizes.get(u).copied().unwrap_or(0) <= limit);
+        for uid in big {
+            let size = sizes.get(&uid).copied().unwrap_or(0);
+            book(state, folder, uid, Entry { status: Status::Deferred, mail: None, attachments: 0, bytes: size, ms: 0, note: format!("larger than {} MiB; waits for uploads with parts", limit >> 20) }, a, t);
+        }
+        if fit.is_empty() {
+            continue;
+        }
+        let set: Vec<String> = fit.iter().map(|u| u.to_string()).collect();
+        let fetched = match session.uid_fetch(set.join(","), "(UID INTERNALDATE FLAGS BODY.PEEK[])") {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("i3cm-imap: fetch failed ({e}); stopping, state is saved");
+                t.infra = true;
+                return;
             }
-            Err(ureq::Error::Status(code, resp)) if (400..500).contains(&code) && code != 408 && code != 429 => {
-                let full = resp.into_string().unwrap_or_default();
-                // mail 0.3: a duplicate in the same mailbox is 409 `mail.duplicate`
-                // with `params.existing`; for the importer that means "already there".
-                if let Some(existing) = duplicate_of(&full) {
-                    return Import::Done(Entry {
-                        status: Status::Duplicate,
-                        mail: Some(existing),
-                        attachments: 0,
-                        bytes: raw.len() as u64,
-                        ms,
-                        note: "mail.duplicate".into(),
-                    });
+        };
+        let mut by_uid: BTreeMap<u32, Fetched> = BTreeMap::new();
+        for f in fetched.iter() {
+            if let (Some(uid), Some(body)) = (f.uid, f.body()) {
+                let flags = f.flags().iter().map(|fl| fl.to_string()).collect();
+                by_uid.insert(uid, (body.to_vec(), f.internal_date().map(|d| d.to_rfc3339()), flags));
+            }
+        }
+        for uid in fit {
+            let Some((raw, received, flags)) = by_uid.remove(&uid) else {
+                eprintln!("{folder} uid {uid}: not returned by the server");
+                continue;
+            };
+            if t.bytes + raw.len() as u64 > a.max_bytes {
+                eprintln!("i3cm-imap: byte limit reached; stopping");
+                t.stopped = true;
+                return;
+            }
+            let entry = match c {
+                None => Entry { status: Status::Skipped, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "dry run".into() },
+                Some(c) => {
+                    let body = import_body(&target, &raw, received, folder, &flags);
+                    match import(c, &body, &message_key(&tkey, &def.name, folder, uv, uid), raw.len() as u64) {
+                        Import::Done(e) => e,
+                        Import::Infra(m) => {
+                            eprintln!("i3cm-imap: {folder} uid {uid}: server unreachable ({m}); stopping, state is saved");
+                            t.infra = true;
+                            return;
+                        }
+                        Import::Stop(m) => {
+                            eprintln!("i3cm-imap: {folder} uid {uid}: refused ({m}); stopping, state is saved");
+                            t.stopped = true;
+                            return;
+                        }
+                    }
                 }
-                if let Some(id) = is_final_refusal(&full) {
-                    return Import::Done(Entry {
-                        status: Status::Skipped,
-                        mail: None,
-                        attachments: 0,
-                        bytes: raw.len() as u64,
-                        ms,
-                        note: id,
-                    });
-                }
-                let text: String = full.chars().take(400).collect();
-                return Import::Done(Entry {
-                    status: Status::Failed,
-                    mail: None,
-                    attachments: 0,
-                    bytes: raw.len() as u64,
-                    ms,
-                    note: format!("HTTP {code}: {text}"),
-                });
+            };
+            t.bytes += raw.len() as u64;
+            book(state, folder, uid, entry, a, t);
+            if t.stopped {
+                return;
             }
-            Err(e) => last = e.to_string().chars().take(300).collect(),
         }
     }
-    Import::Infra(last)
+}
+
+fn book(state: &mut State, folder: &str, uid: u32, entry: Entry, a: &Args, t: &mut Totals) {
+    eprintln!("{folder} uid {uid}: {:?} {} bytes, {} attachments, {} ms {}", entry.status, entry.bytes, entry.attachments, entry.ms, entry.note);
+    t.n += 1;
+    *t.counts.entry(format!("{:?}", entry.status).to_lowercase()).or_default() += 1;
+    let failed = (entry.status == Status::Failed).then(|| entry.note.split(':').next().unwrap_or("").to_string());
+    t.streak = if failed.is_some() && failed == t.last_failure { t.streak + 1 } else if failed.is_some() { 1 } else { 0 };
+    t.last_failure = failed;
+    if a.dry_run {
+        return;
+    }
+    state.folders.entry(folder.to_string()).or_default().done.insert(uid, entry);
+    if let Err(e) = state.save(&a.state) {
+        die(&format!("cannot save state: {e}"));
+    }
+    if t.streak >= SAME_FAILURE_STOP {
+        eprintln!("i3cm-imap: {} messages in a row failed the same way; stopping, state is saved", t.streak);
+        t.stopped = true;
+    }
 }
 
 fn main() {
-    let a = parse_args();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let a = parse_args(&argv).unwrap_or_else(|e| die(&e));
     let defs: Vec<MailboxDef> = serde_json::from_slice(&std::fs::read(&a.mailboxes).unwrap_or_else(|e| die(&format!("mailboxes: {e}"))))
         .unwrap_or_else(|e| die(&format!("mailboxes: {e}")));
     let def = defs.into_iter().find(|d| d.name == a.mailbox).unwrap_or_else(|| die("mailbox not found"));
@@ -325,131 +498,69 @@ fn main() {
         .unwrap_or_else(|_| die("secrets malformed"));
     let password = secrets.get(&def.secret_ref).cloned().unwrap_or_else(|| die("secretRef not found"));
     drop(secrets);
-    let token = if a.dry_run {
-        String::new()
+    let client = if a.dry_run {
+        None
     } else {
-        std::fs::read_to_string(&a.token_file).unwrap_or_else(|_| die("token file unreadable")).trim().to_string()
+        Some(Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|_| die("token file unreadable")))
     };
 
     let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
-    let mut state = State::load(&a.state);
-    let client = imap::ClientBuilder::new(def.server.as_str(), def.port)
+    let mut state = State::load(&a.state).unwrap_or_else(|e| die(&e));
+    let tkey = a.target.as_ref().map(|t| t.key_part()).unwrap_or_default();
+    if !state.mailbox.is_empty() && (state.mailbox != def.name || (!a.dry_run && state.target != tkey)) {
+        die("state file belongs to another mailbox or target; use a new state file");
+    }
+    state.version = 2;
+    state.mailbox = def.name.clone();
+    if !a.dry_run {
+        state.target = tkey;
+    }
+
+    let client_imap = imap::ClientBuilder::new(def.server.as_str(), def.port)
         .tls_kind(imap::TlsKind::Rust)
         .connect()
         .unwrap_or_else(|e| die(&format!("connect {}: {e}", def.server)));
-    let mut session = client.login(&def.account, &password).map_err(|(e, _)| e).unwrap_or_else(|e| die(&format!("login: {e}")));
+    let mut session = client_imap.login(&def.account, &password).map_err(|(e, _)| e).unwrap_or_else(|e| die(&format!("login: {e}")));
     drop(password);
-    let mb = session.examine(&a.folder).unwrap_or_else(|e| die(&format!("examine {}: {e}", a.folder)));
-    let uv = mb.uid_validity.unwrap_or(0);
-    if state.uid_validity != 0 && (state.uid_validity != uv || state.mailbox != def.name || state.folder != a.folder) {
-        die("state file belongs to another folder or UIDVALIDITY changed; use a new state file");
-    }
-    state.mailbox = def.name.clone();
-    state.folder = a.folder.clone();
-    state.uid_validity = uv;
 
-    let mut all: Vec<u32> = session.uid_search("ALL").unwrap_or_else(|e| die(&format!("search: {e}"))).into_iter().collect();
-    all.sort_unstable();
-    let todo = pending(&all, &state.done, a.max);
-    eprintln!(
-        "i3cm-imap: {} / {}: {} messages, {} handled before, {} to do now{}",
-        def.name,
-        a.folder,
-        all.len(),
-        state.done.len(),
-        todo.len(),
-        if a.dry_run { " (dry run)" } else { "" }
-    );
+    // (raw name for EXAMINE, decoded name for state and mail)
+    let folders: Vec<(String, String)> = if a.all_folders {
+        let names = session.list(Some(""), Some("*")).unwrap_or_else(|e| die(&format!("list: {e}")));
+        let mut v: Vec<(String, String)> = names
+            .iter()
+            .filter_map(|n| {
+                let dec = folder_name(n.name(), n.delimiter());
+                (!skip_folder(n.attributes(), &dec, a.include_trash)).then(|| (n.name().to_string(), dec))
+            })
+            .collect();
+        // INBOX first, then by name.
+        v.sort_by_key(|(_, d)| (d != "INBOX", d.clone()));
+        v
+    } else {
+        a.folders.iter().map(|f| (f.clone(), f.clone())).collect()
+    };
 
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).build();
     let started = Instant::now();
-    let (mut n, mut bytes_total) = (0u64, 0u64);
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    let (mut last_failure, mut streak, mut stopped): (Option<String>, u32, bool) = (None, 0, false);
-    'outer: for chunk in todo.chunks(a.batch.max(1)) {
-        let set: Vec<String> = chunk.iter().map(|u| u.to_string()).collect();
-        let fetched = match session.uid_fetch(set.join(","), "(UID RFC822.SIZE INTERNALDATE BODY.PEEK[])") {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("i3cm-imap: fetch failed ({e}); stopping, state is saved");
-                break;
-            }
-        };
-        let mut by_uid: BTreeMap<u32, (Vec<u8>, Option<String>)> = BTreeMap::new();
-        for f in fetched.iter() {
-            if let (Some(uid), Some(body)) = (f.uid, f.body()) {
-                by_uid.insert(uid, (body.to_vec(), f.internal_date().map(|d| d.to_rfc3339())));
-            }
+    let mut t = Totals::default();
+    let run = Run { client: client.as_ref(), args: &a, def: &def };
+    for (raw, dec) in &folders {
+        if t.stopped || t.infra || t.n as usize >= a.max {
+            break;
         }
-        for uid in chunk {
-            let Some((raw, received)) = by_uid.remove(uid) else {
-                eprintln!("uid {uid}: not returned by the server");
-                continue;
-            };
-            if bytes_total + raw.len() as u64 > a.max_bytes {
-                eprintln!("i3cm-imap: byte limit reached; stopping");
-                break 'outer;
-            }
-            let t0 = Instant::now();
-            let entry = if raw.len() as u64 > MAIL_MAX_BYTES {
-                Entry { status: Status::Skipped, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "larger than 25 MiB (mail 0.2 limit)".into() }
-            } else if a.dry_run {
-                Entry { status: Status::Skipped, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "dry run".into() }
-            } else {
-                let key = idempotency_key(&def.name, &a.folder, uv, *uid);
-                match import(&agent, &a, &token, &raw, received, &key) {
-                    Import::Done(e) => e,
-                    Import::Infra(msg) => {
-                        eprintln!("i3cm-imap: uid {uid}: server unreachable ({msg}); stopping, state is saved");
-                        break 'outer;
-                    }
-                    Import::Stop(msg) => {
-                        eprintln!("i3cm-imap: uid {uid}: refused ({msg}); stopping, state is saved");
-                        stopped = true;
-                        break 'outer;
-                    }
-                }
-            };
-            n += 1;
-            bytes_total += raw.len() as u64;
-            *counts.entry(format!("{:?}", entry.status).to_lowercase()).or_default() += 1;
-            eprintln!(
-                "uid {uid}: {:?} {} bytes, {} attachments, {:.2}s {}",
-                entry.status,
-                entry.bytes,
-                entry.attachments,
-                t0.elapsed().as_secs_f64(),
-                entry.note
-            );
-            let failed_id = (entry.status == Status::Failed).then(|| failure_id(&entry.note));
-            let same_failure = failed_id.is_some() && failed_id == last_failure;
-            last_failure = failed_id;
-            streak = if same_failure { streak + 1 } else if last_failure.is_some() { 1 } else { 0 };
-            if !a.dry_run {
-                state.done.insert(*uid, entry);
-                if let Err(e) = state.save(&a.state) {
-                    die(&format!("cannot save state: {e}"));
-                }
-            }
-            if streak >= SAME_FAILURE_STOP {
-                eprintln!("i3cm-imap: {streak} messages in a row failed the same way; stopping, state is saved");
-                stopped = true;
-                break 'outer;
-            }
-        }
+        run_folder(&mut session, &run, raw, dec, &mut state, &mut t);
     }
     let _ = session.logout();
     let secs = started.elapsed().as_secs_f64().max(0.001);
     println!(
         "{}",
-        serde_json::json!({
-            "mailbox": def.name, "folder": a.folder, "messages": all.len(), "handled_now": n,
-            "bytes": bytes_total, "seconds": (secs * 10.0).round() / 10.0,
-            "per_minute": ((n as f64 / secs * 60.0) * 10.0).round() / 10.0,
-            "counts": counts, "handled_total": state.done.len(), "stopped": stopped,
+        json!({
+            "mailbox": def.name, "folders": folders.iter().map(|(_, d)| d).collect::<Vec<_>>(), "handled_now": t.n,
+            "bytes": t.bytes, "seconds": (secs * 10.0).round() / 10.0,
+            "per_minute": ((t.n as f64 / secs * 60.0) * 10.0).round() / 10.0,
+            "counts": t.counts, "stopped": t.stopped, "infra": t.infra,
         })
     );
-    if stopped {
+    if t.stopped {
         std::process::exit(1);
     }
 }
@@ -457,70 +568,111 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use i3cm_core_client::mock::Mock;
+    use std::time::Duration;
 
     fn e(s: Status) -> Entry {
         Entry { status: s, mail: None, attachments: 0, bytes: 0, ms: 0, note: String::new() }
     }
 
     #[test]
-    fn pending_skips_done_and_retries_failed() {
+    fn pending_skips_done_and_retries_failed_and_deferred() {
         let mut done = BTreeMap::new();
-        done.insert(2, e(Status::Imported));
-        done.insert(3, e(Status::Failed));
-        done.insert(4, e(Status::Duplicate));
-        done.insert(5, e(Status::Skipped));
-        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7], &done, 10), vec![1, 3, 6, 7]);
-        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7], &done, 2), vec![1, 3]);
+        done.insert(1, e(Status::Imported));
+        done.insert(2, e(Status::Failed));
+        done.insert(3, e(Status::Duplicate));
+        done.insert(4, e(Status::Skipped));
+        done.insert(5, e(Status::Deferred));
+        assert_eq!(pending(&[1, 2, 3, 4, 5, 6], &done), vec![2, 5, 6]);
     }
 
     #[test]
-    fn idempotency_key_is_stable_and_distinct() {
-        let k = idempotency_key("m", "INBOX", 7, 42);
-        assert_eq!(k, idempotency_key("m", "INBOX", 7, 42));
-        assert_ne!(k, idempotency_key("m", "INBOX", 7, 43));
-        assert_ne!(k, idempotency_key("m", "INBOX", 8, 42));
+    fn message_key_depends_on_target_and_is_stable() {
+        let k = message_key("mailbox:m1", "a@b", "INBOX", 7, 1);
         assert_eq!(k.len(), 32);
+        assert_eq!(k, message_key("mailbox:m1", "a@b", "INBOX", 7, 1));
+        assert_ne!(k, message_key("room:r1", "a@b", "INBOX", 7, 1));
+        assert_ne!(k, message_key("mailbox:m1", "a@b", "INBOX", 8, 1));
     }
 
     #[test]
-    fn recognises_duplicate_answer() {
-        let b = r#"{"error_id":"mail.duplicate","description":"…","params":{"existing":"obj_1"},"hint":"…"}"#;
-        assert_eq!(duplicate_of(b).as_deref(), Some("obj_1"));
-        let wrapped = r#"{"error":{"error_id":"mail.duplicate","params":{"existing":"obj_2"}}}"#;
-        assert_eq!(duplicate_of(wrapped).as_deref(), Some("obj_2"));
-        assert!(duplicate_of(r#"{"error_id":"lock.held"}"#).is_none());
-        assert!(duplicate_of("not json").is_none());
-        assert_eq!(is_final_refusal(r#"{"error_id":"mail.too_many_parts"}"#).as_deref(), Some("mail.too_many_parts"));
-        assert!(is_final_refusal(r#"{"error_id":"mail.unparsable"}"#).is_none());
+    fn folder_names_are_decoded() {
+        assert_eq!(folder_name("INBOX", Some("/")), "INBOX");
+        assert_eq!(folder_name("Entw&APw-rfe", Some("/")), "Entwürfe");
+        assert_eq!(folder_name("INBOX.Gel&APY-scht", Some(".")), "INBOX/Gelöscht");
+        assert_eq!(folder_name("A&-B", None), "A&B");
+        assert_eq!(folder_name("&ZeVnLIqe-", Some("/")), "日本語");
     }
 
     #[test]
-    fn lock_is_exclusive_and_stale_lock_is_taken_over() {
-        let p = std::env::temp_dir().join(format!("i3cm-imap-lock-{}.json", std::process::id()));
-        let l = StateLock::take(&p).unwrap();
-        assert!(StateLock::take(&p).is_err(), "second importer must be refused");
-        drop(l);
-        std::fs::write(p.with_extension("lock"), "999999999").unwrap();
-        let l2 = StateLock::take(&p).unwrap();
-        drop(l2);
-        assert!(!p.with_extension("lock").exists());
+    fn trash_and_noselect_are_left_out() {
+        use imap_proto::NameAttribute as A;
+        assert!(skip_folder(&[A::NoSelect], "x", true));
+        assert!(skip_folder(&[A::Trash], "Deleted", false));
+        assert!(!skip_folder(&[A::Trash], "Deleted", true));
+        assert!(skip_folder(&[], "INBOX/Spam", false));
+        assert!(!skip_folder(&[], "INBOX/Rechnungen", false));
     }
 
     #[test]
-    fn failure_id_prefers_error_id() {
-        assert_eq!(failure_id(r#"HTTP 400: {"error_id":"module.inactive","params":{}}"#), "module.inactive");
-        assert_eq!(failure_id("HTTP 404: not found"), "HTTP 404");
+    fn body_follows_target() {
+        let b = import_body(&Target::Mailbox("m1".into()), b"x", Some("2026-01-01T00:00:00+00:00".into()), "INBOX/Rechnungen", &["\\Seen".into()]);
+        assert_eq!(b["mailbox"], "m1");
+        assert_eq!(b["folder"], "INBOX/Rechnungen");
+        assert_eq!(b["flags"][0], "\\Seen");
+        let b = import_body(&Target::Room("r1".into()), b"x", None, "INBOX", &[]);
+        assert_eq!(b["room"], "r1");
+        assert!(b.get("folder").is_none() && b.get("flags").is_none(), "mail 0.2 shape");
+    }
+
+    #[test]
+    fn import_outcomes() {
+        let m = Mock::start();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        let body = json!({});
+        m.answer("POST /v1/modules/mail/ops/import", 200, r#"{"mail":"m1","attachments":[{"id":"a"}]}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Imported, attachments: 1, .. })));
+        m.answer("POST /v1/modules/mail/ops/import", 200, r#"{"mail":"m1","duplicate":true}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Duplicate, .. })));
+        m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Duplicate, mail: Some(ref x), .. }) if x == "m0"));
+        m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.too_many_parts"}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Skipped, .. })));
+        m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.bad_message"}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Failed, .. })));
+        m.answer("POST /v1/modules/mail/ops/import", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Stop(_)));
+        m.answer("POST /v1/modules/mail/ops/import", 503, "", false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Infra(_)));
+    }
+
+    #[test]
+    fn old_state_format_is_refused() {
+        let p = std::env::temp_dir().join(format!("imap-old-{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"mailbox":"x","folder":"INBOX","uid_validity":1,"done":{}}"#).unwrap();
+        assert!(State::load(&p).is_err());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
     fn state_roundtrip() {
-        let p = std::env::temp_dir().join(format!("i3cm-imap-state-{}.json", std::process::id()));
-        let mut s = State { mailbox: "m".into(), folder: "INBOX".into(), uid_validity: 9, ..Default::default() };
-        s.done.insert(5, e(Status::Imported));
+        let p = std::env::temp_dir().join(format!("imap-state-{}.json", std::process::id()));
+        let mut s = State { version: 2, mailbox: "m".into(), target: "mailbox:x".into(), ..Default::default() };
+        s.folders.entry("INBOX".into()).or_default().done.insert(5, e(Status::Imported));
         s.save(&p).unwrap();
-        let t = State::load(&p);
-        assert_eq!(t.uid_validity, 9);
-        assert_eq!(t.done.get(&5).unwrap().status, Status::Imported);
-        let _ = std::fs::remove_file(p);
+        let l = State::load(&p).unwrap();
+        assert_eq!(l.folders["INBOX"].done[&5].status, Status::Imported);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_stale_lock_is_taken_over() {
+        let p = std::env::temp_dir().join(format!("imap-lock-{}.json", std::process::id()));
+        std::fs::write(p.with_extension("lock"), "999999999").unwrap();
+        let l = StateLock::take(&p).unwrap();
+        assert!(StateLock::take(&p).is_err());
+        drop(l);
+        assert!(!p.with_extension("lock").exists());
     }
 }

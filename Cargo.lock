@@ -217,11 +217,11 @@ name = "i3cm-imap"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "i3cm-core-client",
  "imap",
+ "imap-proto",
  "serde",
  "serde_json",
- "sha2",
- "ureq",
 ]
 
 [[package]]
