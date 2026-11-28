@@ -12,6 +12,7 @@
 //!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
 //!        i3cm-drone --core URL --token-file F --filter @dms:needsMdOcr --out DIR
 //!                   --worker ... --runner ... [--lock-ttl 600] [--metrics note|fields]
+//!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
 
 mod core;
 mod images;
@@ -88,12 +89,16 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(15).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(16).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
         }
         i += 2;
+    }
+    // The text worker needs no runner; one thread does the work.
+    if a.worker == "text" && a.runners.is_empty() {
+        a.runners.push(("none:0".into(), "none:0".into()));
     }
     if a.out.as_os_str().is_empty() || a.runners.is_empty() {
         die("--out and at least one --runner are required");
@@ -156,6 +161,7 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
     match a.worker.as_str() {
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
         "docling" => Arc::new(worker::Docling { ocr_lang: "de,en".into(), threads: a.jobs, th }),
+        "text" => Arc::new(worker::Text { th }),
         w => die(&format!("unknown worker {w}")),
     }
 }

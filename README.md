@@ -4,6 +4,8 @@ Helpers for [i3cm](https://github.com/i3cm-org): a static runner that drives unm
 
 Status: 0.1 (first version, no tags yet). Licensed under Apache-2.0.
 
+Workers: `ocrmypdf` (scans and images, with the text layer of digital pages), `docling` (PDF and Office with tables), `text` (text, Markdown, HTML via `htmd`, CSV as a table; runs inside the drone, no runner).
+
 ## Terms
 
 - **Tool:** a program that knows nothing about i3cm (docling, OCRmyPDF, Typst, ...). It is always called directly and synchronously, never through a queue of its own.

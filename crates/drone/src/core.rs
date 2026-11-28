@@ -106,6 +106,10 @@ impl CoreSource {
             "image/tiff" => "tif",
             "image/jpeg" => "jpg",
             "image/png" => "png",
+            "text/plain" => "txt",
+            "text/markdown" => "md",
+            "text/html" => "html",
+            "text/csv" => "csv",
             _ => filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("bin"),
         };
         let path = self.work.join(format!("{object}.{ext}"));
@@ -224,6 +228,7 @@ pub fn stage_of(worker: &str) -> &'static str {
         "docling" => "docling",
         "ocrmypdf" => "ocr",
         "convert" => "convert",
+        "text" => "text",
         _ => "text",
     }
 }

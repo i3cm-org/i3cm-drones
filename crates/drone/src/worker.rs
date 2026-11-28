@@ -353,6 +353,76 @@ impl Worker for Docling {
     }
 }
 
+// ------------------------------------------------------------------- text
+
+/// Text, Markdown, HTML and CSV files: converted inside the drone, no runner
+/// and no tool image needed. HTML goes through `htmd` (as the module mail
+/// does), CSV becomes a Markdown table. Text that is not UTF-8 is read as
+/// Windows-1252, the usual alternative for such files.
+pub struct Text {
+    pub th: Thresholds,
+}
+
+fn decode_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.trim_start_matches('\u{FEFF}').to_string(),
+        Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+    }
+}
+
+/// CSV → Markdown table; the delimiter is the most frequent of `;`, `,` and
+/// tab in the first line. `|` in cells is escaped.
+pub fn csv_to_md(text: &str) -> String {
+    let first = text.lines().next().unwrap_or("");
+    let delim = b";,\t".iter().copied().max_by_key(|d| first.bytes().filter(|b| b == d).count()).unwrap_or(b',');
+    let mut rd = csv::ReaderBuilder::new().delimiter(delim).has_headers(false).flexible(true).from_reader(text.as_bytes());
+    let rows: Vec<Vec<String>> = rd
+        .records()
+        .filter_map(|r| r.ok())
+        .map(|r| r.iter().map(|c| c.replace('|', "\\|").replace(['\n', '\r'], " ")).collect())
+        .collect();
+    let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if width == 0 {
+        return String::new();
+    }
+    let line = |r: &[String]| {
+        let cells: Vec<String> = (0..width).map(|i| r.get(i).cloned().unwrap_or_default()).collect();
+        format!("| {} |", cells.join(" | "))
+    };
+    let mut out = vec![line(&rows[0]), format!("|{}", " --- |".repeat(width))];
+    out.extend(rows[1..].iter().map(|r| line(r)));
+    out.join("\n") + "\n"
+}
+
+impl Worker for Text {
+    fn name(&self) -> &str {
+        "text"
+    }
+
+    fn tool_version(&self, _runner: &Runner) -> Result<String, InfraError> {
+        Ok(format!("i3cm-drone {}", env!("CARGO_PKG_VERSION")))
+    }
+
+    fn render(&self, _runner: &Runner, input: &Path, _job: &str, version: &str) -> Result<Rendition, InfraError> {
+        let t0 = std::time::Instant::now();
+        let bytes = std::fs::read(input).map_err(|e| InfraError(format!("read {}: {e}", input.display())))?;
+        let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let text = decode_text(&bytes);
+        let (tool, md) = match ext.as_str() {
+            "html" | "htm" => match htmd::convert(&text) {
+                Ok(md) => ("htmd", md),
+                Err(e) => return Ok(Rendition::failed("htmd", version, format!("htmd: {e}"), t0.elapsed().as_millis() as u64)),
+            },
+            "csv" => ("csv", csv_to_md(&text)),
+            "txt" | "md" | "markdown" => ("copy", text),
+            other => return Ok(Rendition::skipped("text", version, format!("not a text format: .{other}"))),
+        };
+        let mut r = Rendition::from_md(tool, version, "text", md, 1, &self.th, t0.elapsed().as_millis() as u64);
+        r.tool = format!("i3cm-drone/{tool}");
+        Ok(r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +479,35 @@ mod tests {
         let m = merge_pages("[skipped page]\u{0C}text\u{0C}", None);
         assert_eq!((m.pages, m.lost), (2, 1));
         assert!(!m.md.contains("skipped"));
+    }
+
+    #[test]
+    fn csv_becomes_a_table() {
+        let md = csv_to_md("Datum;Betrag;Text\n2026-01-02;12,50;Miete|Nov\n2026-01-03;3\n");
+        assert_eq!(md, "| Datum | Betrag | Text |\n| --- | --- | --- |\n| 2026-01-02 | 12,50 | Miete\\|Nov |\n| 2026-01-03 | 3 |  |\n");
+        assert_eq!(i3cm_mdplain::count_tables(&md), 1);
+    }
+
+    #[test]
+    fn text_worker_converts_without_runner() {
+        let dir = std::env::temp_dir().join(format!("text-worker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rn = Runner::new("127.0.0.1:9", "127.0.0.1:9");
+        let w = Text { th: Thresholds::default() };
+        let html = dir.join("a.html");
+        std::fs::write(&html, "<h1>Rechnung</h1><p>Betrag <b>12 EUR</b> für die Leistung im November, zahlbar binnen 14 Tagen ohne Abzug auf das bekannte Konto der Hausverwaltung.</p>").unwrap();
+        let r = w.render(&rn, &html, "", "v").unwrap();
+        assert_eq!(r.outcome, RenditionOutcome::Ok, "{:?}", r.verdict);
+        assert!(r.md.starts_with("# Rechnung"));
+        let latin = dir.join("b.txt");
+        let mut bytes = b"Gr\xfc\xdfe aus K\xf6ln, ".to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', 120));
+        std::fs::write(&latin, bytes).unwrap();
+        let r = w.render(&rn, &latin, "", "v").unwrap();
+        assert!(r.md.starts_with("Grüße aus Köln"));
+        let other = dir.join("c.pdf");
+        std::fs::write(&other, b"%PDF").unwrap();
+        assert_eq!(w.render(&rn, &other, "", "v").unwrap().outcome, RenditionOutcome::Skipped);
     }
 
     #[test]
