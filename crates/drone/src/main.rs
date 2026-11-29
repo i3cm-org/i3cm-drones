@@ -21,7 +21,9 @@
 //!                   --filter is then only shown, not used
 //!        --input NAME: name of the document's input for a component (default: the first of
 //!                   "inputs" in its worker.json, else content)
-//!        --worker worker:NAME fetches the package from the core (GET /v1/workers/NAME/package).
+//!        --worker worker:NAME fetches the package from the core (GET /v1/workers/NAME/package);
+//!                   in the files mode --packages URL (with --token-file) names that core
+//!                   without working on its objects.
 //!        With --core, a missing --filter or --worker is taken from the drone's
 //!        configuration (base:DroneConfig, GET /v1/drones/me).
 
@@ -54,6 +56,8 @@ struct Args {
     langs: String,
     jobs: u32,
     core: Option<String>,
+    /// Core to fetch worker packages from in the files mode.
+    packages: Option<String>,
     token_file: PathBuf,
     filter: String,
     lock_ttl: u32,
@@ -75,6 +79,7 @@ fn parse_args() -> Args {
         langs: "deu+eng".into(),
         jobs: 2,
         core: None,
+        packages: None,
         token_file: PathBuf::new(),
         filter: String::new(),
         lock_ttl: 600,
@@ -109,6 +114,7 @@ fn parse_args() -> Args {
             "--langs" => a.langs = val,
             "--jobs" => a.jobs = val.parse().unwrap_or(2),
             "--core" => a.core = Some(val),
+            "--packages" => a.packages = Some(val),
             "--soffice" => a.soffice = val,
             "--token-file" => a.token_file = val.into(),
             "--filter" => a.filter = val,
@@ -135,6 +141,9 @@ fn parse_args() -> Args {
         None if a.queue.as_os_str().is_empty() => die("--queue (files) or --core (core) is required"),
         Some(_) if a.token_file.as_os_str().is_empty() => die("--core needs --token-file"),
         _ => {}
+    }
+    if a.packages.is_some() && a.token_file.as_os_str().is_empty() {
+        die("--packages needs --token-file");
     }
     a
 }
@@ -225,7 +234,7 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
     let th = i3cm_mdplain::Thresholds::default();
     match a.worker.as_str() {
         w if w.starts_with("worker:") => {
-            let url = a.core.as_deref().unwrap_or_else(|| die("--worker worker:NAME needs --core"));
+            let url = a.core.as_deref().or(a.packages.as_deref()).unwrap_or_else(|| die("--worker worker:NAME needs --core or --packages"));
             let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
             let p = client.worker_package(&w[7..]).unwrap_or_else(|e| die(&format!("worker package {}: {e}", &w[7..])));
             let mut wk = wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
