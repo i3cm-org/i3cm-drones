@@ -323,16 +323,23 @@ pub struct Docling {
     pub ocr_lang: String,
     pub threads: u32,
     pub th: Thresholds,
+    /// Further options for the docling CLI (`--ocr-engine tesseract`,
+    /// `--pdf-backend pypdfium2`, `--table-mode fast`, `--no-ocr`, …), for
+    /// measuring settings; they come after the frame's own.
+    pub extra: Vec<String>,
 }
 
 impl Docling {
     /// `format` is the docling input format and the file extension: `pdf`,
     /// `docx`, `pptx`, `xlsx`.
     pub fn args<'a>(&'a self, format: &'a str, input: &'a str, threads: &'a str, timeout: &'a str) -> Vec<&'a str> {
-        vec![
+        let mut a = vec![
             "--from", format, "--to", "md", "--image-export-mode", "referenced", "--ocr-lang", &self.ocr_lang,
-            "--num-threads", threads, "--document-timeout", timeout, "--output", "out", input,
-        ]
+            "--num-threads", threads, "--document-timeout", timeout, "--output", "out",
+        ];
+        a.extend(self.extra.iter().map(String::as_str));
+        a.push(input);
+        a
     }
 }
 
@@ -737,12 +744,12 @@ mod tests {
 
     #[test]
     fn docling_uses_cli_with_referenced_images() {
-        let d = Docling { ocr_lang: "de,en".into(), threads: 4, th: Thresholds::default() };
+        let d = Docling { ocr_lang: "de,en".into(), threads: 4, th: Thresholds::default(), extra: vec!["--ocr-engine".into(), "tesseract".into()] };
         let a = d.args("pdf", "in.pdf", "4", "600");
         let s = a.join(" ");
         assert!(s.contains("--image-export-mode referenced"));
         assert!(s.contains("--from pdf --to md"));
-        assert!(s.ends_with("in.pdf"));
+        assert!(s.ends_with("--ocr-engine tesseract in.pdf"), "{s}");
         let s = d.args("docx", "in.docx", "4", "600").join(" ");
         assert!(s.contains("--from docx") && s.ends_with("in.docx"));
     }

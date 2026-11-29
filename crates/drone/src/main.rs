@@ -13,6 +13,7 @@
 //!        i3cm-drone --core URL --token-file F --filter @dms:needsMdOcr --out DIR
 //!                   --worker ... --runner ... [--lock-ttl 600] [--metrics note|fields]
 //!        --worker convert takes [--soffice PATH] (default: collabora/code image)
+//!        --worker docling takes [--docling-lang de,en] [--docling-args "--ocr-engine tesseract …"]
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
 //!                   checked against --trusted HEXKEY ...; --allow-unsigned for development);
@@ -79,6 +80,8 @@ struct Args {
     smtp_plain_hosts: Vec<String>,
     smtp_rate: u32,
     smtp_ca: Option<PathBuf>,
+    docling_args: Vec<String>,
+    docling_lang: String,
     token_file: PathBuf,
     filter: String,
     lock_ttl: u32,
@@ -113,6 +116,8 @@ fn parse_args() -> Args {
         smtp_plain_hosts: vec![],
         smtp_rate: 30,
         smtp_ca: None,
+        docling_args: vec![],
+        docling_lang: "de,en".into(),
         token_file: PathBuf::new(),
         filter: String::new(),
         lock_ttl: 600,
@@ -158,6 +163,8 @@ fn parse_args() -> Args {
             "--max-attempts" => a.max_attempts = val.parse().unwrap_or_else(|_| die("--max-attempts N")),
             "--secrets" => a.secrets = val.into(),
             "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--docling-args" => a.docling_args = val.split_whitespace().map(String::from).collect(),
+            "--docling-lang" => a.docling_lang = val,
             "--smtp-ca" => a.smtp_ca = Some(val.into()),
             "--smtp-rate" => a.smtp_rate = val.parse().unwrap_or_else(|_| die("--smtp-rate N (mails per minute and mailbox)")),
             "--soffice" => a.soffice = val,
@@ -172,7 +179,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(34).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(35).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -365,7 +372,7 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
     }
     match a.worker.as_str() {
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
-        "docling" => Arc::new(worker::Docling { ocr_lang: "de,en".into(), threads: a.jobs, th }),
+        "docling" => Arc::new(worker::Docling { ocr_lang: a.docling_lang.clone(), threads: a.jobs, th, extra: a.docling_args.clone() }),
         "text" => Arc::new(worker::Text { th }),
         "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
         w => die(&format!("unknown worker {w}")),
