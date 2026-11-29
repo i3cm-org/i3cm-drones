@@ -396,6 +396,13 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
         }
         Err(Error::Infra(m)) => Import::Infra(m),
         Err(e @ Error::Auth { .. }) => Import::Stop(e.to_string()),
+        // Two imports of the same mail at once: the core's uniqueness check
+        // answers the later one (mail 0.4.1); the mail is stored once.
+        Err(Error::Refused { error_id, params, .. })
+            if error_id == "integrity.not_unique" && params.get("type").and_then(|t| t.as_str()) == Some("mail:Mail") && params.get("attribute").and_then(|t| t.as_str()) == Some("contentHash") =>
+        {
+            entry(Status::Duplicate, params.get("existing").and_then(|e| e.as_str()).map(String::from), 0, error_id)
+        }
         Err(Error::Refused { error_id, params, .. }) if error_id == "mail.duplicate" => {
             entry(Status::Duplicate, params.get("existing").and_then(|e| e.as_str()).map(String::from), 0, error_id)
         }
@@ -737,6 +744,10 @@ mod tests {
         assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Duplicate, .. })));
         m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, false);
         assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Duplicate, mail: Some(ref x), .. }) if x == "m0"));
+        m.answer("POST /v1/modules/mail/ops/import", 409, r#"{"error_id":"integrity.not_unique","params":{"type":"mail:Mail","attribute":"contentHash","existing":"m9"}}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Duplicate, mail: Some(ref x), .. }) if x == "m9"));
+        m.answer("POST /v1/modules/mail/ops/import", 409, r#"{"error_id":"integrity.not_unique","params":{"type":"base:Person","attribute":"email"}}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Failed, .. })), "other uniqueness is no duplicate");
         m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.too_many_parts"}"#, false);
         assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Skipped, .. })));
         m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.bad_message"}"#, false);
