@@ -766,6 +766,7 @@ dependencies = [
  "htmd",
  "i3cm-core-client",
  "i3cm-mdplain",
+ "i3cm-worker-host",
  "serde",
  "serde_json",
  "sha2",

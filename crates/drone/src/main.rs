@@ -19,6 +19,7 @@ mod core;
 mod images;
 mod queue;
 mod runner;
+mod tools;
 mod worker;
 
 use queue::{DirSink, FileQueue, Record, Sink, Source};
