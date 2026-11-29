@@ -160,19 +160,20 @@ mod tests {
     #[test]
     fn signed_package_opens_and_others_are_refused() {
         let (k, pubhex) = key();
+        let keys = vec![pubhex];
         let pkg = pack(M, b"\0asm", false);
         let sig = sign(&k, &pkg);
         let (m, wasm) = open(&pkg, Some(&sig), std::slice::from_ref(&pubhex), false).unwrap();
         assert_eq!((m.name.as_str(), wasm.as_slice()), ("mdplain", b"\0asm".as_slice()));
-        assert_eq!(open(&pkg, None, &[pubhex.clone()], false).unwrap_err().error_id, "worker.unsigned");
+        assert_eq!(open(&pkg, None, &keys, false).unwrap_err().error_id, "worker.unsigned");
         assert!(open(&pkg, None, &[], true).is_ok(), "unsigned only when allowed");
         let other = SigningKey::from_bytes(&[9u8; 32]);
-        assert_eq!(open(&pkg, Some(&sign(&other, &pkg)), &[pubhex.clone()], false).unwrap_err().error_id, "worker.bad_signature");
-        assert_eq!(open(&pkg, Some(&sig), &[pubhex.clone()], true).map(|_| ()), Ok(()), "a signature is always checked");
+        assert_eq!(open(&pkg, Some(&sign(&other, &pkg)), &keys, false).unwrap_err().error_id, "worker.bad_signature");
+        assert_eq!(open(&pkg, Some(&sig), &keys, true).map(|_| ()), Ok(()), "a signature is always checked");
         let mut changed = pkg.clone();
         let n = changed.len() - 10;
         changed[n] ^= 1;
-        assert_eq!(open(&changed, Some(&sig), &[pubhex], false).unwrap_err().error_id, "worker.bad_signature");
+        assert_eq!(open(&changed, Some(&sig), &keys, false).unwrap_err().error_id, "worker.bad_signature");
     }
 
     #[test]
