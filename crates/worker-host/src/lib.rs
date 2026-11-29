@@ -10,6 +10,8 @@
 //! does not answer) never counts as an attempt ([`RunError::Infra`]); what the
 //! worker decides, or a limit it breaks, does ([`RunError::Worker`]).
 
+pub mod package;
+
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;

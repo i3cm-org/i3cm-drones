@@ -115,3 +115,20 @@ fn tools_reach_the_frame_and_infra_does_not_count() {
 fn a_module_that_is_not_a_worker_is_refused() {
     assert!(host().load(b"not wasm").is_err());
 }
+
+/// Opens a package made by the core's `pack.mjs worker` (set I3CM_PACK_DIR to
+/// a directory with `mdplain-*.tar.gz`, its `.sig` and `keys/signing.pub`).
+#[test]
+fn package_from_the_core_packer_opens_and_runs() {
+    let Ok(dir) = std::env::var("I3CM_PACK_DIR") else { return };
+    let dir = PathBuf::from(dir);
+    let pkg_path = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).unwrap();
+    let pkg = std::fs::read(&pkg_path).unwrap();
+    let sig = std::fs::read_to_string(format!("{}.sig", pkg_path.display())).unwrap();
+    let key = std::fs::read_to_string(dir.join("keys/signing.pub")).unwrap().trim().to_string();
+    let (m, wasm) = package::open(&pkg, Some(&sig), &[key], false).unwrap();
+    assert_eq!((m.name.as_str(), m.world.as_str()), ("mdplain", package::WORLD));
+    let w = host().load(&wasm).unwrap();
+    let r = host().run(&w, "{}", &[input("md", b"# T\n\nx")], Arc::new(NoTools), &Limits::default()).unwrap();
+    assert_eq!(r.texts[0].1, i3cm_mdplain::to_mdplain("# T\n\nx"));
+}
