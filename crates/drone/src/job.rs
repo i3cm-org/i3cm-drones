@@ -9,9 +9,11 @@
 //! * done op `{id, status, upload?, mediaType?, filename?, texts?, metrics?, toolVersion?}` (release)
 //! * fail op `{id, status: "failed" | "retry", errorId, description, hint?}` (release)
 //!
-//! An infrastructure failure releases the lock and writes nothing. A refusal
-//! (4xx) of the input or the done op is the job's failure and goes to the fail
-//! op; a 409 of the fail op means the job is closed already: it counts as done.
+//! An infrastructure failure releases the lock and writes nothing; so do the
+//! passing refusals of the core ([`PASSING`]: `lock.held`, `order.retry`,
+//! `version.changed`). Any other refusal (4xx) of the input or the done op is
+//! the job's failure and goes to the fail op; a 409 of the fail op (not a
+//! passing one) means the job is closed already: it counts as done.
 
 use crate::wasm::WasmWorker;
 use i3cm_core_client::{idempotency_key, Client, Error, Granted};
@@ -73,8 +75,14 @@ enum Step {
     Infra(String),
 }
 
+/// Refusals of the core that pass: a lock someone holds (a reference locks
+/// both ends), an order to repeat, a version that moved on. They never fail
+/// a job; the lease goes back and the job comes again.
+pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress"];
+
 fn infra_or_fail(e: Error, what: &str) -> Step {
     match e {
+        Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
         Error::Auth { error_id, description, .. } => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Refused { error_id, description, hint, .. } => Step::Fail(Fail {
@@ -295,8 +303,9 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
                     forget();
                     Outcome::Failed(f.error_id)
                 }
-                // Closed already (reported before, after a lost answer).
-                Err(Error::Refused { status: 409, .. }) => {
+                // Closed already (reported before, after a lost answer): a 409
+                // of the module itself, not a passing one of the core.
+                Err(Error::Refused { status: 409, ref error_id, .. }) if !PASSING.contains(&error_id.as_str()) => {
                     forget();
                     Outcome::Done
                 }
@@ -474,6 +483,29 @@ mod tests {
         m.answer("POST /v1/modules/tpl/ops/jobInput", 409, r#"{"error_id": "tpl.template_changed"}"#, false);
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
         assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.template_changed".into()));
+    }
+
+    #[test]
+    fn passing_refusals_of_the_core_never_fail_a_job() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let m = Mock::start();
+        let client = Client::new(&m.base(), "t");
+        let work = std::env::temp_dir().join(format!("job-test4-{}", std::process::id()));
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+        for id in ["lock.held", "order.retry", "version.changed"] {
+            m.answer("POST /v1/modules/tpl/ops/jobInput", 409, &json!({"error_id": id}).to_string(), false);
+            assert!(matches!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Infra(_)), "{id} on input");
+            m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+            m.answer("POST /v1/modules/tpl/ops/store", 409, &json!({"error_id": id}).to_string(), false);
+            assert!(matches!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Infra(_)), "{id} on store");
+        }
+        assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty(), "no job failed");
+        // a passing 409 of the fail op is no "closed before"
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, r#"{"worker": "other", "inputs": []}"#, false);
+        m.answer("POST /v1/modules/tpl/ops/fail", 409, r#"{"error_id": "lock.held"}"#, false);
+        assert!(matches!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Infra(_)));
     }
 
     #[test]
