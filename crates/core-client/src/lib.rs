@@ -220,6 +220,7 @@ pub struct Events {
     pub next: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Client {
     base: String,
     token: String,
@@ -381,12 +382,21 @@ impl Client {
 
     /// Streams the content of an object into `out`; returns the bytes written.
     pub fn download(&self, object: &str, out: &mut dyn Write) -> Result<u64, Error> {
-        let path = format!("/v1/objects/{object}/content");
+        self.download_path(&format!("/v1/objects/{object}/content"), out)
+    }
+
+    /// A text of an object (`GET /v1/objects/{id}/texts/{type}`) as it is stored.
+    pub fn download_text(&self, object: &str, text_type: &str, out: &mut dyn Write) -> Result<u64, Error> {
+        self.download_path(&format!("/v1/objects/{object}/texts/{text_type}"), out)
+    }
+
+    fn download_path(&self, path: &str, out: &mut dyn Write) -> Result<u64, Error> {
+        let object = path;
         for attempt in 0..RETRIES {
             if attempt > 0 {
                 std::thread::sleep(self.backoff * (1 << attempt));
             }
-            match self.req("GET", &path).call() {
+            match self.req("GET", path).call() {
                 Ok(resp) => {
                     return std::io::copy(&mut resp.into_reader(), out).map_err(|e| Error::Infra(format!("download: {e}")));
                 }

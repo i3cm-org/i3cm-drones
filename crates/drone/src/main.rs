@@ -26,8 +26,12 @@
 //!                   without working on its objects.
 //!        With --core, a missing --filter or --worker is taken from the drone's
 //!        configuration (base:DroneConfig, GET /v1/drones/me).
+//!        --mode job (with --core): jobs of a module's --filter; --input-op, --done-op,
+//!                   --fail-op name the module's operations (ns:op), --done-status the
+//!                   word for success (done); the worker is a component (worker:/wasm:).
 
 mod core;
+mod job;
 mod images;
 mod queue;
 mod runner;
@@ -58,6 +62,12 @@ struct Args {
     core: Option<String>,
     /// Core to fetch worker packages from in the files mode.
     packages: Option<String>,
+    /// `job`: the job mode (SPEC of the module's operations below).
+    mode: String,
+    input_op: String,
+    done_op: String,
+    fail_op: String,
+    done_status: String,
     token_file: PathBuf,
     filter: String,
     lock_ttl: u32,
@@ -80,6 +90,11 @@ fn parse_args() -> Args {
         jobs: 2,
         core: None,
         packages: None,
+        mode: String::new(),
+        input_op: String::new(),
+        done_op: String::new(),
+        fail_op: String::new(),
+        done_status: String::new(),
         token_file: PathBuf::new(),
         filter: String::new(),
         lock_ttl: 600,
@@ -115,6 +130,11 @@ fn parse_args() -> Args {
             "--jobs" => a.jobs = val.parse().unwrap_or(2),
             "--core" => a.core = Some(val),
             "--packages" => a.packages = Some(val),
+            "--mode" => a.mode = val,
+            "--input-op" => a.input_op = val,
+            "--done-op" => a.done_op = val,
+            "--fail-op" => a.fail_op = val,
+            "--done-status" => a.done_status = val,
             "--soffice" => a.soffice = val,
             "--token-file" => a.token_file = val.into(),
             "--filter" => a.filter = val,
@@ -127,7 +147,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(28).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(31).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -206,11 +226,21 @@ struct Stats {
 
 /// Fills a missing `--filter` / `--worker` from `base:DroneConfig`.
 fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
-    if !a.filter.is_empty() && !a.worker.is_empty() {
+    let job_complete = a.mode != "job" || (!a.input_op.is_empty() && !a.done_op.is_empty());
+    if !a.filter.is_empty() && !a.worker.is_empty() && job_complete {
         return;
     }
     let me = client.drone_me().unwrap_or_else(|e| die(&format!("GET /v1/drones/me: {e}")));
     let cfg = &me["config"];
+    let text = |k: &str| cfg[k].as_str().unwrap_or("").to_string();
+    if a.mode.is_empty() {
+        a.mode = text("mode");
+    }
+    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.done_status, "doneStatus")] {
+        if field.is_empty() {
+            *field = text(key);
+        }
+    }
     if a.filter.is_empty() {
         let filters: Vec<&str> = cfg["filters"].as_array().map(|f| f.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
         match filters.as_slice() {
@@ -225,35 +255,77 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
     }
     if a.worker.is_empty() {
         let w = cfg["worker"].as_str().unwrap_or_else(|| die("no --worker and no worker in the drone's configuration"));
-        a.worker = if ["ocrmypdf", "docling", "text", "convert"].contains(&w) { w.to_string() } else { format!("worker:{w}") };
+        a.worker = if ["ocrmypdf", "docling", "text", "convert"].contains(&w) && a.mode != "job" { w.to_string() } else { format!("worker:{w}") };
     }
     eprintln!("i3cm-drone: configuration of {}: filter {}, worker {}", me["name"].as_str().unwrap_or("?"), a.filter, a.worker);
 }
 
-fn make_worker(a: &Args) -> Arc<dyn Worker> {
+/// A worker component from the core (`worker:NAME`) or a file (`wasm:PKG`).
+fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
     let th = i3cm_mdplain::Thresholds::default();
-    match a.worker.as_str() {
+    let mut wk = match a.worker.as_str() {
         w if w.starts_with("worker:") => {
             let url = a.core.as_deref().or(a.packages.as_deref()).unwrap_or_else(|| die("--worker worker:NAME needs --core or --packages"));
             let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
             let p = client.worker_package(&w[7..]).unwrap_or_else(|e| die(&format!("worker package {}: {e}", &w[7..])));
-            let mut wk = wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
-            if !a.input.is_empty() {
-                wk.input_name = a.input.clone();
-            }
-            Arc::new(wk)
+            wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")))
         }
+        w if w.starts_with("wasm:") => wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}"))),
+        _ => return None,
+    };
+    if !a.input.is_empty() {
+        wk.input_name = a.input.clone();
+    }
+    Some(wk)
+}
+
+/// The job mode: runs until the deadline, then ends.
+fn job_mode(a: &Args) -> ! {
+    let url = a.core.as_deref().unwrap_or_else(|| die("--mode job needs --core"));
+    if a.filter.is_empty() || a.input_op.is_empty() || a.done_op.is_empty() {
+        die("--mode job needs --filter, --input-op and --done-op (or them in the drone's configuration)");
+    }
+    let wk = make_wasm(a).unwrap_or_else(|| die("--mode job runs a worker component: --worker worker:NAME or wasm:PKG"));
+    let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+    let runners: Vec<runner::Runner> = a.runners.iter().filter(|(h, _)| h != "none:0").map(|(h, r)| runner::Runner::new(h, r)).collect();
+    if wk.needs_tools() && runners.is_empty() {
+        die("this worker runs tools: at least one --runner is required");
+    }
+    let groups = wk.tools().iter().map(|t| (t.clone(), runners.clone())).collect();
+    let tmp = std::env::temp_dir();
+    let tools = Arc::new(tools::RunnerTools::new(groups, "/work", &tmp));
+    let name = worker::Worker::name(&wk).to_string();
+    let cfg = job::JobConfig {
+        filter: a.filter.clone(),
+        worker: name.clone(),
+        input_op: a.input_op.clone(),
+        done_op: a.done_op.clone(),
+        fail_op: if a.fail_op.is_empty() { a.done_op.clone() } else { a.fail_op.clone() },
+        done_status: if a.done_status.is_empty() { "done".into() } else { a.done_status.clone() },
+        ttl: a.lock_ttl,
+        budget: std::time::Duration::from_secs(600),
+    };
+    let work = a.out.join("work");
+    std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
+    eprintln!("i3cm-drone: job mode, filter {}, worker {}, ops {} / {} / {}", cfg.filter, wk.name_version(), cfg.input_op, cfg.done_op, cfg.fail_op);
+    let deadline = Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9));
+    let stop = AtomicBool::new(false);
+    let (done, failed, infra) = job::run(&client, &cfg, &wk, tools.clone(), &work, deadline, &stop);
+    tools.cleanup();
+    eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} infrastructure errors");
+    std::process::exit(0)
+}
+
+fn make_worker(a: &Args) -> Arc<dyn Worker> {
+    let th = i3cm_mdplain::Thresholds::default();
+    if let Some(w) = make_wasm(a) {
+        return Arc::new(w);
+    }
+    match a.worker.as_str() {
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
         "docling" => Arc::new(worker::Docling { ocr_lang: "de,en".into(), threads: a.jobs, th }),
         "text" => Arc::new(worker::Text { th }),
         "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
-        w if w.starts_with("wasm:") => {
-            let mut w = wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
-            if !a.input.is_empty() {
-                w.input_name = a.input.clone();
-            }
-            Arc::new(w)
-        }
         w => die(&format!("unknown worker {w}")),
     }
 }
@@ -265,6 +337,9 @@ fn main() {
         apply_config(&mut a, &client);
     } else if a.worker.is_empty() {
         a.worker = "ocrmypdf".into();
+    }
+    if a.mode == "job" {
+        job_mode(&a);
     }
     let wk = make_worker(&a);
     check_runners(&mut a, wk.needs_runner());

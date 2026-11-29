@@ -60,6 +60,23 @@ impl WasmWorker {
     pub fn needs_tools(&self) -> bool {
         !self.manifest.tools.is_empty()
     }
+
+    /// The tool names of its manifest.
+    pub fn tools(&self) -> &[String] {
+        &self.manifest.tools
+    }
+
+    /// `name@version` from the manifest.
+    pub fn name_version(&self) -> String {
+        format!("{}@{}", self.manifest.name, self.manifest.version)
+    }
+
+    /// Runs the component on a task of its own (the job mode): task and
+    /// inputs as the module gave them, the output unchanged.
+    pub fn run_task(&self, task: &str, inputs: &[Input], tools: Arc<dyn i3cm_worker_host::Tools>, budget: Duration) -> Result<i3cm_worker_host::RunResult, RunError> {
+        let limits = Limits { budget, ..Limits::default() };
+        self.host.run(&self.loaded, task, inputs, tools, &limits)
+    }
 }
 
 impl Worker for WasmWorker {
