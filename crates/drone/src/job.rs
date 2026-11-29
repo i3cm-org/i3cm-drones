@@ -46,6 +46,17 @@ pub struct JobConfig {
     pub done_status: String,
     pub ttl: u32,
     pub budget: Duration,
+    /// Attribute of the job that counts its reports (mail: `sendAttempts`);
+    /// with `max_attempts`, a `retry` that would reach the limit is reported
+    /// as `failed` instead. Empty: no limit.
+    pub attempts_attr: String,
+    pub max_attempts: u64,
+}
+
+/// The job's report count so far, from its attribute.
+fn attempts_of(client: &Client, job: &str, attr: &str) -> Option<u64> {
+    let o = client.get(&format!("/v1/objects/{job}")).ok()?;
+    o.body["parts"].as_array()?.iter().find_map(|p| p["attributes"][attr].as_u64())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -305,7 +316,14 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
             let _ = client.release_lock(&job.lock);
             Outcome::Infra(m)
         }
-        Err(Step::Fail(f)) => {
+        Err(Step::Fail(mut f)) => {
+            if f.retry && !cfg.attempts_attr.is_empty() && cfg.max_attempts > 0 {
+                let n = attempts_of(client, &job.object, &cfg.attempts_attr).unwrap_or(0);
+                if n + 1 >= cfg.max_attempts {
+                    f.retry = false;
+                    f.description = format!("gave up after {} attempts; last: {}", n + 1, f.description);
+                }
+            }
             let status = if f.retry { "retry" } else { "failed" };
             let description: String = f.description.chars().take(2000).collect();
             // `error` for modules that keep one line (mail:sent's sendError).
@@ -423,6 +441,8 @@ mod tests {
             done_status: "done".into(),
             ttl: 600,
             budget: Duration::from_secs(30),
+            attempts_attr: String::new(),
+            max_attempts: 0,
         }
     }
 
@@ -547,6 +567,33 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_at_the_limit_is_reported_as_failed() {
+        let c = crate::smtp::tests::catcher(Some("451"));
+        let dir = std::env::temp_dir().join(format!("job-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = dir.join("secrets.json");
+        i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, None).unwrap();
+        let m = Mock::start();
+        use base64::Engine;
+        m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(b"Message-ID: <l@x>\r\n\r\nx\r\n"), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
+        m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
+        m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
+        let client = Client::new(&m.base(), "t");
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27 };
+        m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
+        assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
+        assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
+        m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 26}}]}"#, false);
+        assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()), Outcome::Failed("send.transient".into()));
+        let b = body(&m, "POST /v1/modules/mail/ops/sent");
+        assert_eq!(b["status"], "failed");
+        assert!(b["description"].as_str().unwrap().contains("gave up after 27"), "{b}");
+        cfg.max_attempts = 0;
+        assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()), "no limit");
+    }
+
+    #[test]
     fn a_send_job_goes_out_once_and_is_reported() {
         use base64::Engine;
         let c = crate::smtp::tests::catcher(None);
@@ -561,7 +608,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30) };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0 };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");
