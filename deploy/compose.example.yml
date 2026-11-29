@@ -21,6 +21,18 @@ services:
     environment:
       I3CM_RUNNER_SPOOL: /work/spool
     networks: [tools]
+  convert:
+    # LibreOffice core of the official image; the drone calls
+    # /opt/collaboraoffice/program/soffice.bin (the image has no shell).
+    image: collabora/code@sha256:a2f5d4e88addd46033d8440f7a13b82f7e6fe444bf8c6b5a3eadc789f0b5342b  # Collabora Office 26.04.6.2
+    entrypoint: ["/i3cm/i3cm-runner"]
+    volumes:
+      - ./bin/i3cm-runner:/i3cm/i3cm-runner:ro
+    tmpfs:
+      - /work:size=1g,uid=1001,gid=0
+    environment:
+      I3CM_RUNNER_SPOOL: /work/spool
+    networks: [tools]
 networks:
   tools:
     internal: true

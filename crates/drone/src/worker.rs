@@ -408,7 +408,9 @@ pub struct Convert {
     pub th: Thresholds,
 }
 
-pub const DEFAULT_SOFFICE: &str = "/opt/collaboraoffice/program/soffice";
+/// `soffice.bin` itself: the `soffice` next to it is a shell script, and the
+/// official image has no shell.
+pub const DEFAULT_SOFFICE: &str = "/opt/collaboraoffice/program/soffice.bin";
 
 /// File extensions the convert family takes.
 pub const CONVERT_EXTS: &[&str] = &["odt", "ods", "odp", "doc", "xls", "ppt", "rtf"];
@@ -498,7 +500,52 @@ pub fn html_to_md(html: &str) -> std::io::Result<String> {
     htmd::HtmlToMarkdown::builder()
         .skip_tags(vec!["script", "style", "iframe", "object", "embed", "noscript", "head", "template", "svg", "form"])
         .build()
-        .convert(html)
+        .convert(&promote_headers(html)[..])
+}
+
+/// htmd writes a Markdown table only for a table with header cells and
+/// flattens the others into paragraphs; LibreOffice (and many mails) write
+/// tables of `<td>` only. In a table without `<th>`/`<thead>` and without a
+/// nested table, the cells of the first row become header cells.
+pub fn promote_headers(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0;
+    while let Some(i) = lower[pos..].find("<table").map(|i| i + pos) {
+        let Some(end) = lower[i..].find("</table>").map(|e| e + i + "</table>".len()) else { break };
+        out.push_str(&html[pos..i]);
+        let seg = &lower[i..end];
+        let inner_tables = seg[1..].contains("<table");
+        let has_header = seg.contains("<th") || seg.contains("<thead");
+        match (inner_tables || has_header, seg.find("<tr"), seg.find("</tr>")) {
+            (false, Some(a), Some(b)) if a < b => {
+                let row = &html[i + a..i + b];
+                let lrow = &lower[i + a..i + b];
+                let mut r = String::with_capacity(row.len());
+                let mut k = 0;
+                while k < row.len() {
+                    if lrow[k..].starts_with("<td") && lrow[k + 3..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
+                        r.push_str("<th");
+                        k += 3;
+                    } else if lrow[k..].starts_with("</td>") {
+                        r.push_str("</th>");
+                        k += 5;
+                    } else {
+                        let ch = row[k..].chars().next().unwrap();
+                        r.push(ch);
+                        k += ch.len_utf8();
+                    }
+                }
+                out.push_str(&html[i..i + a]);
+                out.push_str(&r);
+                out.push_str(&html[i + b..end]);
+            }
+            _ => out.push_str(&html[i..end]),
+        }
+        pos = end;
+    }
+    out.push_str(&html[pos..]);
+    out
 }
 
 /// CSV → Markdown table; the delimiter is the most frequent of `;`, `,` and
@@ -566,6 +613,21 @@ impl Worker for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headerless_tables_become_markdown_tables() {
+        let html = "<P>Liste</P><TABLE><TR><TD>Name</TD><TD WIDTH=40>Betrag</TD></TR><TR><TD>Müller</TD><TD>12,50 €</TD></TR></TABLE><p>Ende</p>";
+        let md = html_to_md(html).unwrap();
+        assert!(md.contains("| Name"), "{md}");
+        assert!(md.contains("| Müller"), "{md}");
+        assert!(md.lines().any(|l| l.starts_with("| -")), "{md}");
+        // tables with headers and nested tables stay as they are
+        let th = "<table><tr><th>A</th></tr><tr><td>1</td></tr></table>";
+        assert_eq!(promote_headers(th), th);
+        let nested = "<table><tr><td><table><tr><td>x</td></tr></table></td></tr></table>";
+        assert_eq!(promote_headers(nested), nested);
+    }
+
 
     #[test]
     fn merges_ocr_and_text_layer() {
