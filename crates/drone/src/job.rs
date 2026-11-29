@@ -31,7 +31,12 @@ pub const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct JobConfig {
+    /// Filter the jobs are locked from.
     pub filter: String,
+    /// Filter whose events wake the drone (empty: `filter`). A filter with
+    /// `now()` gives no events, so a module may lock from one and announce
+    /// through another (mail: `readyToSend` / `needsSend`).
+    pub events_filter: String,
     /// The only worker this drone runs (A-2).
     pub worker: String,
     pub input_op: String,
@@ -345,7 +350,10 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
             }
         };
         let Some(job) = grants.into_iter().next() else {
-            match client.wait_events(&cfg.filter, cursor.as_deref(), 55) {
+            // At most 55 s: then the lock filter is asked again, so jobs whose
+            // waiting time ran out come back without an event.
+            let ev_filter = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
+            match client.wait_events(ev_filter, cursor.as_deref(), 55) {
                 Ok(ev) => cursor = ev.next.or(cursor),
                 Err(e) if e.error_id() == "events.gone" => cursor = None,
                 Err(_) => std::thread::sleep(Duration::from_secs(10)),
@@ -407,6 +415,7 @@ mod tests {
     fn cfg(worker: &str) -> JobConfig {
         JobConfig {
             filter: "@tpl:openJobs".into(),
+            events_filter: String::new(),
             worker: worker.into(),
             input_op: "tpl:jobInput".into(),
             done_op: "tpl:store".into(),
@@ -552,7 +561,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30) };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30) };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");

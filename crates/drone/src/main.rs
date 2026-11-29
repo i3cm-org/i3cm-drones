@@ -28,7 +28,8 @@
 //!        configuration (base:DroneConfig, GET /v1/drones/me).
 //!        --mode job (with --core): jobs of a module's --filter; --input-op, --done-op,
 //!                   --fail-op name the module's operations (ns:op), --done-status the
-//!                   word for success (done); the worker is a component (worker:/wasm:)
+//!                   word for success (done), --events-filter the filter that wakes it
+//!                   (default --filter); the worker is a component (worker:/wasm:)
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min]).
 
 mod core;
@@ -70,6 +71,7 @@ struct Args {
     done_op: String,
     fail_op: String,
     done_status: String,
+    events_filter: String,
     secrets: PathBuf,
     smtp_plain_hosts: Vec<String>,
     smtp_rate: u32,
@@ -101,6 +103,7 @@ fn parse_args() -> Args {
         done_op: String::new(),
         fail_op: String::new(),
         done_status: String::new(),
+        events_filter: String::new(),
         secrets: PathBuf::new(),
         smtp_plain_hosts: vec![],
         smtp_rate: 30,
@@ -145,6 +148,7 @@ fn parse_args() -> Args {
             "--done-op" => a.done_op = val,
             "--fail-op" => a.fail_op = val,
             "--done-status" => a.done_status = val,
+            "--events-filter" => a.events_filter = val,
             "--secrets" => a.secrets = val.into(),
             "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--smtp-ca" => a.smtp_ca = Some(val.into()),
@@ -161,7 +165,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(32).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(33).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -250,7 +254,7 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
     if a.mode.is_empty() {
         a.mode = text("mode");
     }
-    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.done_status, "doneStatus")] {
+    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter")] {
         if field.is_empty() {
             *field = text(key);
         }
@@ -302,6 +306,7 @@ fn job_mode(a: &Args) -> ! {
     let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
     let mut cfg = job::JobConfig {
         filter: a.filter.clone(),
+        events_filter: a.events_filter.clone(),
         worker: String::new(),
         input_op: a.input_op.clone(),
         done_op: a.done_op.clone(),
