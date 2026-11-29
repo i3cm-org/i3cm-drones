@@ -20,6 +20,9 @@ pub struct WasmWorker {
     loaded: Loaded,
     manifest: Manifest,
     th: Thresholds,
+    /// Name under which the document goes in (`content` by default; `md` for
+    /// a worker that reads Markdown, such as `mdplain`).
+    pub input_name: String,
 }
 
 /// Media type from the file name the frame gave the work file.
@@ -50,7 +53,7 @@ impl WasmWorker {
         let (manifest, wasm) = package::open(pkg, sig, trusted, allow_unsigned).map_err(|e| e.to_string())?;
         let host = WorkerHost::new()?;
         let loaded = host.load(&wasm)?;
-        Ok(WasmWorker { host, loaded, manifest, th })
+        Ok(WasmWorker { host, loaded, manifest, th, input_name: "content".into() })
     }
 
     pub fn needs_tools(&self) -> bool {
@@ -76,7 +79,7 @@ impl Worker for WasmWorker {
         let groups: HashMap<String, Vec<Runner>> = self.manifest.tools.iter().map(|t| (t.clone(), vec![runner.clone()])).collect();
         let tools = Arc::new(RunnerTools::new(groups, "/work", &std::env::temp_dir()));
         let limits = Limits { budget: Duration::from_secs_f64(timeout_for(size) + 120.0), ..Limits::default() };
-        let inputs = [Input { name: "content".into(), media_type: media_type(input).into(), path: input.to_path_buf() }];
+        let inputs = [Input { name: self.input_name.clone(), media_type: media_type(input).into(), path: input.to_path_buf() }];
         let task = serde_json::json!({"job": job}).to_string();
         let r = self.host.run(&self.loaded, &task, &inputs, tools.clone(), &limits);
         tools.cleanup();
@@ -149,7 +152,8 @@ mod tests {
     fn a_component_renders_through_the_frame() {
         let pkg = mdplain_pkg();
         assert!(WasmWorker::open(&pkg, &[], false, Thresholds::default()).err().unwrap().contains("worker.unsigned"), "unsigned refused by default");
-        let w = WasmWorker::open(&pkg, &[], true, Thresholds::default()).unwrap();
+        let mut w = WasmWorker::open(&pkg, &[], true, Thresholds::default()).unwrap();
+        w.input_name = "md".into();
         assert_eq!(w.name(), "mdplain");
         assert!(!w.needs_tools());
         let rn = Runner::new("none:0", "none:0");

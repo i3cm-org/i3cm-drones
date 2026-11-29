@@ -17,6 +17,7 @@
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
 //!                   checked against --trusted HEXKEY ...; --allow-unsigned for development);
 //!                   a component without tools needs no --runner;
+//!        --input NAME: name of the document's input for a component (default content)
 //!        --worker worker:NAME fetches the package from the core (GET /v1/workers/NAME/package).
 //!        With --core, a missing --filter or --worker is taken from the drone's
 //!        configuration (base:DroneConfig, GET /v1/drones/me).
@@ -57,6 +58,7 @@ struct Args {
     soffice: String,
     trusted: Vec<String>,
     allow_unsigned: bool,
+    input: String,
 }
 
 fn parse_args() -> Args {
@@ -76,6 +78,7 @@ fn parse_args() -> Args {
         soffice: worker::DEFAULT_SOFFICE.into(),
         trusted: vec![],
         allow_unsigned: false,
+        input: "content".into(),
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -88,6 +91,7 @@ fn parse_args() -> Args {
         }
         match v[i].as_str() {
             "--trusted" => a.trusted.push(val),
+            "--input" => a.input = val,
             "--queue" => a.queue = val.into(),
             "--out" => a.out = val.into(),
             "--worker" => a.worker = val,
@@ -111,7 +115,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(20).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(26).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -218,7 +222,8 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
             let url = a.core.as_deref().unwrap_or_else(|| die("--worker worker:NAME needs --core"));
             let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
             let p = client.worker_package(&w[7..]).unwrap_or_else(|e| die(&format!("worker package {}: {e}", &w[7..])));
-            let wk = wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
+            let mut wk = wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
+            wk.input_name = a.input.clone();
             Arc::new(wk)
         }
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
@@ -226,7 +231,8 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
         "text" => Arc::new(worker::Text { th }),
         "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
         w if w.starts_with("wasm:") => {
-            let w = wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
+            let mut w = wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
+            w.input_name = a.input.clone();
             Arc::new(w)
         }
         w => die(&format!("unknown worker {w}")),
