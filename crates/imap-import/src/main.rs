@@ -257,8 +257,10 @@ fn folder_name(raw: &str, delimiter: Option<&str>) -> String {
     }
 }
 
-/// Folders a full run leaves out unless asked: not selectable, trash, junk.
-fn skip_folder(attrs: &[imap_proto::NameAttribute], name: &str, include_trash: bool) -> bool {
+/// Folders a full run leaves out unless asked: not selectable, trash, junk,
+/// and everything below them (`special_parents`: decoded names of folders
+/// the server marks as trash or junk).
+fn skip_folder(attrs: &[imap_proto::NameAttribute], name: &str, include_trash: bool, special_parents: &[String]) -> bool {
     use imap_proto::NameAttribute as A;
     if attrs.iter().any(|a| matches!(a, A::NoSelect)) {
         return true;
@@ -267,8 +269,9 @@ fn skip_folder(attrs: &[imap_proto::NameAttribute], name: &str, include_trash: b
         return false;
     }
     let special = attrs.iter().any(|a| matches!(a, A::Trash | A::Junk));
-    let l = name.rsplit('/').next().unwrap_or(name).to_lowercase();
-    special || matches!(l.as_str(), "trash" | "papierkorb" | "spam" | "junk" | "junk-e-mail" | "deleted items" | "gelöschte elemente")
+    let below_special = special_parents.iter().any(|p| name.starts_with(&format!("{p}/")));
+    let named = name.split('/').any(|seg| matches!(seg.to_lowercase().as_str(), "trash" | "papierkorb" | "spam" | "junk" | "junk-e-mail" | "deleted items" | "gelöschte elemente"));
+    special || below_special || named
 }
 
 /// The body of `mail:import`. For a mailbox the original goes as upload
@@ -587,11 +590,16 @@ fn main() {
     // (raw name for EXAMINE, decoded name for state and mail)
     let folders: Vec<(String, String)> = if a.all_folders {
         let names = session.list(Some(""), Some("*")).unwrap_or_else(|e| die(&format!("list: {e}")));
+        let special_parents: Vec<String> = names
+            .iter()
+            .filter(|n| n.attributes().iter().any(|a| matches!(a, imap_proto::NameAttribute::Trash | imap_proto::NameAttribute::Junk)))
+            .map(|n| folder_name(n.name(), n.delimiter()))
+            .collect();
         let mut v: Vec<(String, String)> = names
             .iter()
             .filter_map(|n| {
                 let dec = folder_name(n.name(), n.delimiter());
-                (!skip_folder(n.attributes(), &dec, a.include_trash)).then(|| (n.name().to_string(), dec))
+                (!skip_folder(n.attributes(), &dec, a.include_trash, &special_parents)).then(|| (n.name().to_string(), dec))
             })
             .collect();
         // INBOX first, then by name.
@@ -668,11 +676,15 @@ mod tests {
     #[test]
     fn trash_and_noselect_are_left_out() {
         use imap_proto::NameAttribute as A;
-        assert!(skip_folder(&[A::NoSelect], "x", true));
-        assert!(skip_folder(&[A::Trash], "Deleted", false));
-        assert!(!skip_folder(&[A::Trash], "Deleted", true));
-        assert!(skip_folder(&[], "INBOX/Spam", false));
-        assert!(!skip_folder(&[], "INBOX/Rechnungen", false));
+        assert!(skip_folder(&[A::NoSelect], "x", true, &[]));
+        assert!(skip_folder(&[A::Trash], "Deleted", false, &[]));
+        assert!(!skip_folder(&[A::Trash], "Deleted", true, &[]));
+        assert!(skip_folder(&[], "INBOX/Spam", false, &[]));
+        assert!(!skip_folder(&[], "INBOX/Rechnungen", false, &[]));
+        // below trash: by name, or below a folder the server marks as trash
+        assert!(skip_folder(&[], "Papierkorb/RECHNUNGEN 1", false, &[]));
+        assert!(skip_folder(&[], "Deleted/2024", false, &["Deleted".into()]));
+        assert!(!skip_folder(&[], "Deletedx/2024", false, &["Deleted".into()]));
     }
 
     #[test]
