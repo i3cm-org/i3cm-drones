@@ -5,7 +5,8 @@
 //! the three operations come from its configuration.
 //!
 //! Contract (per job, all with the job's lock):
-//! * input op `{id}` → `{worker, task, inputs: [{name, object, text?}]}`
+//! * input op `{id}` → `{worker, task, inputs: [{name, object, text?, sha256?}]}`
+//!   (`sha256`: the content must still have it, else `drone.input_changed`)
 //! * done op `{id, status, upload?, mediaType?, filename?, texts?, metrics?, toolVersion?}` (release)
 //! * fail op `{id, status: "failed" | "retry", errorId, description, hint?}` (release)
 //!
@@ -111,6 +112,13 @@ fn fetch_inputs(client: &Client, list: &[Value], dir: &Path) -> Result<Vec<Input
                 (client.download(object, &mut f).map_err(|e| infra_or_fail(e, &format!("content of {object}")))?, mt)
             }
         };
+        drop(f);
+        if let Some(want) = i["sha256"].as_str().filter(|w| !w.is_empty()) {
+            let got = i3cm_core_client::sha256_file(&path).map_err(|e| Step::Infra(format!("work file: {e}")))?;
+            if !got.eq_ignore_ascii_case(want.trim_start_matches("sha256:")) {
+                return Err(Step::Fail(fail("drone.input_changed", format!("input {name} ({object}) changed since the job named it"))));
+            }
+        }
         total += size;
         if total > MAX_INPUT_BYTES {
             return Err(Step::Fail(fail("drone.inputs_too_large", format!("inputs exceed {} MiB", MAX_INPUT_BYTES >> 20))));
@@ -506,6 +514,24 @@ mod tests {
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, r#"{"worker": "other", "inputs": []}"#, false);
         m.answer("POST /v1/modules/tpl/ops/fail", 409, r#"{"error_id": "lock.held"}"#, false);
         assert!(matches!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Infra(_)));
+    }
+
+    #[test]
+    fn an_input_that_changed_fails_the_job() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let m = Mock::start();
+        let client = Client::new(&m.base(), "t");
+        let work = std::env::temp_dir().join(format!("job-test5-{}", std::process::id()));
+        m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "text/plain"}}"#, false);
+        m.answer("GET /v1/objects/o1/content", 200, "Hallo Vorlage", false);
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+        m.answer("POST /v1/modules/tpl/ops/store", 200, "{}", false);
+        let good = i3cm_worker_host::package::sha256_hex(b"Hallo Vorlage");
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": [{"name": "template", "object": "o1", "sha256": good}]}).to_string(), false);
+        assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Done);
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": [{"name": "template", "object": "o1", "sha256": "00".repeat(32)}]}).to_string(), false);
+        assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("drone.input_changed".into()));
     }
 
     #[test]
