@@ -8,7 +8,8 @@
 //! * input op `{id}` → `{worker, task, inputs: [{name, object, text?, sha256?}]}`
 //!   (`sha256`: the content must still have it, else `drone.input_changed`)
 //! * done op `{id, status, upload?, mediaType?, filename?, texts?, metrics?, toolVersion?}` (release)
-//! * fail op `{id, status: "failed" | "retry", errorId, description, hint?}` (release)
+//! * fail op `{id, status: "failed" | "retry", errorId, description, error, hint?}` (release;
+//!   `error` is `errorId: description` in one line)
 //!
 //! An infrastructure failure releases the lock and writes nothing; so do the
 //! passing refusals of the core ([`PASSING`]: `lock.held`, `order.retry`,
@@ -301,7 +302,9 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         }
         Err(Step::Fail(f)) => {
             let status = if f.retry { "retry" } else { "failed" };
-            let mut body = json!({"id": job.object, "status": status, "errorId": f.error_id, "description": f.description.chars().take(2000).collect::<String>()});
+            let description: String = f.description.chars().take(2000).collect();
+            // `error` for modules that keep one line (mail:sent's sendError).
+            let mut body = json!({"id": job.object, "status": status, "errorId": f.error_id, "description": description, "error": format!("{}: {description}", f.error_id)});
             if let Some(h) = f.hint {
                 body["hint"] = json!(h);
             }
@@ -561,7 +564,9 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c2.port), "smtpSecurity": "none"}}]}).to_string(), false);
         let j2 = Granted { object: "j2".into(), lock: "L2".into(), expires_at: String::new() };
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &j2), Outcome::Failed("send.rejected".into()));
-        assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "failed");
+        let f = body(&m, "POST /v1/modules/mail/ops/sent");
+        assert_eq!(f["status"], "failed");
+        assert!(f["error"].as_str().unwrap().starts_with("send.rejected: "), "{f}");
         // a mail with a Bcc header is refused before any send
         let bcc = b"From: k@example.org\r\nBcc: x@example.org\r\nMessage-ID: <s3@x>\r\n\r\nx\r\n";
         m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(bcc), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
