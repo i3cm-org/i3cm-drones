@@ -67,7 +67,7 @@ impl Rendition {
         Rendition { outcome: RenditionOutcome::Skipped, ..Self::failed(tool, version, note, 0) }
     }
 
-    fn from_md(tool: &str, version: &str, source: &str, md: String, pages: u32, th: &Thresholds, tool_ms: u64) -> Self {
+    pub(crate) fn from_md(tool: &str, version: &str, source: &str, md: String, pages: u32, th: &Thresholds, tool_ms: u64) -> Self {
         let mdplain = to_mdplain(&md);
         let v = verdict(&mdplain, pages, th);
         let outcome = match v.grade {

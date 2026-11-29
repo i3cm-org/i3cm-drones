@@ -869,6 +869,7 @@ version = "0.1.0"
 dependencies = [
  "csv",
  "encoding_rs",
+ "flate2",
  "htmd",
  "i3cm-core-client",
  "i3cm-mdplain",
@@ -876,6 +877,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "ureq",
 ]
 

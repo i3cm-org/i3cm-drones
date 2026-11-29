@@ -22,4 +22,6 @@ csv = "1"
 encoding_rs = "0.8"
 
 [dev-dependencies]
+tar = "0.4"
+flate2 = "1"
 i3cm-core-client = { path = "../core-client", features = ["mock"] }

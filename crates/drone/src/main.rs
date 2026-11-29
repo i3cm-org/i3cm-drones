@@ -14,12 +14,16 @@
 //!                   --worker ... --runner ... [--lock-ttl 600] [--metrics note|fields]
 //!        --worker convert takes [--soffice PATH] (default: collabora/code image)
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
+//!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
+//!                   checked against --trusted HEXKEY ...; --allow-unsigned for development);
+//!                   a component without tools needs no --runner
 
 mod core;
 mod images;
 mod queue;
 mod runner;
 mod tools;
+mod wasm;
 mod worker;
 
 use queue::{DirSink, FileQueue, Record, Sink, Source};
@@ -48,6 +52,8 @@ struct Args {
     lock_ttl: u32,
     metrics: core::Metrics,
     soffice: String,
+    trusted: Vec<String>,
+    allow_unsigned: bool,
 }
 
 fn parse_args() -> Args {
@@ -65,12 +71,20 @@ fn parse_args() -> Args {
         lock_ttl: 600,
         metrics: core::Metrics::Note,
         soffice: worker::DEFAULT_SOFFICE.into(),
+        trusted: vec![],
+        allow_unsigned: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < v.len() {
         let val = v.get(i + 1).cloned().unwrap_or_default();
+        if v[i] == "--allow-unsigned" {
+            a.allow_unsigned = true;
+            i += 1;
+            continue;
+        }
         match v[i].as_str() {
+            "--trusted" => a.trusted.push(val),
             "--queue" => a.queue = val.into(),
             "--out" => a.out = val.into(),
             "--worker" => a.worker = val,
@@ -94,7 +108,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(17).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(20).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -102,7 +116,7 @@ fn parse_args() -> Args {
         i += 2;
     }
     // The text worker needs no runner; one thread does the work.
-    if a.worker == "text" && a.runners.is_empty() {
+    if (a.worker == "text" || a.worker.starts_with("wasm:")) && a.runners.is_empty() {
         a.runners.push(("none:0".into(), "none:0".into()));
     }
     if a.out.as_os_str().is_empty() || a.runners.is_empty() {
@@ -168,6 +182,13 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
         "docling" => Arc::new(worker::Docling { ocr_lang: "de,en".into(), threads: a.jobs, th }),
         "text" => Arc::new(worker::Text { th }),
         "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
+        w if w.starts_with("wasm:") => {
+            let w = wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
+            if w.needs_tools() && a.runners.iter().any(|(h, _)| h == "none:0") {
+                die("this worker calls tools: give --runner");
+            }
+            Arc::new(w)
+        }
         w => die(&format!("unknown worker {w}")),
     }
 }
@@ -187,7 +208,7 @@ fn main() {
         Some(url) => {
             std::fs::create_dir_all(&a.out).unwrap_or_else(|e| die(&format!("out: {e}")));
             let client = Arc::new(i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))));
-            let cs = core::CoreSource::new(client.clone(), &a.filter, &a.worker, a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
+            let cs = core::CoreSource::new(client.clone(), &a.filter, wk.name(), a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
                 .unwrap_or_else(|e| die(&format!("work dir: {e}")));
             let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()));
             (cs as Arc<dyn Source>, sink)

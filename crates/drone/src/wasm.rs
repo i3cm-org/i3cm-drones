@@ -1,0 +1,157 @@
+//! A worker component (`i3cm:worker`) as a worker of the frame: the
+//! component gets the document as input `content`, its tools reach the
+//! thread's runner through [`RunnerTools`], and its output becomes a
+//! [`Rendition`]. The frame's own verdict (from `mdplain`) fills in the
+//! figures; the outcome is the component's verdict.
+
+use crate::runner::{InfraError, Runner};
+use crate::tools::RunnerTools;
+use crate::worker::{timeout_for, Rendition, RenditionOutcome, Worker};
+use i3cm_mdplain::{to_mdplain, verdict, Thresholds};
+use i3cm_worker_host::package::{self, Manifest};
+use i3cm_worker_host::{Input, Limits, Loaded, RunError, Verdict, WorkerHost};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct WasmWorker {
+    host: WorkerHost,
+    loaded: Loaded,
+    manifest: Manifest,
+    th: Thresholds,
+}
+
+/// Media type from the file name the frame gave the work file.
+fn media_type(p: &Path) -> &'static str {
+    match p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("tif") | Some("tiff") => "image/tiff",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("md") => "text/markdown",
+        Some("txt") => "text/plain",
+        Some("html") | Some("htm") => "text/html",
+        Some("csv") => "text/csv",
+        _ => "application/octet-stream",
+    }
+}
+
+impl WasmWorker {
+    /// Loads a package file (`<file>.sig` next to it, if signed).
+    pub fn open(pkg_path: &Path, trusted: &[String], allow_unsigned: bool, th: Thresholds) -> Result<WasmWorker, String> {
+        let pkg = std::fs::read(pkg_path).map_err(|e| format!("{}: {e}", pkg_path.display()))?;
+        let sig = std::fs::read_to_string(format!("{}.sig", pkg_path.display())).ok();
+        let (manifest, wasm) = package::open(&pkg, sig.as_deref(), trusted, allow_unsigned).map_err(|e| e.to_string())?;
+        let host = WorkerHost::new()?;
+        let loaded = host.load(&wasm)?;
+        Ok(WasmWorker { host, loaded, manifest, th })
+    }
+
+    pub fn needs_tools(&self) -> bool {
+        !self.manifest.tools.is_empty()
+    }
+}
+
+impl Worker for WasmWorker {
+    fn name(&self) -> &str {
+        &self.manifest.name
+    }
+
+    fn tool_version(&self, _runner: &Runner) -> Result<String, InfraError> {
+        Ok(format!("{}@{}", self.manifest.name, self.manifest.version))
+    }
+
+    fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
+        let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        let groups: HashMap<String, Vec<Runner>> = self.manifest.tools.iter().map(|t| (t.clone(), vec![runner.clone()])).collect();
+        let tools = Arc::new(RunnerTools::new(groups, "/work", &std::env::temp_dir()));
+        let limits = Limits { budget: Duration::from_secs_f64(timeout_for(size) + 120.0), ..Limits::default() };
+        let inputs = [Input { name: "content".into(), media_type: media_type(input).into(), path: input.to_path_buf() }];
+        let task = serde_json::json!({"job": job}).to_string();
+        let r = self.host.run(&self.loaded, &task, &inputs, tools.clone(), &limits);
+        tools.cleanup();
+        let name = self.manifest.name.as_str();
+        match r {
+            Err(RunError::Infra(m)) => Err(InfraError(m)),
+            Err(RunError::Worker { error_id, description, .. }) => {
+                let mut f = Rendition::from_md(name, version, "wasm", String::new(), 1, &self.th, 0);
+                f.outcome = RenditionOutcome::Failed;
+                f.note = format!("{error_id}: {description}").chars().take(600).collect();
+                Ok(f)
+            }
+            Ok(out) => {
+                let text = |k: &str| out.texts.iter().find(|(n, _)| n == k).map(|(_, t)| t.clone());
+                let md = crate::images::strip_unsafe_links(&text("md").unwrap_or_default());
+                let pages = out.metrics.iter().find(|(k, _)| k == "pages").map(|(_, v)| *v as u32).unwrap_or(1).max(1);
+                let mut r = Rendition::from_md(name, out.tool_version.as_deref().unwrap_or(version), "wasm", md, pages, &self.th, out.duration.as_millis() as u64);
+                if let Some(p) = text("mdplain") {
+                    r.verdict = Some(verdict(&p, pages, &self.th));
+                    r.mdplain = p;
+                } else if r.mdplain.is_empty() {
+                    r.mdplain = to_mdplain(&r.md);
+                }
+                r.outcome = match out.verdict {
+                    Verdict::Ok => RenditionOutcome::Ok,
+                    Verdict::Poor => RenditionOutcome::Poor,
+                    Verdict::Empty => RenditionOutcome::Empty,
+                    Verdict::Skipped => RenditionOutcome::Skipped,
+                    Verdict::Failed => RenditionOutcome::Failed,
+                };
+                r.note = out.note.unwrap_or_default();
+                if r.outcome == RenditionOutcome::Ok {
+                    r.images = out.blobs.iter().map(|b| b.name.clone()).collect();
+                    r.image_data = out.blobs.into_iter().map(|b| (b.name, b.bytes)).collect();
+                }
+                Ok(r)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mdplain component as a package (unsigned, allowed here), built
+    /// from `workers/mdplain`.
+    fn mdplain_pkg() -> std::path::PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/mdplain");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        assert!(std::process::Command::new(cargo).args(["build", "--release", "--target", "wasm32-wasip2", "-q"]).current_dir(&root).status().unwrap().success());
+        let wasm = std::fs::read(root.join("target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm")).unwrap();
+        let manifest = std::fs::read(root.join("worker.json")).unwrap();
+        let sha = |b: &[u8]| package::sha256_hex(b);
+        let sums = format!("{}  worker.json\n{}  worker.wasm\n", sha(&manifest), sha(&wasm));
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+        for (n, d) in [("worker.json", manifest.as_slice()), ("worker.wasm", wasm.as_slice()), ("SHA256SUMS", sums.as_bytes())] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(d.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, n, d).unwrap();
+        }
+        let p = std::env::temp_dir().join(format!("drone-wasm-{}.tar.gz", std::process::id()));
+        std::fs::write(&p, b.into_inner().unwrap().finish().unwrap()).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_component_renders_through_the_frame() {
+        let pkg = mdplain_pkg();
+        assert!(WasmWorker::open(&pkg, &[], false, Thresholds::default()).err().unwrap().contains("worker.unsigned"), "unsigned refused by default");
+        let w = WasmWorker::open(&pkg, &[], true, Thresholds::default()).unwrap();
+        assert_eq!(w.name(), "mdplain");
+        assert!(!w.needs_tools());
+        let rn = Runner::new("none:0", "none:0");
+        assert_eq!(w.tool_version(&rn).unwrap(), "mdplain@0.1.0");
+        let input = std::env::temp_dir().join(format!("drone-wasm-in-{}.md", std::process::id()));
+        let md = "# Rechnung\n\nBetrag **120 €** fällig zum 1. Dezember, bitte überweisen Sie den Betrag auf das angegebene Konto. Vielen Dank.\n";
+        std::fs::write(&input, md).unwrap();
+        let r = w.render(&rn, &input, "j1", "v").unwrap();
+        assert_eq!(r.outcome, RenditionOutcome::Ok);
+        assert_eq!(r.mdplain, to_mdplain(md));
+        assert_eq!(r.tool, "mdplain");
+        assert_eq!(r.source, "wasm");
+    }
+}

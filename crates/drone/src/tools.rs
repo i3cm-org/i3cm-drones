@@ -133,7 +133,7 @@ mod tests {
                 let mut buf = Vec::new();
                 s.read_to_end(&mut buf).unwrap();
                 let id = format!("u{n}");
-                write!(s, "{id} {}\n", buf.len()).unwrap();
+                writeln!(s, "{id} {}", buf.len()).unwrap();
                 b.lock().unwrap().insert(id, buf);
             }
         });
