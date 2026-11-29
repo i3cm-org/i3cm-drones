@@ -1,0 +1,9 @@
+[package]
+name = "i3cm-mailpage"
+description = "A mail (.eml) as one HTML page: header, body with its inline images resolved, list of attachments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mail-parser = "1.0"

@@ -20,6 +20,8 @@ Workers: `ocrmypdf` (scans and images via `img2pdf`, with the text layer of digi
 | `crates/runner` | `i3cm-runner`, static (musl), amd64 and arm64 |
 | `crates/mdplain` | `md` → `mdplain` cutter and the verdict on a rendition (characters per page, replacement characters, empty) |
 | `crates/drone` | `i3cm-drone`: queue → worker → `md`, `mdplain`, record; or objects of a dms filter by lock → worker → `dms:render` |
+| `crates/mailpage` | a mail (`.eml`) as one HTML page: header, body with its `cid:` images resolved, attachments; scripts, frames and remote references taken out |
+| `workers/archive-pdf` | worker component: a mail as an archive PDF (PDF/A-2) through LibreOffice (tool `soffice`, `collabora/code`) |
 | `crates/worker-host` | host for worker components of the world `i3cm:worker` (`wit/worker.wit`, 0.1.0): no file system or network for the component, limits per run (memory, wall-clock budget, outputs, log), `run-tool` through the frame's runners |
 | `i3cm-drone --worker wasm:PKG` | runs a worker package in the frame: signature checked against `--trusted` keys (`--allow-unsigned` for development), tools of its manifest mapped to the thread's runner |
 | `i3cm-drone --worker worker:NAME` | fetches the installed package from the core (`GET /v1/workers/NAME/package`, signature from `I3cm-Signature`) and checks it the same way; with `--core` it works on the core's objects, with `--queue … --packages URL` only on local files |

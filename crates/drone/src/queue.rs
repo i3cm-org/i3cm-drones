@@ -125,6 +125,16 @@ impl Sink for DirSink {
         if matches!(r.outcome, RenditionOutcome::Ok | RenditionOutcome::Poor | RenditionOutcome::Empty) {
             fs::write(self.out.join("md").join(format!("{}.md", rec.key)), &r.md)?;
             fs::write(self.out.join("mdplain").join(format!("{}.md", rec.key)), &r.mdplain)?;
+            // Files a worker wrote (images, an archive PDF) under files/<key>/.
+            if !r.image_data.is_empty() {
+                let dir = self.out.join("files").join(&rec.key);
+                fs::create_dir_all(&dir)?;
+                for (name, bytes) in &r.image_data {
+                    if !name.contains('/') && !name.starts_with('.') {
+                        fs::write(dir.join(name), bytes)?;
+                    }
+                }
+            }
         }
         let mut line = serde_json::to_string(rec).map_err(std::io::Error::other)?;
         line.push('\n');

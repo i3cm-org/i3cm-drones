@@ -1,0 +1,1 @@
+{"name": "archive-pdf", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "description": "A mail (.eml) as an archive PDF (PDF/A-2): header, body with its inline images, list of attachments; through LibreOffice", "tools": ["soffice"], "inputs": ["eml"]}

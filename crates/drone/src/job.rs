@@ -232,6 +232,10 @@ fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
         body.insert("metrics".into(), Value::Object(out.metrics.iter().map(|(k, v)| (k.clone(), json!(v))).collect()));
     }
     body.insert("toolVersion".into(), json!(out.tool_version.clone().unwrap_or_else(|| wk.name_version())));
+    if let Some(n) = out.note.as_deref().filter(|n| !n.is_empty()) {
+        body.insert("note".into(), json!(n));
+        body.insert("warnings".into(), json!(n.split("; ").collect::<Vec<_>>()));
+    }
     Ok(Value::Object(body))
 }
 
@@ -303,6 +307,10 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         Ok(body) => match report(&cfg.done_op, &body) {
             Ok(()) => {
                 forget();
+                // The module read the upload; it is not needed any more.
+                if let Some(u) = body["upload"].as_str() {
+                    let _ = client.delete(&format!("/v1/uploads/{u}"));
+                }
                 return Outcome::Done;
             }
             Err(e @ Error::Refused { .. }) => Err(infra_or_fail(e, &cfg.done_op)),
