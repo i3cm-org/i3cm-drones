@@ -16,7 +16,11 @@
 //! usage: i3cm-imap --mailboxes FILE --secrets FILE --mailbox NAME
 //!                  [--folder F]... | [--folders all [--include-trash]]
 //!                  --server URL --token-file FILE (--target-mailbox ID | --room ID)
-//!                  --state FILE [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run]
+//!                  --state FILE [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run] [--new-only]
+//!
+//! `--new-only` leaves alone what a folder held when the first such run saw
+//! it and takes only messages that arrived later (for a standing run next to
+//! a mailbox that was imported only in part).
 
 mod big;
 
@@ -84,6 +88,10 @@ struct Entry {
 struct FolderState {
     uid_validity: u32,
     done: BTreeMap<u32, Entry>,
+    /// With `--new-only`: messages up to this UID are left alone (the
+    /// highest UID when the first such run saw the folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_after: Option<u32>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -147,6 +155,7 @@ struct Args {
     batch: usize,
     max_bytes: u64,
     dry_run: bool,
+    new_only: bool,
 }
 
 fn die(msg: &str) -> ! {
@@ -170,6 +179,7 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         batch: 20,
         max_bytes: u64::MAX,
         dry_run: false,
+        new_only: false,
     };
     let mut i = 0;
     while i < v.len() {
@@ -198,6 +208,10 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
                 a.dry_run = true;
                 step = 1;
             }
+            "--new-only" => {
+                a.new_only = true;
+                step = 1;
+            }
             o => return Err(format!("unknown argument {o}")),
         }
         i += step;
@@ -220,6 +234,13 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
 fn message_key(target: &str, mailbox: &str, folder: &str, uid_validity: u32, uid: u32) -> String {
     // v3: mail 0.3c takes the original as an upload (another request body).
     idempotency_key(&["i3cm-imap", "v3", target, mailbox, folder, &uid_validity.to_string(), &uid.to_string()])
+}
+
+/// `--new-only`: keeps the UIDs above the folder's baseline; the first such
+/// run sets the baseline to the highest UID it sees (`all` is ascending).
+fn keep_new(all: &mut Vec<u32>, fs: &mut FolderState) {
+    let after = *fs.new_after.get_or_insert(all.last().copied().unwrap_or(0));
+    all.retain(|u| *u > after);
 }
 
 /// UIDs not yet handled (failed and deferred ones are tried again), ascending.
@@ -419,6 +440,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
     if fs.uid_validity != 0 && fs.uid_validity != uv {
         eprintln!("i3cm-imap: {folder}: UIDVALIDITY changed ({} → {uv}); the folder starts again", fs.uid_validity);
         fs.done.clear();
+        fs.new_after = None;
     }
     fs.uid_validity = uv;
     let mut all: Vec<u32> = match session.uid_search("ALL") {
@@ -429,6 +451,9 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
         }
     };
     all.sort_unstable();
+    if a.new_only {
+        keep_new(&mut all, fs);
+    }
     let todo: Vec<u32> = pending(&all, &fs.done).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
     eprintln!("i3cm-imap: {} / {folder}: {} messages, {} handled before, {} to do now{}", def.name, all.len(), fs.done.len(), todo.len(), if a.dry_run { " (dry run)" } else { "" });
     let target = a.target.clone().unwrap_or(Target::Mailbox(String::new()));
@@ -791,5 +816,27 @@ mod tests {
         assert!(stripped.len() < 200, "stripped keeps headers only: {}", stripped.len());
         assert_eq!(m.assembled(parts[0]["upload"].as_str().unwrap()), data);
         assert_eq!(m.assembled(body["upload"].as_str().unwrap()).len(), raw.len());
+    }
+
+    #[test]
+    fn new_only_state_survives_and_old_states_load() {
+        let old = r#"{"uid_validity":7,"done":{}}"#;
+        let f: FolderState = serde_json::from_str(old).unwrap();
+        assert_eq!(f.new_after, None);
+        let f = FolderState { uid_validity: 7, done: BTreeMap::new(), new_after: Some(42) };
+        let back: FolderState = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert_eq!(back.new_after, Some(42));
+        let mut fs = FolderState::default();
+        let mut all = vec![3, 5, 9];
+        keep_new(&mut all, &mut fs);
+        assert!(all.is_empty(), "first run: baseline only");
+        assert_eq!(fs.new_after, Some(9));
+        let mut all = vec![3, 5, 9, 10, 12];
+        keep_new(&mut all, &mut fs);
+        assert_eq!(all, vec![10, 12], "later: only what arrived");
+        let mut empty = FolderState::default();
+        let mut none: Vec<u32> = vec![];
+        keep_new(&mut none, &mut empty);
+        assert_eq!(empty.new_after, Some(0), "an empty folder takes everything that comes");
     }
 }
