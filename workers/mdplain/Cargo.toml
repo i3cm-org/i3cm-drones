@@ -1,0 +1,22 @@
+[package]
+name = "i3cm-worker-mdplain"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Worker component (i3cm:worker): Markdown to mdplain"
+
+# Built for wasm32-wasip2 only, outside the native workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.63"
+i3cm-mdplain = { path = "../../crates/mdplain", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

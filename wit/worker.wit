@@ -1,0 +1,81 @@
+/// Draft of the world of i3cm workers, proposed to the i3cm core (where it will
+/// live next to `module.wit`). Until the core fixes it, the version stays a
+/// pre-release.
+///
+/// A worker turns inputs (the content of a document, uploads) into texts,
+/// output blobs and a verdict. The same component runs in the core (preview,
+/// without tools) and in a drone frame, where `run-tool` reaches a runner in a
+/// tool container.
+package i3cm:worker@0.1.0-draft;
+
+interface types {
+  /// One input as the host names it; read it with `read-input`.
+  record input-ref {
+    name: string,
+    media-type: string,
+    size: u64,
+  }
+
+  /// A file to place in the tool's working directory before the command runs:
+  /// either one of the inputs (`input`, by name) or bytes from the worker.
+  record tool-file {
+    path: string,
+    input: option<string>,
+    bytes: option<list<u8>>,
+  }
+
+  record tool-result {
+    exit-code: option<s32>,
+    signal: option<s32>,
+    timed-out: bool,
+    duration-ms: u64,
+    /// Cut to 64 KiB each.
+    stdout: string,
+    stderr: string,
+    /// Files the command left in its working directory (relative paths);
+    /// fetch them with `fetch-tool-file`.
+    files: list<string>,
+  }
+
+  enum verdict { ok, poor, empty, skipped, failed }
+
+  record output {
+    verdict: verdict,
+    /// Texts by type, e.g. ("md", …), ("mdplain", …).
+    texts: list<tuple<string, string>>,
+    /// Names of blobs written with `write-output`.
+    blobs: list<string>,
+    /// Figures, e.g. ("pages", 3), ("chars", 1200), ("tables", 1).
+    metrics: list<tuple<string, u64>>,
+    note: option<string>,
+    tool-version: option<string>,
+  }
+
+  record error {
+    error-id: string,
+    description: string,
+    hint: option<string>,
+  }
+}
+
+interface host {
+  use types.{tool-file, tool-result, error};
+
+  /// Up to `len` bytes of the input `name` from `offset`; fewer at the end.
+  read-input: func(name: string, offset: u64, len: u32) -> result<list<u8>, error>;
+  /// An output blob (an image of the rendition, a converted file).
+  write-output: func(name: string, media-type: string, bytes: list<u8>) -> result<_, error>;
+  log: func(line: string);
+  /// Runs `cmd` in the tool container `tool` (a logical name the host maps
+  /// to a runner). Not available in the core's preview (`worker.needs_tools`).
+  run-tool: func(tool: string, cmd: string, args: list<string>, env: list<tuple<string, string>>,
+                 files: list<tool-file>, timeout-s: u32) -> result<tool-result, error>;
+  /// A file the last `run-tool` of `tool` produced.
+  fetch-tool-file: func(tool: string, path: string) -> result<list<u8>, error>;
+}
+
+world worker {
+  use types.{input-ref, output, error};
+  import host;
+  export run: func(task: string, inputs: list<input-ref>) -> result<output, error>;
+}

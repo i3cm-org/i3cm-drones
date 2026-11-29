@@ -1,0 +1,13 @@
+[package]
+name = "i3cm-worker-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host for worker components (i3cm:worker) in the drone frame"
+
+[dependencies]
+wasmtime = "51"
+wasmtime-wasi = "51"
+
+[dev-dependencies]
+i3cm-mdplain = { path = "../mdplain" }
