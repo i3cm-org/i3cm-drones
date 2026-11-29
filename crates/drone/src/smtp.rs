@@ -13,7 +13,7 @@
 use i3cm_core_client::{Client, Error};
 use lettre::address::Envelope;
 use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
 use lettre::{Address, SmtpTransport, Transport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -67,6 +67,8 @@ struct Entry {
 pub struct SmtpSender {
     secrets: BTreeMap<String, String>,
     plain_hosts: Vec<String>,
+    /// A further root certificate (PEM) to trust, e.g. a test CA.
+    ca: Option<Vec<u8>>,
     journal: PathBuf,
     /// Least time between two sends through one mailbox.
     gap: Duration,
@@ -103,13 +105,22 @@ pub fn now_rfc3339() -> String {
 }
 
 impl SmtpSender {
-    pub fn new(secrets: &Path, journal: &Path, plain_hosts: Vec<String>, per_minute: u32) -> Result<SmtpSender, String> {
+    pub fn new(secrets: &Path, journal: &Path, plain_hosts: Vec<String>, per_minute: u32, ca: Option<&Path>) -> Result<SmtpSender, String> {
+        let ca = match ca {
+            Some(p) => {
+                let pem = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                Certificate::from_pem(&pem).map_err(|e| format!("{}: {e}", p.display()))?;
+                Some(pem)
+            }
+            None => None,
+        };
         i3cm_core_client::check_private(secrets).map_err(|e| e.to_string())?;
         let secrets: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(secrets).map_err(|_| "secrets unreadable".to_string())?).map_err(|_| "secrets malformed".to_string())?;
         std::fs::create_dir_all(journal).map_err(|e| format!("journal: {e}"))?;
         Ok(SmtpSender {
             secrets,
             plain_hosts,
+            ca,
             journal: journal.to_path_buf(),
             gap: Duration::from_secs_f64(60.0 / per_minute.max(1) as f64),
             last: Mutex::new(HashMap::new()),
@@ -191,7 +202,13 @@ impl SmtpSender {
             }
             last.insert(mb.id.clone(), Instant::now());
         }
-        let tls = || TlsParameters::new(mb.host.clone()).map_err(|e| e.to_string());
+        let tls = || {
+            let mut b = TlsParameters::builder(mb.host.clone());
+            if let Some(pem) = &self.ca {
+                b = b.add_root_certificate(Certificate::from_pem(pem).map_err(|e| e.to_string())?);
+            }
+            b.build_rustls().map_err(|e| e.to_string())
+        };
         let builder = match mb.security {
             Security::Tls => match tls() {
                 Ok(p) => SmtpTransport::builder_dangerous(&mb.host).tls(Tls::Wrapper(p)),
@@ -209,6 +226,11 @@ impl SmtpSender {
             Ok(r) => {
                 let response = format!("{} {}", r.code(), r.message().collect::<Vec<_>>().join(" "));
                 self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone() });
+                // Test hook for the acceptance test "crash between SMTP and the report".
+                if std::env::var_os("I3CM_DRONE_TEST_ABORT_AFTER_SMTP").is_some() {
+                    eprintln!("smtp: test hook: aborting after the server accepted {message_id}");
+                    std::process::abort();
+                }
                 Sent::Accepted(response)
             }
             Err(e) => {
@@ -306,7 +328,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let s = dir.join("secrets.json");
         i3cm_core_client::write_private(&s, br#"{"mb-1": "pw"}"#).unwrap();
-        SmtpSender::new(&s, &dir.join("journal"), vec!["127.0.0.1".into()], 6000).unwrap()
+        SmtpSender::new(&s, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, None).unwrap()
     }
 
     fn mb(port: u16) -> Mailbox {

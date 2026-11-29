@@ -29,7 +29,7 @@
 //!        --mode job (with --core): jobs of a module's --filter; --input-op, --done-op,
 //!                   --fail-op name the module's operations (ns:op), --done-status the
 //!                   word for success (done); the worker is a component (worker:/wasm:)
-//!                   or smtp (--secrets FILE, [--smtp-plain-hosts H,H] [--smtp-rate N/min]).
+//!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min]).
 
 mod core;
 mod job;
@@ -73,6 +73,7 @@ struct Args {
     secrets: PathBuf,
     smtp_plain_hosts: Vec<String>,
     smtp_rate: u32,
+    smtp_ca: Option<PathBuf>,
     token_file: PathBuf,
     filter: String,
     lock_ttl: u32,
@@ -103,6 +104,7 @@ fn parse_args() -> Args {
         secrets: PathBuf::new(),
         smtp_plain_hosts: vec![],
         smtp_rate: 30,
+        smtp_ca: None,
         token_file: PathBuf::new(),
         filter: String::new(),
         lock_ttl: 600,
@@ -145,6 +147,7 @@ fn parse_args() -> Args {
             "--done-status" => a.done_status = val,
             "--secrets" => a.secrets = val.into(),
             "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--smtp-ca" => a.smtp_ca = Some(val.into()),
             "--smtp-rate" => a.smtp_rate = val.parse().unwrap_or_else(|_| die("--smtp-rate N (mails per minute and mailbox)")),
             "--soffice" => a.soffice = val,
             "--token-file" => a.token_file = val.into(),
@@ -315,7 +318,7 @@ fn job_mode(a: &Args) -> ! {
         if a.secrets.as_os_str().is_empty() {
             die("--worker smtp needs --secrets FILE (credentialRef → password, mode 0600)");
         }
-        let sender = smtp::SmtpSender::new(&a.secrets, &a.out.join("journal"), a.smtp_plain_hosts.clone(), a.smtp_rate).unwrap_or_else(|e| die(&format!("smtp: {e}")));
+        let sender = smtp::SmtpSender::new(&a.secrets, &a.out.join("journal"), a.smtp_plain_hosts.clone(), a.smtp_rate, a.smtp_ca.as_deref()).unwrap_or_else(|e| die(&format!("smtp: {e}")));
         cfg.worker = "smtp".into();
         eprintln!("i3cm-drone: job mode, filter {}, smtp, ops {} / {} / {}", cfg.filter, cfg.input_op, cfg.done_op, cfg.fail_op);
         let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Smtp(&sender), &work, deadline, &stop);

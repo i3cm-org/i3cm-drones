@@ -3,7 +3,8 @@
 //! gets its own working directory on one of them, its files are placed
 //! through port B, and the command runs there. The directory of the last
 //! call per tool stays until the next call or [`RunnerTools::cleanup`], so
-//! the worker can fetch what the tool produced.
+//! the worker can fetch what the tool produced. `{cwd}` in arguments and
+//! environment values becomes that working directory.
 
 use crate::runner::{InfraError, Runner, Task};
 use i3cm_worker_host::{ToolError, ToolOutcome, ToolRequest, ToolSource, Tools};
@@ -76,8 +77,11 @@ impl Tools for RunnerTools {
             r.place(&id, &format!("{dir}/{rel}")).map_err(infra)?;
         }
         let mut task = Task::new(&req.cmd, &[], &dir, req.timeout_s as f64);
-        task.args = req.args.clone();
-        task.env = req.env.iter().cloned().collect();
+        // `{cwd}` stands for the call's working directory (a worker does not
+        // know it; LibreOffice wants an absolute profile URL, for example).
+        let cwd = |v: &str| v.replace("{cwd}", &dir);
+        task.args = req.args.iter().map(|a| cwd(a)).collect();
+        task.env = req.env.iter().map(|(k, v)| (k.clone(), cwd(v))).collect();
         let o = r.run(&task).map_err(infra)?;
         self.last.lock().unwrap().insert(tool.to_string(), (r, dir));
         if let Some(e) = o.error {
@@ -196,8 +200,8 @@ mod tests {
         std::fs::write(&input, b"%PDF").unwrap();
         let req = ToolRequest {
             cmd: "ocrmypdf".into(),
-            args: vec!["in.pdf".into()],
-            env: vec![("OMP_THREAD_LIMIT".into(), "1".into())],
+            args: vec!["in.pdf".into(), "-env:UserInstallation=file://{cwd}/profile".into()],
+            env: vec![("OMP_THREAD_LIMIT".into(), "1".into()), ("HOME".into(), "{cwd}".into())],
             files: vec![("in.pdf".into(), ToolSource::Input(input)), ("cfg/x.txt".into(), ToolSource::Bytes(b"cfg".to_vec()))],
             timeout_s: 30,
         };
@@ -207,7 +211,8 @@ mod tests {
         assert_eq!(tools.fetch("ocrmypdf", "out.txt").unwrap(), b"tool output");
         assert_eq!(tools.fetch("ocrmypdf", "in.pdf").unwrap(), b"%PDF");
         let run = fk.log.lock().unwrap().iter().find(|l| l.starts_with("/run")).cloned().unwrap();
-        assert!(run.contains("\"OMP_THREAD_LIMIT\":\"1\"") && run.contains("\"args\":[\"in.pdf\"]"), "{run}");
+        assert!(run.contains("\"OMP_THREAD_LIMIT\":\"1\"") && run.contains("\"args\":[\"in.pdf\",\"-env:UserInstallation=file:///work/wt-"), "{run}");
+        assert!(!run.contains("{cwd}") && run.contains("\"HOME\":\"/work/wt-"), "{run}");
         tools.cleanup();
         assert!(fk.log.lock().unwrap().iter().any(|l| l.starts_with("/remove")));
         assert!(matches!(tools.fetch("ocrmypdf", "out.txt"), Err(ToolError::Refused { .. })));
