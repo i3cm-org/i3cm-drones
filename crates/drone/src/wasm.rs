@@ -42,7 +42,12 @@ impl WasmWorker {
     pub fn open(pkg_path: &Path, trusted: &[String], allow_unsigned: bool, th: Thresholds) -> Result<WasmWorker, String> {
         let pkg = std::fs::read(pkg_path).map_err(|e| format!("{}: {e}", pkg_path.display()))?;
         let sig = std::fs::read_to_string(format!("{}.sig", pkg_path.display())).ok();
-        let (manifest, wasm) = package::open(&pkg, sig.as_deref(), trusted, allow_unsigned).map_err(|e| e.to_string())?;
+        Self::from_bytes(&pkg, sig.as_deref(), trusted, allow_unsigned, th)
+    }
+
+    /// Loads a package from memory (as `GET /v1/workers/{name}/package` gives it).
+    pub fn from_bytes(pkg: &[u8], sig: Option<&str>, trusted: &[String], allow_unsigned: bool, th: Thresholds) -> Result<WasmWorker, String> {
+        let (manifest, wasm) = package::open(pkg, sig, trusted, allow_unsigned).map_err(|e| e.to_string())?;
         let host = WorkerHost::new()?;
         let loaded = host.load(&wasm)?;
         Ok(WasmWorker { host, loaded, manifest, th })
@@ -60,6 +65,10 @@ impl Worker for WasmWorker {
 
     fn tool_version(&self, _runner: &Runner) -> Result<String, InfraError> {
         Ok(format!("{}@{}", self.manifest.name, self.manifest.version))
+    }
+
+    fn needs_runner(&self) -> bool {
+        self.needs_tools()
     }
 
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {

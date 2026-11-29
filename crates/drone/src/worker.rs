@@ -97,6 +97,10 @@ pub trait Worker: Send + Sync {
     fn tool_version(&self, runner: &Runner) -> Result<String, InfraError>;
     /// Renders one document. `Err` only for infrastructure trouble.
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError>;
+    /// Whether the worker calls a tool on a runner (the text worker does not).
+    fn needs_runner(&self) -> bool {
+        true
+    }
 }
 
 fn first_line(s: &str) -> String {
@@ -524,6 +528,10 @@ impl Worker for Text {
 
     fn tool_version(&self, _runner: &Runner) -> Result<String, InfraError> {
         Ok(format!("i3cm-drone {}", env!("CARGO_PKG_VERSION")))
+    }
+
+    fn needs_runner(&self) -> bool {
+        false
     }
 
     fn render(&self, _runner: &Runner, input: &Path, _job: &str, version: &str) -> Result<Rendition, InfraError> {

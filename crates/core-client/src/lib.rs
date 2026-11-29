@@ -196,6 +196,14 @@ pub struct Granted {
     pub expires_at: String,
 }
 
+/// A worker package as the core hands it out.
+#[derive(Debug, Clone)]
+pub struct WorkerPackage {
+    pub bytes: Vec<u8>,
+    pub signature: Option<String>,
+    pub version: Option<String>,
+}
+
 /// One filter event: `{"seq", "kind", "id", "filter"}` (`id` is the object).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -392,6 +400,41 @@ impl Client {
             }
         }
         Err(Error::Infra(format!("download {object}: no answer")))
+    }
+
+    /// The drone's own entry (`GET /v1/drones/me`): configuration
+    /// (`config.filters`, `config.worker`, …), state, errors, queue.
+    pub fn drone_me(&self) -> Result<Value, Error> {
+        self.get("/v1/drones/me").map(|r| r.body)
+    }
+
+    /// A worker package (`GET /v1/workers/{name}/package`): the bytes, the
+    /// signature (`I3cm-Signature`, hex) and the version, as the core has them.
+    /// The caller verifies the signature.
+    pub fn worker_package(&self, name: &str) -> Result<WorkerPackage, Error> {
+        let path = format!("/v1/workers/{name}/package");
+        for attempt in 0..RETRIES {
+            if attempt > 0 {
+                std::thread::sleep(self.backoff * (1 << attempt));
+            }
+            match self.req("GET", &path).call() {
+                Ok(resp) => {
+                    let signature = resp.header("I3cm-Signature").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                    let version = resp.header("I3cm-Worker-Version").map(String::from);
+                    let mut bytes = Vec::new();
+                    resp.into_reader().take(64 << 20).read_to_end(&mut bytes).map_err(|e| Error::Infra(format!("worker package: {e}")))?;
+                    return Ok(WorkerPackage { bytes, signature, version });
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let e = classify(code, &resp.into_string().unwrap_or_default());
+                    if !matches!(e, Error::Infra(_)) {
+                        return Err(e);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        Err(Error::Infra(format!("worker package {name}: no answer")))
     }
 
     /// `POST /v1/locks {"filter", "limit": 1, "mode": "write", "ttl"}`, up to
@@ -667,5 +710,20 @@ mod tests {
         assert!(last.contains("wait=60") && last.contains("after=40"), "{last}");
         m.answer("GET /v1/filters/dms:needsMdOcr/events", 400, r#"{"error_id":"events.gone"}"#, false);
         assert_eq!(c.wait_events("@dms:needsMdOcr", Some("1"), 5).unwrap_err().error_id(), "events.gone");
+    }
+
+    #[test]
+    fn drone_me_and_worker_package() {
+        let m = Mock::start();
+        let c = client(&m);
+        m.answer("GET /v1/drones/me", 200, r#"{"name":"ocr-1","config":{"filters":["dms:needsMdOcr"],"worker":"ocrmypdf"}}"#, false);
+        assert_eq!(c.drone_me().unwrap()["config"]["filters"][0], "dms:needsMdOcr");
+        m.answer("GET /v1/workers/mdplain/package", 200, "PKGBYTES", false);
+        let p = c.worker_package("mdplain").unwrap();
+        assert_eq!((p.bytes.as_slice(), p.signature.as_deref()), (b"PKGBYTES".as_slice(), None));
+        m.answer("GET /v1/workers/nope/package", 404, r#"{"error_id":"worker.not_found"}"#, false);
+        assert_eq!(c.worker_package("nope").unwrap_err().error_id(), "worker.not_found");
+        m.answer("GET /v1/drones/me", 404, r#"{"error_id":"drone.not_a_drone"}"#, false);
+        assert_eq!(c.drone_me().unwrap_err().error_id(), "drone.not_a_drone");
     }
 }

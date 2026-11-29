@@ -16,7 +16,10 @@
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
 //!                   checked against --trusted HEXKEY ...; --allow-unsigned for development);
-//!                   a component without tools needs no --runner
+//!                   a component without tools needs no --runner;
+//!        --worker worker:NAME fetches the package from the core (GET /v1/workers/NAME/package).
+//!        With --core, a missing --filter or --worker is taken from the drone's
+//!        configuration (base:DroneConfig, GET /v1/drones/me).
 
 mod core;
 mod images;
@@ -60,7 +63,7 @@ fn parse_args() -> Args {
     let mut a = Args {
         queue: PathBuf::new(),
         out: PathBuf::new(),
-        worker: "ocrmypdf".into(),
+        worker: String::new(),
         runners: vec![],
         max_minutes: f64::INFINITY,
         langs: "deu+eng".into(),
@@ -115,19 +118,26 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
-    // The text worker needs no runner; one thread does the work.
-    if (a.worker == "text" || a.worker.starts_with("wasm:")) && a.runners.is_empty() {
-        a.runners.push(("none:0".into(), "none:0".into()));
-    }
-    if a.out.as_os_str().is_empty() || a.runners.is_empty() {
-        die("--out and at least one --runner are required");
+    if a.out.as_os_str().is_empty() {
+        die("--out is required");
     }
     match &a.core {
         None if a.queue.as_os_str().is_empty() => die("--queue (files) or --core (core) is required"),
-        Some(_) if a.filter.is_empty() || a.token_file.as_os_str().is_empty() => die("--core needs --filter and --token-file"),
+        Some(_) if a.token_file.as_os_str().is_empty() => die("--core needs --token-file"),
         _ => {}
     }
     a
+}
+
+/// Workers that run inside the drone (text, components without tools) need
+/// no runner: one thread does the work. The others need at least one.
+fn check_runners(a: &mut Args, needs_runner: bool) {
+    if a.runners.is_empty() {
+        if needs_runner {
+            die("at least one --runner is required for this worker");
+        }
+        a.runners.push(("none:0".into(), "none:0".into()));
+    }
 }
 
 fn die(msg: &str) -> ! {
@@ -175,18 +185,48 @@ struct Stats {
     runners_down: Vec<String>,
 }
 
+/// Fills a missing `--filter` / `--worker` from `base:DroneConfig`.
+fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
+    if !a.filter.is_empty() && !a.worker.is_empty() {
+        return;
+    }
+    let me = client.drone_me().unwrap_or_else(|e| die(&format!("GET /v1/drones/me: {e}")));
+    let cfg = &me["config"];
+    if a.filter.is_empty() {
+        let filters: Vec<&str> = cfg["filters"].as_array().map(|f| f.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+        match filters.as_slice() {
+            [] => die("no --filter and no filters in the drone's configuration"),
+            [f, rest @ ..] => {
+                if !rest.is_empty() {
+                    eprintln!("i3cm-drone: configuration names {} filters; this frame works on the first, {f}", filters.len());
+                }
+                a.filter = format!("@{}", f.trim_start_matches('@'));
+            }
+        }
+    }
+    if a.worker.is_empty() {
+        let w = cfg["worker"].as_str().unwrap_or_else(|| die("no --worker and no worker in the drone's configuration"));
+        a.worker = if ["ocrmypdf", "docling", "text", "convert"].contains(&w) { w.to_string() } else { format!("worker:{w}") };
+    }
+    eprintln!("i3cm-drone: configuration of {}: filter {}, worker {}", me["name"].as_str().unwrap_or("?"), a.filter, a.worker);
+}
+
 fn make_worker(a: &Args) -> Arc<dyn Worker> {
     let th = i3cm_mdplain::Thresholds::default();
     match a.worker.as_str() {
+        w if w.starts_with("worker:") => {
+            let url = a.core.as_deref().unwrap_or_else(|| die("--worker worker:NAME needs --core"));
+            let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+            let p = client.worker_package(&w[7..]).unwrap_or_else(|e| die(&format!("worker package {}: {e}", &w[7..])));
+            let wk = wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
+            Arc::new(wk)
+        }
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
         "docling" => Arc::new(worker::Docling { ocr_lang: "de,en".into(), threads: a.jobs, th }),
         "text" => Arc::new(worker::Text { th }),
         "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
         w if w.starts_with("wasm:") => {
             let w = wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
-            if w.needs_tools() && a.runners.iter().any(|(h, _)| h == "none:0") {
-                die("this worker calls tools: give --runner");
-            }
             Arc::new(w)
         }
         w => die(&format!("unknown worker {w}")),
@@ -194,8 +234,15 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
 }
 
 fn main() {
-    let a = parse_args();
+    let mut a = parse_args();
+    if let Some(url) = &a.core {
+        let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+        apply_config(&mut a, &client);
+    } else if a.worker.is_empty() {
+        a.worker = "ocrmypdf".into();
+    }
     let wk = make_worker(&a);
+    check_runners(&mut a, wk.needs_runner());
     let started = Instant::now();
     let deadline = started + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9));
     let stop = Arc::new(AtomicBool::new(false));
