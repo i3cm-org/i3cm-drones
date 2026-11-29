@@ -163,7 +163,7 @@ mod tests {
         let keys = vec![pubhex];
         let pkg = pack(M, b"\0asm", false);
         let sig = sign(&k, &pkg);
-        let (m, wasm) = open(&pkg, Some(&sig), std::slice::from_ref(&pubhex), false).unwrap();
+        let (m, wasm) = open(&pkg, Some(&sig), &keys, false).unwrap();
         assert_eq!((m.name.as_str(), wasm.as_slice()), ("mdplain", b"\0asm".as_slice()));
         assert_eq!(open(&pkg, None, &keys, false).unwrap_err().error_id, "worker.unsigned");
         assert!(open(&pkg, None, &[], true).is_ok(), "unsigned only when allowed");
