@@ -55,11 +55,10 @@ impl Guest for ArchivePdf {
         let input = inputs.iter().find(|i| i.name == "eml").or(inputs.first()).ok_or_else(|| err("worker.no_input", "no input given".into(), Some("pass the mail as input `eml`")))?;
         let eml = read_all(input)?;
         let page = i3cm_mailpage::render(&eml).map_err(|e| err("worker.bad_input", format!("not a mail: {e}"), None))?;
-        let mut files = vec![ToolFile { path: "page.html".into(), input: None, bytes: Some(page.html.into_bytes()) }];
+        // The inline images are in the page as data: URIs (LibreOffice does
+        // not load linked files when it converts headless).
+        let files = vec![ToolFile { path: "page.html".into(), input: None, bytes: Some(page.html.into_bytes()) }];
         let images = page.files.len() as u64;
-        for (name, bytes) in page.files {
-            files.push(ToolFile { path: name, input: None, bytes: Some(bytes) });
-        }
         let args: Vec<String> = [
             "-env:UserInstallation=file://{cwd}/profile",
             "--headless",
