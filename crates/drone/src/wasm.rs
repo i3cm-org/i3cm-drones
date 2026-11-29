@@ -75,6 +75,10 @@ impl Worker for WasmWorker {
         self.needs_tools()
     }
 
+    fn input_name(&self) -> &str {
+        &self.input_name
+    }
+
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
         let groups: HashMap<String, Vec<Runner>> = self.manifest.tools.iter().map(|t| (t.clone(), vec![runner.clone()])).collect();

@@ -279,14 +279,20 @@ impl CoreSink {
 }
 
 /// Werkzeugfamilie in `dms:Rendition.mdStage` for a worker.
-pub fn stage_of(worker: &str) -> &'static str {
+/// The rung of the ladder a worker stands for, as dms records it; `None`
+/// for a worker the frame does not know (the core mode refuses it).
+pub fn known_stage(worker: &str) -> Option<&'static str> {
     match worker {
-        "docling" => "docling",
-        "ocrmypdf" => "ocr",
-        "convert" => "convert",
-        "text" => "text",
-        _ => "text",
+        "docling" => Some("docling"),
+        "ocrmypdf" => Some("ocr"),
+        "convert" => Some("convert"),
+        "text" => Some("text"),
+        _ => None,
     }
+}
+
+pub fn stage_of(worker: &str) -> &'static str {
+    known_stage(worker).expect("the core mode checks the worker's stage before it starts")
 }
 
 fn outcome_str(o: RenditionOutcome) -> &'static str {

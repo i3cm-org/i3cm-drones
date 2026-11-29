@@ -101,6 +101,10 @@ pub trait Worker: Send + Sync {
     fn needs_runner(&self) -> bool {
         true
     }
+    /// Name of the input the document goes in as (components only).
+    fn input_name(&self) -> &str {
+        "content"
+    }
 }
 
 fn first_line(s: &str) -> String {

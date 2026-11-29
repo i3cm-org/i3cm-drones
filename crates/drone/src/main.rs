@@ -254,6 +254,17 @@ fn main() {
     }
     let wk = make_worker(&a);
     check_runners(&mut a, wk.needs_runner());
+    if a.core.is_some() {
+        // In the core mode the frame hands the object's content to the worker
+        // and records the result as a rung of dms's ladder: both must fit, or
+        // the documents of the filter get results that take them out of it.
+        if core::known_stage(wk.name()).is_none() {
+            die(&format!("worker {} stands for no rung of the ladder (docling, ocrmypdf, convert, text); not usable against the core", wk.name()));
+        }
+        if wk.input_name() != "content" {
+            die(&format!("worker {} reads the input {}, but the core mode passes the content", wk.name(), wk.input_name()));
+        }
+    }
     let started = Instant::now();
     let deadline = started + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9));
     let stop = Arc::new(AtomicBool::new(false));

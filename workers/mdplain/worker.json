@@ -1,1 +1,1 @@
-{"name": "mdplain", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "description": "Markdown to mdplain (plain text for search and language models)", "tools": []}
+{"name": "mdplain", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "description": "Markdown to mdplain (plain text for search and language models)", "tools": [], "inputs": ["md"]}
