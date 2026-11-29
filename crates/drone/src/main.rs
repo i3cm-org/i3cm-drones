@@ -17,6 +17,8 @@
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
 //!                   checked against --trusted HEXKEY ...; --allow-unsigned for development);
 //!                   a component without tools needs no --runner;
+//!        --objects ID,ID (with --core): work on these objects only (locked by id), then end;
+//!                   --filter is then only shown, not used
 //!        --input NAME: name of the document's input for a component (default: the first of
 //!                   "inputs" in its worker.json, else content)
 //!        --worker worker:NAME fetches the package from the core (GET /v1/workers/NAME/package).
@@ -60,6 +62,7 @@ struct Args {
     trusted: Vec<String>,
     allow_unsigned: bool,
     input: String,
+    objects: Vec<String>,
 }
 
 fn parse_args() -> Args {
@@ -80,6 +83,7 @@ fn parse_args() -> Args {
         trusted: vec![],
         allow_unsigned: false,
         input: String::new(),
+        objects: vec![],
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -93,6 +97,7 @@ fn parse_args() -> Args {
         match v[i].as_str() {
             "--trusted" => a.trusted.push(val),
             "--input" => a.input = val,
+            "--objects" => a.objects = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--queue" => a.queue = val.into(),
             "--out" => a.out = val.into(),
             "--worker" => a.worker = val,
@@ -116,7 +121,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(26).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(28).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -279,6 +284,9 @@ fn main() {
             let client = Arc::new(i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))));
             let cs = core::CoreSource::new(client.clone(), &a.filter, wk.name(), a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
                 .unwrap_or_else(|e| die(&format!("work dir: {e}")));
+            if !a.objects.is_empty() {
+                cs.only_objects(a.objects.clone());
+            }
             let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()));
             (cs as Arc<dyn Source>, sink)
         }

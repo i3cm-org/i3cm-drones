@@ -459,6 +459,13 @@ impl Client {
         Ok(out)
     }
 
+    /// `POST /v1/locks {"objects": [id], "mode": "write", "ttl"}`: one named
+    /// object (all or nothing; `lock.held` if someone else holds it).
+    pub fn lock_object(&self, object: &str, ttl_s: u32) -> Result<Vec<Granted>, Error> {
+        let r = self.post("/v1/locks", &json!({"objects": [object], "mode": "write", "ttl": ttl_s}), None)?;
+        Ok(granted_of(&r.body))
+    }
+
     pub fn refresh_lock(&self, lock: &str, ttl_s: u32) -> Result<(), Error> {
         self.post(&format!("/v1/locks/{lock}/refresh"), &json!({"ttl": ttl_s}), None).map(|_| ())
     }

@@ -48,6 +48,9 @@ pub struct CoreSource {
     /// Stage and tool for that `skipped` (the worker is not involved).
     stage: String,
     tool: String,
+    /// Named objects instead of the filter (`--objects`): taken one by one,
+    /// then the source ends.
+    objects: Mutex<Option<VecDeque<String>>>,
 }
 
 /// Default limit for one content: the runner's scratch space is a tmpfs.
@@ -71,6 +74,7 @@ impl CoreSource {
             max_bytes: MAX_BYTES,
             stage: stage_of(worker).to_string(),
             tool: worker.to_string(),
+            objects: Mutex::new(None),
         });
         // Keep the locks alive at half their time.
         let me = Arc::downgrade(&s);
@@ -168,8 +172,31 @@ impl CoreSource {
         Ok(Some(Item { key: object.to_string(), path, tags }))
     }
 
+    /// Works on these objects only, then ends (instead of the filter).
+    pub fn only_objects(&self, ids: Vec<String>) {
+        *self.objects.lock().unwrap() = Some(ids.into());
+    }
+
+    fn objects_mode(&self) -> bool {
+        self.objects.lock().unwrap().is_some()
+    }
+
     fn take_more(&self) -> Result<usize, Error> {
-        let granted = self.client.lock_by_filter(&self.filter, self.batch, self.ttl)?;
+        let named: Option<Vec<String>> = self.objects.lock().unwrap().as_mut().map(|q| (0..self.batch).filter_map(|_| q.pop_front()).collect());
+        let granted = match named {
+            None => self.client.lock_by_filter(&self.filter, self.batch, self.ttl)?,
+            Some(ids) => {
+                let mut g = Vec::new();
+                for id in ids {
+                    match self.client.lock_object(&id, self.ttl) {
+                        Ok(x) => g.extend(x),
+                        Err(e @ Error::Auth { .. }) => return Err(e),
+                        Err(e) => eprintln!("core: {id}: not locked ({e}); left out"),
+                    }
+                }
+                g
+            }
+        };
         let mut n = 0;
         for g in granted {
             self.held.lock().unwrap().insert(g.object.clone(), g.lock.clone());
@@ -212,6 +239,11 @@ impl Source for CoreSource {
             }
             match self.take_more() {
                 Ok(n) if n > 0 => continue,
+                Ok(_) if self.objects_mode() => {
+                    if self.objects.lock().unwrap().as_ref().is_some_and(|q| q.is_empty()) {
+                        return None;
+                    }
+                }
                 Ok(_) => {
                     let left = self.until.saturating_duration_since(Instant::now()).as_secs().min(55) as u32;
                     if left == 0 {
@@ -482,6 +514,25 @@ mod tests {
         src.requeue(item);
         assert!(src.held().lock().unwrap().is_empty());
         assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/lck_1")).count(), 1);
+    }
+
+    #[test]
+    fn named_objects_are_locked_by_id_and_the_source_ends() {
+        let m = Mock::start();
+        m.answer("POST /v1/locks", 200, r#"{"lock":"lck_5","mode":"write","objects":["o5"],"expires":"t"}"#, false);
+        m.answer("GET /v1/objects/o5", 200, r#"{"id":"o5","_version":3,"content":{"sha256":"s5","mediaType":"application/pdf","size":9,"filename":"a.pdf"}}"#, false);
+        m.answer("GET /v1/objects/o5/content", 200, "%PDF-1.4 x", false);
+        let work = std::env::temp_dir().join(format!("drone-named-{}", std::process::id()));
+        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", 600, 2, work, Instant::now() + Duration::from_secs(30), Arc::new(AtomicBool::new(false))).unwrap();
+        src.only_objects(vec!["o5".into()]);
+        let t0 = Instant::now();
+        let item = src.next().unwrap();
+        assert_eq!(item.key, "o5");
+        let body: Value = serde_json::from_slice(&m.bodies("POST /v1/locks")[0]).unwrap();
+        assert_eq!(body["objects"][0], "o5");
+        assert!(body.get("filter").is_none(), "no filter in the objects mode");
+        assert!(src.next().is_none(), "ends after the named objects");
+        assert!(t0.elapsed() < Duration::from_secs(5), "no waiting for events");
     }
 
     #[test]
