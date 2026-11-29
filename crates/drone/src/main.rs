@@ -17,7 +17,8 @@
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
 //!                   checked against --trusted HEXKEY ...; --allow-unsigned for development);
 //!                   a component without tools needs no --runner;
-//!        --input NAME: name of the document's input for a component (default content)
+//!        --input NAME: name of the document's input for a component (default: the first of
+//!                   "inputs" in its worker.json, else content)
 //!        --worker worker:NAME fetches the package from the core (GET /v1/workers/NAME/package).
 //!        With --core, a missing --filter or --worker is taken from the drone's
 //!        configuration (base:DroneConfig, GET /v1/drones/me).
@@ -78,7 +79,7 @@ fn parse_args() -> Args {
         soffice: worker::DEFAULT_SOFFICE.into(),
         trusted: vec![],
         allow_unsigned: false,
-        input: "content".into(),
+        input: String::new(),
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -223,7 +224,9 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
             let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
             let p = client.worker_package(&w[7..]).unwrap_or_else(|e| die(&format!("worker package {}: {e}", &w[7..])));
             let mut wk = wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
-            wk.input_name = a.input.clone();
+            if !a.input.is_empty() {
+                wk.input_name = a.input.clone();
+            }
             Arc::new(wk)
         }
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
@@ -232,7 +235,9 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
         "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
         w if w.starts_with("wasm:") => {
             let mut w = wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")));
-            w.input_name = a.input.clone();
+            if !a.input.is_empty() {
+                w.input_name = a.input.clone();
+            }
             Arc::new(w)
         }
         w => die(&format!("unknown worker {w}")),

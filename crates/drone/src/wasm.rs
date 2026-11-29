@@ -53,7 +53,8 @@ impl WasmWorker {
         let (manifest, wasm) = package::open(pkg, sig, trusted, allow_unsigned).map_err(|e| e.to_string())?;
         let host = WorkerHost::new()?;
         let loaded = host.load(&wasm)?;
-        Ok(WasmWorker { host, loaded, manifest, th, input_name: "content".into() })
+        let input_name = manifest.inputs.first().cloned().unwrap_or_else(|| "content".into());
+        Ok(WasmWorker { host, loaded, manifest, th, input_name })
     }
 
     pub fn needs_tools(&self) -> bool {

@@ -25,6 +25,10 @@ pub struct Manifest {
     /// Logical tool names the worker calls through `run-tool`; empty: none.
     #[serde(default)]
     pub tools: Vec<String>,
+    /// Names of the inputs the worker reads, by role (`content` for the
+    /// content of an object, a text name such as `md`); empty: `content`.
+    #[serde(default)]
+    pub inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,7 +187,7 @@ mod tests {
         assert_eq!(open(&pack(extra, b"x", false), None, &[], true).unwrap_err().error_id, "worker.bad_manifest");
         let newer = r#"{"name":"m","version":"1","world":"i3cm:worker@0.2.0"}"#;
         assert_eq!(open(&pack(newer, b"x", false), None, &[], true).unwrap_err().error_id, "worker.world_mismatch");
-        let patch = r#"{"name":"m","version":"1","world":"i3cm:worker@0.1.3"}"#;
-        assert!(open(&pack(patch, b"x", false), None, &[], true).is_ok());
+        let patch = r#"{"name":"m","version":"1","world":"i3cm:worker@0.1.3","inputs":["md"]}"#;
+        assert_eq!(open(&pack(patch, b"x", false), None, &[], true).unwrap().0.inputs, vec!["md".to_string()]);
     }
 }
