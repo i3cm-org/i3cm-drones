@@ -28,13 +28,15 @@
 //!        configuration (base:DroneConfig, GET /v1/drones/me).
 //!        --mode job (with --core): jobs of a module's --filter; --input-op, --done-op,
 //!                   --fail-op name the module's operations (ns:op), --done-status the
-//!                   word for success (done); the worker is a component (worker:/wasm:).
+//!                   word for success (done); the worker is a component (worker:/wasm:)
+//!                   or smtp (--secrets FILE, [--smtp-plain-hosts H,H] [--smtp-rate N/min]).
 
 mod core;
 mod job;
 mod images;
 mod queue;
 mod runner;
+mod smtp;
 mod tools;
 mod wasm;
 mod worker;
@@ -68,6 +70,9 @@ struct Args {
     done_op: String,
     fail_op: String,
     done_status: String,
+    secrets: PathBuf,
+    smtp_plain_hosts: Vec<String>,
+    smtp_rate: u32,
     token_file: PathBuf,
     filter: String,
     lock_ttl: u32,
@@ -95,6 +100,9 @@ fn parse_args() -> Args {
         done_op: String::new(),
         fail_op: String::new(),
         done_status: String::new(),
+        secrets: PathBuf::new(),
+        smtp_plain_hosts: vec![],
+        smtp_rate: 30,
         token_file: PathBuf::new(),
         filter: String::new(),
         lock_ttl: 600,
@@ -135,6 +143,9 @@ fn parse_args() -> Args {
             "--done-op" => a.done_op = val,
             "--fail-op" => a.fail_op = val,
             "--done-status" => a.done_status = val,
+            "--secrets" => a.secrets = val.into(),
+            "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--smtp-rate" => a.smtp_rate = val.parse().unwrap_or_else(|_| die("--smtp-rate N (mails per minute and mailbox)")),
             "--soffice" => a.soffice = val,
             "--token-file" => a.token_file = val.into(),
             "--filter" => a.filter = val,
@@ -147,7 +158,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(31).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(32).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -285,19 +296,10 @@ fn job_mode(a: &Args) -> ! {
     if a.filter.is_empty() || a.input_op.is_empty() || a.done_op.is_empty() {
         die("--mode job needs --filter, --input-op and --done-op (or them in the drone's configuration)");
     }
-    let wk = make_wasm(a).unwrap_or_else(|| die("--mode job runs a worker component: --worker worker:NAME or wasm:PKG"));
     let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
-    let runners: Vec<runner::Runner> = a.runners.iter().filter(|(h, _)| h != "none:0").map(|(h, r)| runner::Runner::new(h, r)).collect();
-    if wk.needs_tools() && runners.is_empty() {
-        die("this worker runs tools: at least one --runner is required");
-    }
-    let groups = wk.tools().iter().map(|t| (t.clone(), runners.clone())).collect();
-    let tmp = std::env::temp_dir();
-    let tools = Arc::new(tools::RunnerTools::new(groups, "/work", &tmp));
-    let name = worker::Worker::name(&wk).to_string();
-    let cfg = job::JobConfig {
+    let mut cfg = job::JobConfig {
         filter: a.filter.clone(),
-        worker: name.clone(),
+        worker: String::new(),
         input_op: a.input_op.clone(),
         done_op: a.done_op.clone(),
         fail_op: if a.fail_op.is_empty() { a.done_op.clone() } else { a.fail_op.clone() },
@@ -307,10 +309,30 @@ fn job_mode(a: &Args) -> ! {
     };
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
-    eprintln!("i3cm-drone: job mode, filter {}, worker {}, ops {} / {} / {}", cfg.filter, wk.name_version(), cfg.input_op, cfg.done_op, cfg.fail_op);
     let deadline = Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9));
     let stop = AtomicBool::new(false);
-    let (done, failed, infra) = job::run(&client, &cfg, &wk, tools.clone(), &work, deadline, &stop);
+    if a.worker == "smtp" || a.worker == "worker:smtp" {
+        if a.secrets.as_os_str().is_empty() {
+            die("--worker smtp needs --secrets FILE (credentialRef → password, mode 0600)");
+        }
+        let sender = smtp::SmtpSender::new(&a.secrets, &a.out.join("journal"), a.smtp_plain_hosts.clone(), a.smtp_rate).unwrap_or_else(|e| die(&format!("smtp: {e}")));
+        cfg.worker = "smtp".into();
+        eprintln!("i3cm-drone: job mode, filter {}, smtp, ops {} / {} / {}", cfg.filter, cfg.input_op, cfg.done_op, cfg.fail_op);
+        let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Smtp(&sender), &work, deadline, &stop);
+        eprintln!("i3cm-drone: job mode done: {done} sent, {failed} failed, {infra} retries or infrastructure errors");
+        std::process::exit(0)
+    }
+    let wk = make_wasm(a).unwrap_or_else(|| die("--mode job runs a worker component (--worker worker:NAME or wasm:PKG) or smtp"));
+    let runners: Vec<runner::Runner> = a.runners.iter().filter(|(h, _)| h != "none:0").map(|(h, r)| runner::Runner::new(h, r)).collect();
+    if wk.needs_tools() && runners.is_empty() {
+        die("this worker runs tools: at least one --runner is required");
+    }
+    let groups = wk.tools().iter().map(|t| (t.clone(), runners.clone())).collect();
+    let tmp = std::env::temp_dir();
+    let tools = Arc::new(tools::RunnerTools::new(groups, "/work", &tmp));
+    cfg.worker = worker::Worker::name(&wk).to_string();
+    eprintln!("i3cm-drone: job mode, filter {}, worker {}, ops {} / {} / {}", cfg.filter, wk.name_version(), cfg.input_op, cfg.done_op, cfg.fail_op);
+    let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Wasm(&wk, tools.clone()), &work, deadline, &stop);
     tools.cleanup();
     eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} infrastructure errors");
     std::process::exit(0)

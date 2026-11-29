@@ -1,0 +1,361 @@
+//! The built-in `smtp` executor of the job mode: hands a finished mail
+//! (`.eml`, unchanged) to the SMTP server of its mailbox. The envelope sender
+//! is the mailbox's `smtpAccount` (else `account`), the recipients come from
+//! the job, never from the headers. The password is resolved locally through
+//! `smtpCredentialRef` (else `credentialRef`) in a secrets file (mode 0600)
+//! and never leaves this process.
+//!
+//! Exactly once: a journal entry per job records the Message-ID before the
+//! send and `accepted` once the server took the mail. Finding `accepted` for
+//! the same Message-ID again (the report was lost), the drone reports without
+//! sending a second time.
+
+use i3cm_core_client::{Client, Error};
+use lettre::address::Envelope;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::{Address, SmtpTransport, Transport};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Security {
+    Tls,
+    StartTls,
+    /// Plain SMTP, only for hosts named with `--smtp-plain-hosts` (a test
+    /// catcher on an internal network).
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct Mailbox {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+    pub account: String,
+    pub credential_ref: String,
+}
+
+pub enum MailboxError {
+    Core(Error),
+    Bad(String),
+}
+
+pub enum Sent {
+    /// The server accepted the mail; its answer.
+    Accepted(String),
+    /// 4xx or no connection: try again later.
+    Transient(String),
+    /// 5xx: the server will not take this mail.
+    Permanent(String),
+    /// Login refused: stop for this mailbox, the job stays.
+    Login(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    message_id: String,
+    state: String,
+    #[serde(default)]
+    response: String,
+}
+
+pub struct SmtpSender {
+    secrets: BTreeMap<String, String>,
+    plain_hosts: Vec<String>,
+    journal: PathBuf,
+    /// Least time between two sends through one mailbox.
+    gap: Duration,
+    last: Mutex<HashMap<String, Instant>>,
+}
+
+/// A header of the mail's header section (case-insensitive name), unfolded.
+pub fn header(eml: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(eml);
+    let head = text.split("\r\n\r\n").next().unwrap_or("").split("\n\n").next().unwrap_or("");
+    let mut found: Option<String> = None;
+    for line in head.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(f) = found.as_mut() {
+                f.push(' ');
+                f.push_str(line.trim());
+            }
+            continue;
+        }
+        if found.is_some() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                found = Some(v.trim().to_string());
+            }
+        }
+    }
+    found
+}
+
+pub fn now_rfc3339() -> String {
+    crate::now_utc()
+}
+
+impl SmtpSender {
+    pub fn new(secrets: &Path, journal: &Path, plain_hosts: Vec<String>, per_minute: u32) -> Result<SmtpSender, String> {
+        i3cm_core_client::check_private(secrets).map_err(|e| e.to_string())?;
+        let secrets: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(secrets).map_err(|_| "secrets unreadable".to_string())?).map_err(|_| "secrets malformed".to_string())?;
+        std::fs::create_dir_all(journal).map_err(|e| format!("journal: {e}"))?;
+        Ok(SmtpSender {
+            secrets,
+            plain_hosts,
+            journal: journal.to_path_buf(),
+            gap: Duration::from_secs_f64(60.0 / per_minute.max(1) as f64),
+            last: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The SMTP access of a `mail:Mailbox`.
+    pub fn mailbox(&self, client: &Client, id: &str) -> Result<Mailbox, MailboxError> {
+        let o = client.get(&format!("/v1/objects/{id}")).map_err(MailboxError::Core)?;
+        let parts = o.body["parts"].as_array().cloned().unwrap_or_default();
+        let a = parts.iter().find(|p| p["type"] == "mail:Mailbox").map(|p| p["attributes"].clone()).ok_or_else(|| MailboxError::Bad(format!("{id} is no mail:Mailbox")))?;
+        let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+        let server = s("smtpServer");
+        if server.is_empty() {
+            return Err(MailboxError::Bad(format!("mailbox {id} has no smtpServer")));
+        }
+        let security = match s("smtpSecurity").as_str() {
+            "starttls" => Security::StartTls,
+            "tls" | "" => Security::Tls,
+            "none" => Security::None,
+            x => return Err(MailboxError::Bad(format!("smtpSecurity {x:?}"))),
+        };
+        let (host, port) = match server.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().map_err(|_| MailboxError::Bad(format!("smtpServer {server:?}")))?),
+            None => (server.clone(), match security {
+                Security::Tls => 465,
+                Security::StartTls => 587,
+                Security::None => 25,
+            }),
+        };
+        let pick = |a: String, b: String| if a.is_empty() { b } else { a };
+        Ok(Mailbox { id: id.into(), host, port, security, account: pick(s("smtpAccount"), s("account")), credential_ref: pick(s("smtpCredentialRef"), s("credentialRef")) })
+    }
+
+    fn entry_path(&self, job: &str) -> PathBuf {
+        self.journal.join(format!("{}.json", job.replace(['/', '.'], "_")))
+    }
+
+    fn write_entry(&self, job: &str, e: &Entry) {
+        let _ = i3cm_core_client::write_private(&self.entry_path(job), &serde_json::to_vec(e).unwrap_or_default());
+    }
+
+    /// Removes the journal entry once the job is reported.
+    pub fn forget(&self, job: &str) {
+        let _ = std::fs::remove_file(self.entry_path(job));
+    }
+
+    pub fn send(&self, job: &str, mb: &Mailbox, rcpt: &[String], eml: &[u8], message_id: &str) -> Sent {
+        if let Ok(b) = std::fs::read(self.entry_path(job)) {
+            if let Ok(e) = serde_json::from_slice::<Entry>(&b) {
+                if e.state == "accepted" && e.message_id == message_id {
+                    return Sent::Accepted(e.response);
+                }
+            }
+        }
+        if mb.security == Security::None && !self.plain_hosts.iter().any(|h| h == &mb.host) {
+            return Sent::Permanent(format!("plain SMTP to {} is not allowed (only --smtp-plain-hosts)", mb.host));
+        }
+        let Some(password) = self.secrets.get(&mb.credential_ref) else {
+            return Sent::Login(format!("credential {:?} not in the secrets file", mb.credential_ref));
+        };
+        let from: Option<Address> = mb.account.parse().ok();
+        let to: Result<Vec<Address>, _> = rcpt.iter().map(|r| r.parse::<Address>()).collect();
+        let envelope = match (from, to) {
+            (Some(f), Ok(t)) => match Envelope::new(Some(f), t) {
+                Ok(e) => e,
+                Err(e) => return Sent::Permanent(format!("envelope: {e}")),
+            },
+            _ => return Sent::Permanent("sender or recipient is no address".into()),
+        };
+        // Pace per mailbox.
+        {
+            let mut last = self.last.lock().unwrap();
+            if let Some(t) = last.get(&mb.id) {
+                let wait = self.gap.saturating_sub(t.elapsed());
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
+            last.insert(mb.id.clone(), Instant::now());
+        }
+        let tls = || TlsParameters::new(mb.host.clone()).map_err(|e| e.to_string());
+        let builder = match mb.security {
+            Security::Tls => match tls() {
+                Ok(p) => SmtpTransport::builder_dangerous(&mb.host).tls(Tls::Wrapper(p)),
+                Err(e) => return Sent::Permanent(format!("TLS: {e}")),
+            },
+            Security::StartTls => match tls() {
+                Ok(p) => SmtpTransport::builder_dangerous(&mb.host).tls(Tls::Required(p)),
+                Err(e) => return Sent::Permanent(format!("TLS: {e}")),
+            },
+            Security::None => SmtpTransport::builder_dangerous(&mb.host),
+        };
+        let transport = builder.port(mb.port).credentials(Credentials::new(mb.account.clone(), password.clone())).timeout(Some(Duration::from_secs(60))).build();
+        self.write_entry(job, &Entry { message_id: message_id.into(), state: "taken".into(), response: String::new() });
+        match transport.send_raw(&envelope, eml) {
+            Ok(r) => {
+                let response = format!("{} {}", r.code(), r.message().collect::<Vec<_>>().join(" "));
+                self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone() });
+                Sent::Accepted(response)
+            }
+            Err(e) => {
+                let d = e.to_string();
+                let code = e.status().map(|c| c.to_string()).unwrap_or_default();
+                if code.starts_with("535") || code.starts_with("534") || code.starts_with("530") {
+                    Sent::Login(d)
+                } else if e.is_permanent() {
+                    Sent::Permanent(d)
+                } else {
+                    Sent::Transient(d)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    /// Envelope sender, envelope recipients, data of each caught mail.
+    pub type Caught = Arc<Mutex<Vec<(String, Vec<String>, Vec<u8>)>>>;
+
+    /// A tiny SMTP catcher: AUTH PLAIN accepted, DATA stored; `reject` gives
+    /// this code to RCPT TO.
+    pub struct Catcher {
+        pub port: u16,
+        pub mails: Caught,
+    }
+
+    pub fn catcher(reject: Option<&'static str>) -> Catcher {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mails: Caught = Arc::default();
+        let m = mails.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let mut w = c.try_clone().unwrap();
+                let mut r = BufReader::new(c);
+                let _ = write!(w, "220 catcher\r\n");
+                let (mut from, mut to) = (String::new(), Vec::new());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let up = line.to_ascii_uppercase();
+                    if up.starts_with("EHLO") {
+                        let _ = write!(w, "250-catcher\r\n250 AUTH PLAIN LOGIN\r\n");
+                    } else if up.starts_with("AUTH") {
+                        let _ = write!(w, "235 ok\r\n");
+                    } else if up.starts_with("MAIL FROM") {
+                        from = line[10..].trim().to_string();
+                        let _ = write!(w, "250 ok\r\n");
+                    } else if up.starts_with("RCPT TO") {
+                        match reject {
+                            Some(code) => {
+                                let _ = write!(w, "{code} no\r\n");
+                            }
+                            None => {
+                                to.push(line[8..].trim().to_string());
+                                let _ = write!(w, "250 ok\r\n");
+                            }
+                        }
+                    } else if up.starts_with("DATA") {
+                        let _ = write!(w, "354 go\r\n");
+                        let mut data = Vec::new();
+                        loop {
+                            let mut l = String::new();
+                            r.read_line(&mut l).unwrap();
+                            if l == ".\r\n" {
+                                break;
+                            }
+                            data.extend_from_slice(l.as_bytes());
+                        }
+                        m.lock().unwrap().push((from.clone(), to.clone(), data));
+                        let _ = write!(w, "250 queued as Q1\r\n");
+                    } else if up.starts_with("QUIT") {
+                        let _ = write!(w, "221 bye\r\n");
+                        break;
+                    } else {
+                        let _ = write!(w, "250 ok\r\n");
+                    }
+                }
+            }
+        });
+        Catcher { port, mails }
+    }
+
+    fn sender(dir: &Path) -> SmtpSender {
+        std::fs::create_dir_all(dir).unwrap();
+        let s = dir.join("secrets.json");
+        i3cm_core_client::write_private(&s, br#"{"mb-1": "pw"}"#).unwrap();
+        SmtpSender::new(&s, &dir.join("journal"), vec!["127.0.0.1".into()], 6000).unwrap()
+    }
+
+    fn mb(port: u16) -> Mailbox {
+        Mailbox { id: "m1".into(), host: "127.0.0.1".into(), port, security: Security::None, account: "kasse@example.org".into(), credential_ref: "mb-1".into() }
+    }
+
+    const EML: &[u8] = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <m1@example.org>\r\nSubject: Test\r\n\r\nHallo\r\n";
+
+    #[test]
+    fn sends_once_and_keeps_bcc_in_the_envelope() {
+        let dir = std::env::temp_dir().join(format!("smtp-t1-{}", std::process::id()));
+        let c = catcher(None);
+        let s = sender(&dir);
+        let rcpt = vec!["a@example.org".to_string(), "hidden@example.org".to_string()];
+        let r = s.send("j1", &mb(c.port), &rcpt, EML, "<m1@example.org>");
+        assert!(matches!(r, Sent::Accepted(ref x) if x.contains("250")), "accepted");
+        // the report was lost: the same job again sends nothing
+        assert!(matches!(s.send("j1", &mb(c.port), &rcpt, EML, "<m1@example.org>"), Sent::Accepted(_)));
+        let mails = c.mails.lock().unwrap();
+        assert_eq!(mails.len(), 1, "exactly once");
+        assert_eq!(mails[0].1.len(), 2, "both recipients in the envelope");
+        assert!(mails[0].1.iter().any(|t| t.contains("hidden@example.org")));
+        assert!(!String::from_utf8_lossy(&mails[0].2).to_ascii_lowercase().contains("hidden"), "not in the mail itself");
+        drop(mails);
+        s.forget("j1");
+        assert!(!s.entry_path("j1").exists());
+    }
+
+    #[test]
+    fn refusals_and_plain_hosts() {
+        let dir = std::env::temp_dir().join(format!("smtp-t2-{}", std::process::id()));
+        let s = sender(&dir);
+        let rcpt = vec!["a@example.org".to_string()];
+        assert!(matches!(s.send("j2", &mb(catcher(Some("550")).port), &rcpt, EML, "<m2@x>"), Sent::Permanent(_)));
+        assert!(matches!(s.send("j3", &mb(catcher(Some("451")).port), &rcpt, EML, "<m3@x>"), Sent::Transient(_)));
+        let mut other = mb(catcher(None).port);
+        other.host = "localhost".into();
+        assert!(matches!(s.send("j4", &other, &rcpt, EML, "<m4@x>"), Sent::Permanent(ref d) if d.contains("plain")), "plain only for named hosts");
+        let mut nocred = mb(catcher(None).port);
+        nocred.credential_ref = "missing".into();
+        assert!(matches!(s.send("j5", &nocred, &rcpt, EML, "<m5@x>"), Sent::Login(_)));
+    }
+
+    #[test]
+    fn headers_of_the_header_section_only() {
+        let eml = b"Subject: a\r\n folded\r\nBcc: x@y\r\n\r\nBcc: not a header\r\n";
+        assert_eq!(header(eml, "subject").as_deref(), Some("a folded"));
+        assert_eq!(header(eml, "BCC").as_deref(), Some("x@y"));
+        assert_eq!(header(EML, "bcc"), None);
+        assert_eq!(header(EML, "message-id").as_deref(), Some("<m1@example.org>"));
+    }
+}

@@ -20,6 +20,8 @@ i3cm-worker-host = { path = "../worker-host" }
 htmd = "0.6"
 csv = "1"
 encoding_rs = "0.8"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "rustls-tls"] }
+base64 = "0.22"
 
 [dev-dependencies]
 tar = "0.4"

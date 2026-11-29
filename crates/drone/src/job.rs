@@ -45,6 +45,8 @@ pub enum Outcome {
     Done,
     /// Failure reported with this error id.
     Failed(String),
+    /// A passing failure reported (`retry`): the job stays in the filter.
+    Retry(String),
     /// Nothing written; the lock is released, the job comes again.
     Infra(String),
 }
@@ -58,10 +60,12 @@ struct Fail {
     error_id: String,
     description: String,
     hint: Option<String>,
+    /// Report `retry` (the job stays) instead of `failed`.
+    retry: bool,
 }
 
 fn fail(id: &str, d: impl Into<String>) -> Fail {
-    Fail { error_id: id.into(), description: d.into(), hint: None }
+    Fail { error_id: id.into(), description: d.into(), hint: None, retry: false }
 }
 
 enum Step {
@@ -77,6 +81,7 @@ fn infra_or_fail(e: Error, what: &str) -> Step {
             error_id: if error_id.is_empty() { "drone.refused".into() } else { error_id },
             description: format!("{what}: {description}"),
             hint: Some(hint).filter(|h| !h.is_empty()),
+            retry: false,
         }),
     }
 }
@@ -141,8 +146,95 @@ impl Drop for Keeper {
     }
 }
 
+/// What carries out a job: a worker component, or the built-in SMTP sender.
+pub enum Executor<'a> {
+    Wasm(&'a WasmWorker, Arc<dyn Tools>),
+    Smtp(&'a crate::smtp::SmtpSender),
+}
+
+impl Executor<'_> {
+    /// The name a job's input must name (or leave out, for `smtp`).
+    pub fn name(&self) -> String {
+        match self {
+            Executor::Wasm(w, _) => crate::worker::Worker::name(*w).to_string(),
+            Executor::Smtp(_) => "smtp".into(),
+        }
+    }
+}
+
+/// The result of a worker component for the done op.
+#[allow(clippy::too_many_arguments)]
+fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Tools>, input: &Value, dir: &Path, base: Map<String, Value>, upload_key: &str) -> Result<Value, Step> {
+    let inputs = fetch_inputs(client, input["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]), dir)?;
+    let task = match &input["task"] {
+        Value::Null => "{}".to_string(),
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    };
+    let out = match wk.run_task(&task, &inputs, tools, cfg.budget) {
+        Ok(o) => o,
+        Err(RunError::Infra(m)) => return Err(Step::Infra(m)),
+        Err(RunError::Worker { error_id, description, hint, .. }) => return Err(Step::Fail(Fail { error_id, description, hint, retry: false })),
+    };
+    if out.verdict == Verdict::Failed {
+        return Err(Step::Fail(fail("worker.failed", out.note.clone().unwrap_or_else(|| "the worker judged its result failed".into()))));
+    }
+    if out.blobs.len() > 1 {
+        return Err(Step::Fail(fail("drone.too_many_outputs", format!("{} files; the job mode takes at most one", out.blobs.len()))));
+    }
+    let mut body = base;
+    if let Some(b) = out.blobs.first() {
+        let p = dir.join("out.bin");
+        std::fs::write(&p, &b.bytes).map_err(|e| Step::Infra(format!("work file: {e}")))?;
+        let sha = i3cm_core_client::sha256_file(&p).map_err(|e| Step::Infra(e.to_string()))?;
+        let up = client.upload(&p, &sha, upload_key, None, &mut |_| {}).map_err(|e| infra_or_fail(e, "upload"))?;
+        body.insert("upload".into(), json!(up.id));
+        body.insert("mediaType".into(), json!(b.media_type));
+        body.insert("filename".into(), json!(b.name));
+    }
+    if !out.texts.is_empty() {
+        body.insert("texts".into(), Value::Object(out.texts.iter().map(|(k, v)| (k.clone(), json!(v))).collect()));
+    }
+    if !out.metrics.is_empty() {
+        body.insert("metrics".into(), Value::Object(out.metrics.iter().map(|(k, v)| (k.clone(), json!(v))).collect()));
+    }
+    body.insert("toolVersion".into(), json!(out.tool_version.clone().unwrap_or_else(|| wk.name_version())));
+    Ok(Value::Object(body))
+}
+
+/// The result of a send for the done op.
+fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, input: &Value, base: Map<String, Value>) -> Result<Value, Step> {
+    use crate::smtp::Sent;
+    use base64::Engine;
+    let eml = input["eml"].as_str().and_then(|e| base64::engine::general_purpose::STANDARD.decode(e).ok()).ok_or_else(|| Step::Fail(fail("send.bad_job", "no eml (base64) in the job")))?;
+    let rcpt: Vec<String> = input["rcpt"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let mailbox = input["mailbox"].as_str().unwrap_or("");
+    let message_id = input["messageId"].as_str().map(String::from).or_else(|| crate::smtp::header(&eml, "message-id")).unwrap_or_default();
+    if rcpt.is_empty() || mailbox.is_empty() || message_id.is_empty() {
+        return Err(Step::Fail(fail("send.bad_job", "the job needs rcpt, mailbox and a Message-ID")));
+    }
+    if crate::smtp::header(&eml, "bcc").is_some() {
+        return Err(Step::Fail(fail("send.bcc_header", "the mail carries a Bcc header; Bcc belongs into the envelope only")));
+    }
+    let mb = sender.mailbox(client, mailbox).map_err(|e| match e {
+        crate::smtp::MailboxError::Core(e) => infra_or_fail(e, &format!("mailbox {mailbox}")),
+        crate::smtp::MailboxError::Bad(d) => Step::Fail(fail("send.bad_mailbox", d)),
+    })?;
+    let mut body = base;
+    match sender.send(job, &mb, &rcpt, &eml, &message_id) {
+        Sent::Accepted(response) => {
+            body.insert("smtpResponse".into(), json!(response.chars().take(2000).collect::<String>()));
+            body.insert("at".into(), json!(crate::smtp::now_rfc3339()));
+            Ok(Value::Object(body))
+        }
+        Sent::Transient(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true })),
+        Sent::Permanent(d) => Err(Step::Fail(fail("send.rejected", d))),
+        Sent::Login(d) => Err(Step::Infra(format!("SMTP login for mailbox {mailbox}: {d}"))),
+    }
+}
+
 /// Works on one locked job.
-pub fn run_one(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Tools>, work: &Path, job: &Granted) -> Outcome {
+pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted) -> Outcome {
     let key = |op: &str| idempotency_key(&["job", &job.object, &job.lock, op]);
     let dir = work.join(format!("job-{}", job.object));
     let _ = std::fs::create_dir_all(&dir);
@@ -150,56 +242,36 @@ pub fn run_one(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
     let r = (|| -> Result<Value, Step> {
         let (m, op) = split_op(&cfg.input_op);
         let input = client.module_op(m, op, &json!({"id": job.object}), &key("input"), Some((&job.lock, false))).map_err(|e| infra_or_fail(e, &cfg.input_op))?;
-        let named = input.body["worker"].as_str().unwrap_or("");
-        if named != cfg.worker {
-            return Err(Step::Fail(fail("drone.worker_mismatch", format!("the job names worker {named:?}, this drone runs {:?}", cfg.worker))));
+        let own = exec.name();
+        let named = input.body["worker"].as_str();
+        // A send job (mail:sendJob) need not name its executor.
+        if named.map(|n| n != own).unwrap_or(!matches!(exec, Executor::Smtp(_))) {
+            return Err(Step::Fail(fail("drone.worker_mismatch", format!("the job names worker {named:?}, this drone runs {own:?}"))));
         }
-        let inputs = fetch_inputs(client, input.body["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]), &dir)?;
-        let task = match &input.body["task"] {
-            Value::Null => "{}".to_string(),
-            Value::String(s) => s.clone(),
-            v => v.to_string(),
-        };
-        let out = match wk.run_task(&task, &inputs, tools, cfg.budget) {
-            Ok(o) => o,
-            Err(RunError::Infra(m)) => return Err(Step::Infra(m)),
-            Err(RunError::Worker { error_id, description, hint, .. }) => return Err(Step::Fail(Fail { error_id, description, hint })),
-        };
-        if out.verdict == Verdict::Failed {
-            return Err(Step::Fail(fail("worker.failed", out.note.clone().unwrap_or_else(|| "the worker judged its result failed".into()))));
+        let mut base = Map::new();
+        base.insert("id".into(), json!(job.object));
+        base.insert("status".into(), json!(cfg.done_status));
+        match exec {
+            Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), &input.body, &dir, base, &key("upload")),
+            Executor::Smtp(sender) => smtp_result(client, sender, &job.object, &input.body, base),
         }
-        if out.blobs.len() > 1 {
-            return Err(Step::Fail(fail("drone.too_many_outputs", format!("{} files; the job mode takes at most one", out.blobs.len()))));
-        }
-        let mut body = Map::new();
-        body.insert("id".into(), json!(job.object));
-        body.insert("status".into(), json!(cfg.done_status));
-        if let Some(b) = out.blobs.first() {
-            let p = dir.join("out.bin");
-            std::fs::write(&p, &b.bytes).map_err(|e| Step::Infra(format!("work file: {e}")))?;
-            let sha = i3cm_core_client::sha256_file(&p).map_err(|e| Step::Infra(e.to_string()))?;
-            let up = client.upload(&p, &sha, &key("upload"), None, &mut |_| {}).map_err(|e| infra_or_fail(e, "upload"))?;
-            body.insert("upload".into(), json!(up.id));
-            body.insert("mediaType".into(), json!(b.media_type));
-            body.insert("filename".into(), json!(b.name));
-        }
-        if !out.texts.is_empty() {
-            body.insert("texts".into(), Value::Object(out.texts.iter().map(|(k, v)| (k.clone(), json!(v))).collect()));
-        }
-        if !out.metrics.is_empty() {
-            body.insert("metrics".into(), Value::Object(out.metrics.iter().map(|(k, v)| (k.clone(), json!(v))).collect()));
-        }
-        body.insert("toolVersion".into(), json!(out.tool_version.clone().unwrap_or_else(|| wk.name_version())));
-        Ok(Value::Object(body))
     })();
     let _ = std::fs::remove_dir_all(&dir);
     let report = |op_name: &str, body: &Value| {
         let (m, op) = split_op(op_name);
         client.module_op(m, op, body, &key(op_name), Some((&job.lock, true))).map(|_| ())
     };
+    let forget = || {
+        if let Executor::Smtp(s) = exec {
+            s.forget(&job.object);
+        }
+    };
     let r = match r {
         Ok(body) => match report(&cfg.done_op, &body) {
-            Ok(()) => return Outcome::Done,
+            Ok(()) => {
+                forget();
+                return Outcome::Done;
+            }
             Err(e @ Error::Refused { .. }) => Err(infra_or_fail(e, &cfg.done_op)),
             Err(e) => Err(Step::Infra(format!("{}: {e:?}", cfg.done_op))),
         },
@@ -212,14 +284,22 @@ pub fn run_one(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
             Outcome::Infra(m)
         }
         Err(Step::Fail(f)) => {
-            let mut body = json!({"id": job.object, "status": "failed", "errorId": f.error_id, "description": f.description.chars().take(2000).collect::<String>()});
+            let status = if f.retry { "retry" } else { "failed" };
+            let mut body = json!({"id": job.object, "status": status, "errorId": f.error_id, "description": f.description.chars().take(2000).collect::<String>()});
             if let Some(h) = f.hint {
                 body["hint"] = json!(h);
             }
             match report(&cfg.fail_op, &body) {
-                Ok(()) => Outcome::Failed(f.error_id),
+                Ok(()) if f.retry => Outcome::Retry(f.error_id),
+                Ok(()) => {
+                    forget();
+                    Outcome::Failed(f.error_id)
+                }
                 // Closed already (reported before, after a lost answer).
-                Err(Error::Refused { status: 409, .. }) => Outcome::Done,
+                Err(Error::Refused { status: 409, .. }) => {
+                    forget();
+                    Outcome::Done
+                }
                 Err(e) => {
                     let _ = client.release_lock(&job.lock);
                     Outcome::Infra(format!("{}: {e:?}", cfg.fail_op))
@@ -231,7 +311,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
 
 /// Works on jobs until the deadline or `stop`; waits on the filter's events
 /// when nothing is free. Answers (done, failed, infrastructure errors).
-pub fn run(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Tools>, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
+pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
     let (mut done, mut failed, mut infra) = (0, 0, 0);
     let mut cursor: Option<String> = None;
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
@@ -253,7 +333,7 @@ pub fn run(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Too
             continue;
         };
         let t = Instant::now();
-        match run_one(client, cfg, wk, tools.clone(), work, &job) {
+        match run_one(client, cfg, exec, work, &job) {
             Outcome::Done => {
                 done += 1;
                 eprintln!("job: {} done {:.1}s", job.object, t.elapsed().as_secs_f64());
@@ -261,6 +341,11 @@ pub fn run(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Too
             Outcome::Failed(id) => {
                 failed += 1;
                 eprintln!("job: {} failed: {id}", job.object);
+            }
+            Outcome::Retry(id) => {
+                infra += 1;
+                eprintln!("job: {} retry later: {id}", job.object);
+                std::thread::sleep(Duration::from_secs(10));
             }
             Outcome::Infra(m) => {
                 infra += 1;
@@ -331,7 +416,7 @@ mod tests {
         m.answer("POST /v1/modules/tpl/ops/store", 200, r#"{"job": "j1", "document": "d1"}"#, false);
         let client = Client::new(&m.base(), "t");
         let work = std::env::temp_dir().join(format!("job-test-{}", std::process::id()));
-        let out = run_one(&client, &cfg(&name), &wk, Arc::new(NoTools), &work, &job());
+        let out = run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
         assert_eq!(out, Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/tpl/ops/store");
         assert_eq!(b["id"], "j1");
@@ -353,10 +438,10 @@ mod tests {
         let client = Client::new(&m.base(), "t");
         let work = std::env::temp_dir().join(format!("job-test2-{}", std::process::id()));
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, r#"{"worker": "other", "task": {}, "inputs": []}"#, false);
-        assert_eq!(run_one(&client, &cfg(&name), &wk, Arc::new(NoTools), &work, &job()), Outcome::Failed("drone.worker_mismatch".into()));
+        assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("drone.worker_mismatch".into()));
         assert_eq!(body(&m, "POST /v1/modules/tpl/ops/fail")["status"], "failed");
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "fail", "inputs": []}).to_string(), false);
-        let out = run_one(&client, &cfg(&name), &wk, Arc::new(NoTools), &work, &job());
+        let out = run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
         assert_eq!(out, Outcome::Failed("kit.failed".into()));
         assert_eq!(body(&m, "POST /v1/modules/tpl/ops/fail")["hint"], "do not ask");
         assert!(m.bodies("POST /v1/modules/tpl/ops/store").is_empty());
@@ -371,23 +456,58 @@ mod tests {
         let work = std::env::temp_dir().join(format!("job-test3-{}", std::process::id()));
         m.answer("POST /v1/modules/tpl/ops/jobInput", 503, r#"{"error_id": "server.busy"}"#, false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
-        assert!(matches!(run_one(&client, &cfg(&name), &wk, Arc::new(NoTools), &work, &job()), Outcome::Infra(_)));
+        assert!(matches!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Infra(_)));
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
         assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty(), "infrastructure writes nothing");
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
         // a refusal of the done op is the job's failure ...
         m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "tpl.template_changed", "description": "changed", "hint": "request again"}"#, false);
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
-        assert_eq!(run_one(&client, &cfg(&name), &wk, Arc::new(NoTools), &work, &job()), Outcome::Failed("tpl.template_changed".into()));
+        assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.template_changed".into()));
         let f = body(&m, "POST /v1/modules/tpl/ops/fail");
         assert_eq!((f["errorId"].as_str(), f["hint"].as_str()), (Some("tpl.template_changed"), Some("request again")));
         // ... and a 409 of the fail op means closed before: done
         m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "tpl.job_closed"}"#, false);
         m.answer("POST /v1/modules/tpl/ops/fail", 409, r#"{"error_id": "tpl.job_closed"}"#, false);
-        assert_eq!(run_one(&client, &cfg(&name), &wk, Arc::new(NoTools), &work, &job()), Outcome::Done);
+        assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Done);
         // a refusal of the input op is the job's failure too
         m.answer("POST /v1/modules/tpl/ops/jobInput", 409, r#"{"error_id": "tpl.template_changed"}"#, false);
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
-        assert_eq!(run_one(&client, &cfg(&name), &wk, Arc::new(NoTools), &work, &job()), Outcome::Failed("tpl.template_changed".into()));
+        assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.template_changed".into()));
+    }
+
+    #[test]
+    fn a_send_job_goes_out_once_and_is_reported() {
+        use base64::Engine;
+        let c = crate::smtp::tests::catcher(None);
+        let dir = std::env::temp_dir().join(format!("job-smtp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = dir.join("secrets.json");
+        i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000).unwrap();
+        let m = Mock::start();
+        let eml = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <s1@example.org>\r\n\r\nHallo\r\n";
+        m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(eml), "rcpt": ["a@example.org", "b@example.org"], "mailbox": "mb1", "messageId": "<s1@example.org>"}).to_string(), false);
+        m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
+        m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
+        let client = Client::new(&m.base(), "t");
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30) };
+        let work = dir.join("work");
+        assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
+        let b = body(&m, "POST /v1/modules/mail/ops/sent");
+        assert_eq!(b["status"], "done");
+        assert!(b["smtpResponse"].as_str().unwrap().contains("250"), "{b}");
+        assert_eq!(c.mails.lock().unwrap().len(), 1);
+        // a server that refuses for good: failed, nothing sent
+        let c2 = crate::smtp::tests::catcher(Some("550"));
+        m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c2.port), "smtpSecurity": "none"}}]}).to_string(), false);
+        let j2 = Granted { object: "j2".into(), lock: "L2".into(), expires_at: String::new() };
+        assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &j2), Outcome::Failed("send.rejected".into()));
+        assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "failed");
+        // a mail with a Bcc header is refused before any send
+        let bcc = b"From: k@example.org\r\nBcc: x@example.org\r\nMessage-ID: <s3@x>\r\n\r\nx\r\n";
+        m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(bcc), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
+        let j3 = Granted { object: "j3".into(), lock: "L3".into(), expires_at: String::new() };
+        assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &j3), Outcome::Failed("send.bcc_header".into()));
     }
 }
