@@ -15,6 +15,9 @@
 //!        --worker convert takes [--soffice PATH] (default: collabora/code image)
 //!        --worker docling takes [--docling-lang de,en] [--docling-args "--ocr-engine tesseract …"]
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
+//!        [--relative-floor 0.333] [--median-wpp N]: an ok result below that share of the
+//!          median words per page (given, or of this drone's last 200 ok results once
+//!          there are 30) is poor; 0 switches it off
 //!        --worker textlayer reads a PDF's text layer without OCR (pdfminer, OCRmyPDF image;
 //!          dms stage "text", filter @dms:needsMdTextLayer)
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
@@ -42,6 +45,7 @@ mod core;
 mod job;
 mod images;
 mod queue;
+mod relative;
 mod runner;
 mod smtp;
 mod tools;
@@ -87,6 +91,8 @@ struct Args {
     smtp_rate: u32,
     smtp_ca: Option<PathBuf>,
     docling_args: Vec<String>,
+    relative_floor: f64,
+    median_wpp: Option<f64>,
     docling_lang: String,
     token_file: PathBuf,
     filter: String,
@@ -125,6 +131,8 @@ fn parse_args() -> Args {
         smtp_rate: 30,
         smtp_ca: None,
         docling_args: vec![],
+        relative_floor: relative::DEFAULT_FACTOR,
+        median_wpp: None,
         docling_lang: "de,en".into(),
         token_file: PathBuf::new(),
         filter: String::new(),
@@ -178,6 +186,8 @@ fn parse_args() -> Args {
             "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--retry-ids" => a.retry_ids = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--docling-args" => a.docling_args = val.split_whitespace().map(String::from).collect(),
+            "--relative-floor" => a.relative_floor = val.parse().ok().filter(|f: &f64| (0.0..1.0).contains(f)).unwrap_or_else(|| die("--relative-floor F (0 ≤ F < 1, 0 = off)")),
+            "--median-wpp" => a.median_wpp = Some(val.parse().ok().filter(|m: &f64| *m > 0.0).unwrap_or_else(|| die("--median-wpp N (N > 0)"))),
             "--docling-lang" => a.docling_lang = val,
             "--smtp-ca" => a.smtp_ca = Some(val.into()),
             "--smtp-rate" => a.smtp_rate = val.parse().unwrap_or_else(|_| die("--smtp-rate N (mails per minute and mailbox)")),
@@ -488,9 +498,10 @@ fn main() {
         Some(_) => eprintln!("i3cm-drone: filter {}, worker {}, {} runner(s)", a.filter, wk.name(), a.runners.len()),
     }
 
+    let floor = Arc::new(relative::RelativeFloor::new(a.relative_floor, a.median_wpp));
     let mut handles = vec![];
     for (n, (http, raw)) in a.runners.iter().enumerate() {
-        let (src, sink, wk, stop, stats, stats_path) = (src.clone(), sink.clone(), wk.clone(), stop.clone(), stats.clone(), stats_path.clone());
+        let (src, sink, wk, stop, stats, stats_path, floor) = (src.clone(), sink.clone(), wk.clone(), stop.clone(), stats.clone(), stats_path.clone(), floor.clone());
         let rn = Runner::new(http, raw);
         let label = format!("runner-{}", n + 1);
         handles.push(thread::spawn(move || {
@@ -518,7 +529,8 @@ fn main() {
                 let ts = now_utc();
                 let bytes = std::fs::metadata(&item.path).map(|m| m.len()).unwrap_or(0);
                 match wk.render(&rn, &item.path, &job, &version) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        floor.apply(&mut r);
                         let rec = Record {
                             key: item.key.clone(),
                             path: item.path.to_string_lossy().into(),
