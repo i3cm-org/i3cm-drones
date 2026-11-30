@@ -322,7 +322,7 @@ fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], key: &str) -> Result<(Stri
 /// its large parts) and puts the handles into `body`. Keys derive from the
 /// message key, so a repeat after a break gets the same handles back.
 /// Returns the handle of `stripped`, which mail reads but does not consume:
-/// the caller deletes it after the import.
+/// it counts against the account's open uploads until it expires.
 fn upload_message(c: &Client, tmp: &Path, mkey: &str, raw: &[u8], body: &mut serde_json::Value) -> Result<Option<String>, Error> {
     let (id, _) = upload_bytes(c, tmp, raw, &idempotency_key(&[mkey, "original"]))?;
     body["upload"] = json!(id);
@@ -535,7 +535,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                         match done {
                             Import::Done(e) => e,
                             Import::Infra(m) => {
-                                eprintln!("i3cm-imap: {folder} uid {uid}: server unreachable ({m}); stopping, state is saved");
+                                eprintln!("i3cm-imap: {folder} uid {uid}: server unreachable or account's upload limit reached ({m}); stopping, state is saved");
                                 t.infra = true;
                                 return;
                             }

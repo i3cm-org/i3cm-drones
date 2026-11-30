@@ -433,7 +433,7 @@ impl Client {
                 Err(ureq::Error::Status(code, resp)) => {
                     hint = retry_after(&resp);
                     let e = classify(code, &resp.into_string().unwrap_or_default());
-                    if !matches!(e, Error::Infra(_)) {
+                    if !matches!(e, Error::Infra(_)) || is_lasting(&e) {
                         return Err(e);
                     }
                 }
@@ -470,7 +470,7 @@ impl Client {
                 Err(ureq::Error::Status(code, resp)) => {
                     hint = retry_after(&resp);
                     let e = classify(code, &resp.into_string().unwrap_or_default());
-                    if !matches!(e, Error::Infra(_)) {
+                    if !matches!(e, Error::Infra(_)) || is_lasting(&e) {
                         return Err(e);
                     }
                 }

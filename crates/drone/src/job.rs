@@ -417,8 +417,9 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
                 infra += 1;
                 eprintln!("job: {} infra: {m}", job.object);
                 // The account's upload limits free up slowly (uploads expire after hours).
-                let lasting = m.contains("upload.too_many_open") || m.contains("upload.staging_full");
-                std::thread::sleep(Duration::from_secs(if lasting { 60 } else { 10 }));
+                let lasting = i3cm_core_client::is_lasting(&Error::Infra(m));
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_secs(if lasting { 60 } else { 10 }).min(left));
             }
         }
     }
