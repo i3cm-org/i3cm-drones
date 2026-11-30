@@ -167,11 +167,31 @@ impl CoreSource {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+            // Text parts of mails that are plain text for a reader: delivery
+            // reports, headers, calendars; AMP is HTML.
+            "message/delivery-status" | "text/rfc822-headers" | "text/calendar" | "application/ics" => "txt",
+            "text/x-amp-html" => "html",
+            m if m.starts_with("text/") => "txt",
             _ => filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("bin"),
         };
         let path = self.work.join(format!("{object}.{ext}"));
         let mut f = std::fs::File::create(&path).map_err(|e| Error::Infra(format!("work file: {e}")))?;
         self.client.download(object, &mut f)?;
+        drop(f);
+        // Without a usable media type the content decides: a PDF
+        // or an image named .bin still goes to its rung.
+        let path = if mt == "application/octet-stream" || !KNOWN_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+            match sniff_ext(&path) {
+                Some(real) if real != ext => {
+                    let to = self.work.join(format!("{object}.{real}"));
+                    std::fs::rename(&path, &to).map_err(|e| Error::Infra(format!("work file: {e}")))?;
+                    to
+                }
+                _ => path,
+            }
+        } else {
+            path
+        };
         let mut tags = serde_json::Map::new();
         tags.insert("lock".into(), json!(lock));
         tags.insert("sha256".into(), json!(sha));
@@ -335,6 +355,34 @@ fn denied_one(object: &str, stop: &AtomicBool) {
 impl CoreSink {
     pub fn new(client: Arc<Client>, held: Held, metrics: Metrics, stop: Arc<AtomicBool>) -> Self {
         CoreSink { client, held, metrics, stop }
+    }
+}
+
+/// Extensions some worker takes; any other one is checked by content.
+const KNOWN_EXTS: &[&str] = &["pdf", "tif", "tiff", "jpg", "jpeg", "png", "webp", "bmp", "gif", "txt", "md", "markdown", "html", "htm", "csv",
+    "odt", "ods", "odp", "doc", "xls", "ppt", "rtf", "docx", "xlsx", "pptx"];
+
+/// The extension a file's first bytes stand for, for the types the ladder
+/// takes (PDF and images); `None` for anything else.
+pub fn sniff_ext(path: &std::path::Path) -> Option<&'static str> {
+    let mut head = [0u8; 16];
+    let n = std::io::Read::read(&mut std::fs::File::open(path).ok()?, &mut head).ok()?;
+    let h = &head[..n];
+    let starts = |m: &[u8]| h.starts_with(m);
+    if starts(b"%PDF-") {
+        Some("pdf")
+    } else if starts(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if starts(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if starts(b"GIF87a") || starts(b"GIF89a") {
+        Some("gif")
+    } else if starts(b"II*\0") || starts(b"MM\0*") {
+        Some("tif")
+    } else if n >= 12 && starts(b"RIFF") && &h[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
     }
 }
 
@@ -622,6 +670,20 @@ mod tests {
         assert!(b["md"].as_str().unwrap().contains("](images/img-001.png/img-001.png)"));
         assert_eq!(b["mdplain"], "plain");
         assert!(held.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn content_decides_without_a_media_type() {
+        let d = std::env::temp_dir().join(format!("sniff-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (bytes, want) in [(&b"%PDF-1.7\n"[..], Some("pdf")), (b"\x89PNG\r\n\x1a\nxxxx", Some("png")), (b"\xff\xd8\xff\xe0", Some("jpg")),
+                              (b"GIF89a..", Some("gif")), (b"II*\0....", Some("tif")), (b"RIFF\0\0\0\0WEBPVP8 ", Some("webp")),
+                              (b"Reporting-MTA: dns", None), (b"PK\x03\x04", None), (b"", None)] {
+            let f = d.join("x.bin");
+            std::fs::write(&f, bytes).unwrap();
+            assert_eq!(sniff_ext(&f), want, "{:?}", String::from_utf8_lossy(bytes));
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

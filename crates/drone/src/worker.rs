@@ -143,6 +143,13 @@ fn stage_as(runner: &Runner, input: &Path, job: &str, name: &str) -> Result<Stri
 /// probe is Python with pikepdf (OCRmyPDF) or pypdfium2 (docling).
 pub const ENCRYPTED: &str = "pdf.encrypted";
 
+/// A PDF by content: `%PDF-` within the first 1024 bytes (as readers accept).
+fn is_pdf(input: &Path) -> bool {
+    let mut head = [0u8; 1024];
+    let n = std::fs::File::open(input).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    head[..n].windows(5).any(|w| w == b"%PDF-")
+}
+
 fn names_encrypt(input: &Path) -> bool {
     std::fs::read(input).map(|b| b.windows(8).any(|w| w == b"/Encrypt")).unwrap_or(false)
 }
@@ -288,6 +295,11 @@ impl Worker for OcrMyPdf {
                 return Ok(r);
             }
         } else {
+            // Neither an image nor a PDF (an attachment of unknown type):
+            // not for OCR, and no failure of the tool either.
+            if !is_pdf(input) {
+                return Ok(Rendition::skipped("ocrmypdf", version, format!("not a PDF or image (.{ext})")));
+            }
             stage(runner, input, job)?;
             if names_encrypt(input) && locked(runner, job, PROBE_PIKEPDF)? {
                 runner.remove(job)?;
@@ -404,9 +416,7 @@ impl Worker for TextLayer {
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
         // By content, not by name: a PDF may come as .bin from the core.
-        let mut head = [0u8; 1024];
-        let n = std::fs::File::open(input).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
-        if !head[..n].windows(5).any(|w| w == b"%PDF-") {
+        if !is_pdf(input) {
             return Ok(Rendition::skipped("pdfminer", version, "not a PDF (no %PDF- header)".into()));
         }
         stage(runner, input, job)?;
