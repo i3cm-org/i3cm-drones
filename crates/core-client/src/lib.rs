@@ -116,6 +116,19 @@ pub fn classify(status: u16, body: &str) -> Error {
     Error::Refused { status, error_id, description, params: err.get("params").cloned().unwrap_or(Value::Null), hint }
 }
 
+/// Whether a refusal holds for every item of this account, so the drone
+/// stops: the token (401, `auth.*`), the module (inactive, unknown
+/// operation), mail's `kernel_too_old`. A refusal of rights (403,
+/// `rights.denied`) may concern one object only and does not stop by itself.
+pub fn stops_all(e: &Error) -> bool {
+    match e {
+        Error::Auth { status, error_id, .. } => {
+            *status == 401 || error_id.starts_with("auth.") || ["module.inactive", "module.unknown_operation", "mail.kernel_too_old"].contains(&error_id.as_str())
+        }
+        _ => false,
+    }
+}
+
 /// Infrastructure that lasts hours, not seconds: the account's upload limits
 /// free up only as uploads are consumed or expire. A request does not repeat
 /// itself for these; the caller decides when to come back.

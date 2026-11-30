@@ -109,21 +109,16 @@ enum Step {
 /// a job; the lease goes back and the job comes again.
 pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress"];
 
-/// Refusals that hold for every job of this drone: the token, the module,
-/// the core. A refusal of rights may concern one object and does not stop.
-fn stops_all(status: u16, error_id: &str) -> bool {
-    status == 401 || error_id.starts_with("auth.") || ["module.inactive", "module.unknown_operation", "mail.kernel_too_old"].contains(&error_id)
-}
-
+/// Refusals that hold for every job of this drone (core-client's `stops_all`).
 fn is_stop(e: &Error) -> bool {
-    matches!(e, Error::Auth { status, error_id, .. } if stops_all(*status, error_id))
+    i3cm_core_client::stops_all(e)
 }
 
 fn infra_or_fail(e: Error, what: &str) -> Step {
     match e {
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
-        Error::Auth { status, error_id, description } if stops_all(status, &error_id) => Step::Stop(format!("{what}: {error_id}: {description}")),
+        ref e @ Error::Auth { ref error_id, ref description, .. } if is_stop(e) => Step::Stop(format!("{what}: {error_id}: {description}")),
         // rights.denied / 403 on one object or mailbox: that job only.
         Error::Auth { error_id, description, .. } => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Refused { error_id, description, hint, .. } => Step::Fail(Fail {

@@ -190,7 +190,7 @@ impl CoreSource {
                 for id in ids {
                     match self.client.lock_object(&id, self.ttl) {
                         Ok(x) => g.extend(x),
-                        Err(e @ Error::Auth { .. }) => return Err(e),
+                        Err(e) if i3cm_core_client::stops_all(&e) => return Err(e),
                         Err(e) => eprintln!("core: {id}: not locked ({e}); left out"),
                     }
                 }
@@ -402,7 +402,7 @@ impl Sink for CoreSink {
                 let _ = std::fs::remove_file(&tmp);
                 match up {
                     Ok(u) => list.push(json!({"upload": u.id, "mediaType": img.media_type, "name": img.name})),
-                    Err(e @ Error::Auth { .. }) => {
+                    Err(e) if i3cm_core_client::stops_all(&e) => {
                         self.stop.store(true, Ordering::Relaxed);
                         return Err(std::io::Error::other(e.to_string()));
                     }
@@ -428,10 +428,12 @@ impl Sink for CoreSink {
                 eprintln!("core: {object}: rendered {} (try {tries}){}", outcome_str(r.outcome), if rep.replay { " [replay]" } else { "" });
                 Ok(())
             }
-            Err(e @ Error::Auth { .. }) => {
+            Err(e) if i3cm_core_client::stops_all(&e) => {
                 self.stop.store(true, Ordering::Relaxed);
                 Err(std::io::Error::other(e.to_string()))
             }
+            // rights.denied / 403 on this object falls through to the refusals
+            // below: the object is left, the drone goes on.
             Err(Error::Infra(m)) => {
                 free(&format!("dms:render unreachable ({m})"));
                 Ok(())
@@ -597,7 +599,14 @@ mod tests {
         m.answer("POST /v1/modules/dms/ops/render", 503, "", false);
         sink.write(&record("o2", "lck_2"), &rendition(RenditionOutcome::Poor, "")).unwrap();
         assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/lck_")).count(), 2);
+        // rights on one object: that object is left, the drone goes on
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, stop.clone());
+        m.answer("POST /v1/modules/dms/ops/render", 404, r#"{"error_id":"rights.denied"}"#, false);
+        sink.write(&record("o4", "lck_4"), &rendition(RenditionOutcome::Poor, "")).unwrap();
+        assert!(!stop.load(Ordering::Relaxed));
         m.answer("POST /v1/modules/dms/ops/render", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
         assert!(sink.write(&record("o3", "lck_3"), &rendition(RenditionOutcome::Poor, "")).is_err());
+        assert!(stop.load(Ordering::Relaxed));
     }
 }
