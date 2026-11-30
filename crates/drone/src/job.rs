@@ -54,6 +54,9 @@ pub struct JobConfig {
     /// Send the first input's `sha256` back with the done op (mail's
     /// `storeArchivePdf` refuses then when the original changed meanwhile).
     pub echo_sha256: bool,
+    /// Refusals of the module that pass: reported as `retry`, not `failed`
+    /// (mail: `mail.content_changed`, the next job takes the new original).
+    pub retry_ids: Vec<String>,
 }
 
 /// The job's report count so far, from its attribute.
@@ -333,6 +336,9 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
             Outcome::Infra(m)
         }
         Err(Step::Fail(mut f)) => {
+            if cfg.retry_ids.iter().any(|r| r == &f.error_id) {
+                f.retry = true;
+            }
             if f.retry && !cfg.attempts_attr.is_empty() && cfg.max_attempts > 0 {
                 let n = attempts_of(client, &job.object, &cfg.attempts_attr).unwrap_or(0);
                 if n + 1 >= cfg.max_attempts {
@@ -460,6 +466,7 @@ mod tests {
             attempts_attr: String::new(),
             max_attempts: 0,
             echo_sha256: false,
+            retry_ids: vec![],
         }
     }
 
@@ -533,6 +540,11 @@ mod tests {
         m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "tpl.template_changed", "description": "changed", "hint": "request again"}"#, false);
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
         assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.template_changed".into()));
+        let mut rc = cfg(&name);
+        rc.retry_ids = vec!["tpl.template_changed".into()];
+        assert_eq!(run_one(&client, &rc, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Retry("tpl.template_changed".into()), "named refusal as retry");
+        assert_eq!(body(&m, "POST /v1/modules/tpl/ops/fail")["status"], "retry");
+        assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.template_changed".into()));
         let f = body(&m, "POST /v1/modules/tpl/ops/fail");
         assert_eq!((f["errorId"].as_str(), f["hint"].as_str()), (Some("tpl.template_changed"), Some("request again")));
         // ... and a 409 of the fail op means closed before: done
@@ -600,7 +612,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false };
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![] };
         m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
         assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
@@ -628,7 +640,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![] };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");

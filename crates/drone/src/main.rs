@@ -32,7 +32,8 @@
 //!                   word for success (done), --events-filter the filter that wakes it
 //!                   (default --filter), --attempts-attr A --max-attempts N a retry at the
 //!                   limit as failed, --echo-sha256 the first input's sha256 back with the
-//!                   done op; the worker is a component (worker:/wasm:)
+//!                   done op, --retry-ids ID,ID refusals reported as retry; the worker
+//!                   is a component (worker:/wasm:)
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min]).
 
 mod core;
@@ -78,6 +79,7 @@ struct Args {
     attempts_attr: String,
     max_attempts: u64,
     echo_sha256: bool,
+    retry_ids: Vec<String>,
     secrets: PathBuf,
     smtp_plain_hosts: Vec<String>,
     smtp_rate: u32,
@@ -115,6 +117,7 @@ fn parse_args() -> Args {
         attempts_attr: String::new(),
         max_attempts: 0,
         echo_sha256: false,
+        retry_ids: vec![],
         secrets: PathBuf::new(),
         smtp_plain_hosts: vec![],
         smtp_rate: 30,
@@ -171,6 +174,7 @@ fn parse_args() -> Args {
             "--max-attempts" => a.max_attempts = val.parse().unwrap_or_else(|_| die("--max-attempts N")),
             "--secrets" => a.secrets = val.into(),
             "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--retry-ids" => a.retry_ids = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--docling-args" => a.docling_args = val.split_whitespace().map(String::from).collect(),
             "--docling-lang" => a.docling_lang = val,
             "--smtp-ca" => a.smtp_ca = Some(val.into()),
@@ -187,7 +191,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(36).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(37).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -280,6 +284,9 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
         a.max_attempts = cfg["maxAttempts"].as_u64().unwrap_or(0);
     }
     a.echo_sha256 |= cfg["echoSha256"].as_bool().unwrap_or(false);
+    if a.retry_ids.is_empty() {
+        a.retry_ids = cfg["retryIds"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    }
     for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr")] {
         if field.is_empty() {
             *field = text(key);
@@ -336,6 +343,7 @@ fn job_mode(a: &Args) -> ! {
         attempts_attr: a.attempts_attr.clone(),
         max_attempts: a.max_attempts,
         echo_sha256: a.echo_sha256,
+        retry_ids: a.retry_ids.clone(),
         worker: String::new(),
         input_op: a.input_op.clone(),
         done_op: a.done_op.clone(),
