@@ -296,8 +296,9 @@ impl Worker for OcrMyPdf {
             }
         } else {
             // Neither an image nor a PDF (an attachment of unknown type):
-            // not for OCR, and no failure of the tool either.
-            if !is_pdf(input) {
+            // not for OCR, and no failure of the tool either. A file named
+            // .pdf that is none goes to the tool and fails there: a data fault.
+            if ext != "pdf" && !is_pdf(input) {
                 return Ok(Rendition::skipped("ocrmypdf", version, format!("not a PDF or image (.{ext})")));
             }
             stage(runner, input, job)?;

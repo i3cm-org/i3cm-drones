@@ -145,7 +145,11 @@ impl CoreSource {
             }
             return Ok(None);
         }
-        let ext = match mt.as_str() {
+        // `text/html; charset=utf-8` and `TEXT/HTML` are text/html.
+        let mt_norm = mt.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        // The name's extension only as letters and digits: never a path.
+        let name_ext: String = filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect::<String>().to_ascii_lowercase();
+        let ext = match mt_norm.as_str() {
             "application/pdf" => "pdf",
             "image/tiff" => "tif",
             "image/jpeg" => "jpg",
@@ -171,8 +175,10 @@ impl CoreSource {
             // reports, headers, calendars; AMP is HTML.
             "message/delivery-status" | "text/rfc822-headers" | "text/calendar" | "application/ics" => "txt",
             "text/x-amp-html" => "html",
-            m if m.starts_with("text/") => "txt",
-            _ => filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("bin"),
+            "text/x-csv" | "text/comma-separated-values" => "csv",
+            "text/x-markdown" => "md",
+            _ if !name_ext.is_empty() => name_ext.as_str(),
+            _ => "bin",
         };
         let path = self.work.join(format!("{object}.{ext}"));
         let mut f = std::fs::File::create(&path).map_err(|e| Error::Infra(format!("work file: {e}")))?;
@@ -180,11 +186,14 @@ impl CoreSource {
         drop(f);
         // Without a usable media type the content decides: a PDF
         // or an image named .bin still goes to its rung.
-        let path = if mt == "application/octet-stream" || !KNOWN_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+        let path = if mt_norm == "application/octet-stream" || !KNOWN_EXTS.contains(&ext) {
             match sniff_ext(&path) {
                 Some(real) if real != ext => {
                     let to = self.work.join(format!("{object}.{real}"));
-                    std::fs::rename(&path, &to).map_err(|e| Error::Infra(format!("work file: {e}")))?;
+                    if let Err(e) = std::fs::rename(&path, &to) {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(Error::Infra(format!("work file: {e}")));
+                    }
                     to
                 }
                 _ => path,
@@ -361,15 +370,17 @@ impl CoreSink {
 /// Extensions some worker takes; any other one is checked by content.
 const KNOWN_EXTS: &[&str] = &["pdf", "tif", "tiff", "jpg", "jpeg", "png", "webp", "bmp", "gif", "txt", "md", "markdown", "html", "htm", "csv",
     "odt", "ods", "odp", "doc", "xls", "ppt", "rtf", "docx", "xlsx", "pptx"];
+// bmp is taken by OCR but not sniffed: it has no reliable short signature.
 
 /// The extension a file's first bytes stand for, for the types the ladder
 /// takes (PDF and images); `None` for anything else.
 pub fn sniff_ext(path: &std::path::Path) -> Option<&'static str> {
-    let mut head = [0u8; 16];
+    let mut head = [0u8; 1024];
     let n = std::io::Read::read(&mut std::fs::File::open(path).ok()?, &mut head).ok()?;
     let h = &head[..n];
     let starts = |m: &[u8]| h.starts_with(m);
-    if starts(b"%PDF-") {
+    // As PDF readers do (and the workers' is_pdf): the header within 1 KiB.
+    if h.windows(5).any(|w| w == b"%PDF-") {
         Some("pdf")
     } else if starts(b"\x89PNG\r\n\x1a\n") {
         Some("png")
@@ -678,7 +689,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         for (bytes, want) in [(&b"%PDF-1.7\n"[..], Some("pdf")), (b"\x89PNG\r\n\x1a\nxxxx", Some("png")), (b"\xff\xd8\xff\xe0", Some("jpg")),
                               (b"GIF89a..", Some("gif")), (b"II*\0....", Some("tif")), (b"RIFF\0\0\0\0WEBPVP8 ", Some("webp")),
-                              (b"Reporting-MTA: dns", None), (b"PK\x03\x04", None), (b"", None)] {
+                              (b"junk before %PDF-1.4", Some("pdf")), (b"Reporting-MTA: dns", None), (b"PK\x03\x04", None), (b"", None)] {
             let f = d.join("x.bin");
             std::fs::write(&f, bytes).unwrap();
             assert_eq!(sniff_ext(&f), want, "{:?}", String::from_utf8_lossy(bytes));
