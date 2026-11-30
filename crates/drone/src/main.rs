@@ -228,6 +228,28 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+/// A start-up request to the core: infrastructure trouble (the core still
+/// starting, a tenant answering 503 `tenant.syncing`) is waited out, every
+/// other error stops the drone.
+fn until_up<T>(what: &str, f: impl FnMut() -> Result<T, i3cm_core_client::Error>) -> T {
+    until_up_every(what, START_PAUSE, f)
+}
+
+fn until_up_every<T>(what: &str, pause: std::time::Duration, mut f: impl FnMut() -> Result<T, i3cm_core_client::Error>) -> T {
+    loop {
+        match f() {
+            Ok(v) => return v,
+            Err(e @ i3cm_core_client::Error::Infra(_)) => {
+                eprintln!("i3cm-drone: {what}: {e}; trying again in {} s", pause.as_secs());
+                std::thread::sleep(pause);
+            }
+            Err(e) => die(&format!("{what}: {e}")),
+        }
+    }
+}
+
+const START_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// UTC timestamp, RFC 3339, seconds.
 fn now_utc() -> String {
     let s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
@@ -274,7 +296,7 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
     if !a.filter.is_empty() && !a.worker.is_empty() && job_complete {
         return;
     }
-    let me = client.drone_me().unwrap_or_else(|e| die(&format!("GET /v1/drones/me: {e}")));
+    let me = until_up("GET /v1/drones/me", || client.drone_me());
     let cfg = &me["config"];
     let text = |k: &str| cfg[k].as_str().unwrap_or("").to_string();
     if a.mode.is_empty() {
@@ -318,7 +340,7 @@ fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
         w if w.starts_with("worker:") => {
             let url = a.core.as_deref().or(a.packages.as_deref()).unwrap_or_else(|| die("--worker worker:NAME needs --core or --packages"));
             let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
-            let p = client.worker_package(&w[7..]).unwrap_or_else(|e| die(&format!("worker package {}: {e}", &w[7..])));
+            let p = until_up(&format!("worker package {}", &w[7..]), || client.worker_package(&w[7..]));
             wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")))
         }
         w if w.starts_with("wasm:") => wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}"))),
@@ -574,3 +596,19 @@ fn write_stats(s: &Stats, path: &std::path::Path) {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i3cm_core_client::Error;
+
+    #[test]
+    fn start_up_waits_out_a_syncing_tenant() {
+        let mut calls = 0;
+        let v = until_up_every("GET /v1/drones/me", std::time::Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 { Err(Error::Infra("HTTP 503 tenant.syncing".into())) } else { Ok(calls) }
+        });
+        assert_eq!(v, 3);
+    }
+}
