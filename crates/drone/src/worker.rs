@@ -137,6 +137,28 @@ fn stage_as(runner: &Runner, input: &Path, job: &str, name: &str) -> Result<Stri
     Ok(dest)
 }
 
+/// Whether a PDF is locked by a user password: only a file that names an
+/// `/Encrypt` dictionary is tried, and then by opening it in the tool's own
+/// container without a password (an owner password alone still opens). The
+/// probe is Python with pikepdf (OCRmyPDF) or pypdfium2 (docling).
+pub const ENCRYPTED: &str = "pdf.encrypted";
+
+fn names_encrypt(input: &Path) -> bool {
+    std::fs::read(input).map(|b| b.windows(8).any(|w| w == b"/Encrypt")).unwrap_or(false)
+}
+
+fn locked(runner: &Runner, job: &str, probe: &str) -> Result<bool, InfraError> {
+    let o = runner.run(&Task::new("python3", &["-c", probe, "in.pdf"], job, 60.0))?;
+    Ok(o.exit_code == Some(3))
+}
+
+const PROBE_PIKEPDF: &str = "import sys,pikepdf\ntry:\n pikepdf.open(sys.argv[1]).close()\nexcept pikepdf.PasswordError:\n sys.exit(3)\nexcept Exception:\n sys.exit(0)";
+const PROBE_PDFIUM: &str = "import sys,pypdfium2 as p\ntry:\n p.PdfDocument(sys.argv[1])\nexcept Exception as e:\n sys.exit(3 if 'password' in str(e).lower() else 0)";
+
+fn skipped_encrypted(tool: &str, version: &str) -> Rendition {
+    Rendition::skipped(tool, version, format!("{ENCRYPTED}: the PDF is locked by a password; a person has to unlock it"))
+}
+
 // ---------------------------------------------------------------- OCRmyPDF
 
 pub struct OcrMyPdf {
@@ -267,6 +289,10 @@ impl Worker for OcrMyPdf {
             }
         } else {
             stage(runner, input, job)?;
+            if names_encrypt(input) && locked(runner, job, PROBE_PIKEPDF)? {
+                runner.remove(job)?;
+                return Ok(skipped_encrypted("ocrmypdf", version));
+            }
         }
         let jobs = self.jobs.to_string();
         // Tesseract's own limit per page (default 180 s) lost pages under
@@ -362,6 +388,10 @@ impl Worker for Docling {
         };
         let name = format!("in.{format}");
         stage_as(runner, input, job, &name)?;
+        if format == "pdf" && names_encrypt(input) && locked(runner, job, PROBE_PDFIUM)? {
+            runner.remove(job)?;
+            return Ok(skipped_encrypted("docling", version));
+        }
         let timeout = timeout_for(size);
         let threads = self.threads.to_string();
         let doc_timeout = format!("{}", (timeout - 30.0).max(60.0) as u64);
