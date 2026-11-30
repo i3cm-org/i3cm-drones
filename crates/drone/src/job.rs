@@ -388,7 +388,8 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
                 }
                 Err(e) => {
                     let _ = client.release_lock(&job.lock);
-                    Outcome::Infra(format!("{}: {e:?}", cfg.fail_op))
+                    let denied = if i3cm_core_client::is_denied(&e) { DENIED } else { "" };
+                    Outcome::Infra(format!("{denied}{}: {e:?}", cfg.fail_op))
                 }
             }
         }
@@ -399,7 +400,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
 /// when nothing is free. Answers (done, failed, infrastructure errors).
 pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
     let (mut done, mut failed, mut infra) = (0, 0, 0);
-    let mut denied_in_a_row = 0u32;
+    let denials = i3cm_core_client::Denials::default();
     let mut cursor: Option<String> = None;
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         let grants = match client.lock_by_filter(&cfg.filter, 1, cfg.ttl) {
@@ -437,17 +438,17 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
         match run_one(client, cfg, exec, work, &job) {
             Outcome::Done => {
                 done += 1;
-                denied_in_a_row = 0;
+                denials.ok();
                 eprintln!("job: {} done {:.1}s", job.object, t.elapsed().as_secs_f64());
             }
             Outcome::Failed(id) => {
                 failed += 1;
-                denied_in_a_row = 0;
+                denials.ok();
                 eprintln!("job: {} failed: {id}", job.object);
             }
             Outcome::Retry(id) => {
                 infra += 1;
-                denied_in_a_row = 0;
+                denials.ok();
                 eprintln!("job: {} retry later: {id}", job.object);
                 std::thread::sleep(Duration::from_secs(10));
             }
@@ -458,13 +459,10 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
             Outcome::Infra(m) => {
                 infra += 1;
                 eprintln!("job: {} infra: {m}", job.object);
-                if m.starts_with(DENIED) {
-                    denied_in_a_row += 1;
-                    if denied_in_a_row >= i3cm_core_client::MAX_DENIED_IN_A_ROW {
-                        eprintln!("job: rights refused on {denied_in_a_row} jobs in a row; stopping");
-                        stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
+                if m.starts_with(DENIED) && denials.denied(&job.object) {
+                    eprintln!("job: rights refused on {} jobs since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
+                    stop.store(true, Ordering::Relaxed);
+                    break;
                 }
                 // The account's upload limits free up slowly (uploads expire after hours).
                 let lasting = i3cm_core_client::is_lasting(&Error::Infra(m));

@@ -128,10 +128,19 @@ impl CoreSource {
             let key = idempotency_key(&["i3cm-drone", object, &sha, &self.stage, &version, "skipped-size"]);
             self.held.lock().unwrap().remove(object);
             match self.client.module_op("dms", "render", &body, &key, Some((lock, true))) {
-                Ok(_) => eprintln!("core: {object}: {size} bytes, skipped"),
+                Ok(_) => {
+                    DENIALS.ok();
+                    eprintln!("core: {object}: {size} bytes, skipped");
+                }
                 Err(e) => {
                     eprintln!("core: {object}: skipped not recorded ({e})");
                     let _ = self.client.release_lock(lock);
+                    if i3cm_core_client::stops_all(&e) {
+                        return Err(e);
+                    }
+                    if i3cm_core_client::is_denied(&e) {
+                        denied_one(object, &self.stop);
+                    }
                 }
             }
             return Ok(None);
@@ -209,6 +218,13 @@ impl CoreSource {
                 Err(e) => {
                     eprintln!("core: {}: cannot fetch ({e}); lock released", g.object);
                     self.free(&g.object);
+                    if i3cm_core_client::stops_all(&e) {
+                        self.stop.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                    if i3cm_core_client::is_denied(&e) {
+                        denied_one(&g.object, &self.stop);
+                    }
                 }
             }
         }
@@ -302,23 +318,23 @@ pub struct CoreSink {
     held: Held,
     metrics: Metrics,
     stop: Arc<AtomicBool>,
-    /// Rights refused on single objects, in a row.
-    denied: std::sync::atomic::AtomicU32,
+}
+
+/// Objects refused for rights since the last success, for the whole drone
+/// (source and sink): reaching the limit stops it.
+pub static DENIALS: std::sync::LazyLock<i3cm_core_client::Denials> = std::sync::LazyLock::new(Default::default);
+
+/// Counts a refusal of rights on `object`; stops the drone at the limit.
+fn denied_one(object: &str, stop: &AtomicBool) {
+    if DENIALS.denied(object) {
+        eprintln!("core: rights refused on {} objects since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
+        stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl CoreSink {
     pub fn new(client: Arc<Client>, held: Held, metrics: Metrics, stop: Arc<AtomicBool>) -> Self {
-        CoreSink { client, held, metrics, stop, denied: Default::default() }
-    }
-
-    /// Counts a refusal of rights on one object; stops the drone after
-    /// MAX_DENIED_IN_A_ROW of them without a success in between.
-    fn denied_one(&self) {
-        let n = self.denied.fetch_add(1, Ordering::Relaxed) + 1;
-        if n >= i3cm_core_client::MAX_DENIED_IN_A_ROW {
-            eprintln!("core: rights refused on {n} objects in a row; stopping");
-            self.stop.store(true, Ordering::Relaxed);
-        }
+        CoreSink { client, held, metrics, stop }
     }
 }
 
@@ -420,7 +436,7 @@ impl Sink for CoreSink {
                     }
                     Err(e) => {
                         if i3cm_core_client::is_denied(&e) {
-                            self.denied_one();
+                            denied_one(object, &self.stop);
                         }
                         free(&format!("image upload: {e}"));
                         return Ok(());
@@ -439,7 +455,7 @@ impl Sink for CoreSink {
         let res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
         match res {
             Ok(rep) => {
-                self.denied.store(0, Ordering::Relaxed);
+                DENIALS.ok();
                 let tries = rep.body.get("tries").and_then(|t| t.as_u64()).unwrap_or(0);
                 eprintln!("core: {object}: rendered {} (try {tries}){}", outcome_str(r.outcome), if rep.replay { " [replay]" } else { "" });
                 Ok(())
@@ -456,7 +472,7 @@ impl Sink for CoreSink {
             }
             Err(e) => {
                 if i3cm_core_client::is_denied(&e) {
-                    self.denied_one();
+                    denied_one(object, &self.stop);
                 }
                 // dms.md_present, dms.render_mail, lock.expired …: the object is
                 // not ours to write; log and go on.
@@ -625,11 +641,16 @@ mod tests {
         sink.write(&record("o4", "lck_4"), &rendition(RenditionOutcome::Poor, "")).unwrap();
         assert!(!stop.load(Ordering::Relaxed));
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lck_4")), "object freed");
+        for _ in 0..30 {
+            sink.write(&record("o4", "lck_4"), &rendition(RenditionOutcome::Poor, "")).unwrap();
+        }
+        assert!(!stop.load(Ordering::Relaxed), "one object refused again and again does not stop");
         for i in 5..(4 + i3cm_core_client::MAX_DENIED_IN_A_ROW) {
             sink.write(&record(&format!("o{i}"), &format!("lck_{i}")), &rendition(RenditionOutcome::Poor, "")).unwrap();
         }
-        assert!(stop.load(Ordering::Relaxed), "stops after refusals in a row");
+        assert!(stop.load(Ordering::Relaxed), "stops after refusals of distinct objects");
         stop.store(false, Ordering::Relaxed);
+        DENIALS.ok();
         m.answer("POST /v1/modules/dms/ops/render", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
         assert!(sink.write(&record("o3", "lck_3"), &rendition(RenditionOutcome::Poor, "")).is_err());
         assert!(stop.load(Ordering::Relaxed));

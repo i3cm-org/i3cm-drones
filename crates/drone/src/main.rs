@@ -593,6 +593,11 @@ fn main() {
     let s = stats.lock().unwrap();
     write_stats(&s, &stats_path);
     eprintln!("i3cm-drone: done: {}", serde_json::to_string(&*s).unwrap());
+    // A stop (refusal for every object, rights refused on many, a sink that
+    // cannot write) is not a normal end.
+    if stop.load(Ordering::Relaxed) {
+        std::process::exit(STOPPED);
+    }
 }
 
 fn mark_down(stats: &Mutex<Stats>, label: &str, down: bool) {

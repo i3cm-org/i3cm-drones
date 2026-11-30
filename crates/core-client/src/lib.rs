@@ -134,6 +134,26 @@ pub fn stops_all(e: &Error) -> bool {
 /// fetch and refuse the same items until its deadline.
 pub const MAX_DENIED_IN_A_ROW: u32 = 20;
 
+/// Distinct items refused for rights since the last success. A drone stops
+/// when it reaches [`MAX_DENIED_IN_A_ROW`]: one item refused again and again
+/// does not count more than once. Shared by all threads of a drone.
+#[derive(Default)]
+pub struct Denials(std::sync::Mutex<std::collections::HashSet<String>>);
+
+impl Denials {
+    /// Records a refusal for `item`; true when the drone should stop.
+    pub fn denied(&self, item: &str) -> bool {
+        let mut s = self.0.lock().unwrap();
+        s.insert(item.to_string());
+        s.len() as u32 >= MAX_DENIED_IN_A_ROW
+    }
+
+    /// A success: the count starts again.
+    pub fn ok(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
 /// A refusal of rights on one item (403, `rights.denied`): not `stops_all`.
 pub fn is_denied(e: &Error) -> bool {
     matches!(e, Error::Auth { .. }) && !stops_all(e)
@@ -674,6 +694,20 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(2), "returned at once");
         assert_eq!(m.log().iter().filter(|l| l.starts_with("GET /v1/drones/me")).count(), 1);
         assert!(!is_lasting(&classify(503, r#"{"error_id":"tenant.syncing"}"#)));
+    }
+
+    #[test]
+    fn denials_count_distinct_items_until_a_success() {
+        let d = Denials::default();
+        for _ in 0..50 {
+            assert!(!d.denied("same"), "one item never stops by itself");
+        }
+        for i in 1..MAX_DENIED_IN_A_ROW - 1 {
+            assert!(!d.denied(&format!("o{i}")));
+        }
+        assert!(d.denied("last"));
+        d.ok();
+        assert!(!d.denied("again"));
     }
 
     #[test]
