@@ -503,7 +503,8 @@ fn main() {
         Some(_) => eprintln!("i3cm-drone: filter {}, worker {}, {} runner(s)", a.filter, wk.name(), a.runners.len()),
     }
 
-    let factor = if relative::HAS_NEXT_RUNG.contains(&wk.name()) { a.relative_floor } else { 0.0 };
+    // Against the core only: there a poor result goes on to the next rung.
+    let factor = if a.core.is_some() && relative::HAS_NEXT_RUNG.contains(&wk.name()) { a.relative_floor } else { 0.0 };
     let floor = Arc::new(relative::RelativeFloor::new(factor, a.median_wpp));
     let mut handles = vec![];
     for (n, (http, raw)) in a.runners.iter().enumerate() {

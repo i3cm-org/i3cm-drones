@@ -7,7 +7,8 @@
 //!
 //! The median comes from `--median-wpp N` or, without it, from the last
 //! [`WINDOW`] `ok` results of this drone, once there are [`MIN_SAMPLES`]; a
-//! result is judged against the median before it joins the window.
+//! result is judged against the median before it joins the window, and only
+//! results that stay `ok` join it.
 //!
 //! Only rungs with a successor use the floor (text layer → OCR → docling):
 //! at the last rung a `poor` result would only lose the text.
@@ -64,9 +65,13 @@ impl RelativeFloor {
                 None if seen.len() >= MIN_SAMPLES => Some(median(&seen)),
                 None => None,
             };
-            seen.push_back(wpp);
-            if seen.len() > WINDOW {
-                seen.pop_front();
+            // Only what stays ok joins the window: a run of thin results
+            // must not pull the median down.
+            if med.is_none_or(|m| wpp >= self.factor * m) {
+                seen.push_back(wpp);
+                if seen.len() > WINDOW {
+                    seen.pop_front();
+                }
             }
             med
         };
