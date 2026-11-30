@@ -115,6 +115,13 @@ pub fn classify(status: u16, body: &str) -> Error {
     Error::Refused { status, error_id, description, params: err.get("params").cloned().unwrap_or(Value::Null), hint }
 }
 
+/// Infrastructure that lasts hours, not seconds: the account's upload limits
+/// free up only as uploads are consumed or expire. A request does not repeat
+/// itself for these; the caller decides when to come back.
+pub fn is_lasting(e: &Error) -> bool {
+    matches!(e, Error::Infra(m) if m.contains("upload.too_many_open") || m.contains("upload.staging_full"))
+}
+
 /// Idempotency key from business facts: 32 hex characters of SHA-256 over
 /// the parts joined with NUL. Same facts, same key, also after a restart.
 pub fn idempotency_key(parts: &[&str]) -> String {
@@ -305,6 +312,7 @@ impl Client {
                     hint = retry_after(&resp);
                     let e = classify(code, &resp.into_string().unwrap_or_default());
                     match &e {
+                        _ if is_lasting(&e) => return Err(e),
                         Error::Infra(_) => last = e,
                         Error::Refused { error_id, .. } if error_id == "idempotency.in_progress" => last = e,
                         _ => return Err(e),
@@ -621,6 +629,20 @@ mod tests {
         assert!(matches!(c.drone_me(), Err(Error::Infra(_))), "not a failure of anything");
         assert!(t.elapsed() >= Duration::from_secs(2), "Retry-After wins over a shorter own pause");
         assert_eq!(m.log().iter().filter(|l| l.starts_with("GET /v1/drones/me")).count(), RETRIES as usize);
+    }
+
+    #[test]
+    fn upload_limits_are_not_repeated_by_the_request() {
+        let m = Mock::start();
+        let mut c = Client::new(&m.base(), "t0ken");
+        c.backoff = Duration::from_secs(5);
+        m.answer("GET /v1/drones/me", 409, r#"{"error_id":"upload.too_many_open","params":{"limit":"100"}}"#, false);
+        let t = std::time::Instant::now();
+        let e = c.drone_me().unwrap_err();
+        assert!(is_lasting(&e), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(2), "returned at once");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("GET /v1/drones/me")).count(), 1);
+        assert!(!is_lasting(&classify(503, r#"{"error_id":"tenant.syncing"}"#)));
     }
 
     #[test]

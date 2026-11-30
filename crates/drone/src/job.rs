@@ -416,7 +416,9 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
             Outcome::Infra(m) => {
                 infra += 1;
                 eprintln!("job: {} infra: {m}", job.object);
-                std::thread::sleep(Duration::from_secs(10));
+                // The account's upload limits free up slowly (uploads expire after hours).
+                let lasting = m.contains("upload.too_many_open") || m.contains("upload.staging_full");
+                std::thread::sleep(Duration::from_secs(if lasting { 60 } else { 10 }));
             }
         }
     }

@@ -521,15 +521,12 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                         };
                         let done = match up {
                             Ok(stripped) => {
-                                let r = import(c, &body, &mkey, raw.len() as u64);
-                                // mail read `stripped` without consuming it; once the
-                                // mail is in, the handle only counts against our open uploads.
-                                if let (Some(sid), Import::Done(Entry { status: Status::Imported | Status::Duplicate, .. })) = (&stripped, &r) {
-                                    if let Err(e) = c.delete(&format!("/v1/uploads/{sid}")) {
-                                        eprintln!("i3cm-imap: {folder} uid {uid}: stripped {sid} not deleted ({e}); it expires by itself");
-                                    }
-                                }
-                                r
+                                // mail reads `stripped` without consuming it; the core has no
+                                // way to delete an upload, so it counts against the account's
+                                // open uploads until it expires (`upload.too_many_open` is
+                                // infrastructure: the run retries later).
+                                let _ = stripped;
+                                import(c, &body, &mkey, raw.len() as u64)
                             }
                             Err(Error::Infra(m)) => Import::Infra(m),
                             Err(e @ Error::Auth { .. }) => Import::Stop(e.to_string()),
