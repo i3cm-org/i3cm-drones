@@ -152,6 +152,22 @@ pub fn run(task: &Task) -> Outcome {
     }
 
     let mut cmd = Command::new(&task.cmd);
+    if crate::isolate::enabled() {
+        let uid = crate::isolate::next_uid();
+        // Only a directory below the work root is handed over; a cwd like
+        // /tmp (version probes) stays as it is.
+        let root = std::env::var("I3CM_RUNNER_WORK").unwrap_or_else(|_| "/work".into());
+        if let Some(cwd) = task.cwd.as_deref().filter(|c| Path::new(c).starts_with(&root) && Path::new(c) != Path::new(&root)) {
+            if let Err(e) = crate::isolate::prepare(Path::new(cwd), uid) {
+                out.error = Some(format!("cannot isolate {cwd}: {e}"));
+                return out;
+            }
+            if !task.env.contains_key("HOME") {
+                cmd.env("HOME", cwd);
+            }
+        }
+        crate::isolate::apply(&mut cmd, uid);
+    }
     cmd.args(&task.args)
         .envs(&task.env)
         .stdin(Stdio::null())

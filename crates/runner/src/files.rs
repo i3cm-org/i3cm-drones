@@ -22,6 +22,8 @@ pub struct Spool {
 impl Spool {
     pub fn new(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
+        // Tasks run as other UIDs and never see what others uploaded.
+        crate::isolate::close(&dir)?;
         Ok(Spool { dir })
     }
 

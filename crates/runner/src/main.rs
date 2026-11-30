@@ -17,6 +17,7 @@
 //! outside a protected network.
 
 mod exec;
+mod isolate;
 mod files;
 
 use serde::Deserialize;
@@ -226,6 +227,11 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
+    }
+    if isolate::enabled() {
+        eprintln!("i3cm-runner: isolation on: each task runs as a fresh UID (from {}) in its own directory (mode 700)", isolate::UID_BASE);
+    } else {
+        eprintln!("i3cm-runner: WARNING isolation off (not root, or I3CM_RUNNER_ISOLATE=0): tasks share one user and can read each other's files");
     }
     let spool = match files::Spool::new(cfg.spool.clone().into()) {
         Ok(s) => Arc::new(s),
