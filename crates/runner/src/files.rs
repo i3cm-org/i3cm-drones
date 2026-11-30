@@ -79,12 +79,14 @@ impl Spool {
         let src = self.dir.join(id);
         let size = fs::metadata(&src)?.len();
         if let Some(p) = dest.parent() {
-            fs::create_dir_all(p)?;
+            crate::isolate::create_dirs(p)?;
         }
         if fs::rename(&src, dest).is_err() {
             fs::copy(&src, dest)?;
             fs::remove_file(&src)?;
         }
+        // Until a task gets the directory, only root reads what lies there.
+        crate::isolate::close_file(dest)?;
         Ok(size)
     }
 

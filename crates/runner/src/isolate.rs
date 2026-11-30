@@ -77,3 +77,33 @@ pub fn close(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Creates the directories of a path; with isolation each new one is root's
+/// with mode 700, so nothing placed there is seen before its task runs.
+pub fn create_dirs(dir: &Path) -> io::Result<()> {
+    if !enabled() {
+        return std::fs::create_dir_all(dir);
+    }
+    let mut missing = Vec::new();
+    let mut p = dir;
+    while !p.exists() {
+        missing.push(p.to_path_buf());
+        match p.parent() {
+            Some(q) => p = q,
+            None => break,
+        }
+    }
+    for d in missing.iter().rev() {
+        std::fs::create_dir(d).or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })?;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// A placed file: root's with mode 600 until its task gets it.
+pub fn close_file(f: &Path) -> io::Result<()> {
+    if enabled() {
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}

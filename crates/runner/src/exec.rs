@@ -145,7 +145,7 @@ pub fn run(task: &Task) -> Outcome {
     let max = task.max_output.unwrap_or(DEFAULT_MAX_OUTPUT);
 
     if let Some(cwd) = &task.cwd {
-        if let Err(e) = std::fs::create_dir_all(cwd) {
+        if let Err(e) = crate::isolate::create_dirs(Path::new(cwd)) {
             out.error = Some(format!("cannot create cwd {cwd}: {e}"));
             return out;
         }
