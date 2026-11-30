@@ -7,7 +7,7 @@
 //! * files: a queue of files in, `md`, `mdplain` and records into a directory;
 //! * core:  objects of a dms filter by lock, results through `dms:render`.
 //!
-//! usage: i3cm-drone --queue Q.jsonl --out DIR --worker ocrmypdf|docling|convert|text
+//! usage: i3cm-drone --queue Q.jsonl --out DIR --worker ocrmypdf|docling|convert|text|textlayer
 //!                   --runner HOST:HTTPPORT,HOST:RAWPORT [--runner ...]
 //!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
 //!        i3cm-drone --core URL --token-file F --filter @dms:needsMdOcr --out DIR
@@ -15,6 +15,8 @@
 //!        --worker convert takes [--soffice PATH] (default: collabora/code image)
 //!        --worker docling takes [--docling-lang de,en] [--docling-args "--ocr-engine tesseract …"]
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
+//!        --worker textlayer reads a PDF's text layer without OCR (pdfminer, OCRmyPDF image;
+//!          dms stage "text", filter @dms:needsMdTextLayer)
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
 //!                   checked against --trusted HEXKEY ...; --allow-unsigned for development);
 //!                   a component without tools needs no --runner;
@@ -341,7 +343,7 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
     }
     if a.worker.is_empty() {
         let w = cfg["worker"].as_str().unwrap_or_else(|| die("no --worker and no worker in the drone's configuration"));
-        a.worker = if ["ocrmypdf", "docling", "text", "convert"].contains(&w) && a.mode != "job" { w.to_string() } else { format!("worker:{w}") };
+        a.worker = if ["ocrmypdf", "docling", "text", "textlayer", "convert"].contains(&w) && a.mode != "job" { w.to_string() } else { format!("worker:{w}") };
     }
     eprintln!("i3cm-drone: configuration of {}: filter {}, worker {}", me["name"].as_str().unwrap_or("?"), a.filter, a.worker);
 }
@@ -427,6 +429,7 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
         "docling" => Arc::new(worker::Docling { ocr_lang: a.docling_lang.clone(), threads: a.jobs, th, extra: a.docling_args.clone() }),
         "text" => Arc::new(worker::Text { th }),
+        "textlayer" => Arc::new(worker::TextLayer { th }),
         "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
         w => die(&format!("unknown worker {w}")),
     }
@@ -451,7 +454,7 @@ fn main() {
         // and records the result as a rung of dms's ladder: both must fit, or
         // the documents of the filter get results that take them out of it.
         if core::known_stage(wk.name()).is_none() {
-            die(&format!("worker {} stands for no rung of the ladder (docling, ocrmypdf, convert, text); not usable against the core", wk.name()));
+            die(&format!("worker {} stands for no rung of the ladder (docling, ocrmypdf, convert, text, textlayer); not usable against the core", wk.name()));
         }
         if wk.input_name() != "content" {
             die(&format!("worker {} reads the input {}, but the core mode passes the content", wk.name(), wk.input_name()));

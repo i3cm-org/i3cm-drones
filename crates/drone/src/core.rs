@@ -319,6 +319,7 @@ pub fn known_stage(worker: &str) -> Option<&'static str> {
         "ocrmypdf" => Some("ocr"),
         "convert" => Some("convert"),
         "text" => Some("text"),
+        "textlayer" => Some("text"),
         _ => None,
     }
 }

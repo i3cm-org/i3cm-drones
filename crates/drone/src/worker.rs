@@ -341,6 +341,68 @@ impl Worker for OcrMyPdf {
     }
 }
 
+// ---------------------------------------------------------------- text layer
+
+/// The text layer of a PDF as it is, without OCR: the first rung of dms's
+/// ladder for PDFs (`stage: "text"`). pdfminer's `pdf2txt.py` from the
+/// OCRmyPDF image (no poppler). A scan without a text layer comes out
+/// `empty` and goes on to OCR; a PDF locked by a password is `skipped`.
+pub struct TextLayer {
+    pub th: Thresholds,
+}
+
+/// Pages of `pdf2txt.py` output (form feed between pages) as Markdown with
+/// the page markers the other workers write.
+pub fn layer_md(layer: &str) -> (String, u32) {
+    let mut pages: Vec<&str> = layer.split('\u{0C}').collect();
+    if pages.len() > 1 && pages.last().map(|p| p.trim().is_empty()).unwrap_or(false) {
+        pages.pop();
+    }
+    let mut md = String::new();
+    for (i, p) in pages.iter().enumerate() {
+        if i > 0 {
+            md.push_str(&format!("\n\n<!-- page {} -->\n\n", i + 1));
+        }
+        md.push_str(p.trim());
+    }
+    md.push('\n');
+    (md, pages.len().max(1) as u32)
+}
+
+impl Worker for TextLayer {
+    fn name(&self) -> &str {
+        "textlayer"
+    }
+
+    fn tool_version(&self, runner: &Runner) -> Result<String, InfraError> {
+        let o = runner.run(&Task::new("python3", &["-c", "import pdfminer;print('pdfminer.six', pdfminer.__version__)"], "/work", 60.0))?;
+        Ok(first_line(&o.stdout))
+    }
+
+    fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
+        let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "pdf".into());
+        if ext != "pdf" {
+            return Ok(Rendition::skipped("pdfminer", version, format!("not a PDF: .{ext}")));
+        }
+        stage(runner, input, job)?;
+        if names_encrypt(input) && locked(runner, job, PROBE_PIKEPDF)? {
+            runner.remove(job)?;
+            return Ok(skipped_encrypted("pdfminer", version));
+        }
+        let o = runner.run(&Task::new("pdf2txt.py", &["-o", "layer.txt", "in.pdf"], job, timeout_for(size)))?;
+        let r = if o.exit_code == Some(0) && o.files.iter().any(|f| f.path == "layer.txt") {
+            let layer = String::from_utf8_lossy(&runner.fetch(&format!("{job}/layer.txt"))?).into_owned();
+            let (md, pages) = layer_md(&layer);
+            Rendition::from_md("pdfminer", version, "textlayer", md, pages, &self.th, o.duration_ms)
+        } else {
+            Rendition::failed("pdfminer", version, short(&o), o.duration_ms)
+        };
+        runner.remove(job)?;
+        Ok(r)
+    }
+}
+
 // ---------------------------------------------------------------- docling
 
 /// docling through its command line (never the docling-serve queue).
@@ -650,6 +712,14 @@ impl Worker for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_layer_pages_get_markers() {
+        let (md, n) = layer_md("Seite eins\n\u{0C}\u{0C}Seite drei\n\u{0C}");
+        assert_eq!(n, 3);
+        assert_eq!(md, "Seite eins\n\n<!-- page 2 -->\n\n\n\n<!-- page 3 -->\n\nSeite drei\n");
+        assert_eq!(layer_md(""), ("\n".to_string(), 1));
+    }
 
     #[test]
     fn headerless_tables_become_markdown_tables() {

@@ -4,7 +4,7 @@ Helpers for [i3cm](https://github.com/i3cm-org): a static runner that drives unm
 
 Status: 0.1 (first version, no tags yet). Licensed under Apache-2.0.
 
-Workers: `ocrmypdf` (scans and images via `img2pdf`, with the text layer of digital pages), `docling` (PDF, DOCX, PPTX, XLSX with tables), `convert` (ODF, DOC, XLS, PPT, RTF through LibreOffice headless to HTML, then `htmd`; by default the LibreOffice core of the unchanged official `collabora/code` image, `--soffice PATH` otherwise), `text` (text, Markdown, HTML via `htmd`, CSV as a table; runs inside the drone, no runner).
+Workers: `ocrmypdf` (scans and images via `img2pdf`, with the text layer of digital pages), `docling` (PDF, DOCX, PPTX, XLSX with tables), `convert` (ODF, DOC, XLS, PPT, RTF through LibreOffice headless to HTML, then `htmd`; by default the LibreOffice core of the unchanged official `collabora/code` image, `--soffice PATH` otherwise), `text` (text, Markdown, HTML via `htmd`, CSV as a table; runs inside the drone, no runner), `textlayer` (the text layer of a PDF as it is, without OCR, via pdfminer in the OCRmyPDF image; the first rung for PDFs, stage `text` against `@dms:needsMdTextLayer`: a scan without a text layer comes out `empty` and goes on to OCR, a PDF locked by a password is `skipped` with `pdf.encrypted`).
 
 ## Terms
 
