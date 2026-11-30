@@ -109,6 +109,9 @@ enum Step {
 /// a job; the lease goes back and the job comes again.
 pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress"];
 
+/// Prefix of an infrastructure outcome that is a refusal of rights on one job.
+const DENIED: &str = "rights refused: ";
+
 /// Refusals that hold for every job of this drone (core-client's `stops_all`).
 fn is_stop(e: &Error) -> bool {
     i3cm_core_client::stops_all(e)
@@ -120,7 +123,7 @@ fn infra_or_fail(e: Error, what: &str) -> Step {
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
         ref e @ Error::Auth { ref error_id, ref description, .. } if is_stop(e) => Step::Stop(format!("{what}: {error_id}: {description}")),
         // rights.denied / 403 on one object or mailbox: that job only.
-        Error::Auth { error_id, description, .. } => Step::Infra(format!("{what}: {error_id}: {description}")),
+        Error::Auth { error_id, description, .. } => Step::Infra(format!("{DENIED}{what}: {error_id}: {description}")),
         Error::Refused { error_id, description, hint, .. } => Step::Fail(Fail {
             error_id: if error_id.is_empty() { "drone.refused".into() } else { error_id },
             description: format!("{what}: {description}"),
@@ -396,11 +399,13 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
 /// when nothing is free. Answers (done, failed, infrastructure errors).
 pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
     let (mut done, mut failed, mut infra) = (0, 0, 0);
+    let mut denied_in_a_row = 0u32;
     let mut cursor: Option<String> = None;
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         let grants = match client.lock_by_filter(&cfg.filter, 1, cfg.ttl) {
             Ok(g) => g,
-            Err(e) if is_stop(&e) => {
+            // Any refusal of the filter itself holds for every job.
+            Err(e @ Error::Auth { .. }) => {
                 eprintln!("job: lock {}: {e}; stopping", cfg.filter);
                 stop.store(true, Ordering::Relaxed);
                 break;
@@ -419,7 +424,7 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
             match client.wait_events(ev_filter, cursor.as_deref(), 55) {
                 Ok(ev) => cursor = ev.next.or(cursor),
                 Err(e) if e.error_id() == "events.gone" => cursor = None,
-                Err(e) if is_stop(&e) => {
+                Err(e @ Error::Auth { .. }) => {
                     eprintln!("job: events {ev_filter}: {e}; stopping");
                     stop.store(true, Ordering::Relaxed);
                     break;
@@ -432,14 +437,17 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
         match run_one(client, cfg, exec, work, &job) {
             Outcome::Done => {
                 done += 1;
+                denied_in_a_row = 0;
                 eprintln!("job: {} done {:.1}s", job.object, t.elapsed().as_secs_f64());
             }
             Outcome::Failed(id) => {
                 failed += 1;
+                denied_in_a_row = 0;
                 eprintln!("job: {} failed: {id}", job.object);
             }
             Outcome::Retry(id) => {
                 infra += 1;
+                denied_in_a_row = 0;
                 eprintln!("job: {} retry later: {id}", job.object);
                 std::thread::sleep(Duration::from_secs(10));
             }
@@ -450,6 +458,14 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
             Outcome::Infra(m) => {
                 infra += 1;
                 eprintln!("job: {} infra: {m}", job.object);
+                if m.starts_with(DENIED) {
+                    denied_in_a_row += 1;
+                    if denied_in_a_row >= i3cm_core_client::MAX_DENIED_IN_A_ROW {
+                        eprintln!("job: rights refused on {denied_in_a_row} jobs in a row; stopping");
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
                 // The account's upload limits free up slowly (uploads expire after hours).
                 let lasting = i3cm_core_client::is_lasting(&Error::Infra(m));
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -565,7 +581,7 @@ mod tests {
             assert!(matches!(infra_or_fail(auth(st, id), "x"), Step::Stop(_)), "{st} {id}");
         }
         for (st, id) in [(404, "rights.denied"), (403, "")] {
-            assert!(matches!(infra_or_fail(auth(st, id), "x"), Step::Infra(_)), "{st} {id}: one object only");
+            assert!(matches!(infra_or_fail(auth(st, id), "x"), Step::Infra(ref m) if m.starts_with(DENIED)), "{st} {id}: one object only");
         }
     }
 

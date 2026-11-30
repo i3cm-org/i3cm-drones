@@ -129,6 +129,16 @@ pub fn stops_all(e: &Error) -> bool {
     }
 }
 
+/// Consecutive refusals of rights on single items after which a drone stops:
+/// a token that may read the filter but none of its items would otherwise
+/// fetch and refuse the same items until its deadline.
+pub const MAX_DENIED_IN_A_ROW: u32 = 20;
+
+/// A refusal of rights on one item (403, `rights.denied`): not `stops_all`.
+pub fn is_denied(e: &Error) -> bool {
+    matches!(e, Error::Auth { .. }) && !stops_all(e)
+}
+
 /// Infrastructure that lasts hours, not seconds: the account's upload limits
 /// free up only as uploads are consumed or expire. A request does not repeat
 /// itself for these; the caller decides when to come back.
@@ -628,6 +638,13 @@ mod tests {
         assert!(matches!(classify(503, r#"{"error_id":"tenant.syncing"}"#), Error::Infra(_)));
         assert!(matches!(classify(409, r#"{"error_id":"upload.too_many_open","params":{"limit":"100"}}"#), Error::Infra(_)));
         assert!(matches!(classify(409, r#"{"error_id":"upload.staging_full"}"#), Error::Infra(_)));
+        for (st, b) in [(401, r#"{"error_id":"auth.invalid_token"}"#), (400, r#"{"error_id":"module.inactive"}"#), (400, r#"{"error_id":"mail.kernel_too_old"}"#)] {
+            assert!(stops_all(&classify(st, b)) && !is_denied(&classify(st, b)), "{st} {b}");
+        }
+        for (st, b) in [(404, r#"{"error_id":"rights.denied"}"#), (403, "")] {
+            assert!(!stops_all(&classify(st, b)) && is_denied(&classify(st, b)), "{st} {b}");
+        }
+        assert!(!stops_all(&classify(503, "")) && !is_denied(&classify(503, "")));
         assert!(matches!(classify(401, r#"{"error_id":"auth.invalid_token"}"#), Error::Auth { status: 401, .. }));
         let e = classify(400, r#"{"error_id":"dms.duplicate","params":{"hint":"nothing to do"}}"#);
         assert_eq!(e.error_id(), "dms.duplicate");
