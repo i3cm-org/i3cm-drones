@@ -143,11 +143,17 @@ fn stage_as(runner: &Runner, input: &Path, job: &str, name: &str) -> Result<Stri
 /// probe is Python with pikepdf (OCRmyPDF) or pypdfium2 (docling).
 pub const ENCRYPTED: &str = "pdf.encrypted";
 
-/// A PDF by content: `%PDF-` within the first 1024 bytes (as readers accept).
+/// A PDF by content: the file starts with `%PDF-`. Readers accept junk
+/// before it; a file named .pdf goes to the tool anyway, so only an unnamed
+/// one with junk in front is missed, rather than a text that quotes it taken.
+pub fn starts_pdf(head: &[u8]) -> bool {
+    head.starts_with(b"%PDF-")
+}
+
 fn is_pdf(input: &Path) -> bool {
-    let mut head = [0u8; 1024];
+    let mut head = [0u8; 8];
     let n = std::fs::File::open(input).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
-    head[..n].windows(5).any(|w| w == b"%PDF-")
+    starts_pdf(&head[..n])
 }
 
 fn names_encrypt(input: &Path) -> bool {
@@ -416,8 +422,10 @@ impl Worker for TextLayer {
 
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-        // By content, not by name: a PDF may come as .bin from the core.
-        if !is_pdf(input) {
+        // By content or by name: a PDF may come as .bin from the core; a
+        // named .pdf that is none fails in the tool (a data fault, retried).
+        let named_pdf = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !named_pdf && !is_pdf(input) {
             return Ok(Rendition::skipped("pdfminer", version, "not a PDF (no %PDF- header)".into()));
         }
         stage(runner, input, job)?;

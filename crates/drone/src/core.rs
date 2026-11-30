@@ -375,12 +375,11 @@ const KNOWN_EXTS: &[&str] = &["pdf", "tif", "tiff", "jpg", "jpeg", "png", "webp"
 /// The extension a file's first bytes stand for, for the types the ladder
 /// takes (PDF and images); `None` for anything else.
 pub fn sniff_ext(path: &std::path::Path) -> Option<&'static str> {
-    let mut head = [0u8; 1024];
+    let mut head = [0u8; 16];
     let n = std::io::Read::read(&mut std::fs::File::open(path).ok()?, &mut head).ok()?;
     let h = &head[..n];
     let starts = |m: &[u8]| h.starts_with(m);
-    // As PDF readers do (and the workers' is_pdf): the header within 1 KiB.
-    if h.windows(5).any(|w| w == b"%PDF-") {
+    if crate::worker::starts_pdf(h) {
         Some("pdf")
     } else if starts(b"\x89PNG\r\n\x1a\n") {
         Some("png")
@@ -689,7 +688,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         for (bytes, want) in [(&b"%PDF-1.7\n"[..], Some("pdf")), (b"\x89PNG\r\n\x1a\nxxxx", Some("png")), (b"\xff\xd8\xff\xe0", Some("jpg")),
                               (b"GIF89a..", Some("gif")), (b"II*\0....", Some("tif")), (b"RIFF\0\0\0\0WEBPVP8 ", Some("webp")),
-                              (b"junk before %PDF-1.4", Some("pdf")), (b"Reporting-MTA: dns", None), (b"PK\x03\x04", None), (b"", None)] {
+                              (b"quotes %PDF-1.4 later", None), (b"Reporting-MTA: dns", None), (b"PK\x03\x04", None), (b"", None)] {
             let f = d.join("x.bin");
             std::fs::write(&f, bytes).unwrap();
             assert_eq!(sniff_ext(&f), want, "{:?}", String::from_utf8_lossy(bytes));
