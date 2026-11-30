@@ -112,7 +112,11 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
     };
     let reason = if status < 400 { "OK" } else { "ERR" };
     let mut w = c;
-    let extra = if replay { "Idempotent-Replay: true\r\n" } else { "" };
+    let mut extra = if replay { "Idempotent-Replay: true\r\n" } else { "" }.to_string();
+    // As the core after a start: a tenant still syncing asks to come back.
+    if status == 503 && out.contains("tenant.syncing") {
+        extra.push_str("Retry-After: 1\r\n");
+    }
     let _ = write!(
         w,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{out}",

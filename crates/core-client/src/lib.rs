@@ -36,11 +36,21 @@ pub const PART_SIZE: u64 = 16 * 1024 * 1024;
 /// Attempts for one call when the trouble is the network or the server.
 pub const RETRIES: u32 = 3;
 
+/// The longest `Retry-After` a request waits for before it tries again.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// `Retry-After` in seconds (the core sends it with 503 `tenant.syncing`,
+/// for example); the HTTP-date form is not used by the core and is ignored.
+fn retry_after(resp: &ureq::Response) -> Option<Duration> {
+    resp.header("Retry-After").and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs)
+}
+
 /// Why a call did not succeed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    /// Network, 5xx, 408, 429, `server.busy`: nothing is known to be
-    /// written; try again later. Never counts against the item.
+    /// Network, 5xx (also `tenant.syncing` after a core start), 408, 429,
+    /// `server.busy`: nothing is known to be written; try again later. Never
+    /// counts against the item.
     Infra(String),
     /// 401/403, and refusals that hold for every item (`rights.denied` comes
     /// as 404, `module.inactive`, `module.unknown_operation`): stop the drone,
@@ -94,7 +104,7 @@ pub fn classify(status: u16, body: &str) -> Error {
     if hint.is_empty() {
         hint = err.pointer("/params/hint").and_then(|x| x.as_str()).unwrap_or("").to_string();
     }
-    if error_id == "server.busy" || error_id == "order.retry" || error_id == "tenant.busy" || status >= 500 || status == 408 || status == 429 {
+    if ["server.busy", "order.retry", "tenant.busy", "tenant.syncing"].contains(&error_id.as_str()) || status >= 500 || status == 408 || status == 429 {
         return Error::Infra(format!("HTTP {status} {error_id} {description}").trim().to_string());
     }
     if status == 401 || status == 403 || STOP_IDS.contains(&error_id.as_str()) {
@@ -265,13 +275,21 @@ impl Client {
         self.agent.request(method, &self.url(path)).set("Authorization", &format!("Bearer {}", self.token))
     }
 
+    /// Pause before retry `attempt`: `backoff * 2^attempt`, or the server's
+    /// `Retry-After` when that is longer (at most [`MAX_RETRY_AFTER`]).
+    fn pause(&self, attempt: u32, retry_after: Option<Duration>) {
+        let own = self.backoff * (1 << attempt);
+        std::thread::sleep(retry_after.map(|r| r.min(MAX_RETRY_AFTER)).filter(|r| *r > own).unwrap_or(own));
+    }
+
     /// Runs `send` up to [`RETRIES`] times while the trouble is infrastructure
     /// or `idempotency.in_progress`; anything else is final.
     fn with_retries(&self, mut send: impl FnMut() -> Result<ureq::Response, ureq::Error>) -> Result<Reply, Error> {
         let mut last = Error::Infra("no attempt".into());
+        let mut hint = None;
         for attempt in 0..RETRIES {
             if attempt > 0 {
-                std::thread::sleep(self.backoff * (1 << attempt));
+                self.pause(attempt, hint.take());
             }
             match send() {
                 Ok(resp) => {
@@ -282,6 +300,7 @@ impl Client {
                     return Ok(Reply { status, body, replay });
                 }
                 Err(ureq::Error::Status(code, resp)) => {
+                    hint = retry_after(&resp);
                     let e = classify(code, &resp.into_string().unwrap_or_default());
                     match &e {
                         Error::Infra(_) => last = e,
@@ -392,15 +411,17 @@ impl Client {
 
     fn download_path(&self, path: &str, out: &mut dyn Write) -> Result<u64, Error> {
         let object = path;
+        let mut hint = None;
         for attempt in 0..RETRIES {
             if attempt > 0 {
-                std::thread::sleep(self.backoff * (1 << attempt));
+                self.pause(attempt, hint.take());
             }
             match self.req("GET", path).call() {
                 Ok(resp) => {
                     return std::io::copy(&mut resp.into_reader(), out).map_err(|e| Error::Infra(format!("download: {e}")));
                 }
                 Err(ureq::Error::Status(code, resp)) => {
+                    hint = retry_after(&resp);
                     let e = classify(code, &resp.into_string().unwrap_or_default());
                     if !matches!(e, Error::Infra(_)) {
                         return Err(e);
@@ -423,9 +444,10 @@ impl Client {
     /// The caller verifies the signature.
     pub fn worker_package(&self, name: &str) -> Result<WorkerPackage, Error> {
         let path = format!("/v1/workers/{name}/package");
+        let mut hint = None;
         for attempt in 0..RETRIES {
             if attempt > 0 {
-                std::thread::sleep(self.backoff * (1 << attempt));
+                self.pause(attempt, hint.take());
             }
             match self.req("GET", &path).call() {
                 Ok(resp) => {
@@ -436,6 +458,7 @@ impl Client {
                     return Ok(WorkerPackage { bytes, signature, version });
                 }
                 Err(ureq::Error::Status(code, resp)) => {
+                    hint = retry_after(&resp);
                     let e = classify(code, &resp.into_string().unwrap_or_default());
                     if !matches!(e, Error::Infra(_)) {
                         return Err(e);
@@ -578,10 +601,22 @@ mod tests {
         assert!(matches!(classify(409, r#"{"error_id":"order.retry"}"#), Error::Infra(_)));
         assert!(matches!(classify(409, r#"{"error_id":"tenant.busy"}"#), Error::Infra(_)));
         assert!(matches!(classify(502, "bad gateway"), Error::Infra(_)));
+        assert!(matches!(classify(503, r#"{"error_id":"tenant.syncing"}"#), Error::Infra(_)));
         assert!(matches!(classify(401, r#"{"error_id":"auth.invalid_token"}"#), Error::Auth { status: 401, .. }));
         let e = classify(400, r#"{"error_id":"dms.duplicate","params":{"hint":"nothing to do"}}"#);
         assert_eq!(e.error_id(), "dms.duplicate");
         assert!(e.to_string().contains("nothing to do"));
+    }
+
+    #[test]
+    fn a_syncing_tenant_is_waited_for_as_it_asks() {
+        let m = Mock::start();
+        let c = client(&m);
+        m.answer("GET /v1/drones/me", 503, r#"{"error_id":"tenant.syncing","description":"catalog sync"}"#, false);
+        let t = std::time::Instant::now();
+        assert!(matches!(c.drone_me(), Err(Error::Infra(_))), "not a failure of anything");
+        assert!(t.elapsed() >= Duration::from_secs(2), "Retry-After wins over a shorter own pause");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("GET /v1/drones/me")).count(), RETRIES as usize);
     }
 
     #[test]
