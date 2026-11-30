@@ -49,8 +49,10 @@ fn retry_after(resp: &ureq::Response) -> Option<Duration> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
     /// Network, 5xx (also `tenant.syncing` after a core start), 408, 429,
-    /// `server.busy`: nothing is known to be written; try again later. Never
-    /// counts against the item.
+    /// `server.busy`, and the account's upload limits (`upload.too_many_open`,
+    /// `upload.staging_full`, which free up as uploads are consumed or expire):
+    /// nothing is known to be written; try again later. Never counts against
+    /// the item.
     Infra(String),
     /// 401/403, and refusals that hold for every item (`rights.denied` comes
     /// as 404, `module.inactive`, `module.unknown_operation`): stop the drone,
@@ -104,7 +106,7 @@ pub fn classify(status: u16, body: &str) -> Error {
     if hint.is_empty() {
         hint = err.pointer("/params/hint").and_then(|x| x.as_str()).unwrap_or("").to_string();
     }
-    if ["server.busy", "order.retry", "tenant.busy", "tenant.syncing"].contains(&error_id.as_str()) || status >= 500 || status == 408 || status == 429 {
+    if ["server.busy", "order.retry", "tenant.busy", "tenant.syncing", "upload.too_many_open", "upload.staging_full"].contains(&error_id.as_str()) || status >= 500 || status == 408 || status == 429 {
         return Error::Infra(format!("HTTP {status} {error_id} {description}").trim().to_string());
     }
     if status == 401 || status == 403 || STOP_IDS.contains(&error_id.as_str()) {
@@ -602,6 +604,8 @@ mod tests {
         assert!(matches!(classify(409, r#"{"error_id":"tenant.busy"}"#), Error::Infra(_)));
         assert!(matches!(classify(502, "bad gateway"), Error::Infra(_)));
         assert!(matches!(classify(503, r#"{"error_id":"tenant.syncing"}"#), Error::Infra(_)));
+        assert!(matches!(classify(409, r#"{"error_id":"upload.too_many_open","params":{"limit":"100"}}"#), Error::Infra(_)));
+        assert!(matches!(classify(409, r#"{"error_id":"upload.staging_full"}"#), Error::Infra(_)));
         assert!(matches!(classify(401, r#"{"error_id":"auth.invalid_token"}"#), Error::Auth { status: 401, .. }));
         let e = classify(400, r#"{"error_id":"dms.duplicate","params":{"hint":"nothing to do"}}"#);
         assert_eq!(e.error_id(), "dms.duplicate");

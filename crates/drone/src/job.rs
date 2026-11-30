@@ -318,10 +318,8 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         Ok(body) => match report(&cfg.done_op, &body) {
             Ok(()) => {
                 forget();
-                // The module read the upload; it is not needed any more.
-                if let Some(u) = body["upload"].as_str() {
-                    let _ = client.delete(&format!("/v1/uploads/{u}"));
-                }
+                // The upload is the module's now: the core has no way to delete
+                // one, it is consumed when assigned or expires.
                 return Outcome::Done;
             }
             Err(e @ Error::Refused { .. }) => Err(infra_or_fail(e, &cfg.done_op)),
