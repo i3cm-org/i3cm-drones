@@ -75,6 +75,8 @@ pub enum Outcome {
     Retry(String),
     /// Nothing written; the lock is released, the job comes again.
     Infra(String),
+    /// Nothing written, the lock released; the drone has to stop.
+    Stop(String),
 }
 
 fn split_op(op: &str) -> (&str, &str) {
@@ -97,6 +99,9 @@ fn fail(id: &str, d: impl Into<String>) -> Fail {
 enum Step {
     Fail(Fail),
     Infra(String),
+    /// A refusal that holds for every job (rights, a module or core that is
+    /// not fit): nothing is reported, the lease goes back, the drone stops.
+    Stop(String),
 }
 
 /// Refusals of the core that pass: a lock someone holds (a reference locks
@@ -108,7 +113,7 @@ fn infra_or_fail(e: Error, what: &str) -> Step {
     match e {
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
-        Error::Auth { error_id, description, .. } => Step::Infra(format!("{what}: {error_id}: {description}")),
+        Error::Auth { error_id, description, .. } => Step::Stop(format!("{what}: {error_id}: {description}")),
         Error::Refused { error_id, description, hint, .. } => Step::Fail(Fail {
             error_id: if error_id.is_empty() { "drone.refused".into() } else { error_id },
             description: format!("{what}: {description}"),
@@ -322,7 +327,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
                 // one, it is consumed when assigned or expires.
                 return Outcome::Done;
             }
-            Err(e @ Error::Refused { .. }) => Err(infra_or_fail(e, &cfg.done_op)),
+            Err(e @ (Error::Refused { .. } | Error::Auth { .. })) => Err(infra_or_fail(e, &cfg.done_op)),
             Err(e) => Err(Step::Infra(format!("{}: {e:?}", cfg.done_op))),
         },
         Err(s) => Err(s),
@@ -332,6 +337,10 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         Err(Step::Infra(m)) => {
             let _ = client.release_lock(&job.lock);
             Outcome::Infra(m)
+        }
+        Err(Step::Stop(m)) => {
+            let _ = client.release_lock(&job.lock);
+            Outcome::Stop(m)
         }
         Err(Step::Fail(mut f)) => {
             if cfg.retry_ids.iter().any(|r| r == &f.error_id) {
@@ -363,6 +372,10 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
                     forget();
                     Outcome::Done
                 }
+                Err(e @ Error::Auth { .. }) => {
+                    let _ = client.release_lock(&job.lock);
+                    Outcome::Stop(format!("{}: {e}", cfg.fail_op))
+                }
                 Err(e) => {
                     let _ = client.release_lock(&job.lock);
                     Outcome::Infra(format!("{}: {e:?}", cfg.fail_op))
@@ -380,6 +393,10 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         let grants = match client.lock_by_filter(&cfg.filter, 1, cfg.ttl) {
             Ok(g) => g,
+            Err(e @ Error::Auth { .. }) => {
+                eprintln!("job: lock {}: {e}; stopping", cfg.filter);
+                break;
+            }
             Err(e) => {
                 eprintln!("job: lock {}: {e:?}", cfg.filter);
                 infra += 1;
@@ -412,6 +429,10 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
                 infra += 1;
                 eprintln!("job: {} retry later: {id}", job.object);
                 std::thread::sleep(Duration::from_secs(10));
+            }
+            Outcome::Stop(m) => {
+                eprintln!("job: {} stopping: {m}; nothing reported, the job stays", job.object);
+                stop.store(true, Ordering::Relaxed);
             }
             Outcome::Infra(m) => {
                 infra += 1;
@@ -522,6 +543,22 @@ mod tests {
         assert_eq!(out, Outcome::Failed("kit.failed".into()));
         assert_eq!(body(&m, "POST /v1/modules/tpl/ops/fail")["hint"], "do not ask");
         assert!(m.bodies("POST /v1/modules/tpl/ops/store").is_empty());
+    }
+
+    #[test]
+    fn a_module_that_cannot_take_the_result_stops_the_drone_without_a_report() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let m = Mock::start();
+        let client = Client::new(&m.base(), "t");
+        let work = std::env::temp_dir().join(format!("job-test-stop-{}", std::process::id()));
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+        m.answer("POST /v1/modules/tpl/ops/store", 400, r#"{"error_id": "mail.kernel_too_old", "description": "the core cannot assign the upload"}"#, false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        let out = run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
+        assert!(matches!(out, Outcome::Stop(ref s) if s.contains("mail.kernel_too_old")), "{out:?}");
+        assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty(), "no failure reported");
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "lease given back");
     }
 
     #[test]

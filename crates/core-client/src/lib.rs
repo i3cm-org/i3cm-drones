@@ -91,8 +91,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Refusals that say nothing about the item but about the drone's account or
-/// setup; the core sends `rights.denied` as 404.
-pub const STOP_IDS: &[&str] = &["rights.denied", "module.inactive", "module.unknown_operation", "auth.invalid_token", "auth.expired"];
+/// setup; the core sends `rights.denied` as 404. `mail.kernel_too_old`: the
+/// core cannot let mail take the drone's upload (cores before 0.11.1).
+pub const STOP_IDS: &[&str] = &["rights.denied", "module.inactive", "module.unknown_operation", "auth.invalid_token", "auth.expired", "mail.kernel_too_old"];
 
 /// Classifies an HTTP error answer. Module errors come as 400 with an
 /// `error_id`, flat or under `error`; the class follows the id first.
