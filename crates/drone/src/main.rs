@@ -159,7 +159,7 @@ fn parse_args() -> Args {
                 let (h, r) = val.split_once(',').unwrap_or_else(|| die("--runner HOST:HTTP,HOST:RAW"));
                 a.runners.push((h.into(), r.into()));
             }
-            "--max-minutes" => a.max_minutes = val.parse().unwrap_or_else(|_| die("--max-minutes N")),
+            "--max-minutes" => a.max_minutes = val.parse().ok().filter(|m: &f64| *m >= 0.0).unwrap_or_else(|| die("--max-minutes N (N ≥ 0)")),
             "--langs" => a.langs = val,
             "--jobs" => a.jobs = val.parse().unwrap_or(2),
             "--core" => a.core = Some(val),
@@ -228,16 +228,19 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
-/// Until when start-up may wait for the core: `--max-minutes` from the start
-/// of the process (set in `main`; without it, no limit).
-static START_UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// End of the run: `--max-minutes` from the start of the process (set first
+/// thing in `main`), for the start-up wait and the work alike.
+static RUN_UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn run_until() -> Instant {
+    *RUN_UNTIL.get_or_init(|| Instant::now() + Duration::from_secs(1_000_000_000))
+}
 
 /// A start-up request to the core: infrastructure trouble (the core still
 /// starting, a tenant answering 503 `tenant.syncing`) is waited out until
 /// `--max-minutes` has passed; every other error stops the drone at once.
 fn until_up<T>(what: &str, f: impl FnMut() -> Result<T, i3cm_core_client::Error>) -> T {
-    let until = START_UNTIL.get().copied();
-    until_up_every(what, START_PAUSE, until, f).unwrap_or_else(|e| die(&format!("{what}: {e}")))
+    until_up_every(what, START_PAUSE, Some(run_until()), f).unwrap_or_else(|e| die(&format!("{what}: {e}")))
 }
 
 fn until_up_every<T>(what: &str, pause: Duration, until: Option<Instant>, mut f: impl FnMut() -> Result<T, i3cm_core_client::Error>) -> Result<T, i3cm_core_client::Error> {
@@ -250,7 +253,7 @@ fn until_up_every<T>(what: &str, pause: Duration, until: Option<Instant>, mut f:
                     Some(left) => pause.min(left),
                     None => pause,
                 };
-                eprintln!("i3cm-drone: {what}: {e}; trying again in {} s", p.as_secs());
+                eprintln!("i3cm-drone: {what}: {e}; trying again in {:.0} s", p.as_secs_f64().ceil());
                 std::thread::sleep(p);
             }
             Err(e) => return Err(e),
@@ -386,7 +389,7 @@ fn job_mode(a: &Args) -> ! {
     };
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
-    let deadline = Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9));
+    let deadline = run_until();
     let stop = AtomicBool::new(false);
     if a.worker == "smtp" || a.worker == "worker:smtp" {
         if a.secrets.as_os_str().is_empty() {
@@ -431,9 +434,7 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
 
 fn main() {
     let mut a = parse_args();
-    if a.max_minutes.is_finite() {
-        let _ = START_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).max(0.0)));
-    }
+    let _ = RUN_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9)));
     if let Some(url) = &a.core {
         let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
         apply_config(&mut a, &client);
@@ -457,7 +458,7 @@ fn main() {
         }
     }
     let started = Instant::now();
-    let deadline = started + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9));
+    let deadline = run_until();
     let stop = Arc::new(AtomicBool::new(false));
     let (src, sink): (Arc<dyn Source>, Arc<dyn Sink>) = match &a.core {
         None => {
