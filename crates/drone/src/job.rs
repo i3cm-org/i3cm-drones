@@ -51,6 +51,9 @@ pub struct JobConfig {
     /// as `failed` instead. Empty: no limit.
     pub attempts_attr: String,
     pub max_attempts: u64,
+    /// Send the first input's `sha256` back with the done op (mail's
+    /// `storeArchivePdf` refuses then when the original changed meanwhile).
+    pub echo_sha256: bool,
 }
 
 /// The job's report count so far, from its attribute.
@@ -288,6 +291,11 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         let mut base = Map::new();
         base.insert("id".into(), json!(job.object));
         base.insert("status".into(), json!(cfg.done_status));
+        if cfg.echo_sha256 {
+            if let Some(sha) = input.body["inputs"][0]["sha256"].as_str() {
+                base.insert("sha256".into(), json!(sha));
+            }
+        }
         match exec {
             Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), &input.body, &dir, base, &key("upload")),
             Executor::Smtp(sender) => smtp_result(client, sender, &job.object, &input.body, base),
@@ -451,6 +459,7 @@ mod tests {
             budget: Duration::from_secs(30),
             attempts_attr: String::new(),
             max_attempts: 0,
+            echo_sha256: false,
         }
     }
 
@@ -467,17 +476,20 @@ mod tests {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
         let m = Mock::start();
-        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": [{"name": "template", "object": "o1"}]}).to_string(), false);
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": [{"name": "template", "object": "o1", "sha256": i3cm_worker_host::package::sha256_hex(b"Hallo Vorlage")}]}).to_string(), false);
         m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "text/plain"}}"#, false);
         m.answer("GET /v1/objects/o1/content", 200, "Hallo Vorlage", false);
         m.answer("POST /v1/modules/tpl/ops/store", 200, r#"{"job": "j1", "document": "d1"}"#, false);
         let client = Client::new(&m.base(), "t");
         let work = std::env::temp_dir().join(format!("job-test-{}", std::process::id()));
-        let out = run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
+        let mut c = cfg(&name);
+        c.echo_sha256 = true;
+        let out = run_one(&client, &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
         assert_eq!(out, Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/tpl/ops/store");
         assert_eq!(b["id"], "j1");
         assert_eq!(b["status"], "done");
+        assert_eq!(b["sha256"], json!(i3cm_worker_host::package::sha256_hex(b"Hallo Vorlage")), "echoed");
         assert!(b["upload"].as_str().is_some_and(|u| !u.is_empty()), "{b}");
         let log = m.log();
         let store = log.iter().find(|l| l.contains("/ops/store")).unwrap();
@@ -588,7 +600,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27 };
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false };
         m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
         assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
@@ -616,7 +628,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0 };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");

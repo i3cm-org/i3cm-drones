@@ -31,7 +31,8 @@
 //!                   --fail-op name the module's operations (ns:op), --done-status the
 //!                   word for success (done), --events-filter the filter that wakes it
 //!                   (default --filter), --attempts-attr A --max-attempts N a retry at the
-//!                   limit as failed; the worker is a component (worker:/wasm:)
+//!                   limit as failed, --echo-sha256 the first input's sha256 back with the
+//!                   done op; the worker is a component (worker:/wasm:)
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min]).
 
 mod core;
@@ -76,6 +77,7 @@ struct Args {
     events_filter: String,
     attempts_attr: String,
     max_attempts: u64,
+    echo_sha256: bool,
     secrets: PathBuf,
     smtp_plain_hosts: Vec<String>,
     smtp_rate: u32,
@@ -112,6 +114,7 @@ fn parse_args() -> Args {
         events_filter: String::new(),
         attempts_attr: String::new(),
         max_attempts: 0,
+        echo_sha256: false,
         secrets: PathBuf::new(),
         smtp_plain_hosts: vec![],
         smtp_rate: 30,
@@ -132,6 +135,11 @@ fn parse_args() -> Args {
     let mut i = 0;
     while i < v.len() {
         let val = v.get(i + 1).cloned().unwrap_or_default();
+        if v[i] == "--echo-sha256" {
+            a.echo_sha256 = true;
+            i += 1;
+            continue;
+        }
         if v[i] == "--allow-unsigned" {
             a.allow_unsigned = true;
             i += 1;
@@ -179,7 +187,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(35).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(36).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -271,6 +279,7 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
     if a.max_attempts == 0 {
         a.max_attempts = cfg["maxAttempts"].as_u64().unwrap_or(0);
     }
+    a.echo_sha256 |= cfg["echoSha256"].as_bool().unwrap_or(false);
     for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr")] {
         if field.is_empty() {
             *field = text(key);
@@ -326,6 +335,7 @@ fn job_mode(a: &Args) -> ! {
         events_filter: a.events_filter.clone(),
         attempts_attr: a.attempts_attr.clone(),
         max_attempts: a.max_attempts,
+        echo_sha256: a.echo_sha256,
         worker: String::new(),
         input_op: a.input_op.clone(),
         done_op: a.done_op.clone(),
