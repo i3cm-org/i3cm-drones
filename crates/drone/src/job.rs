@@ -109,11 +109,23 @@ enum Step {
 /// a job; the lease goes back and the job comes again.
 pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress"];
 
+/// Refusals that hold for every job of this drone: the token, the module,
+/// the core. A refusal of rights may concern one object and does not stop.
+fn stops_all(status: u16, error_id: &str) -> bool {
+    status == 401 || error_id.starts_with("auth.") || ["module.inactive", "module.unknown_operation", "mail.kernel_too_old"].contains(&error_id)
+}
+
+fn is_stop(e: &Error) -> bool {
+    matches!(e, Error::Auth { status, error_id, .. } if stops_all(*status, error_id))
+}
+
 fn infra_or_fail(e: Error, what: &str) -> Step {
     match e {
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
-        Error::Auth { error_id, description, .. } => Step::Stop(format!("{what}: {error_id}: {description}")),
+        Error::Auth { status, error_id, description } if stops_all(status, &error_id) => Step::Stop(format!("{what}: {error_id}: {description}")),
+        // rights.denied / 403 on one object or mailbox: that job only.
+        Error::Auth { error_id, description, .. } => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Refused { error_id, description, hint, .. } => Step::Fail(Fail {
             error_id: if error_id.is_empty() { "drone.refused".into() } else { error_id },
             description: format!("{what}: {description}"),
@@ -372,7 +384,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
                     forget();
                     Outcome::Done
                 }
-                Err(e @ Error::Auth { .. }) => {
+                Err(e) if is_stop(&e) => {
                     let _ = client.release_lock(&job.lock);
                     Outcome::Stop(format!("{}: {e}", cfg.fail_op))
                 }
@@ -393,8 +405,9 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         let grants = match client.lock_by_filter(&cfg.filter, 1, cfg.ttl) {
             Ok(g) => g,
-            Err(e @ Error::Auth { .. }) => {
+            Err(e) if is_stop(&e) => {
                 eprintln!("job: lock {}: {e}; stopping", cfg.filter);
+                stop.store(true, Ordering::Relaxed);
                 break;
             }
             Err(e) => {
@@ -411,6 +424,11 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
             match client.wait_events(ev_filter, cursor.as_deref(), 55) {
                 Ok(ev) => cursor = ev.next.or(cursor),
                 Err(e) if e.error_id() == "events.gone" => cursor = None,
+                Err(e) if is_stop(&e) => {
+                    eprintln!("job: events {ev_filter}: {e}; stopping");
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
                 Err(_) => std::thread::sleep(Duration::from_secs(10)),
             }
             continue;
@@ -543,6 +561,17 @@ mod tests {
         assert_eq!(out, Outcome::Failed("kit.failed".into()));
         assert_eq!(body(&m, "POST /v1/modules/tpl/ops/fail")["hint"], "do not ask");
         assert!(m.bodies("POST /v1/modules/tpl/ops/store").is_empty());
+    }
+
+    #[test]
+    fn only_refusals_for_every_job_stop() {
+        let auth = |status, id: &str| Error::Auth { status, error_id: id.into(), description: String::new() };
+        for (st, id) in [(401, "auth.invalid_token"), (400, "module.inactive"), (400, "mail.kernel_too_old"), (401, "")] {
+            assert!(matches!(infra_or_fail(auth(st, id), "x"), Step::Stop(_)), "{st} {id}");
+        }
+        for (st, id) in [(404, "rights.denied"), (403, "")] {
+            assert!(matches!(infra_or_fail(auth(st, id), "x"), Step::Infra(_)), "{st} {id}: one object only");
+        }
     }
 
     #[test]

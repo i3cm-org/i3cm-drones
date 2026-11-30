@@ -6,7 +6,14 @@
 //! catches a page that has some text but much less than documents usually do.
 //!
 //! The median comes from `--median-wpp N` or, without it, from the last
-//! [`WINDOW`] `ok` results of this drone, once there are [`MIN_SAMPLES`].
+//! [`WINDOW`] `ok` results of this drone, once there are [`MIN_SAMPLES`]; a
+//! result is judged against the median before it joins the window.
+//!
+//! Only rungs with a successor use the floor (text layer → OCR → docling):
+//! at the last rung a `poor` result would only lose the text.
+
+/// Workers whose `poor` result goes on to a next rung of dms's ladder.
+pub const HAS_NEXT_RUNG: &[&str] = &["textlayer", "ocrmypdf"];
 
 use crate::worker::{Rendition, RenditionOutcome};
 use i3cm_mdplain::Grade;
@@ -52,15 +59,16 @@ impl RelativeFloor {
         let wpp = words_per_page(&r.mdplain, pages);
         let med = {
             let mut seen = self.seen.lock().unwrap();
+            let med = match self.fixed {
+                Some(m) => Some(m),
+                None if seen.len() >= MIN_SAMPLES => Some(median(&seen)),
+                None => None,
+            };
             seen.push_back(wpp);
             if seen.len() > WINDOW {
                 seen.pop_front();
             }
-            match self.fixed {
-                Some(m) => Some(m),
-                None if seen.len() >= MIN_SAMPLES => Some(median(&seen)),
-                None => None,
-            }
+            med
         };
         let Some(med) = med else { return };
         let floor = self.factor * med;
@@ -88,12 +96,12 @@ mod tests {
     #[test]
     fn below_the_floor_is_poor_once_the_median_is_known() {
         let f = RelativeFloor::new(DEFAULT_FACTOR, None);
-        for _ in 0..MIN_SAMPLES - 1 {
+        for _ in 0..MIN_SAMPLES {
             let mut r = ok(300, 1);
             f.apply(&mut r);
             assert_eq!(r.outcome, RenditionOutcome::Ok);
         }
-        let mut thin = ok(50, 1); // 30th sample: median now 300, floor ~100
+        let mut thin = ok(50, 1); // 30 seen: median 300, floor ~100
         f.apply(&mut thin);
         assert_eq!(thin.outcome, RenditionOutcome::Poor);
         assert!(thin.note.contains("below 0.333 x median 300"), "{}", thin.note);

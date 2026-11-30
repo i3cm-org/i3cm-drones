@@ -351,6 +351,28 @@ pub struct TextLayer {
     pub th: Thresholds,
 }
 
+/// pdfminer writes a glyph without a Unicode mapping as `(cid:123)`; such a
+/// text layer is damaged. Each becomes U+FFFD, which the verdict counts, so a
+/// layer of mostly unmapped glyphs is poor and goes on to OCR.
+pub fn unmapped_as_replacement(layer: &str) -> String {
+    let mut out = String::with_capacity(layer.len());
+    let mut rest = layer;
+    while let Some(i) = rest.find("(cid:") {
+        let after = &rest[i + 5..];
+        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 && after[digits..].starts_with(')') {
+            out.push_str(&rest[..i]);
+            out.push('\u{FFFD}');
+            rest = &after[digits + 1..];
+        } else {
+            out.push_str(&rest[..i + 5]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Pages of `pdf2txt.py` output (form feed between pages) as Markdown with
 /// the page markers the other workers write.
 pub fn layer_md(layer: &str) -> (String, u32) {
@@ -381,9 +403,11 @@ impl Worker for TextLayer {
 
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-        let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "pdf".into());
-        if ext != "pdf" {
-            return Ok(Rendition::skipped("pdfminer", version, format!("not a PDF: .{ext}")));
+        // By content, not by name: a PDF may come as .bin from the core.
+        let mut head = [0u8; 1024];
+        let n = std::fs::File::open(input).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+        if !head[..n].windows(5).any(|w| w == b"%PDF-") {
+            return Ok(Rendition::skipped("pdfminer", version, "not a PDF (no %PDF- header)".into()));
         }
         stage(runner, input, job)?;
         if names_encrypt(input) && locked(runner, job, PROBE_PIKEPDF)? {
@@ -393,7 +417,7 @@ impl Worker for TextLayer {
         let o = runner.run(&Task::new("pdf2txt.py", &["-o", "layer.txt", "in.pdf"], job, timeout_for(size)))?;
         let r = if o.exit_code == Some(0) && o.files.iter().any(|f| f.path == "layer.txt") {
             let layer = String::from_utf8_lossy(&runner.fetch(&format!("{job}/layer.txt"))?).into_owned();
-            let (md, pages) = layer_md(&layer);
+            let (md, pages) = layer_md(&unmapped_as_replacement(&layer));
             Rendition::from_md("pdfminer", version, "textlayer", md, pages, &self.th, o.duration_ms)
         } else {
             Rendition::failed("pdfminer", version, short(&o), o.duration_ms)
@@ -719,6 +743,10 @@ mod tests {
         assert_eq!(n, 3);
         assert_eq!(md, "Seite eins\n\n<!-- page 2 -->\n\n\n\n<!-- page 3 -->\n\nSeite drei\n");
         assert_eq!(layer_md(""), ("\n".to_string(), 1));
+        assert_eq!(unmapped_as_replacement("a(cid:12)b(cid:x)(cid:7)"), "a\u{FFFD}b(cid:x)\u{FFFD}");
+        let (md, n) = layer_md(&unmapped_as_replacement(&"(cid:3)".repeat(300)));
+        let r = Rendition::from_md("pdfminer", "1", "textlayer", md, n, &Thresholds::default(), 1);
+        assert_ne!(r.outcome, RenditionOutcome::Ok, "a layer of unmapped glyphs is not ok");
     }
 
     #[test]

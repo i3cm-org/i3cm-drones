@@ -17,7 +17,8 @@
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
 //!        [--relative-floor 0.333] [--median-wpp N]: an ok result below that share of the
 //!          median words per page (given, or of this drone's last 200 ok results once
-//!          there are 30) is poor; 0 switches it off
+//!          there are 30) is poor; 0 switches it off. Only textlayer and ocrmypdf use it
+//!          (rungs with a successor)
 //!        --worker textlayer reads a PDF's text layer without OCR (pdfminer, OCRmyPDF image;
 //!          dms stage "text", filter @dms:needsMdTextLayer)
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
@@ -63,6 +64,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use worker::{RenditionOutcome, Worker};
 
 const INFRA_RETRIES: u32 = 3;
+
+/// Exit code of a drone that stopped on a refusal holding for every job
+/// (token, module, core too old): a supervisor sees it as a failure.
+const STOPPED: i32 = 3;
 
 struct Args {
     queue: PathBuf,
@@ -412,7 +417,7 @@ fn job_mode(a: &Args) -> ! {
         eprintln!("i3cm-drone: job mode, filter {}, smtp, ops {} / {} / {}", cfg.filter, cfg.input_op, cfg.done_op, cfg.fail_op);
         let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Smtp(&sender), &work, deadline, &stop);
         eprintln!("i3cm-drone: job mode done: {done} sent, {failed} failed, {infra} retries or infrastructure errors");
-        std::process::exit(0)
+        std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
     }
     let wk = make_wasm(a).unwrap_or_else(|| die("--mode job runs a worker component (--worker worker:NAME or wasm:PKG) or smtp"));
     let runners: Vec<runner::Runner> = a.runners.iter().filter(|(h, _)| h != "none:0").map(|(h, r)| runner::Runner::new(h, r)).collect();
@@ -427,7 +432,7 @@ fn job_mode(a: &Args) -> ! {
     let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Wasm(&wk, tools.clone()), &work, deadline, &stop);
     tools.cleanup();
     eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} infrastructure errors");
-    std::process::exit(0)
+    std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
 }
 
 fn make_worker(a: &Args) -> Arc<dyn Worker> {
@@ -498,7 +503,8 @@ fn main() {
         Some(_) => eprintln!("i3cm-drone: filter {}, worker {}, {} runner(s)", a.filter, wk.name(), a.runners.len()),
     }
 
-    let floor = Arc::new(relative::RelativeFloor::new(a.relative_floor, a.median_wpp));
+    let factor = if relative::HAS_NEXT_RUNG.contains(&wk.name()) { a.relative_floor } else { 0.0 };
+    let floor = Arc::new(relative::RelativeFloor::new(factor, a.median_wpp));
     let mut handles = vec![];
     for (n, (http, raw)) in a.runners.iter().enumerate() {
         let (src, sink, wk, stop, stats, stats_path, floor) = (src.clone(), sink.clone(), wk.clone(), stop.clone(), stats.clone(), stats_path.clone(), floor.clone());
