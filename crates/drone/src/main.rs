@@ -228,27 +228,37 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+/// Until when start-up may wait for the core: `--max-minutes` from the start
+/// of the process (set in `main`; without it, no limit).
+static START_UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 /// A start-up request to the core: infrastructure trouble (the core still
-/// starting, a tenant answering 503 `tenant.syncing`) is waited out, every
-/// other error stops the drone.
+/// starting, a tenant answering 503 `tenant.syncing`) is waited out until
+/// `--max-minutes` has passed; every other error stops the drone at once.
 fn until_up<T>(what: &str, f: impl FnMut() -> Result<T, i3cm_core_client::Error>) -> T {
-    until_up_every(what, START_PAUSE, f)
+    let until = START_UNTIL.get().copied();
+    until_up_every(what, START_PAUSE, until, f).unwrap_or_else(|e| die(&format!("{what}: {e}")))
 }
 
-fn until_up_every<T>(what: &str, pause: std::time::Duration, mut f: impl FnMut() -> Result<T, i3cm_core_client::Error>) -> T {
+fn until_up_every<T>(what: &str, pause: Duration, until: Option<Instant>, mut f: impl FnMut() -> Result<T, i3cm_core_client::Error>) -> Result<T, i3cm_core_client::Error> {
     loop {
         match f() {
-            Ok(v) => return v,
+            Ok(v) => return Ok(v),
             Err(e @ i3cm_core_client::Error::Infra(_)) => {
-                eprintln!("i3cm-drone: {what}: {e}; trying again in {} s", pause.as_secs());
-                std::thread::sleep(pause);
+                let p = match until.map(|u| u.saturating_duration_since(Instant::now())) {
+                    Some(left) if left.is_zero() => return Err(e),
+                    Some(left) => pause.min(left),
+                    None => pause,
+                };
+                eprintln!("i3cm-drone: {what}: {e}; trying again in {} s", p.as_secs());
+                std::thread::sleep(p);
             }
-            Err(e) => die(&format!("{what}: {e}")),
+            Err(e) => return Err(e),
         }
     }
 }
 
-const START_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+const START_PAUSE: Duration = Duration::from_secs(10);
 
 /// UTC timestamp, RFC 3339, seconds.
 fn now_utc() -> String {
@@ -421,6 +431,9 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
 
 fn main() {
     let mut a = parse_args();
+    if a.max_minutes.is_finite() {
+        let _ = START_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).max(0.0)));
+    }
     if let Some(url) = &a.core {
         let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
         apply_config(&mut a, &client);
@@ -605,10 +618,23 @@ mod tests {
     #[test]
     fn start_up_waits_out_a_syncing_tenant() {
         let mut calls = 0;
-        let v = until_up_every("GET /v1/drones/me", std::time::Duration::ZERO, || {
+        let v = until_up_every("GET /v1/drones/me", Duration::ZERO, None, || {
             calls += 1;
             if calls < 3 { Err(Error::Infra("HTTP 503 tenant.syncing".into())) } else { Ok(calls) }
         });
-        assert_eq!(v, 3);
+        assert_eq!(v, Ok(3));
+    }
+
+    #[test]
+    fn start_up_gives_up_at_the_deadline_and_on_refusals() {
+        let mut calls = 0;
+        let r: Result<(), Error> = until_up_every("x", Duration::from_secs(10), Some(Instant::now() + Duration::from_millis(50)), || {
+            calls += 1;
+            Err(Error::Infra("unreachable".into()))
+        });
+        assert!(matches!(r, Err(Error::Infra(_))));
+        assert_eq!(calls, 2, "one pause cut to what was left, then the end");
+        let r: Result<(), Error> = until_up_every("x", Duration::ZERO, None, || Err(Error::Auth { status: 401, error_id: "auth.invalid_token".into(), description: String::new() }));
+        assert!(matches!(r, Err(Error::Auth { .. })));
     }
 }
