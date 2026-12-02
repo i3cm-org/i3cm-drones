@@ -23,6 +23,17 @@ use std::time::{Duration, Instant};
 /// Locks held: object id → lock id.
 pub type Held = Arc<Mutex<HashMap<String, String>>>;
 
+/// Objects this drone has just reported `failed`, with the time: the filter
+/// offers them again at once, and a quick retry of the same failure helps
+/// nobody. They are left alone for [`FAILED_PAUSE`].
+pub type Cooling = Arc<Mutex<HashMap<String, Instant>>>;
+
+/// How long an object reported `failed` is left alone.
+pub const FAILED_PAUSE: Duration = Duration::from_secs(600);
+
+/// Most locks asked for in one round, cooling objects included.
+const MAX_LOCKS_PER_ROUND: u32 = 50;
+
 /// Where the verdict's numbers go until dms has fields for them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Metrics {
@@ -43,6 +54,8 @@ pub struct CoreSource {
     buf: Mutex<VecDeque<Item>>,
     fetching: Mutex<Option<String>>,
     held: Held,
+    cooling: Cooling,
+    pause: Duration,
     /// Larger contents are not downloaded; dms gets `skipped`.
     pub max_bytes: u64,
     /// Stage and tool for that `skipped` (the worker is not involved).
@@ -71,6 +84,8 @@ impl CoreSource {
             buf: Mutex::new(VecDeque::new()),
             fetching: Mutex::new(None),
             held: Arc::new(Mutex::new(HashMap::new())),
+            cooling: Arc::new(Mutex::new(HashMap::new())),
+            pause: FAILED_PAUSE,
             max_bytes: MAX_BYTES,
             stage: stage_of(worker).to_string(),
             tool: worker.to_string(),
@@ -94,6 +109,18 @@ impl CoreSource {
 
     pub fn held(&self) -> Held {
         self.held.clone()
+    }
+
+    /// The objects left alone after `failed`; the sink adds to it.
+    pub fn cooling(&self) -> Cooling {
+        self.cooling.clone()
+    }
+
+    /// Objects still within their pause; older entries are dropped.
+    fn cooling_now(&self) -> std::collections::HashSet<String> {
+        let mut c = self.cooling.lock().unwrap();
+        c.retain(|_, at| at.elapsed() < self.pause);
+        c.keys().cloned().collect()
     }
 
     fn refresh_all(&self) {
@@ -219,10 +246,16 @@ impl CoreSource {
         self.objects.lock().unwrap().is_some()
     }
 
-    fn take_more(&self) -> Result<usize, Error> {
+    /// Takes up to `batch` objects. Answers how many were taken and how many
+    /// of the granted ones were left alone because they are cooling.
+    fn take_more(&self) -> Result<(usize, usize), Error> {
         let named: Option<Vec<String>> = self.objects.lock().unwrap().as_mut().map(|q| (0..self.batch).filter_map(|_| q.pop_front()).collect());
+        // Named objects are asked for on purpose: no pause for them.
+        let cooling = if named.is_none() { self.cooling_now() } else { Default::default() };
         let granted = match named {
-            None => self.client.lock_by_filter(&self.filter, self.batch, self.ttl)?,
+            // Locks on cooling objects are held until the round ends, so the
+            // filter hands out the objects behind them; then they are freed.
+            None => self.client.lock_by_filter(&self.filter, (self.batch + cooling.len() as u32).min(MAX_LOCKS_PER_ROUND.max(self.batch)), self.ttl)?,
             Some(ids) => {
                 let mut g = Vec::new();
                 for id in ids {
@@ -236,7 +269,17 @@ impl CoreSource {
             }
         };
         let mut n = 0;
-        for g in granted {
+        let mut later = Vec::new();
+        let mut cooled = 0;
+        let mut granted = granted.into_iter();
+        while let Some(g) = granted.next() {
+            if cooling.contains(&g.object) || n >= self.batch as usize {
+                if cooling.contains(&g.object) {
+                    cooled += 1;
+                }
+                later.push(g.lock);
+                continue;
+            }
             self.held.lock().unwrap().insert(g.object.clone(), g.lock.clone());
             match self.prepare(&g.object, &g.lock) {
                 Ok(Some(item)) => {
@@ -249,6 +292,8 @@ impl CoreSource {
                     self.free(&g.object);
                     if i3cm_core_client::stops_all(&e) {
                         self.stop.store(true, Ordering::Relaxed);
+                        later.extend(granted.map(|g| g.lock));
+                        self.release_all(&later);
                         return Err(e);
                     }
                     if i3cm_core_client::is_denied(&e) {
@@ -257,7 +302,16 @@ impl CoreSource {
                 }
             }
         }
-        Ok(n)
+        self.release_all(&later);
+        Ok((n, cooled))
+    }
+
+    fn release_all(&self, locks: &[String]) {
+        for l in locks {
+            if let Err(e) = self.client.release_lock(l) {
+                eprintln!("core: release {l}: {e} (expires by itself)");
+            }
+        }
     }
 
     fn free(&self, object: &str) {
@@ -283,11 +337,20 @@ impl Source for CoreSource {
                 continue;
             }
             match self.take_more() {
-                Ok(n) if n > 0 => continue,
+                Ok((n, _)) if n > 0 => continue,
                 Ok(_) if self.objects_mode() => {
                     if self.objects.lock().unwrap().as_ref().is_some_and(|q| q.is_empty()) {
                         return None;
                     }
+                }
+                // Only cooling objects left: their own events would wake us at
+                // once, so wait a while instead.
+                Ok((_, cooled)) if cooled > 0 => {
+                    let left = self.until.saturating_duration_since(Instant::now()).min(Duration::from_secs(30));
+                    if left.is_zero() {
+                        return None;
+                    }
+                    std::thread::sleep(left);
                 }
                 Ok(_) => {
                     let left = self.until.saturating_duration_since(Instant::now()).as_secs().min(55) as u32;
@@ -347,6 +410,7 @@ pub struct CoreSink {
     held: Held,
     metrics: Metrics,
     stop: Arc<AtomicBool>,
+    cooling: Option<Cooling>,
 }
 
 /// Objects refused for rights since the last success, for the whole drone
@@ -363,7 +427,13 @@ fn denied_one(object: &str, stop: &AtomicBool) {
 
 impl CoreSink {
     pub fn new(client: Arc<Client>, held: Held, metrics: Metrics, stop: Arc<AtomicBool>) -> Self {
-        CoreSink { client, held, metrics, stop }
+        CoreSink { client, held, metrics, stop, cooling: None }
+    }
+
+    /// Objects reported `failed` go into this set (the source's).
+    pub fn with_cooling(mut self, cooling: Cooling) -> Self {
+        self.cooling = Some(cooling);
+        self
     }
 }
 
@@ -447,11 +517,23 @@ pub fn render_body(object: &str, worker: &str, r: &Rendition, md: Option<&str>, 
     if !note.is_empty() {
         b["note"] = json!(note);
     }
-    if r.outcome == RenditionOutcome::Ok {
-        b["md"] = json!(md.unwrap_or(&r.md));
+    if let Some(md) = md {
+        b["md"] = json!(md);
         b["mdplain"] = json!(r.mdplain);
     }
     b
+}
+
+/// Whether `poor` is the last word for this content: then dms (0.3.1) takes
+/// its text, which is better for search than none. On an earlier rung the
+/// text would end the ladder, so it is not sent there. `ext` is the work
+/// file's extension (after the content check).
+pub fn poor_is_final(worker: &str, ext: &str) -> bool {
+    match worker {
+        "docling" | "convert" | "text" => true,
+        "ocrmypdf" => !ext.eq_ignore_ascii_case("pdf"),
+        _ => false,
+    }
 }
 
 impl Sink for CoreSink {
@@ -461,6 +543,7 @@ impl Sink for CoreSink {
 
     fn write(&self, rec: &Record, r: &Rendition) -> std::io::Result<()> {
         let object = rec.key.as_str();
+        let ext = std::path::Path::new(&rec.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
         let _ = std::fs::remove_file(&rec.path);
         let lock = self.held.lock().unwrap().remove(object).or_else(|| rec.tags.get("lock").and_then(|l| l.as_str()).map(String::from));
         let sha = rec.tags.get("sha256").and_then(|s| s.as_str()).unwrap_or("");
@@ -472,7 +555,8 @@ impl Sink for CoreSink {
             }
         };
         let mut body;
-        if r.outcome == RenditionOutcome::Ok {
+        let texts = r.outcome == RenditionOutcome::Ok || (r.outcome == RenditionOutcome::Poor && poor_is_final(&rec.worker, &ext) && !r.md.trim().is_empty() && !r.mdplain.trim().is_empty());
+        if texts {
             let (md, named) = images::rename(&images::strip_unsafe_links(&r.md), &r.image_data);
             body = render_body(object, &rec.worker, r, Some(&md), self.metrics);
             let mut list = Vec::new();
@@ -510,10 +594,30 @@ impl Sink for CoreSink {
         // Same try (network break) → same key → replay; a new try starts from a
         // new object version → new key (no 24-h replay of an old answer).
         let key = idempotency_key(&["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version]);
-        let res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
+        let mut res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
+        // A dms before 0.3.1 takes texts only with ok: report the poor result
+        // without them rather than leave the object in the filter. The lock
+        // still holds: the core releases it only when the order commits.
+        if r.outcome == RenditionOutcome::Poor && texts {
+            if let Err(e @ Error::Refused { .. }) = &res {
+                if matches!(e.error_id(), "dms.bad_param" | "dms.poor_not_final") {
+                    eprintln!("core: {object}: poor with text refused ({}); sent without text", e.error_id());
+                    for k in ["md", "mdplain", "images"] {
+                        body.as_object_mut().map(|o| o.remove(k));
+                    }
+                    let key = idempotency_key(&["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version, "no-text"]);
+                    res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
+                }
+            }
+        }
         match res {
             Ok(rep) => {
                 DENIALS.ok();
+                if r.outcome == RenditionOutcome::Failed {
+                    if let Some(c) = &self.cooling {
+                        c.lock().unwrap().insert(object.to_string(), Instant::now());
+                    }
+                }
                 let tries = rep.body.get("tries").and_then(|t| t.as_u64()).unwrap_or(0);
                 eprintln!("core: {object}: rendered {} (try {tries}){}", outcome_str(r.outcome), if rep.replay { " [replay]" } else { "" });
                 Ok(())
@@ -639,7 +743,7 @@ mod tests {
         m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o9","tries":1}"#, false);
         let work = std::env::temp_dir().join(format!("drone-big-{}", std::process::id()));
         let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", 600, 1, work, Instant::now() + Duration::from_millis(300), Arc::new(AtomicBool::new(false))).unwrap();
-        assert!(src.take_more().unwrap() == 0);
+        assert_eq!(src.take_more().unwrap(), (0, 0));
         assert!(!m.log().iter().any(|l| l.contains("/content")), "not downloaded");
         let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/render")[0]).unwrap();
         assert_eq!((b["outcome"].as_str(), b["stage"].as_str()), (Some("skipped"), Some("ocr")));
@@ -680,6 +784,76 @@ mod tests {
         assert!(b["md"].as_str().unwrap().contains("](images/img-001.png/img-001.png)"));
         assert_eq!(b["mdplain"], "plain");
         assert!(held.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn poor_carries_text_only_on_the_last_rung() {
+        assert!(poor_is_final("docling", "pdf") && poor_is_final("convert", "odt") && poor_is_final("text", "txt"));
+        assert!(poor_is_final("ocrmypdf", "png") && poor_is_final("ocrmypdf", "tif"));
+        assert!(!poor_is_final("ocrmypdf", "pdf") && !poor_is_final("ocrmypdf", "PDF"));
+        assert!(!poor_is_final("textlayer", "pdf"));
+
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Poor, "weak text")).unwrap();
+        let mut rec = record("o2", "l2");
+        rec.worker = "ocrmypdf".into();
+        rec.path = "/nonexistent/o2.pdf".into();
+        sink.write(&rec, &rendition(RenditionOutcome::Poor, "weak text")).unwrap();
+        let b = m.bodies("POST /v1/modules/dms/ops/render");
+        let b0: Value = serde_json::from_slice(&b[0]).unwrap();
+        let b1: Value = serde_json::from_slice(&b[1]).unwrap();
+        assert_eq!((b0["outcome"].as_str(), b0["md"].as_str(), b0["mdplain"].as_str()), (Some("poor"), Some("weak text"), Some("plain")));
+        assert!(b1.get("md").is_none(), "a PDF climbs on after OCR: no text");
+    }
+
+    #[test]
+    fn poor_text_refused_by_an_older_dms_goes_without_text() {
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_param"}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Poor, "weak text")).unwrap();
+        let b = m.bodies("POST /v1/modules/dms/ops/render");
+        assert_eq!(b.len(), 2);
+        let b1: Value = serde_json::from_slice(&b[1]).unwrap();
+        assert!(b1.get("md").is_none() && b1.get("mdplain").is_none() && b1["outcome"] == "poor");
+        let keys: Vec<String> = m.log().iter().filter(|l| l.contains("/ops/render")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
+        assert_ne!(keys[0], keys[1], "a new key for the request without text");
+        // ok is never resent
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_param"}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Ok, "text")).unwrap();
+        assert_eq!(m.bodies("POST /v1/modules/dms/ops/render").len(), 1);
+    }
+
+    #[test]
+    fn a_failed_object_is_left_alone_for_a_while() {
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        m.answer("POST /v1/locks", 200, r#"{"lock":"lck_1","mode":"write","objects":["o1"],"expires":"t"}"#, false);
+        let work = std::env::temp_dir().join(format!("drone-cool-{}", std::process::id()));
+        let src = CoreSource::new(client(&m), "@dms:needsMdDocling", "docling", 600, 1, work, Instant::now() + Duration::from_secs(5), Arc::new(AtomicBool::new(false))).unwrap();
+        let sink = CoreSink::new(client(&m), src.held(), Metrics::Note, Arc::new(AtomicBool::new(false))).with_cooling(src.cooling());
+        sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Poor, "")).unwrap();
+        assert!(src.cooling().lock().unwrap().is_empty(), "only failed cools");
+        sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Failed, "")).unwrap();
+        assert!(src.cooling().lock().unwrap().contains_key("o1"));
+        // The mock grants o1 to both requests; both are left alone.
+        let (n, cooled) = src.take_more().unwrap();
+        assert_eq!(n, 0);
+        assert!(cooled >= 1);
+        assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/objects/o1")), "not fetched");
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lck_1")), "lock freed");
+        let lock_body: Value = serde_json::from_slice(&m.bodies("POST /v1/locks")[0]).unwrap();
+        assert_eq!(lock_body["limit"].as_u64(), Some(1));
+        assert_eq!(m.bodies("POST /v1/locks").len(), 2, "one lock more than the batch, for the object behind it");
+        // after the pause it is taken again
+        src.cooling().lock().unwrap().insert("o1".into(), Instant::now() - FAILED_PAUSE);
+        m.answer("GET /v1/objects/o1", 200, r#"{"id":"o1","content":{"sha256":"s1","mediaType":"application/pdf","size":9,"filename":"a.pdf"}}"#, false);
+        m.answer("GET /v1/objects/o1/content", 200, "%PDF-1.4 x", false);
+        assert_eq!(src.take_more().unwrap(), (1, 0));
     }
 
     #[test]

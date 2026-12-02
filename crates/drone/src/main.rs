@@ -492,7 +492,7 @@ fn main() {
             if !a.objects.is_empty() {
                 cs.only_objects(a.objects.clone());
             }
-            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()));
+            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_cooling(cs.cooling()));
             (cs as Arc<dyn Source>, sink)
         }
     };

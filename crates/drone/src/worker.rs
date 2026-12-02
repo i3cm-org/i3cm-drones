@@ -40,7 +40,8 @@ pub struct Rendition {
     /// Images the tool extracted, referenced from `md` (never embedded).
     pub images: Vec<String>,
     /// Their bytes, fetched before the job directory is removed, keyed by
-    /// the path `md` uses. Only for `ok` (dms takes images only then).
+    /// the path `md` uses. For `ok`, and for `poor` of docling, the last rung
+    /// (dms takes texts and images only then).
     #[serde(skip)]
     pub image_data: Vec<(String, Vec<u8>)>,
     pub tool_ms: u64,
@@ -527,7 +528,7 @@ impl Worker for Docling {
                 let pages = if format == "pdf" { pdf_pages() } else { (md.matches("<!-- page").count() as u32).max(1) };
                 let mut r = Rendition::from_md("docling", version, "docling", md, pages, &self.th, ms);
                 r.images = o.files.iter().filter(|f| f.path.contains("_artifacts/")).map(|f| f.path.clone()).collect();
-                if r.outcome == RenditionOutcome::Ok {
+                if matches!(r.outcome, RenditionOutcome::Ok | RenditionOutcome::Poor) {
                     for p in &r.images {
                         let bytes = runner.fetch(&format!("{job}/{p}"))?;
                         // md refers to images relative to the output directory.
