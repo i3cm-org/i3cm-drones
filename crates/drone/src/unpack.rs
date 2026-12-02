@@ -158,13 +158,15 @@ fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str
     loop {
         match client.module_op(m, op, body, &k, Some((lock, release))) {
             // A refusal of the core's: the same body under a new key.
-            Err(e) if n < 5 && matches!(e.error_id(), "version.changed" | "order.retry") => {
+            Err(e) if n < 5 && e.error_id() == "version.changed" => {
                 n += 1;
                 k = format!("{key}-r{n}");
                 std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 500 } * n));
             }
-            // A busy tenant: wait longer, the keeper holds the lock meanwhile.
-            Err(e) if n < 6 && e.error_id() == "tenant.busy" => {
+            // Busy (the client reports these as infrastructure, with the id in
+            // the text): nothing was done, a new key, longer waits; the keeper
+            // holds the lock meanwhile.
+            Err(Error::Infra(ref m)) if n < 6 && ["tenant.busy", "server.busy", "order.retry", "tenant.syncing"].iter().any(|b| m.contains(b)) => {
                 n += 1;
                 k = format!("{key}-r{n}");
                 std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 5000 } * n));
