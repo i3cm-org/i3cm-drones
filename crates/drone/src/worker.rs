@@ -542,6 +542,8 @@ impl Worker for Docling {
             (Some(1), _) if empty_export(&o) => {
                 let pages = if format == "pdf" { pdf_pages() } else { 1 };
                 let mut r = Rendition::from_md("docling", version, "docling", String::new(), pages, &self.th, ms);
+                // Empty whatever the thresholds say: there is no text at all.
+                r.outcome = RenditionOutcome::Empty;
                 r.note = "docling: empty Markdown export".into();
                 r
             }
@@ -912,6 +914,12 @@ mod tests {
         };
         assert!(empty_export(&o));
         o.timed_out = true;
+        assert!(!empty_export(&o));
+        o.timed_out = false;
+        o.signal = Some(9);
+        assert!(!empty_export(&o));
+        o.signal = None;
+        o.error = Some("runner gone".into());
         assert!(!empty_export(&o));
         let other = Outcome { exit_code: Some(1), stderr: "Traceback: out of memory".into(), ..Default::default() };
         assert!(!empty_export(&other));
