@@ -10,7 +10,7 @@
 //!   (`dms:addParts {id, parts: [{upload, mediaType, path, size}], tool,
 //!   toolVersion}`) with the lock held. Parts that exist already
 //!   (`dms.duplicate_part`, 409, `params.existing`) are left out and the rest
-//!   sent again. `version.changed` and `order.retry` are repeated under the
+//!   sent again. `version.changed`, `order.retry` and `tenant.busy` are repeated under the
 //!   same lock. While the outermost archive of a nested one is still being
 //!   unpacked (`partial`, or `dms.outermost_in_progress` before any part was
 //!   sent), the lock goes back without a report;
@@ -139,7 +139,8 @@ fn done_body(id: &str, r: &Report, ids: &BTreeMap<String, String>) -> Value {
     b
 }
 
-/// An op under the archive's lock; `version.changed` and `order.retry`
+/// An op under the archive's lock; `version.changed`, `order.retry` and
+/// `tenant.busy`
 /// (siblings of a nested archive write the outermost one too) are repeated
 /// under the same lock, a few times.
 fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool) -> Result<i3cm_core_client::Reply, Error> {
@@ -153,6 +154,12 @@ fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str
                 n += 1;
                 k = format!("{key}-r{n}");
                 std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 500 } * n));
+            }
+            // A busy tenant: wait longer, the keeper holds the lock meanwhile.
+            Err(e) if n < 6 && e.error_id() == "tenant.busy" => {
+                n += 1;
+                k = format!("{key}-r{n}");
+                std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 5000 } * n));
             }
             // A lost answer: the same key, so a done op is not done twice.
             Err(Error::Infra(_)) if lost < 3 => {
@@ -655,6 +662,13 @@ mod tests {
         assert_eq!(fin.len(), 3);
         assert!(fin[0].get("md").is_some() && fin[1].get("md").is_none());
         assert_eq!(fin[2]["outcome"], "failed");
+        let _ = std::fs::remove_dir_all(&work);
+        // tenant.busy on the finish: waited out under the same lock.
+        let (m, c, cfg, work) = setup(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
+        m.queue("POST /v1/modules/dms/ops/finishUnpack", 429, r#"{"error_id":"tenant.busy"}"#);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        assert_eq!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").len(), 2);
         let _ = std::fs::remove_dir_all(&work);
         // version.changed: the same call again under the same lock.
         let (m, c, cfg, work) = setup(&z);
