@@ -65,6 +65,9 @@ pub struct Tnef<'a> {
     pub body_html: Option<&'a [u8]>,
     pub body_rtf: Option<Vec<u8>>,
     pub notes: Vec<String>,
+    /// The stream ended inside an attribute, or junk followed the last one:
+    /// what was read before is kept.
+    pub cut: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -219,11 +222,19 @@ pub fn parse(data: &[u8], max_entry: u64) -> Result<Tnef<'_>, Error> {
         if n > MAX_ATTRIBUTES {
             return Err(Error::TooLarge);
         }
-        let level = c.u8().ok_or(Error::Truncated)?;
-        let id = c.u32().ok_or(Error::Truncated)?;
-        let len = c.u32().ok_or(Error::Truncated)? as usize;
-        let body = c.take(len).ok_or(Error::Truncated)?;
-        let sum = c.u16().ok_or(Error::Truncated)?;
+        let at = c.p;
+        let head = (|| Some((c.u8()?, c.u32()?, c.u32()? as usize)))();
+        let attr = head.and_then(|(level, id, len)| Some((level, id, c.take(len)?, c.u16()?)));
+        let Some((level, id, body, sum)) = attr else {
+            // Cut off, or junk after the last attribute: keep what was read
+            // (mail clients do too); nothing at all read is broken.
+            if n == 1 {
+                return Err(Error::Truncated);
+            }
+            t.cut = true;
+            t.notes.push(format!("the TNEF stream ends inside an attribute ({} bytes not read)", data.len() - at));
+            break;
+        };
         let calc = body.iter().fold(0u16, |a, &b| a.wrapping_add(b as u16));
         if sum != calc && t.notes.len() < 20 {
             t.notes.push(format!("checksum mismatch in attribute {id:#010x}"));
@@ -318,6 +329,10 @@ pub fn extract(input: &Path, out: &Path, limits: Limits) -> Report {
         Err(Error::Truncated) => return Report::failed("tnef", "tnef.broken", "the TNEF stream is truncated"),
         Err(Error::TooLarge) => return Report::skipped("tnef", "tnef.limit", "too many attributes"),
     };
+    // Cut off before any attachment or body: nothing worth keeping.
+    if t.cut && t.attachments.is_empty() && t.body_text.is_none() && t.body_html.is_none() && t.body_rtf.is_none() {
+        return Report::failed("tnef", "tnef.broken", t.notes.join("; "));
+    }
     let mut r = Report::new("tnef");
     r.notes = t.notes.clone();
     r.body = body(&t);
@@ -385,6 +400,10 @@ pub fn extract(input: &Path, out: &Path, limits: Limits) -> Report {
         r.entries.push(e);
     }
     r.settle();
+    // A cut stream may have lost attachments: never complete.
+    if t.cut && r.outcome == crate::Outcome::Ok {
+        r.outcome = crate::Outcome::Partial;
+    }
     r
 }
 
@@ -427,6 +446,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("out")).unwrap();
         d
+    }
+
+    #[test]
+    fn a_cut_stream_keeps_what_was_read() {
+        let s = sample();
+        let d = std::env::temp_dir().join(format!("i3cm-tnef-cut-{}", std::process::id()));
+        for (name, data) in [("junk", [s.clone(), vec![0x00]].concat()), ("cut", s[..s.len() - 3].to_vec())] {
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("out")).unwrap();
+            std::fs::write(d.join("in"), &data).unwrap();
+            let r = extract(&d.join("in"), &d.join("out"), Limits::TNEF);
+            assert_eq!(r.outcome, crate::Outcome::Partial, "{name}: {r:?}");
+            assert!(r.files() >= 2, "{name}: {r:?}");
+            assert!(r.notes.iter().any(|n| n.contains("ends inside an attribute")), "{name}");
+        }
+        // Nothing readable at all stays broken.
+        std::fs::write(d.join("in"), &s[..30]).unwrap();
+        assert_eq!(extract(&d.join("in"), &d.join("out"), Limits::TNEF).reason.as_deref(), Some("tnef.broken"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -475,7 +513,7 @@ mod tests {
         let mut cut = sample();
         cut.truncate(cut.len() - 30);
         std::fs::write(d.join("cut"), &cut).unwrap();
-        assert_eq!(extract(&d.join("cut"), &d.join("out"), Limits::TNEF).outcome, crate::Outcome::Failed);
+        assert_eq!(extract(&d.join("cut"), &d.join("out"), Limits::TNEF).outcome, crate::Outcome::Partial);
         // Every prefix and a few corruptions parse or fail, never panic.
         let s = sample();
         for n in 0..s.len() {

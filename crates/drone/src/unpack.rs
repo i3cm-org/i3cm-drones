@@ -120,14 +120,22 @@ fn chain(client: &Client, cfg: &UnpackConfig, id: &str) -> Result<Place, Error> 
 
 /// The done op's body for a report.
 fn done_body(id: &str, r: &Report, ids: &BTreeMap<String, String>) -> Value {
+    use i3cm_unpack::EntryStatus as S;
+    // dms: `ok` when every readable file is a part; a readable file left
+    // out for its size or a limit makes it `skipped` (not completely).
+    let left_out = r.entries.iter().any(|e| matches!(e.status, S::TooLarge | S::Limit));
     let outcome = match r.outcome {
+        O::Partial if left_out => "skipped",
         O::Ok | O::Partial => "ok",
         O::Empty => "empty",
         O::Skipped => "skipped",
         O::Failed => "failed",
     };
     let mut b = json!({"id": id, "outcome": outcome, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "total": r.entries.len()});
-    let note = crate::container::note(r);
+    let mut note = crate::container::note(r);
+    if r.outcome == O::Partial && left_out && r.reason.is_none() {
+        note = format!("archive.limit; {note}");
+    }
     if !note.is_empty() {
         b["note"] = json!(note);
     }
@@ -630,6 +638,21 @@ mod tests {
         assert_eq!(fin[0]["outcome"], "skipped");
         assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.limit"), "{}", fin[0]);
         assert_eq!(json_bodies(&m, "POST /v1/modules/dms/ops/addParts")[0]["parts"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_file_left_out_for_its_size_is_skipped() {
+        let big = vec![b'x'; 100];
+        let z = zip_of(&[("a.txt", b"a"), ("big.bin", &big)]);
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.limits.max_entry = 50;
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin[0]["outcome"], "skipped");
+        assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.limit; not taken: big.bin"), "{}", fin[0]);
+        assert!(fin[0].get("md").is_some());
         let _ = std::fs::remove_dir_all(&work);
     }
 

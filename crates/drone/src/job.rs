@@ -810,11 +810,16 @@ mod tests {
         assert!(b["note"].as_str().unwrap().starts_with("tnef.invalid"));
         // No sha256 from the job: the drone's own of what it read.
         assert_eq!(b["sha256"], i3cm_unpack::hex(&<sha2::Sha256 as sha2::Digest>::digest(b"no tnef here, just text")));
-        // Broken: the fail op, failed.
+        // Cut off: what was read, as partial.
         let m = setup(200, "{}");
-        let mut cut = tnef.clone();
-        cut.truncate(tnef.len() - 30);
-        m.answer_bytes("GET /v1/objects/o1/content", 200, &cut);
+        m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef[..tnef.len() - 30]);
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": "tnef", "inputs": [{"name": "tnef", "object": "o1"}]}).to_string(), false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job()), Outcome::Done);
+        let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/tpl/ops/store")[0]).unwrap();
+        assert_eq!(b["outcome"], "partial");
+        // Nothing readable: the fail op, failed.
+        let m = setup(200, "{}");
+        m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef[..30]);
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": "tnef", "inputs": [{"name": "tnef", "object": "o1"}]}).to_string(), false);
         assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job()), Outcome::Failed("tnef.broken".into()));
         let _ = std::fs::remove_dir_all(&work);
