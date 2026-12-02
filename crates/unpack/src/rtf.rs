@@ -91,6 +91,8 @@ pub fn to_body(rtf: &[u8], max: usize) -> Body {
     let mut g = Group { skip: false, uc: 1, htmltag: false, htmlrtf: false };
     // Characters still to skip after \uN.
     let mut skip_chars = 0u32;
+    // A high surrogate from \uN waiting for its low half.
+    let mut high: Option<u32> = None;
     // The next control word opens a destination (after `{` or `{\*`).
     let mut group_start = false;
     let mut star = false;
@@ -163,13 +165,26 @@ pub fn to_body(rtf: &[u8], max: usize) -> Body {
                         "uc" => g.uc = param.unwrap_or(1).clamp(0, 10) as u32,
                         "u" => {
                             if let Some(p) = param {
-                                let v = if p < 0 { p + 65536 } else { p } as u32;
-                                if let Some(ch) = char::from_u32(v) {
+                                let v = (if p < 0 { p + 65536 } else { p } as u32) & 0xffff;
+                                let ch = match (high.take(), v) {
+                                    (_, 0xd800..=0xdbff) => {
+                                        high = Some(v);
+                                        None
+                                    }
+                                    (Some(h), 0xdc00..=0xdfff) => char::from_u32(0x10000 + ((h - 0xd800) << 10) + (v - 0xdc00)),
+                                    _ => char::from_u32(v),
+                                };
+                                if let Some(ch) = ch {
                                     let mut b = [0u8; 4];
                                     st.emit(&g, ch.encode_utf8(&mut b));
                                 }
                                 skip_chars = g.uc;
                             }
+                        }
+                        // Raw binary data follows: never text, never braces.
+                        "bin" => {
+                            let n = param.unwrap_or(0).max(0) as usize;
+                            st.pos = st.pos.saturating_add(n).min(st.src.len());
                         }
                         "ansicpg" => {
                             st.flush();
@@ -281,6 +296,14 @@ mod tests {
     fn unicode_skips_its_fallback() {
         let rtf = br"{\rtf1\uc2 a\u8212\'97\'97b\uc1\u252 ?c}";
         assert_eq!(text(to_body(rtf, 1000)), "a\u{2014}b\u{fc}c");
+    }
+
+    #[test]
+    fn surrogate_pairs_and_binary_data() {
+        let rtf = b"{\\rtf1 a\\u-10179?\\u-8704?b{\\pict\\bin4 {}{}x}c}";
+        assert_eq!(text(to_body(rtf, 1000)), "a\u{1f600}bc");
+        // \\bin in visible text: its bytes are dropped, braces in it ignored.
+        assert_eq!(text(to_body(b"{\\rtf1 x\\bin3 }}}y}", 1000)), "xy");
     }
 
     #[test]

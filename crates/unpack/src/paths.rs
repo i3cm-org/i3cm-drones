@@ -6,13 +6,13 @@
 //! last segment as its name); the original path stays in the table of
 //! contents.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_PATH: usize = 1024;
 
 /// The cleaned form of `raw`; `fallback` when nothing is left.
 pub fn clean(raw: &str, fallback: &str) -> String {
-    let s: String = raw.chars().map(|c| if c == '\\' { '/' } else { c }).filter(|c| !c.is_control()).collect();
+    let s: String = raw.chars().map(|c| if c == '\\' { '/' } else { c }).filter(|c| !c.is_control() && !is_bidi(*c)).collect();
     let mut segs: Vec<String> = Vec::new();
     for (i, seg) in s.split('/').enumerate() {
         let seg = seg.trim();
@@ -32,6 +32,11 @@ pub fn clean(raw: &str, fallback: &str) -> String {
     }
     truncate(&mut out, MAX_PATH);
     out
+}
+
+/// Bidirectional controls: they make a name read differently than it is.
+fn is_bidi(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The last segment of a cleaned path.
@@ -59,6 +64,8 @@ fn truncate(s: &mut String, max: usize) {
 #[derive(Debug, Default)]
 pub struct Unique {
     seen: HashSet<String>,
+    /// Next number to try per name, so many equal names stay linear.
+    next: HashMap<String, u32>,
 }
 
 impl Unique {
@@ -74,7 +81,9 @@ impl Unique {
             Some(i) if i > 0 => (&file[..i], &file[i..]),
             _ => (file, ""),
         };
-        for n in 2u32.. {
+        let key = path.to_lowercase();
+        let start = self.next.get(&key).copied().unwrap_or(2);
+        for n in start.. {
             let mut stem = stem.to_string();
             let suffix = format!(" ({n}){ext}");
             // Keep the whole path within MAX_PATH.
@@ -82,6 +91,7 @@ impl Unique {
             truncate(&mut stem, room);
             let cand = format!("{dir}{stem}{suffix}");
             if self.seen.insert(cand.to_lowercase()) {
+                self.next.insert(key, n + 1);
                 return cand;
             }
         }
@@ -104,11 +114,23 @@ mod tests {
         assert_eq!(clean("", "entry-1"), "entry-1");
         assert_eq!(clean("/./", "entry-2"), "entry-2");
         assert_eq!(clean("dir/", "x"), "dir");
+        assert_eq!(clean("rechnung\u{202e}fdp.exe", "x"), "rechnungfdp.exe");
         let long = "ä".repeat(600);
         let c = clean(&long, "x");
         assert!(c.len() <= MAX_PATH && c.chars().all(|c| c == 'ä'));
         assert_eq!(last("a/b/c.pdf"), "c.pdf");
         assert_eq!(last("c.pdf"), "c.pdf");
+    }
+
+    #[test]
+    fn many_equal_names_stay_fast() {
+        let mut u = Unique::default();
+        let t = std::time::Instant::now();
+        for _ in 0..20_000 {
+            u.take("same.txt".into());
+        }
+        assert_eq!(u.take("same.txt".into()), "same (20001).txt");
+        assert!(t.elapsed().as_secs() < 5);
     }
 
     #[test]

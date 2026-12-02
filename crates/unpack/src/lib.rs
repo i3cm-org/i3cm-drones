@@ -253,10 +253,10 @@ impl<'a> Out<'a> {
             drop(f);
             let _ = std::fs::remove_file(&path);
             // What was read counts: a bomb must not get a fresh allowance per entry.
+            // Also a broken entry (a wrong CRC shows only at its end).
             match e {
                 Stop::Total => self.written = self.limits.max_total,
-                Stop::EntryTooLarge => self.written = self.written.saturating_add(n),
-                _ => {}
+                _ => self.written = self.written.saturating_add(n),
             }
             return Err(e);
         }
@@ -269,6 +269,18 @@ impl<'a> Out<'a> {
     pub fn write_bytes(&mut self, b: &[u8]) -> Result<(String, u64, String), Stop> {
         self.write(&mut &b[..])
     }
+}
+
+/// Longest original path kept for the table of contents.
+pub const MAX_RAW_PATH: usize = 4096;
+
+/// `raw`, cut to [`MAX_RAW_PATH`] bytes on a character boundary.
+pub(crate) fn cap_raw(raw: &str) -> String {
+    let mut n = raw.len().min(MAX_RAW_PATH);
+    while !raw.is_char_boundary(n) {
+        n -= 1;
+    }
+    raw[..n].to_string()
 }
 
 pub fn hex(b: &[u8]) -> String {

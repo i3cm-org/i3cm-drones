@@ -331,12 +331,21 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted,
     let Some(tnef) = inputs.first() else { return Err(Step::Fail(fail("drone.bad_input", "the job names no input"))) };
     let out = dir.join("parts");
     std::fs::create_dir_all(&out).map_err(|e| Step::Infra(format!("work dir: {e}")))?;
+    // mail checks the TNEF it read against this: always sent.
+    if !body.contains_key("sha256") {
+        let sha = input["inputs"][0]["sha256"].as_str().map(String::from).map(Ok).unwrap_or_else(|| i3cm_core_client::sha256_file(&tnef.path)).map_err(|e| Step::Infra(format!("work file: {e}")))?;
+        body.insert("sha256".into(), json!(sha));
+    }
     let r = ex.run(Kind::Tnef, &tnef.path, &out, Limits::TNEF);
     let note = crate::container::note(&r);
     if r.outcome == O::Failed {
         let id = r.reason.clone().unwrap_or_else(|| "tnef.broken".into());
-        // A crash of the extraction may be the machine's (memory): try again.
-        return Err(Step::Fail(Fail { retry: id == "unpack.start", ..fail(&id, note) }));
+        // The extraction not started: the machine's trouble, nothing reported.
+        if id == "unpack.start" {
+            return Err(Step::Infra(note));
+        }
+        // A crash may be the machine's too (memory): retry, which mail counts.
+        return Err(Step::Fail(Fail { retry: id == "unpack.crashed", ..fail(&id, note) }));
     }
     let which: Vec<usize> = (0..r.entries.len()).collect();
     let key = |i: usize, sha: &str| idempotency_key(&["job", &job.object, &job.lock, "part", &i.to_string(), sha]);
@@ -472,6 +481,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
                 // of the module itself, not a passing one of the core.
                 Err(Error::Refused { status: 409, ref error_id, .. }) if !PASSING.contains(&error_id.as_str()) => {
                     forget();
+                    let _ = client.release_lock(&job.lock);
                     Outcome::Done
                 }
                 Err(e) if is_stop(&e) => {
@@ -798,6 +808,8 @@ mod tests {
         let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/tpl/ops/store")[0]).unwrap();
         assert_eq!((b["outcome"].as_str(), b["parts"].as_array().map(Vec::len)), (Some("skipped"), Some(0)));
         assert!(b["note"].as_str().unwrap().starts_with("tnef.invalid"));
+        // No sha256 from the job: the drone's own of what it read.
+        assert_eq!(b["sha256"], i3cm_unpack::hex(&<sha2::Sha256 as sha2::Digest>::digest(b"no tnef here, just text")));
         // Broken: the fail op, failed.
         let m = setup(200, "{}");
         let mut cut = tnef.clone();

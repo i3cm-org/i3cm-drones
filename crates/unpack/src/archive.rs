@@ -90,7 +90,7 @@ impl<'a> Run<'a> {
     fn entry(&mut self, raw: &str, modified: Option<String>, status: EntryStatus) -> Entry {
         let fallback = format!("entry-{}", self.r.entries.len() + 1);
         let name = self.o.unique(paths::clean(raw, &fallback));
-        Entry { path: raw.to_string(), name, file: None, size: 0, sha256: None, modified, media_type: "application/octet-stream".into(), status }
+        Entry { path: crate::cap_raw(raw), name, file: None, size: 0, sha256: None, modified, media_type: "application/octet-stream".into(), status }
     }
 
     fn push(&mut self, mut e: Entry) {
@@ -239,8 +239,14 @@ fn zip(input: &Path, out: &Path, limits: Limits) -> Report {
     run.finish()
 }
 
+/// Bytes of a tar stream read at most: the entries' limit and room for
+/// headers (long names and pax records are read whole by the tar reader).
+fn tar_cap(limits: Limits) -> u64 {
+    limits.max_total.saturating_add(limits.max_headers.saturating_mul(4096)).saturating_add(64 << 20)
+}
+
 fn tar<R: Read>(r: R, format: &str, out: &Path, limits: Limits) -> Report {
-    let mut a = tar::Archive::new(r);
+    let mut a = tar::Archive::new(r.take(tar_cap(limits)));
     let entries = match a.entries() {
         Ok(e) => e,
         Err(e) => return Report::failed(format, "archive.broken", format!("not a readable tar: {e}")),
@@ -270,7 +276,8 @@ fn tar<R: Read>(r: R, format: &str, out: &Path, limits: Limits) -> Report {
         }
         let raw = String::from_utf8_lossy(&ent.path_bytes()).into_owned();
         let modified = ent.header().mtime().ok().and_then(unix_time);
-        let declared = ent.header().size().unwrap_or(0);
+        // The entry's size after pax and GNU extensions, not the bare header field.
+        let declared = ent.size();
         let status = if !(et.is_file() || et.is_contiguous()) {
             EntryStatus::NotAFile
         } else if declared > limits.max_entry {
@@ -280,11 +287,13 @@ fn tar<R: Read>(r: R, format: &str, out: &Path, limits: Limits) -> Report {
         };
         let e = run.entry(&raw, modified, status);
         if status != EntryStatus::Ok {
-            // Skipping a large entry still reads it (the stream goes on behind it).
-            if status == EntryStatus::TooLarge {
-                run.o.consume(declared);
-            }
+            // Skipping an entry still reads it (the stream goes on behind it).
+            run.o.consume(declared);
             run.push(e);
+            if run.o.written >= limits.max_total {
+                run.limit("too many bytes");
+                break;
+            }
             continue;
         }
         if !run.write(e, &mut ent) {
@@ -295,7 +304,8 @@ fn tar<R: Read>(r: R, format: &str, out: &Path, limits: Limits) -> Report {
 }
 
 fn gzip(input: &Path, out: &Path, limits: Limits) -> Report {
-    let open = || File::open(input).map(|f| flate2::read::GzDecoder::new(BufReader::new(f)));
+    // All members: a .gz may be several concatenated.
+    let open = || File::open(input).map(|f| flate2::read::MultiGzDecoder::new(BufReader::new(f)));
     let mut d = match open() {
         Ok(d) => d,
         Err(e) => return Report::failed("gzip", "unpack.read", format!("input not readable: {e}")),
@@ -535,6 +545,55 @@ mod tests {
             let (_, d) = run(&format!("fz{i}"), &m, Limits::ARCHIVE);
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn broken_entries_count_against_the_total() {
+        // Entries whose CRC is wrong: inflated in full, then refused; their
+        // bytes count, so a run of them ends at the limit.
+        let zeros = vec![0u8; 2 << 20];
+        let mut z = zip_of(&[("a", &zeros), ("b", &zeros), ("c", &zeros), ("d", &zeros)]);
+        for i in 0..z.len() - 4 {
+            if z[i..].starts_with(b"PK\x01\x02") {
+                z[i + 16] ^= 0xff; // CRC in the central header
+            }
+        }
+        let (r, d) = run("crc", &z, Limits { max_total: 5 << 20, ..Limits::ARCHIVE });
+        assert_eq!(r.reason.as_deref(), Some("archive.limit"), "{r:?}");
+        assert_eq!(r.files(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tar_links_with_sizes_count() {
+        let mut b = tar::Builder::new(Vec::new());
+        for i in 0..5 {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(1 << 20);
+            h.set_path(format!("l{i}")).unwrap();
+            h.set_link_name("x").unwrap();
+            h.set_cksum();
+            b.append(&h, &vec![0u8; 1 << 20][..]).unwrap();
+        }
+        let t = b.into_inner().unwrap();
+        let (r, d) = run("links", &t, Limits { max_total: 3 << 20, ..Limits::ARCHIVE });
+        assert_eq!(r.reason.as_deref(), Some("archive.limit"), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn multi_member_gzip_is_read_whole() {
+        let part = |s: &[u8]| {
+            let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            g.write_all(s).unwrap();
+            g.finish().unwrap()
+        };
+        let mut gz = part(b"first ");
+        gz.extend(part(b"second"));
+        let (r, d) = run("multi", &gz, Limits::ARCHIVE);
+        assert_eq!(r.entries[0].size, 12, "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

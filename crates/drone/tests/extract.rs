@@ -81,3 +81,32 @@ fn bad_arguments_are_refused() {
     let o = Command::new(env!("CARGO_BIN_EXE_i3cm-drone")).args(["--extract", "rar", "a", "b", "{}", "1", "1"]).output().unwrap();
     assert_eq!(o.status.code(), Some(2));
 }
+
+#[test]
+fn a_cpu_bomb_ends_on_sigxcpu() {
+    use std::os::unix::process::ExitStatusExt;
+    // A tar entry of 4 GiB behind a link header: only read past, never
+    // written, so only the CPU limit stops it.
+    let d = dir("cpu");
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Symlink);
+    h.set_size(4 << 30);
+    h.set_path("l").unwrap();
+    h.set_link_name("x").unwrap();
+    h.set_cksum();
+    let gz = |b: &[u8]| {
+        let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        g.write_all(b).unwrap();
+        g.finish().unwrap()
+    };
+    let mut data = gz(h.as_bytes());
+    let member = gz(&vec![0u8; 16 << 20]);
+    for _ in 0..256 {
+        data.extend_from_slice(&member);
+    }
+    std::fs::write(d.join("in"), &data).unwrap();
+    let lim = r#"{"max_entries":1000,"max_headers":10000,"max_total":1099511627776,"max_entry":536870912}"#;
+    let o = extract("archive", &d, lim, 1, 1 << 30);
+    assert_eq!(o.status.signal(), Some(24), "{:?} {}", o.status, String::from_utf8_lossy(&o.stdout));
+    let _ = std::fs::remove_dir_all(&d);
+}

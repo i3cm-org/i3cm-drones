@@ -43,7 +43,8 @@
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min])
 //!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat).
 //!        --mode unpack (with --core): archives of --filter (default @dms:needsUnpack) become
-//!                   parts through --parts-op (dms:addParts), closed by --done-op (dms:finishUnpack).
+//!                   parts through --parts-op (dms:addParts, --batch N parts per call, at most 50),
+//!                   closed by --done-op (dms:finishUnpack).
 //!        Containers are read in a child process with limits (--extract, internal).
 
 mod container;
@@ -90,8 +91,9 @@ struct Args {
     mode: String,
     input_op: String,
     done_op: String,
-    /// `unpack`: the op that takes a group of parts.
+    /// `unpack`: the op that takes a group of parts, and parts per group.
     parts_op: String,
+    batch: usize,
     fail_op: String,
     done_status: String,
     events_filter: String,
@@ -133,6 +135,7 @@ fn parse_args() -> Args {
         input_op: String::new(),
         done_op: String::new(),
         parts_op: String::new(),
+        batch: 50,
         fail_op: String::new(),
         done_status: String::new(),
         events_filter: String::new(),
@@ -192,6 +195,7 @@ fn parse_args() -> Args {
             "--input-op" => a.input_op = val,
             "--done-op" => a.done_op = val,
             "--parts-op" => a.parts_op = val,
+            "--batch" => a.batch = val.parse().ok().filter(|b| (1..=50).contains(b)).unwrap_or_else(|| die("--batch N (1 to 50)")),
             "--fail-op" => a.fail_op = val,
             "--done-status" => a.done_status = val,
             "--events-filter" => a.events_filter = val,
@@ -218,7 +222,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(41).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(42).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -460,6 +464,7 @@ fn unpack_mode(a: &Args) -> ! {
     let mut cfg = unpack::UnpackConfig::new(&a.filter);
     cfg.events_filter = a.events_filter.clone();
     cfg.ttl = a.lock_ttl;
+    cfg.batch = a.batch;
     if !a.parts_op.is_empty() {
         cfg.parts_op = a.parts_op.clone();
     }

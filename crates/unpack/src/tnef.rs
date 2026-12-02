@@ -40,28 +40,29 @@ const MAX_PROPS: u32 = 10_000;
 pub const MAX_BODY: usize = 1 << 20;
 
 #[derive(Debug, Default, Clone)]
-pub struct Attachment {
+pub struct Attachment<'a> {
     pub title: Option<String>,
     pub long_name: Option<String>,
     pub display_name: Option<String>,
     pub mime: Option<String>,
-    pub data: Option<Vec<u8>>,
+    /// A slice of the stream: nothing is copied while parsing.
+    pub data: Option<&'a [u8]>,
     /// `PR_ATTACH_METHOD`: 5 an embedded message, 6 OLE.
     pub method: Option<u32>,
 }
 
-impl Attachment {
+impl Attachment<'_> {
     pub fn name(&self) -> Option<&str> {
         [&self.long_name, &self.title, &self.display_name].into_iter().flatten().map(|s| s.trim()).find(|s| !s.is_empty())
     }
 }
 
 #[derive(Debug, Default)]
-pub struct Tnef {
-    pub attachments: Vec<Attachment>,
+pub struct Tnef<'a> {
+    pub attachments: Vec<Attachment<'a>>,
     pub subject: Option<String>,
     pub body_text: Option<String>,
-    pub body_html: Option<Vec<u8>>,
+    pub body_html: Option<&'a [u8]>,
     pub body_rtf: Option<Vec<u8>>,
     pub notes: Vec<String>,
 }
@@ -202,7 +203,7 @@ fn codepage(n: u32) -> &'static encoding_rs::Encoding {
 
 /// Parses a TNEF stream. Attachment data larger than `max_entry` is dropped
 /// with a note (the attachment stays, marked too large).
-pub fn parse(data: &[u8], max_entry: u64) -> Result<Tnef, Error> {
+pub fn parse(data: &[u8], max_entry: u64) -> Result<Tnef<'_>, Error> {
     let mut c = Cursor { b: data, p: 0 };
     if c.u32() != Some(SIGNATURE) || data.len() < 22 {
         return Err(Error::NotTnef);
@@ -236,7 +237,7 @@ pub fn parse(data: &[u8], max_entry: u64) -> Result<Tnef, Error> {
                 let ok = props(body, |pid, v| match (pid, v) {
                     (PR_SUBJECT, Value::Bytes(pt, b)) if t.subject.is_none() => t.subject = Some(string(pt, b, enc)),
                     (PR_BODY, Value::Bytes(pt, b)) if t.body_text.is_none() => t.body_text = Some(string(pt, b, enc)),
-                    (PR_HTML, Value::Bytes(_, b)) => t.body_html = Some(b.to_vec()),
+                    (PR_HTML, Value::Bytes(_, b)) => t.body_html = Some(b),
                     (PR_RTF_COMPRESSED, Value::Bytes(_, b)) => match crate::lzfu::decompress(b, MAX_BODY * 4) {
                         Ok(r) => t.body_rtf = Some(r),
                         Err(e) => t.notes.push(format!("compressed RTF body not readable: {e:?}")),
@@ -261,7 +262,7 @@ pub fn parse(data: &[u8], max_entry: u64) -> Result<Tnef, Error> {
                     a.data = None;
                     a.method = Some(u32::MAX);
                 } else {
-                    a.data = Some(body.to_vec());
+                    a.data = Some(body);
                 }
             }
             (2, ATT_ATTACHMENT) => {
@@ -279,7 +280,7 @@ pub fn parse(data: &[u8], max_entry: u64) -> Result<Tnef, Error> {
                         if d.len() as u64 > max_entry {
                             big = true;
                         } else if a.data.is_none() || pt == 0x000d {
-                            a.data = Some(d.to_vec());
+                            a.data = Some(d);
                         }
                     }
                     _ => {}
@@ -317,12 +318,16 @@ pub fn extract(input: &Path, out: &Path, limits: Limits) -> Report {
         Err(Error::Truncated) => return Report::failed("tnef", "tnef.broken", "the TNEF stream is truncated"),
         Err(Error::TooLarge) => return Report::skipped("tnef", "tnef.limit", "too many attributes"),
     };
-    drop(data);
     let mut r = Report::new("tnef");
     r.notes = t.notes.clone();
     r.body = body(&t);
     let mut o = Out::new(out, limits);
     for (i, a) in t.attachments.iter().enumerate() {
+        // Past the limit, list a few more, then only count them.
+        if r.entries.len() as u64 >= limits.max_entries + 100 {
+            r.notes.push(format!("{} more attachments not listed", t.attachments.len() - i));
+            break;
+        }
         let embedded = a.method == Some(5);
         let mut fallback = format!("attachment-{}", i + 1);
         let raw = match a.name() {
@@ -334,14 +339,15 @@ pub fn extract(input: &Path, out: &Path, limits: Limits) -> Report {
             None => String::new(),
         };
         let mut name = crate::paths::last(&crate::paths::clean(&raw, &fallback)).to_string();
-        let mut given = a.mime.as_deref();
+        // A MIME tag is the sender's word: short and plain, or not used.
+        let mut given = a.mime.as_deref().filter(|m| m.len() <= 127);
         if embedded {
             given = Some("application/vnd.ms-tnef");
             name.push_str(".tnef");
         }
         let name = o.unique(name);
-        let head = a.data.as_deref().map(|d| &d[..d.len().min(512)]).unwrap_or(&[]);
-        let mut e = Entry { path: raw, name, file: None, size: 0, sha256: None, modified: None, media_type: sniff::media_type(given, "", head), status: EntryStatus::Ok };
+        let head = a.data.map(|d| &d[..d.len().min(512)]).unwrap_or(&[]);
+        let mut e = Entry { path: crate::cap_raw(&raw), name, file: None, size: 0, sha256: None, modified: None, media_type: sniff::media_type(given, "", head), status: EntryStatus::Ok };
         if e.media_type == "application/octet-stream" {
             e.media_type = sniff::media_type(None, &e.name, head);
         }
@@ -424,7 +430,8 @@ mod tests {
 
     #[test]
     fn parses_sample() {
-        let t = parse(&sample(), 1 << 20).unwrap();
+        let s = sample();
+        let t = parse(&s, 1 << 20).unwrap();
         assert_eq!(t.subject.as_deref(), Some("Grüße"));
         assert_eq!(t.attachments.len(), 3);
         assert_eq!(t.attachments[0].name(), Some("Report März.pdf"));

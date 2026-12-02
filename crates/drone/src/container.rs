@@ -122,7 +122,10 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
     }
     match (status, signal) {
         (Some(s), _) if s.success() => match serde_json::from_str::<Report>(&stdout) {
-            Ok(r) => r,
+            Ok(r) => match sane(&r, out) {
+                Ok(()) => r,
+                Err(why) => Report::failed(fam, "unpack.crashed", format!("the extraction's report is not usable: {why}")),
+            },
             Err(e) => Report::failed(fam, "unpack.crashed", format!("no report from the extraction: {e}")),
         },
         (_, Some(24)) => Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of CPU time"),
@@ -131,6 +134,31 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
         (Some(s), None) => Report::failed(fam, "unpack.crashed", format!("the extraction ended with {s}{detail}")),
         (None, None) => Report::failed(fam, "unpack.crashed", "the extraction could not be awaited"),
     }
+}
+
+/// The child's report is checked before anything in it is used: files only
+/// as `e-NNNNNN` inside the output directory, plain media types, names of
+/// bounded length.
+pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
+    for e in &r.entries {
+        if let Some(f) = &e.file {
+            let ok = f.len() == 8 && f.starts_with("e-") && f[2..].bytes().all(|b| b.is_ascii_digit());
+            if !ok || !out.join(f).is_file() {
+                return Err(format!("file {f:?}"));
+            }
+        }
+        let mt_ok = e.media_type.len() <= 255 && e.media_type.contains('/') && e.media_type.bytes().all(|b| b.is_ascii_graphic());
+        if !mt_ok {
+            return Err(format!("media type {:?}", e.media_type.chars().take(80).collect::<String>()));
+        }
+        if e.name.is_empty() || e.name.len() > i3cm_unpack::paths::MAX_PATH || e.path.len() > i3cm_unpack::MAX_RAW_PATH {
+            return Err("name length".into());
+        }
+        if e.sha256.as_deref().is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("sha256".into());
+        }
+    }
+    Ok(())
 }
 
 /// `i3cm-drone --extract tnef|archive IN OUT LIMITS_JSON CPU_S MEMORY`: the
@@ -152,7 +180,11 @@ pub fn child_main(args: &[String]) -> ! {
     if let Err(e) = restrict(cpu, memory, limits.max_entry + (1 << 20)) {
         fail(&format!("limits not set: {e}"));
     }
-    let r = i3cm_unpack::extract(kind, Path::new(input), Path::new(out), limits);
+    let mut r = i3cm_unpack::extract(kind, Path::new(input), Path::new(out), limits);
+    // HTML of a body becomes Markdown here, inside the limits, not in the drone.
+    if let Some(i3cm_unpack::Body::Html(h)) = &r.body {
+        r.body = crate::worker::html_to_md(h).ok().filter(|m| !m.trim().is_empty()).map(i3cm_unpack::Body::Text);
+    }
     match serde_json::to_string(&r) {
         Ok(s) => {
             println!("{s}");
@@ -164,15 +196,18 @@ pub fn child_main(args: &[String]) -> ! {
 
 #[cfg(target_os = "linux")]
 fn restrict(cpu_s: u64, memory: u64, file: u64) -> std::io::Result<()> {
-    let set = |res, v: u64| {
-        let l = libc::rlimit { rlim_cur: v as libc::rlim_t, rlim_max: v as libc::rlim_t };
+    let set_soft_hard = |res, soft: u64, hard: u64| {
+        let l = libc::rlimit { rlim_cur: soft as libc::rlim_t, rlim_max: hard as libc::rlim_t };
         // SAFETY: setrlimit with a valid pointer to a local struct.
         if unsafe { libc::setrlimit(res, &l) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
     };
-    set(libc::RLIMIT_CPU, cpu_s.max(1))?;
+    let set = |res, v: u64| set_soft_hard(res, v, v);
+    // Soft below hard: the soft limit sends SIGXCPU (a container over the
+    // limit); only the hard one would kill outright (SIGKILL, a crash).
+    set_soft_hard(libc::RLIMIT_CPU, cpu_s.max(1), cpu_s.max(1) + 5)?;
     set(libc::RLIMIT_AS, memory)?;
     set(libc::RLIMIT_FSIZE, file)?;
     set(libc::RLIMIT_NOFILE, 64)?;
@@ -231,16 +266,32 @@ fn size(n: u64) -> String {
     }
 }
 
+/// A table cell of text from the container: Markdown's special characters
+/// escaped, so a name never becomes a link, an image or HTML.
 fn cell(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "\\\\").replace('|', "\\|")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().filter(|c| !c.is_control()) {
+        if "\\`*_{}[]()<>#+-.!|~&\"'".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
+
+/// The table of contents keeps at most this many bytes; rows beyond are counted.
+pub const MAX_TOC: usize = 1 << 20;
 
 /// The table of contents of an archive as Markdown; `part` gives the id of
 /// the part made from an entry.
 pub fn toc(r: &Report, part: &dyn Fn(&str) -> Option<String>) -> String {
     use i3cm_unpack::EntryStatus as S;
     let mut md = String::from("# Contents\n\n| Path | Size | Modified | Part |\n|---|---:|---|---|\n");
-    for e in &r.entries {
+    for (n, e) in r.entries.iter().enumerate() {
+        if md.len() > MAX_TOC {
+            md.push_str(&format!("\n{} more entries not listed.\n", r.entries.len() - n));
+            break;
+        }
         let what = match e.status {
             S::Ok => part(&e.name).map(|id| format!("`{id}`")).unwrap_or_else(|| "—".into()),
             S::Encrypted => "encrypted, not unpacked".into(),
@@ -270,10 +321,27 @@ mod tests {
         r.entries = vec![e("a|b.txt", "a|b.txt", EntryStatus::Ok), e("../x", "_/x", EntryStatus::Ok), e("s.pdf", "s.pdf", EntryStatus::Encrypted)];
         r.bytes = 4096;
         let md = toc(&r, &|n| (n == "a|b.txt").then(|| "id-1".to_string()));
-        assert!(md.contains("| a\\|b.txt | 2.0 KiB | 2024-01-02 03:04:05 | `id-1` |"), "{md}");
-        assert!(md.contains("| ../x (as _/x) | 2.0 KiB |"), "{md}");
-        assert!(md.contains("| s.pdf | — | 2024-01-02 03:04:05 | encrypted, not unpacked |"), "{md}");
+        assert!(md.contains("| a\\|b\\.txt | 2.0 KiB | 2024-01-02 03:04:05 | `id-1` |"), "{md}");
+        assert!(md.contains("| \\.\\./x (as \\_/x) | 2.0 KiB |"), "{md}");
+        assert!(md.contains("| s\\.pdf | — | 2024-01-02 03:04:05 | encrypted, not unpacked |"), "{md}");
         assert!(md.contains("2 files, 4.0 KiB in total (zip)."));
         assert_eq!(note(&r), "not taken: s.pdf (encrypted)");
+        assert_eq!(cell("[x](javascript:1) ![i](http://t) <img>"), "\\[x\\]\\(javascript:1\\) \\!\\[i\\]\\(http://t\\) \\<img\\>");
+    }
+
+    #[test]
+    fn reports_are_checked() {
+        let d = std::env::temp_dir().join(format!("i3cm-sane-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("e-000001"), b"x").unwrap();
+        let e = |f: &str, mt: &str| Entry { path: "a".into(), name: "a".into(), file: Some(f.into()), size: 1, sha256: Some("0".repeat(64)), modified: None, media_type: mt.into(), status: EntryStatus::Ok };
+        let mut r = Report::new("zip");
+        r.entries = vec![e("e-000001", "text/plain")];
+        assert!(sane(&r, &d).is_ok());
+        for (f, mt) in [("../../etc/passwd", "text/plain"), ("e-000002", "text/plain"), ("/etc/passwd", "text/plain"), ("e-000001", "text plain"), ("e-000001", "x")] {
+            r.entries = vec![e(f, mt)];
+            assert!(sane(&r, &d).is_err(), "{f} {mt}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
