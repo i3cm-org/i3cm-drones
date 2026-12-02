@@ -111,6 +111,11 @@ fn first_line(s: &str) -> String {
     s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
 }
 
+/// docling's own report that the conversion ran and the Markdown came out empty.
+fn empty_export(o: &Outcome) -> bool {
+    !o.timed_out && o.signal.is_none() && o.error.is_none() && o.stderr.contains("Markdown export produced empty output")
+}
+
 fn short(o: &Outcome) -> String {
     let tail: String = o.stderr.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
     let mut s = format!("exit={:?} signal={:?} timed_out={} {}", o.exit_code, o.signal, o.timed_out, tail);
@@ -504,22 +509,22 @@ impl Worker for Docling {
         let o = runner.run(&t)?;
         let ms = o.duration_ms;
         let md_file = o.files.iter().find(|f| f.path.starts_with("out/") && f.path.ends_with(".md")).map(|f| f.path.clone());
+        // Pages of a PDF, from the PDF itself.
+        let pdf_pages = || {
+            let pt = Task::new(
+                "python3",
+                &["-c", "import sys,pypdfium2 as p;print(len(p.PdfDocument(sys.argv[1])))", "in.pdf"],
+                job,
+                60.0,
+            );
+            runner.run(&pt).ok().and_then(|p| p.stdout.trim().parse().ok()).unwrap_or(1)
+        };
         let r = match (o.exit_code, md_file) {
             (Some(0), Some(mdp)) => {
                 let md = String::from_utf8_lossy(&runner.fetch(&format!("{job}/{mdp}"))?).into_owned();
-                let pt = Task::new(
-                    "python3",
-                    &["-c", "import sys,pypdfium2 as p;print(len(p.PdfDocument(sys.argv[1])))", "in.pdf"],
-                    job,
-                    60.0,
-                );
                 // Pages: from the PDF; for Office formats from docling's page
                 // markers, else one.
-                let pages = if format == "pdf" {
-                    runner.run(&pt).ok().and_then(|p| p.stdout.trim().parse().ok()).unwrap_or(1)
-                } else {
-                    (md.matches("<!-- page").count() as u32).max(1)
-                };
+                let pages = if format == "pdf" { pdf_pages() } else { (md.matches("<!-- page").count() as u32).max(1) };
                 let mut r = Rendition::from_md("docling", version, "docling", md, pages, &self.th, ms);
                 r.images = o.files.iter().filter(|f| f.path.contains("_artifacts/")).map(|f| f.path.clone()).collect();
                 if r.outcome == RenditionOutcome::Ok {
@@ -529,6 +534,15 @@ impl Worker for Docling {
                         r.image_data.push((p.strip_prefix("out/").unwrap_or(p).to_string(), bytes));
                     }
                 }
+                r
+            }
+            // docling ends with 1 when the conversion worked but found no
+            // text (it may leave an empty .md behind): a result like an empty
+            // one of the other tools, not a failure to try again.
+            (Some(1), _) if empty_export(&o) => {
+                let pages = if format == "pdf" { pdf_pages() } else { 1 };
+                let mut r = Rendition::from_md("docling", version, "docling", String::new(), pages, &self.th, ms);
+                r.note = "docling: empty Markdown export".into();
                 r
             }
             _ => Rendition::failed("docling", version, short(&o), ms),
@@ -887,6 +901,22 @@ mod tests {
         assert_eq!(timeout_for(0), 120.0);
         assert_eq!(timeout_for(10_000_000), 320.0);
         assert_eq!(timeout_for(1_000_000_000), 1800.0);
+    }
+
+    #[test]
+    fn docling_empty_export_is_empty_not_failed() {
+        let mut o = Outcome {
+            exit_code: Some(1),
+            stderr: "INFO Finished converting document in.pdf\nERROR docling.cli.main: Markdown export produced empty output for in.pdf".into(),
+            ..Default::default()
+        };
+        assert!(empty_export(&o));
+        o.timed_out = true;
+        assert!(!empty_export(&o));
+        let other = Outcome { exit_code: Some(1), stderr: "Traceback: out of memory".into(), ..Default::default() };
+        assert!(!empty_export(&other));
+        let r = Rendition::from_md("docling", "v", "docling", String::new(), 2, &Thresholds::default(), 0);
+        assert_eq!(r.outcome, RenditionOutcome::Empty);
     }
 
     #[test]
