@@ -168,6 +168,10 @@ fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8]) ->
                 None => (404, r#"{"error_id":"upload.not_found"}"#.into(), false),
             }
         }
+        ("DELETE", ["v1", "uploads", id]) => match s.complete.remove(*id) {
+            Some(_) => (204, String::new(), false),
+            None => (404, r#"{"error_id":"upload.not_found"}"#.into(), false),
+        },
         ("POST", ["v1", "uploads", id, "complete"]) => {
             let Some(u) = s.uploads.get(*id) else { return (404, r#"{"error_id":"upload.not_found"}"#.into(), false) };
             let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();

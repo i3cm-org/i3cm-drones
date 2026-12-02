@@ -563,6 +563,13 @@ impl Client {
         self.delete(&format!("/v1/locks/{lock}")).map(|_| ())
     }
 
+    /// Deletes an own completed upload that was never assigned
+    /// (`DELETE /v1/uploads/{id}`, core 0.11.1 and later), so it no longer
+    /// counts against the open uploads. An assigned one is `upload.consumed`.
+    pub fn delete_upload(&self, id: &str) -> Result<(), Error> {
+        self.delete(&format!("/v1/uploads/{id}")).map(|_| ())
+    }
+
     /// Long poll for events of a named filter:
     /// `GET /v1/filters/{ns:name}/events?after=<seq>&wait=<s>` (wait at most 60).
     /// Without `after` the answer starts at the current end (no events, only

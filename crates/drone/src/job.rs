@@ -330,16 +330,32 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         }
     };
     let r = match r {
-        Ok(body) => match report(&cfg.done_op, &body) {
-            Ok(()) => {
-                forget();
-                // The upload is the module's now: the core has no way to delete
-                // one, it is consumed when assigned or expires.
-                return Outcome::Done;
+        Ok(body) => {
+            let res = report(&cfg.done_op, &body);
+            // The done op assigns the upload (it is consumed then). When it was
+            // refused, the upload is still ours: delete it, so it does not
+            // count against the open uploads (core 0.11.1; an older core lets
+            // it expire). After a network error or idempotency.in_progress the
+            // op may still run or have committed: leave the upload alone.
+            // The keeper holds the lease meanwhile.
+            if matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") {
+                if let Some(u) = body["upload"].as_str() {
+                    match client.delete_upload(u) {
+                        Ok(()) => {}
+                        Err(e) if e.error_id() == "upload.consumed" => {}
+                        Err(e) => eprintln!("job: {}: upload {u} not deleted ({e})", job.object),
+                    }
+                }
             }
-            Err(e @ (Error::Refused { .. } | Error::Auth { .. })) => Err(infra_or_fail(e, &cfg.done_op)),
-            Err(e) => Err(Step::Infra(format!("{}: {e:?}", cfg.done_op))),
-        },
+            match res {
+                Ok(()) => {
+                    forget();
+                    return Outcome::Done;
+                }
+                Err(e @ (Error::Refused { .. } | Error::Auth { .. })) => Err(infra_or_fail(e, &cfg.done_op)),
+                Err(e) => Err(Step::Infra(format!("{}: {e:?}", cfg.done_op))),
+            }
+        }
         Err(s) => Err(s),
     };
     match r {
@@ -631,6 +647,36 @@ mod tests {
         m.answer("POST /v1/modules/tpl/ops/jobInput", 409, r#"{"error_id": "tpl.template_changed"}"#, false);
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
         assert_eq!(run_one(&client, &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.template_changed".into()));
+    }
+
+    #[test]
+    fn the_upload_of_a_refused_result_is_deleted() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-upl-{}", std::process::id()));
+        let deletes = |m: &Mock| m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count();
+        let setup = |st: u16, id: &str| {
+            let m = Mock::start();
+            m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+            m.answer("POST /v1/modules/tpl/ops/store", st, &json!({"error_id": id}).to_string(), false);
+            m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+            m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+            m
+        };
+        // refused: the upload is still ours and goes
+        let m = setup(409, "tpl.template_changed");
+        run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
+        assert_eq!(deletes(&m), 1, "{:?}", m.log());
+        // a core too old to assign it: deleted as well, the drone stops
+        let m = setup(400, "mail.kernel_too_old");
+        assert!(matches!(run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Stop(_)));
+        assert_eq!(deletes(&m), 1);
+        // the store may still run or have committed: left alone
+        for (st, id) in [(503, "server.busy"), (409, "idempotency.in_progress")] {
+            let m = setup(st, id);
+            run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
+            assert_eq!(deletes(&m), 0, "{id}");
+        }
     }
 
     #[test]

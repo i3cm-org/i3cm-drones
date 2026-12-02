@@ -16,9 +16,9 @@ use i3cm_core_client::{idempotency_key, Client, Error};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Locks held: object id → lock id.
 pub type Held = Arc<Mutex<HashMap<String, String>>>;
@@ -554,6 +554,24 @@ impl Sink for CoreSink {
                 let _ = self.client.release_lock(l);
             }
         };
+        // Images uploaded for this call. Whatever the render surely did not
+        // assign is deleted again (after the lock is freed), so it does not
+        // count against the open uploads.
+        let mut uploaded: Vec<String> = Vec::new();
+        let drop_uploads = |ids: &mut Vec<String>| {
+            for id in ids.drain(..) {
+                match self.client.delete_upload(&id) {
+                    Ok(()) => {}
+                    Err(e) if e.error_id() == "upload.consumed" => {}
+                    Err(e) => eprintln!("core: {object}: upload {id} not deleted ({e})"),
+                }
+            }
+        };
+        // Upload keys are fresh per call: a later try must not get back by
+        // replay an upload that was deleted here.
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let call = format!("{nanos}-{}", CALLS.fetch_add(1, Ordering::Relaxed));
         let mut body;
         let texts = r.outcome == RenditionOutcome::Ok || (r.outcome == RenditionOutcome::Poor && poor_is_final(&rec.worker, &ext) && !r.md.trim().is_empty() && !r.mdplain.trim().is_empty());
         if texts {
@@ -561,19 +579,24 @@ impl Sink for CoreSink {
             body = render_body(object, &rec.worker, r, Some(&md), self.metrics);
             let mut list = Vec::new();
             for img in named {
-                let tmp = std::env::temp_dir().join(format!("i3cm-drone-{object}-{}", img.name));
+                let tmp = std::env::temp_dir().join(format!("i3cm-drone-{object}-{}-{call}-{}", std::process::id(), img.name));
                 if let Err(e) = std::fs::write(&tmp, &img.bytes) {
                     free(&format!("image {}: {e}", img.name));
+                    drop_uploads(&mut uploaded);
                     return Ok(());
                 }
                 let isha = i3cm_core_client::sha256_file(&tmp).unwrap_or_default();
-                let key = idempotency_key(&["i3cm-drone", "image", object, sha, &img.name, &isha]);
+                let key = idempotency_key(&["i3cm-drone", "image", object, sha, &img.name, &isha, &call]);
                 let up = self.client.upload(&tmp, &isha, &key, None, &mut |_| {});
                 let _ = std::fs::remove_file(&tmp);
                 match up {
-                    Ok(u) => list.push(json!({"upload": u.id, "mediaType": img.media_type, "name": img.name})),
+                    Ok(u) => {
+                        list.push(json!({"upload": u.id, "mediaType": img.media_type, "name": img.name}));
+                        uploaded.push(u.id);
+                    }
                     Err(e) if i3cm_core_client::stops_all(&e) => {
                         self.stop.store(true, Ordering::Relaxed);
+                        drop_uploads(&mut uploaded);
                         return Err(std::io::Error::other(e.to_string()));
                     }
                     Err(e) => {
@@ -581,6 +604,7 @@ impl Sink for CoreSink {
                             denied_one(object, &self.stop);
                         }
                         free(&format!("image upload: {e}"));
+                        drop_uploads(&mut uploaded);
                         return Ok(());
                     }
                 }
@@ -595,6 +619,11 @@ impl Sink for CoreSink {
         // new object version → new key (no 24-h replay of an old answer).
         let key = idempotency_key(&["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version]);
         let mut res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
+        // The images were surely not assigned when the request with them was
+        // refused. After a network error or idempotency.in_progress the render
+        // may still be running or have committed: then the uploads are left to
+        // the core (consumed, or expired after their time).
+        let mut unassigned = matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress");
         // A dms before 0.3.1 takes texts only with ok: report the poor result
         // without them rather than leave the object in the filter. The lock
         // still holds: the core releases it only when the order commits.
@@ -607,10 +636,12 @@ impl Sink for CoreSink {
                     }
                     let key = idempotency_key(&["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version, "no-text"]);
                     res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
+                    // The request without text carries no images.
+                    unassigned = true;
                 }
             }
         }
-        match res {
+        let out = match res {
             Ok(rep) => {
                 DENIALS.ok();
                 if r.outcome == RenditionOutcome::Failed {
@@ -641,7 +672,11 @@ impl Sink for CoreSink {
                 free(&format!("dms:render refused: {e}"));
                 Ok(())
             }
+        };
+        if unassigned {
+            drop_uploads(&mut uploaded);
         }
+        out
     }
 }
 
@@ -784,6 +819,76 @@ mod tests {
         assert!(b["md"].as_str().unwrap().contains("](images/img-001.png/img-001.png)"));
         assert_eq!(b["mdplain"], "plain");
         assert!(held.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unassigned_image_uploads_are_deleted() {
+        let with_image = || {
+            let mut r = rendition(RenditionOutcome::Ok, "# T\n\n![p](in_artifacts/image_0.png)\n");
+            r.image_data = vec![("in_artifacts/image_0.png".into(), b"\x89PNG\r\n\x1a\nzz".to_vec())];
+            r
+        };
+        let deletes = |m: &Mock| m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count();
+        let sink = |m: &Mock| CoreSink::new(client(m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        // stored: the images belong to the document, nothing is deleted
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        sink(&m).write(&record("o1", "l1"), &with_image()).unwrap();
+        assert_eq!(deletes(&m), 0);
+        // refused: the upload is deleted, the lock freed
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 409, r#"{"error_id":"dms.md_present"}"#, false);
+        sink(&m).write(&record("o1", "l1"), &with_image()).unwrap();
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/upl_1")), "{:?}", m.log());
+        // a core without the route: logged, the drone goes on
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 409, r#"{"error_id":"dms.md_present"}"#, false);
+        m.answer("DELETE /v1/uploads/upl_1", 404, r#"{"error_id":"route.not_found"}"#, false);
+        sink(&m).write(&record("o1", "l1"), &with_image()).unwrap();
+        assert_eq!(deletes(&m), 1);
+        // poor resent without text: the images of the first request are
+        // deleted after the second request, also when that one succeeds
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 422, r#"{"error_id":"dms.poor_not_final"}"#, false);
+        let mut r = with_image();
+        r.outcome = RenditionOutcome::Poor;
+        sink(&m).write(&record("o1", "l1"), &r).unwrap();
+        let log = m.log();
+        let renders: Vec<usize> = log.iter().enumerate().filter(|(_, l)| l.contains("/ops/render")).map(|(i, _)| i).collect();
+        let del = log.iter().position(|l| l.starts_with("DELETE /v1/uploads/")).expect("deleted");
+        assert!(renders.len() == 2 && del > renders[1], "{log:?}");
+        // the render may still run or have committed: nothing is deleted
+        for (st, id) in [(503, "server.busy"), (409, "idempotency.in_progress")] {
+            let m = Mock::start();
+            m.answer("POST /v1/modules/dms/ops/render", st, &format!(r#"{{"error_id":"{id}"}}"#), false);
+            sink(&m).write(&record("o1", "l1"), &with_image()).unwrap();
+            assert_eq!(deletes(&m), 0, "{id}");
+            assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/l1")), "{id}: lock freed");
+        }
+        // every image of the call, the lock freed first
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 409, r#"{"error_id":"dms.md_present"}"#, false);
+        let mut r = rendition(RenditionOutcome::Ok, "![a](in_artifacts/image_0.png) ![b](in_artifacts/image_1.png)\n");
+        r.image_data = vec![("in_artifacts/image_0.png".into(), b"\x89PNG\r\n\x1a\naa".to_vec()), ("in_artifacts/image_1.png".into(), b"\x89PNG\r\n\x1a\nbb".to_vec())];
+        sink(&m).write(&record("o1", "l1"), &r).unwrap();
+        assert_eq!(deletes(&m), 2);
+        let log = m.log();
+        let lock = log.iter().position(|l| l.starts_with("DELETE /v1/locks/l1")).unwrap();
+        assert!(log.iter().position(|l| l.starts_with("DELETE /v1/uploads/")).unwrap() > lock, "{log:?}");
+    }
+
+    #[test]
+    fn image_upload_keys_are_fresh_per_call() {
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 409, r#"{"error_id":"dms.md_present"}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        let mut r = rendition(RenditionOutcome::Ok, "# T\n\n![p](in_artifacts/image_0.png)\n");
+        r.image_data = vec![("in_artifacts/image_0.png".into(), b"\x89PNG\r\n\x1a\nzz".to_vec())];
+        sink.write(&record("o1", "l1"), &r).unwrap();
+        sink.write(&record("o1", "l1"), &r).unwrap();
+        let keys: Vec<String> = m.log().iter().filter(|l| l.starts_with("POST /v1/uploads?single=1")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1], "a deleted upload must not come back by replay");
     }
 
     #[test]
