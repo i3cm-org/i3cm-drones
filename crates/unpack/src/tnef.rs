@@ -231,6 +231,11 @@ pub fn parse(data: &[u8], max_entry: u64) -> Result<Tnef<'_>, Error> {
             if n == 1 {
                 return Err(Error::Truncated);
             }
+            // Less than an attribute's header: junk after the end, nothing lost.
+            if data.len() - at < 9 {
+                t.notes.push(format!("{} bytes of junk after the last attribute", data.len() - at));
+                break;
+            }
             t.cut = true;
             t.notes.push(format!("the TNEF stream ends inside an attribute ({} bytes not read)", data.len() - at));
             break;
@@ -452,7 +457,13 @@ mod tests {
     fn a_cut_stream_keeps_what_was_read() {
         let s = sample();
         let d = std::env::temp_dir().join(format!("i3cm-tnef-cut-{}", std::process::id()));
-        for (name, data) in [("junk", [s.clone(), vec![0x00]].concat()), ("cut", s[..s.len() - 3].to_vec())] {
+        // A few bytes of junk after the end: complete.
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        std::fs::write(d.join("in"), [s.clone(), vec![0x00]].concat()).unwrap();
+        let r = extract(&d.join("in"), &d.join("out"), Limits::TNEF);
+        assert_eq!(r.outcome, crate::Outcome::Ok, "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("junk")));
+        for (name, data) in [("junk", [s.clone(), vec![0x02; 20]].concat()), ("cut", s[..s.len() - 3].to_vec())] {
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(d.join("out")).unwrap();
             std::fs::write(d.join("in"), &data).unwrap();
@@ -462,7 +473,7 @@ mod tests {
             assert!(r.notes.iter().any(|n| n.contains("ends inside an attribute")), "{name}");
         }
         // Nothing readable at all stays broken.
-        std::fs::write(d.join("in"), &s[..30]).unwrap();
+        std::fs::write(d.join("in"), &s[..40]).unwrap();
         assert_eq!(extract(&d.join("in"), &d.join("out"), Limits::TNEF).reason.as_deref(), Some("tnef.broken"));
         let _ = std::fs::remove_dir_all(&d);
     }

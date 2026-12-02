@@ -434,6 +434,11 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
             }
             match res {
                 Ok(()) => {
+                    // A module may take only some parts (mail leaves parts it
+                    // has already, after a partial run): what it did not take
+                    // is still ours. Taken ones answer upload.consumed.
+                    let parts: Vec<&str> = body["parts"].as_array().into_iter().flatten().filter_map(|p| p["upload"].as_str()).collect();
+                    drop_uploads(client, &format!("{} for {}", cfg.done_op, job.object), parts.into_iter());
                     forget();
                     return Outcome::Done;
                 }
@@ -795,7 +800,9 @@ mod tests {
         assert!(parts.iter().all(|p| p["upload"].as_str().unwrap().starts_with("upl_") && p["sha256"].as_str().unwrap().len() == 64));
         assert_eq!(b["body"]["md"], "Hallo ä\nWelt");
         assert!(b["toolVersion"].as_str().unwrap().starts_with("i3cm-unpack "));
-        assert!(!m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/")));
+        // Taken: each upload once more to delete (the core answers
+        // upload.consumed for those the module took; the rest go).
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count(), 3, "{:?}", m.log());
         // Refused (a second TNEF changed the mail meanwhile): all three uploads go.
         let m = setup(409, r#"{"error_id": "mail.content_changed"}"#);
         run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job());
@@ -819,7 +826,7 @@ mod tests {
         assert_eq!(b["outcome"], "partial");
         // Nothing readable: the fail op, failed.
         let m = setup(200, "{}");
-        m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef[..30]);
+        m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef[..40]);
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": "tnef", "inputs": [{"name": "tnef", "object": "o1"}]}).to_string(), false);
         assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job()), Outcome::Failed("tnef.broken".into()));
         let _ = std::fs::remove_dir_all(&work);
