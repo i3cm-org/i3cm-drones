@@ -10,16 +10,19 @@
 //!   (`dms:addParts {id, parts: [{upload, mediaType, path, size}], tool,
 //!   toolVersion}`) with the lock held. Parts that exist already
 //!   (`dms.duplicate_part`, 409, `params.existing`) are left out and the rest
-//!   sent again. While the outermost archive of a nested one is still being
-//!   unpacked (`partial`, or `dms.outermost_in_progress`), the lock goes back
-//!   without a report;
+//!   sent again. `version.changed` and `order.retry` are repeated under the
+//!   same lock. While the outermost archive of a nested one is still being
+//!   unpacked (`partial`, or `dms.outermost_in_progress` before any part was
+//!   sent), the lock goes back without a report;
 //! * the done op (`dms:finishUnpack {id, outcome, tool, toolVersion, total,
 //!   note?, md?, mdplain?}`) releases the lock. `ok`, and `skipped` after
 //!   entries were read, carry the table of contents as `md`.
 //!
-//! Uploads that no op took are deleted (core 0.11.1). Infrastructure errors
-//! release the lock and write nothing more; the archive comes again and
-//! the parts op skips what exists.
+//! Uploads that no op took are deleted (core 0.11.1). An archive with parts
+//! is not offered again (dms 0.4.1): once a parts op was taken, every way out
+//! ends with the done op, as `failed` with the reason if nothing better is
+//! possible. Before that, infrastructure errors release the lock only, and
+//! the archive comes again.
 
 use crate::container::Extractor;
 use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Keeper, Outcome, Step, DENIED, PASSING};
@@ -141,12 +144,20 @@ fn done_body(id: &str, r: &Report, ids: &BTreeMap<String, String>) -> Value {
 /// under the same lock, a few times.
 fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool) -> Result<i3cm_core_client::Reply, Error> {
     let (m, op) = split_op(op_name);
-    let mut n = 0;
+    let (mut n, mut lost) = (0u64, 0u64);
+    let mut k = key.to_string();
     loop {
-        match client.module_op(m, op, body, key, Some((lock, release))) {
+        match client.module_op(m, op, body, &k, Some((lock, release))) {
+            // A refusal of the core's: the same body under a new key.
             Err(e) if n < 5 && matches!(e.error_id(), "version.changed" | "order.retry") => {
                 n += 1;
-                std::thread::sleep(Duration::from_millis(500 * n));
+                k = format!("{key}-r{n}");
+                std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 500 } * n));
+            }
+            // A lost answer: the same key, so a done op is not done twice.
+            Err(Error::Infra(_)) if lost < 3 => {
+                lost += 1;
+                std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 2000 } * lost));
             }
             r => return r,
         }
@@ -225,6 +236,10 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, r: &Report, ou
 pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) -> Outcome {
     let dir = work.join(format!("unpack-{}", job.object));
     let _ = std::fs::remove_dir_all(&dir);
+    // A parts op was taken: from here on the archive ends with the done op.
+    // (A first one whose answer was lost even after repeats counts as not
+    // taken; the done op would most likely not get through either.)
+    let mut sent = false;
     let _keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
     let r = (|| -> Result<Value, Step> {
         let Place { depth, above, outermost_partial, tree_parts, tree_bytes } = chain(client, cfg, &job.object).map_err(|e| infra_or_fail(e, "references"))?;
@@ -273,7 +288,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         let mut ids = BTreeMap::new();
         for (n, group) in files.chunks(cfg.batch.max(1)).enumerate() {
             match send_batch(client, cfg, job, &r, &out, group, n, &mut ids)? {
-                Batch::Done => {}
+                Batch::Done => sent = true,
                 Batch::Full(d) => {
                     r.outcome = O::Skipped;
                     r.reason = Some("archive.limit".into());
@@ -294,6 +309,10 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     let finish = |body: &Value, try_: &str| op_locked(client, &cfg.done_op, body, &idempotency_key(&["unpack", &job.object, &job.lock, "finish", try_]), &job.lock, true);
     let mut body = match r {
         Ok(b) => b,
+        Err(Step::Infra(m)) | Err(Step::Stop(m)) if sent => {
+            eprintln!("unpack: {}: stopped after parts were sent: {m}", job.object);
+            json!({"id": job.object, "outcome": "failed", "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.interrupted: {m}").chars().take(2000).collect::<String>()})
+        }
         Err(Step::Infra(m)) => {
             let _ = client.release_lock(&job.lock);
             return Outcome::Infra(m);
@@ -604,6 +623,23 @@ mod tests {
         assert_eq!(fin[0]["outcome"], "skipped");
         assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.limit"), "{}", fin[0]);
         assert_eq!(json_bodies(&m, "POST /v1/modules/dms/ops/addParts")[0]["parts"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn after_parts_an_error_still_finishes() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.batch = 1;
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
+        for _ in 0..12 {
+            m.queue("POST /v1/modules/dms/ops/addParts", 503, r#"{"error_id":"core.unavailable"}"#);
+        }
+        assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Failed(_)));
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin.len(), 1);
+        assert_eq!(fin[0]["outcome"], "failed");
+        assert!(fin[0]["note"].as_str().unwrap().starts_with("drone.interrupted"), "{}", fin[0]);
         let _ = std::fs::remove_dir_all(&work);
     }
 

@@ -303,9 +303,47 @@ fn tar<R: Read>(r: R, format: &str, out: &Path, limits: Limits) -> Report {
     run.finish()
 }
 
+/// All members of a gzip stream, one after the other. Whatever follows the
+/// last member and does not start like another one (zero padding, junk)
+/// ends the stream instead of breaking it.
+struct Members<R: std::io::BufRead> {
+    cur: Option<flate2::bufread::GzDecoder<R>>,
+    first: Option<flate2::GzHeader>,
+}
+
+impl<R: std::io::BufRead> Members<R> {
+    fn new(r: R) -> Self {
+        Members { cur: Some(flate2::bufread::GzDecoder::new(r)), first: None }
+    }
+    /// The header of the first member.
+    fn header(&self) -> Option<&flate2::GzHeader> {
+        self.first.as_ref().or_else(|| self.cur.as_ref().and_then(|d| d.header()))
+    }
+}
+
+impl<R: std::io::BufRead> Read for Members<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let Some(d) = self.cur.as_mut() else { return Ok(0) };
+            let n = d.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let d = self.cur.take().expect("a member");
+            if self.first.is_none() {
+                self.first = d.header().cloned();
+            }
+            let mut r = d.into_inner();
+            if r.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+                self.cur = Some(flate2::bufread::GzDecoder::new(r));
+            }
+        }
+    }
+}
+
 fn gzip(input: &Path, out: &Path, limits: Limits) -> Report {
     // All members: a .gz may be several concatenated.
-    let open = || File::open(input).map(|f| flate2::read::MultiGzDecoder::new(BufReader::new(f)));
+    let open = || File::open(input).map(|f| Members::new(BufReader::new(f)));
     let mut d = match open() {
         Ok(d) => d,
         Err(e) => return Report::failed("gzip", "unpack.read", format!("input not readable: {e}")),
@@ -593,6 +631,11 @@ mod tests {
         gz.extend(part(b"second"));
         let (r, d) = run("multi", &gz, Limits::ARCHIVE);
         assert_eq!(r.entries[0].size, 12, "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        // Zero padding after the last member (tape blocks): still the same.
+        gz.extend([0u8; 512]);
+        let (r, d) = run("padded", &gz, Limits::ARCHIVE);
+        assert_eq!((r.entries[0].size, r.outcome), (12, Outcome::Ok), "{r:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

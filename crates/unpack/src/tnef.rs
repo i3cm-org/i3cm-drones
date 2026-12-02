@@ -343,6 +343,7 @@ pub fn extract(input: &Path, out: &Path, limits: Limits) -> Report {
         let mut given = a.mime.as_deref().filter(|m| m.len() <= 127);
         if embedded {
             given = Some("application/vnd.ms-tnef");
+            crate::paths::truncate(&mut name, crate::paths::MAX_PATH - 5);
             name.push_str(".tnef");
         }
         let name = o.unique(name);

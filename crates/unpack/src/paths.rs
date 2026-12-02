@@ -45,7 +45,7 @@ pub fn last(path: &str) -> &str {
 }
 
 /// Cuts `s` to at most `max` bytes on a character boundary.
-fn truncate(s: &mut String, max: usize) {
+pub(crate) fn truncate(s: &mut String, max: usize) {
     if s.len() > max {
         let mut cut = max;
         while !s.is_char_boundary(cut) {
@@ -86,7 +86,15 @@ impl Unique {
         for n in start.. {
             let mut stem = stem.to_string();
             let suffix = format!(" ({n}){ext}");
-            // Keep the whole path within MAX_PATH.
+            // Keep the whole path within MAX_PATH: the directory gives way
+            // first if it leaves no room for a name.
+            let mut dir = dir.to_string();
+            if dir.len() + suffix.len() + 1 > MAX_PATH {
+                truncate(&mut dir, MAX_PATH.saturating_sub(suffix.len() + 2));
+                if !dir.is_empty() && !dir.ends_with('/') {
+                    dir.push('/');
+                }
+            }
             let room = MAX_PATH.saturating_sub(dir.len() + suffix.len());
             truncate(&mut stem, room);
             let cand = format!("{dir}{stem}{suffix}");
@@ -148,5 +156,11 @@ mod tests {
         assert_eq!(u.take(first.clone()), first);
         let second = u.take(first.clone());
         assert!(second.len() <= MAX_PATH && second.ends_with(" (2)") && second != first);
+        let deep = format!("{}/a", "d".repeat(1020));
+        let deep = clean(&deep, "x");
+        u.take(deep.clone());
+        for _ in 0..3 {
+            assert!(u.take(deep.clone()).len() <= MAX_PATH);
+        }
     }
 }
