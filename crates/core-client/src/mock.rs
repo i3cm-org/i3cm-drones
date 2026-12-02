@@ -12,6 +12,8 @@ struct State {
     log: Vec<String>,
     bodies: Vec<(String, Vec<u8>)>,
     canned: BTreeMap<String, (u16, String, bool)>,
+    queued: BTreeMap<String, std::collections::VecDeque<(u16, String)>>,
+    raw: BTreeMap<String, (u16, Vec<u8>)>,
     uploads: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
     complete: BTreeMap<String, Vec<u8>>,
     next: u32,
@@ -55,6 +57,17 @@ impl Mock {
     /// A fixed answer for every request to "METHOD /path" (query ignored).
     pub fn answer(&self, route: &str, status: u16, body: &str, replay: bool) {
         self.st.lock().unwrap().canned.insert(route.to_string(), (status, body.to_string(), replay));
+    }
+
+    /// A fixed answer of raw bytes (a download) for "METHOD /path".
+    pub fn answer_bytes(&self, route: &str, status: u16, body: &[u8]) {
+        self.st.lock().unwrap().raw.insert(route.to_string(), (status, body.to_vec()));
+    }
+
+    /// One answer for the next request to "METHOD /path", before any fixed
+    /// one; queued answers are given in order, once each.
+    pub fn queue(&self, route: &str, status: u16, body: &str) {
+        self.st.lock().unwrap().queued.entry(route.to_string()).or_default().push_back((status, body.to_string()));
     }
 
     /// Part uploads fail with 503 once this many have succeeded.
@@ -108,23 +121,33 @@ fn serve(c: TcpStream, st: &Mutex<State>) {
         let mut s = st.lock().unwrap();
         s.log.push(entry);
         s.bodies.push((format!("{method} {path}"), body.clone()));
-        handle(&mut s, &method, &target, &path, &body)
+        match s.raw.get(&format!("{method} {path}")) {
+            Some((st, b)) => (*st, b.clone(), false),
+            None => {
+                let (st, b, rp) = handle(&mut s, &method, &target, &path, &body);
+                (st, b.into_bytes(), rp)
+            }
+        }
     };
     let reason = if status < 400 { "OK" } else { "ERR" };
     let mut w = c;
     let mut extra = if replay { "Idempotent-Replay: true\r\n" } else { "" }.to_string();
     // As the core after a start: a tenant still syncing asks to come back.
-    if status == 503 && out.contains("tenant.syncing") {
+    if status == 503 && String::from_utf8_lossy(&out).contains("tenant.syncing") {
         extra.push_str("Retry-After: 1\r\n");
     }
     let _ = write!(
         w,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{out}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
         out.len()
     );
+    let _ = w.write_all(&out);
 }
 
 fn handle(s: &mut State, method: &str, target: &str, path: &str, body: &[u8]) -> (u16, String, bool) {
+    if let Some((st, b)) = s.queued.get_mut(&format!("{method} {path}")).and_then(|q| q.pop_front()) {
+        return (st, b, false);
+    }
     if let Some((st, b, rp)) = s.canned.get(&format!("{method} {path}")) {
         return (*st, b.clone(), *rp);
     }

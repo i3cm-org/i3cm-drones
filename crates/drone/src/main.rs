@@ -40,8 +40,13 @@
 //!                   limit as failed, --echo-sha256 the first input's sha256 back with the
 //!                   done op, --retry-ids ID,ID refusals reported as retry; the worker
 //!                   is a component (worker:/wasm:)
-//!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min]).
+//!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min])
+//!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat).
+//!        --mode unpack (with --core): archives of --filter (default @dms:needsUnpack) become
+//!                   parts through --parts-op (dms:addParts), closed by --done-op (dms:finishUnpack).
+//!        Containers are read in a child process with limits (--extract, internal).
 
+mod container;
 mod core;
 mod job;
 mod images;
@@ -50,6 +55,7 @@ mod relative;
 mod runner;
 mod smtp;
 mod tools;
+mod unpack;
 mod wasm;
 mod worker;
 
@@ -84,6 +90,8 @@ struct Args {
     mode: String,
     input_op: String,
     done_op: String,
+    /// `unpack`: the op that takes a group of parts.
+    parts_op: String,
     fail_op: String,
     done_status: String,
     events_filter: String,
@@ -124,6 +132,7 @@ fn parse_args() -> Args {
         mode: String::new(),
         input_op: String::new(),
         done_op: String::new(),
+        parts_op: String::new(),
         fail_op: String::new(),
         done_status: String::new(),
         events_filter: String::new(),
@@ -182,6 +191,7 @@ fn parse_args() -> Args {
             "--mode" => a.mode = val,
             "--input-op" => a.input_op = val,
             "--done-op" => a.done_op = val,
+            "--parts-op" => a.parts_op = val,
             "--fail-op" => a.fail_op = val,
             "--done-status" => a.done_status = val,
             "--events-filter" => a.events_filter = val,
@@ -208,7 +218,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(37).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(41).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),
@@ -408,6 +418,14 @@ fn job_mode(a: &Args) -> ! {
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
     let deadline = run_until();
     let stop = AtomicBool::new(false);
+    if a.worker == "tnef" || a.worker == "worker:tnef" {
+        cfg.worker = "tnef".into();
+        eprintln!("i3cm-drone: job mode, filter {}, tnef ({} {}), ops {} / {} / {}", cfg.filter, container::TOOL, container::TOOL_VERSION, cfg.input_op, cfg.done_op, cfg.fail_op);
+        let ex = container::Extractor::child(i3cm_unpack::Kind::Tnef);
+        let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Tnef(ex), &work, deadline, &stop);
+        eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
+        std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
+    }
     if a.worker == "smtp" || a.worker == "worker:smtp" {
         if a.secrets.as_os_str().is_empty() {
             die("--worker smtp needs --secrets FILE (credentialRef → password, mode 0600)");
@@ -435,6 +453,28 @@ fn job_mode(a: &Args) -> ! {
     std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
 }
 
+/// The unpack mode: archives become parts; runs until the deadline.
+fn unpack_mode(a: &Args) -> ! {
+    let url = a.core.as_deref().unwrap_or_else(|| die("--mode unpack needs --core"));
+    let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+    let mut cfg = unpack::UnpackConfig::new(&a.filter);
+    cfg.events_filter = a.events_filter.clone();
+    cfg.ttl = a.lock_ttl;
+    if !a.parts_op.is_empty() {
+        cfg.parts_op = a.parts_op.clone();
+    }
+    if !a.done_op.is_empty() {
+        cfg.done_op = a.done_op.clone();
+    }
+    let work = a.out.join("work");
+    std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
+    let stop = AtomicBool::new(false);
+    eprintln!("i3cm-drone: unpack mode, filter {}, ops {} / {}, {} {}", cfg.filter, cfg.parts_op, cfg.done_op, container::TOOL, container::TOOL_VERSION);
+    let (done, failed, infra) = unpack::run(&client, &cfg, &work, run_until(), &stop);
+    eprintln!("i3cm-drone: unpack mode done: {done} done, {failed} failed, {infra} infrastructure errors");
+    std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
+}
+
 fn make_worker(a: &Args) -> Arc<dyn Worker> {
     let th = i3cm_mdplain::Thresholds::default();
     if let Some(w) = make_wasm(a) {
@@ -451,7 +491,19 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
 }
 
 fn main() {
+    let raw: Vec<String> = std::env::args().collect();
+    if raw.get(1).map(String::as_str) == Some(container::EXTRACT_ARG) {
+        container::child_main(&raw[2..]);
+    }
     let mut a = parse_args();
+    if a.mode == "unpack" {
+        if a.worker.is_empty() {
+            a.worker = "unpack".into();
+        }
+        if a.filter.is_empty() {
+            a.filter = "@dms:needsUnpack".into();
+        }
+    }
     let _ = RUN_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9)));
     if let Some(url) = &a.core {
         let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
@@ -461,6 +513,9 @@ fn main() {
     }
     if a.mode == "job" {
         job_mode(&a);
+    }
+    if a.mode == "unpack" {
+        unpack_mode(&a);
     }
     let wk = make_worker(&a);
     check_runners(&mut a, wk.needs_runner());

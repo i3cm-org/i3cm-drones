@@ -1,0 +1,279 @@
+//! Containers (TNEF, archives): extraction in a child process.
+//!
+//! The drone starts itself again as `i3cm-drone --extract KIND IN OUT
+//! LIMITS` with limits on CPU time, address space, file size, open files
+//! and processes. The child reads the container with `i3cm-unpack`, writes
+//! the entries to `OUT/e-NNNNNN` and prints its report as JSON. A child that
+//! runs out of CPU time or file size is a container over the limits; one
+//! that dies otherwise (out of memory, a parser fault) failed. Either way
+//! the drone itself goes on.
+
+use i3cm_unpack::{Kind, Limits, Report};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const EXTRACT_ARG: &str = "--extract";
+
+/// The version of the unpacking code, for `toolVersion`.
+pub const TOOL: &str = "i3cm-unpack";
+pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How the drone extracts.
+#[derive(Debug, Clone, Copy)]
+pub enum Extractor {
+    /// In a child process with limits (the drone's own executable).
+    Child { cpu: Duration, memory: u64 },
+    /// In this process (unit tests: the test binary is no drone).
+    #[allow(dead_code)]
+    InProcess,
+}
+
+impl Extractor {
+    pub fn child(kind: Kind) -> Extractor {
+        let cpu = Duration::from_secs(if kind == Kind::Tnef { 60 } else { 600 });
+        Extractor::Child { cpu, memory: 2 << 30 }
+    }
+
+    pub fn run(&self, kind: Kind, input: &Path, out: &Path, limits: Limits) -> Report {
+        match *self {
+            Extractor::InProcess => i3cm_unpack::extract(kind, input, out, limits),
+            Extractor::Child { cpu, memory } => child(kind, input, out, limits, cpu, memory),
+        }
+    }
+}
+
+fn family(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Tnef => "tnef",
+        Kind::Archive => "archive",
+    }
+}
+
+fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, memory: u64) -> Report {
+    let fam = family(kind);
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return Report::failed(fam, "unpack.start", format!("own executable not found: {e}")),
+    };
+    let limits_json = serde_json::to_string(&limits).unwrap_or_default();
+    let mut c = match Command::new(exe)
+        .arg(EXTRACT_ARG)
+        .arg(fam)
+        .arg(input)
+        .arg(out)
+        .arg(&limits_json)
+        .arg(cpu.as_secs().to_string())
+        .arg(memory.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return Report::failed(fam, "unpack.start", format!("extraction not started: {e}")),
+    };
+    // Read both pipes aside, so a chatty child never blocks on a full pipe.
+    let mut so = c.stdout.take();
+    let mut se = c.stderr.take();
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(o) = so.as_mut() {
+            let _ = o.take(64 << 20).read_to_string(&mut s);
+        }
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        if let Some(e) = se.as_mut() {
+            let _ = e.take(1 << 20).read_to_end(&mut s);
+        }
+        String::from_utf8_lossy(&s).chars().take(500).collect::<String>()
+    });
+    // The CPU limit ends a busy child; a sleeping or blocked one ends here.
+    let wall = Instant::now() + cpu * 2 + Duration::from_secs(10);
+    let mut timed_out = false;
+    let status = loop {
+        match c.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() >= wall => {
+                let _ = c.kill();
+                timed_out = true;
+                break c.wait().ok();
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => break None,
+        }
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    let detail = if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) };
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.and_then(|s| s.signal())
+    };
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    if timed_out {
+        return Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of time");
+    }
+    match (status, signal) {
+        (Some(s), _) if s.success() => match serde_json::from_str::<Report>(&stdout) {
+            Ok(r) => r,
+            Err(e) => Report::failed(fam, "unpack.crashed", format!("no report from the extraction: {e}")),
+        },
+        (_, Some(24)) => Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of CPU time"),
+        (_, Some(25)) => Report::skipped(fam, &format!("{fam}.limit"), "an entry exceeded the file size limit"),
+        (_, Some(sig)) => Report::failed(fam, "unpack.crashed", format!("the extraction ended on signal {sig} (out of memory or a parser fault){detail}")),
+        (Some(s), None) => Report::failed(fam, "unpack.crashed", format!("the extraction ended with {s}{detail}")),
+        (None, None) => Report::failed(fam, "unpack.crashed", "the extraction could not be awaited"),
+    }
+}
+
+/// `i3cm-drone --extract tnef|archive IN OUT LIMITS_JSON CPU_S MEMORY`: the
+/// child. Sets its own limits first, then extracts and prints the report.
+pub fn child_main(args: &[String]) -> ! {
+    let fail = |m: &str| -> ! {
+        eprintln!("i3cm-drone --extract: {m}");
+        std::process::exit(2)
+    };
+    let [kind, input, out, limits, cpu, memory] = args else { fail("usage: --extract tnef|archive IN OUT LIMITS_JSON CPU_S MEMORY") };
+    let kind = match kind.as_str() {
+        "tnef" => Kind::Tnef,
+        "archive" => Kind::Archive,
+        k => fail(&format!("unknown kind {k}")),
+    };
+    let limits: Limits = serde_json::from_str(limits).unwrap_or_else(|e| fail(&format!("limits: {e}")));
+    let cpu: u64 = cpu.parse().unwrap_or_else(|_| fail("CPU seconds"));
+    let memory: u64 = memory.parse().unwrap_or_else(|_| fail("memory bytes"));
+    if let Err(e) = restrict(cpu, memory, limits.max_entry + (1 << 20)) {
+        fail(&format!("limits not set: {e}"));
+    }
+    let r = i3cm_unpack::extract(kind, Path::new(input), Path::new(out), limits);
+    match serde_json::to_string(&r) {
+        Ok(s) => {
+            println!("{s}");
+            std::process::exit(0)
+        }
+        Err(e) => fail(&format!("report: {e}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restrict(cpu_s: u64, memory: u64, file: u64) -> std::io::Result<()> {
+    let set = |res, v: u64| {
+        let l = libc::rlimit { rlim_cur: v as libc::rlim_t, rlim_max: v as libc::rlim_t };
+        // SAFETY: setrlimit with a valid pointer to a local struct.
+        if unsafe { libc::setrlimit(res, &l) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    set(libc::RLIMIT_CPU, cpu_s.max(1))?;
+    set(libc::RLIMIT_AS, memory)?;
+    set(libc::RLIMIT_FSIZE, file)?;
+    set(libc::RLIMIT_NOFILE, 64)?;
+    set(libc::RLIMIT_CORE, 0)?;
+    // No new processes (ignored for root, which a drone should not be).
+    set(libc::RLIMIT_NPROC, 0)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restrict(_cpu_s: u64, _memory: u64, _file: u64) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// One line for the module: reason, notes, and what was not taken.
+pub fn note(r: &Report) -> String {
+    use i3cm_unpack::EntryStatus as S;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(reason) = &r.reason {
+        parts.push(reason.clone());
+    }
+    parts.extend(r.notes.iter().cloned());
+    let left: Vec<String> = r
+        .entries
+        .iter()
+        .filter(|e| e.status != S::Ok)
+        .map(|e| {
+            let why = match e.status {
+                S::Encrypted => "encrypted",
+                S::Unsupported => "unsupported",
+                S::NotAFile => "not a file",
+                S::TooLarge => "too large",
+                S::Broken => "broken",
+                S::Limit => "over the limit",
+                S::Ok => "",
+            };
+            format!("{} ({why})", e.name)
+        })
+        .collect();
+    if !left.is_empty() {
+        let shown: Vec<String> = left.iter().take(20).cloned().collect();
+        let more = if left.len() > 20 { format!(" and {} more", left.len() - 20) } else { String::new() };
+        parts.push(format!("not taken: {}{more}", shown.join(", ")));
+    }
+    let s = parts.join("; ");
+    s.chars().take(2000).collect()
+}
+
+/// Human size.
+fn size(n: u64) -> String {
+    match n {
+        n if n < 1024 => format!("{n} B"),
+        n if n < 1 << 20 => format!("{:.1} KiB", n as f64 / 1024.0),
+        n if n < 1 << 30 => format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64),
+        n => format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64),
+    }
+}
+
+fn cell(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "\\\\").replace('|', "\\|")
+}
+
+/// The table of contents of an archive as Markdown; `part` gives the id of
+/// the part made from an entry.
+pub fn toc(r: &Report, part: &dyn Fn(&str) -> Option<String>) -> String {
+    use i3cm_unpack::EntryStatus as S;
+    let mut md = String::from("# Contents\n\n| Path | Size | Modified | Part |\n|---|---:|---|---|\n");
+    for e in &r.entries {
+        let what = match e.status {
+            S::Ok => part(&e.name).map(|id| format!("`{id}`")).unwrap_or_else(|| "—".into()),
+            S::Encrypted => "encrypted, not unpacked".into(),
+            S::Unsupported => "method not supported".into(),
+            S::NotAFile => "link or special file".into(),
+            S::TooLarge => "too large, not unpacked".into(),
+            S::Broken => "not readable".into(),
+            S::Limit => "over the limit, not unpacked".into(),
+        };
+        let sz = if e.status == S::Ok { size(e.size) } else { "—".into() };
+        let path = if e.path == e.name || e.path.is_empty() { cell(&e.name) } else { format!("{} (as {})", cell(&e.path), cell(&e.name)) };
+        md.push_str(&format!("| {path} | {sz} | {} | {what} |\n", e.modified.as_deref().map(|m| m.replace('T', " ")).unwrap_or_default()));
+    }
+    md.push_str(&format!("\n{} files, {} in total ({}).\n", r.files(), size(r.bytes), r.format));
+    md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i3cm_unpack::{Entry, EntryStatus};
+
+    #[test]
+    fn toc_and_note() {
+        let mut r = Report::new("zip");
+        let e = |p: &str, n: &str, s| Entry { path: p.into(), name: n.into(), file: None, size: 2048, sha256: None, modified: Some("2024-01-02T03:04:05".into()), media_type: "x".into(), status: s };
+        r.entries = vec![e("a|b.txt", "a|b.txt", EntryStatus::Ok), e("../x", "_/x", EntryStatus::Ok), e("s.pdf", "s.pdf", EntryStatus::Encrypted)];
+        r.bytes = 4096;
+        let md = toc(&r, &|n| (n == "a|b.txt").then(|| "id-1".to_string()));
+        assert!(md.contains("| a\\|b.txt | 2.0 KiB | 2024-01-02 03:04:05 | `id-1` |"), "{md}");
+        assert!(md.contains("| ../x (as _/x) | 2.0 KiB |"), "{md}");
+        assert!(md.contains("| s.pdf | — | 2024-01-02 03:04:05 | encrypted, not unpacked |"), "{md}");
+        assert!(md.contains("2 files, 4.0 KiB in total (zip)."));
+        assert_eq!(note(&r), "not taken: s.pdf (encrypted)");
+    }
+}

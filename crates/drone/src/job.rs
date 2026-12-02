@@ -84,19 +84,19 @@ fn split_op(op: &str) -> (&str, &str) {
 }
 
 /// A job failure the frame reports itself.
-struct Fail {
-    error_id: String,
-    description: String,
-    hint: Option<String>,
+pub(crate) struct Fail {
+    pub(crate) error_id: String,
+    pub(crate) description: String,
+    pub(crate) hint: Option<String>,
     /// Report `retry` (the job stays) instead of `failed`.
-    retry: bool,
+    pub(crate) retry: bool,
 }
 
-fn fail(id: &str, d: impl Into<String>) -> Fail {
+pub(crate) fn fail(id: &str, d: impl Into<String>) -> Fail {
     Fail { error_id: id.into(), description: d.into(), hint: None, retry: false }
 }
 
-enum Step {
+pub(crate) enum Step {
     Fail(Fail),
     Infra(String),
     /// A refusal that holds for every job (rights, a module or core that is
@@ -110,14 +110,14 @@ enum Step {
 pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress"];
 
 /// Prefix of an infrastructure outcome that is a refusal of rights on one job.
-const DENIED: &str = "rights refused: ";
+pub(crate) const DENIED: &str = "rights refused: ";
 
 /// Refusals that hold for every job of this drone (core-client's `stops_all`).
-fn is_stop(e: &Error) -> bool {
+pub(crate) fn is_stop(e: &Error) -> bool {
     i3cm_core_client::stops_all(e)
 }
 
-fn infra_or_fail(e: Error, what: &str) -> Step {
+pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
     match e {
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
@@ -167,13 +167,13 @@ fn fetch_inputs(client: &Client, list: &[Value], dir: &Path) -> Result<Vec<Input
 }
 
 /// Keeps a lock alive at half its time while a job runs.
-struct Keeper {
+pub(crate) struct Keeper {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Keeper {
-    fn start(client: Client, lock: String, ttl: u32) -> Keeper {
+    pub(crate) fn start(client: Client, lock: String, ttl: u32) -> Keeper {
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let handle = std::thread::spawn(move || {
@@ -200,10 +200,12 @@ impl Drop for Keeper {
     }
 }
 
-/// What carries out a job: a worker component, or the built-in SMTP sender.
+/// What carries out a job: a worker component, the built-in SMTP sender, or
+/// the built-in TNEF reader (mail's `tnefJob` / `addTnefParts` / `failTnef`).
 pub enum Executor<'a> {
     Wasm(&'a WasmWorker, Arc<dyn Tools>),
     Smtp(&'a crate::smtp::SmtpSender),
+    Tnef(crate::container::Extractor),
 }
 
 impl Executor<'_> {
@@ -212,6 +214,7 @@ impl Executor<'_> {
         match self {
             Executor::Wasm(w, _) => crate::worker::Worker::name(*w).to_string(),
             Executor::Smtp(_) => "smtp".into(),
+            Executor::Tnef(_) => "tnef".into(),
         }
     }
 }
@@ -291,6 +294,83 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
     }
 }
 
+/// Uploads the files of a container's entries; deletes what it uploaded
+/// when one fails. Gives `(entry index, upload id)` for each.
+pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Path, key: &dyn Fn(usize, &str) -> String, which: &[usize]) -> Result<Vec<(usize, String)>, Step> {
+    let mut done: Vec<(usize, String)> = Vec::new();
+    for &i in which {
+        let e = &r.entries[i];
+        let (Some(f), Some(sha)) = (e.file.as_deref(), e.sha256.as_deref()) else { continue };
+        match client.upload(&dir.join(f), sha, &key(i, sha), None, &mut |_| {}) {
+            Ok(u) => done.push((i, u.id)),
+            Err(err) => {
+                drop_uploads(client, "upload failed", done.iter().map(|(_, u)| u.as_str()));
+                return Err(infra_or_fail(err, "upload"));
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Deletes uploads that no operation took (core 0.11.1); one that was
+/// taken after all (`upload.consumed`) stays.
+pub(crate) fn drop_uploads<'u>(client: &Client, why: &str, ids: impl Iterator<Item = &'u str>) {
+    for u in ids {
+        match client.delete_upload(u) {
+            Ok(()) => {}
+            Err(e) if e.error_id() == "upload.consumed" => {}
+            Err(e) => eprintln!("job: upload {u} not deleted after {why} ({e})"),
+        }
+    }
+}
+
+/// The result of the TNEF reader for `addTnefParts`.
+fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted, input: &Value, dir: &Path, mut body: Map<String, Value>) -> Result<Value, Step> {
+    use i3cm_unpack::{Kind, Limits, Outcome as O};
+    let inputs = fetch_inputs(client, input["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]), dir)?;
+    let Some(tnef) = inputs.first() else { return Err(Step::Fail(fail("drone.bad_input", "the job names no input"))) };
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).map_err(|e| Step::Infra(format!("work dir: {e}")))?;
+    let r = ex.run(Kind::Tnef, &tnef.path, &out, Limits::TNEF);
+    let note = crate::container::note(&r);
+    if r.outcome == O::Failed {
+        let id = r.reason.clone().unwrap_or_else(|| "tnef.broken".into());
+        // A crash of the extraction may be the machine's (memory): try again.
+        return Err(Step::Fail(Fail { retry: id == "unpack.start", ..fail(&id, note) }));
+    }
+    let which: Vec<usize> = (0..r.entries.len()).collect();
+    let key = |i: usize, sha: &str| idempotency_key(&["job", &job.object, &job.lock, "part", &i.to_string(), sha]);
+    let ups = upload_entries(client, &r, &out, &key, &which)?;
+    let parts: Vec<Value> = ups
+        .iter()
+        .map(|(i, u)| {
+            let e = &r.entries[*i];
+            json!({"upload": u, "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
+        })
+        .collect();
+    let outcome = match r.outcome {
+        O::Ok | O::Empty => "ok",
+        O::Partial => "partial",
+        O::Skipped | O::Failed => "skipped",
+    };
+    body.insert("outcome".into(), json!(outcome));
+    body.insert("parts".into(), Value::Array(parts));
+    if let Some(b) = &r.body {
+        let md = match b {
+            i3cm_unpack::Body::Text(t) => t.clone(),
+            i3cm_unpack::Body::Html(h) => crate::worker::html_to_md(h).unwrap_or_else(|_| h.clone()),
+        };
+        if !md.trim().is_empty() {
+            body.insert("body".into(), json!({"md": md}));
+        }
+    }
+    if !note.is_empty() {
+        body.insert("note".into(), json!(note));
+    }
+    body.insert("toolVersion".into(), json!(format!("{} {}", crate::container::TOOL, crate::container::TOOL_VERSION)));
+    Ok(Value::Object(body))
+}
+
 /// Works on one locked job.
 pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted) -> Outcome {
     let key = |op: &str| idempotency_key(&["job", &job.object, &job.lock, op]);
@@ -317,6 +397,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         match exec {
             Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), &input.body, &dir, base, &key("upload")),
             Executor::Smtp(sender) => smtp_result(client, sender, &job.object, &input.body, base),
+            Executor::Tnef(ex) => tnef_result(client, ex, job, &input.body, &dir, base),
         }
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -339,13 +420,8 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
             // op may still run or have committed: leave the upload alone.
             // The keeper holds the lease meanwhile.
             if matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") {
-                if let Some(u) = body["upload"].as_str() {
-                    match client.delete_upload(u) {
-                        Ok(()) => {}
-                        Err(e) if e.error_id() == "upload.consumed" => {}
-                        Err(e) => eprintln!("job: {}: upload {u} not deleted ({e})", job.object),
-                    }
-                }
+                let parts = body["parts"].as_array().into_iter().flatten().filter_map(|p| p["upload"].as_str());
+                drop_uploads(client, &format!("{} refused for {}", cfg.done_op, job.object), body["upload"].as_str().into_iter().chain(parts));
             }
             match res {
                 Ok(()) => {
@@ -677,6 +753,59 @@ mod tests {
             run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
             assert_eq!(deletes(&m), 0, "{id}");
         }
+    }
+
+    #[test]
+    fn tnef_parts_go_to_the_done_op_and_back_when_refused() {
+        let tnef = i3cm_unpack::testdata::sample();
+        let sha = i3cm_unpack::hex(&<sha2::Sha256 as sha2::Digest>::digest(&tnef));
+        let work = std::env::temp_dir().join(format!("job-test-tnef-{}", std::process::id()));
+        let ex = Executor::Tnef(crate::container::Extractor::InProcess);
+        let setup = |st: u16, answer: &str| {
+            let m = Mock::start();
+            m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": "tnef", "task": {}, "inputs": [{"name": "tnef", "object": "o1", "sha256": sha}]}).to_string(), false);
+            m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "application/ms-tnef"}}"#, false);
+            m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef);
+            m.answer("POST /v1/modules/tpl/ops/store", st, answer, false);
+            m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+            m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+            m
+        };
+        let mut c = cfg("tnef");
+        c.echo_sha256 = true;
+        let m = setup(200, "{}");
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job()), Outcome::Done);
+        let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/tpl/ops/store")[0]).unwrap();
+        assert_eq!(b["id"], "j1");
+        assert_eq!(b["sha256"], sha);
+        assert_eq!(b["outcome"], "ok");
+        let parts = b["parts"].as_array().unwrap();
+        assert_eq!(parts.iter().map(|p| p["filename"].as_str().unwrap()).collect::<Vec<_>>(), ["Report März.pdf", "evil.txt", "Weitergeleitet.tnef"]);
+        assert_eq!(parts[2]["mediaType"], "application/vnd.ms-tnef");
+        assert!(parts.iter().all(|p| p["upload"].as_str().unwrap().starts_with("upl_") && p["sha256"].as_str().unwrap().len() == 64));
+        assert_eq!(b["body"]["md"], "Hallo ä\nWelt");
+        assert!(b["toolVersion"].as_str().unwrap().starts_with("i3cm-unpack "));
+        assert!(!m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/")));
+        // Refused (a second TNEF changed the mail meanwhile): all three uploads go.
+        let m = setup(409, r#"{"error_id": "mail.content_changed"}"#);
+        run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job());
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count(), 3, "{:?}", m.log());
+        // Not a TNEF after all: skipped, no parts.
+        let m = setup(200, "{}");
+        m.answer_bytes("GET /v1/objects/o1/content", 200, b"no tnef here, just text");
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": "tnef", "inputs": [{"name": "tnef", "object": "o1"}]}).to_string(), false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job()), Outcome::Done);
+        let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/tpl/ops/store")[0]).unwrap();
+        assert_eq!((b["outcome"].as_str(), b["parts"].as_array().map(Vec::len)), (Some("skipped"), Some(0)));
+        assert!(b["note"].as_str().unwrap().starts_with("tnef.invalid"));
+        // Broken: the fail op, failed.
+        let m = setup(200, "{}");
+        let mut cut = tnef.clone();
+        cut.truncate(tnef.len() - 30);
+        m.answer_bytes("GET /v1/objects/o1/content", 200, &cut);
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": "tnef", "inputs": [{"name": "tnef", "object": "o1"}]}).to_string(), false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job()), Outcome::Failed("tnef.broken".into()));
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

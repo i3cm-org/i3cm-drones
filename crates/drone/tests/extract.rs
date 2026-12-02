@@ -1,0 +1,83 @@
+//! The extraction child (`i3cm-drone --extract`): its report, and what its
+//! limits do to a container that tries to take more.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("i3cm-extract-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    d
+}
+
+fn extract(kind: &str, d: &Path, limits: &str, cpu: u64, memory: u64) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_i3cm-drone"))
+        .args(["--extract", kind])
+        .arg(d.join("in"))
+        .arg(d.join("out"))
+        .args([limits, &cpu.to_string(), &memory.to_string()])
+        .output()
+        .unwrap()
+}
+
+const ARCHIVE: &str = r#"{"max_entries":1000,"max_headers":10000,"max_total":1073741824,"max_entry":536870912}"#;
+
+fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (n, d) in files {
+        w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(d).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn reports_as_json() {
+    let d = dir("ok");
+    std::fs::write(d.join("in"), zip_of(&[("../a.txt", b"a"), ("b.pdf", b"%PDF-1.4")])).unwrap();
+    let o = extract("archive", &d, ARCHIVE, 60, 1 << 30);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["outcome"], "ok");
+    assert_eq!(r["entries"][0]["name"], "_/a.txt");
+    assert_eq!(r["entries"][1]["media_type"], "application/pdf");
+    assert!(d.join("out/e-000001").exists() && !d.join("a.txt").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_bomb_ends_at_the_limit() {
+    let d = dir("bomb");
+    let zeros = vec![0u8; 16 << 20];
+    std::fs::write(d.join("in"), zip_of(&[("a", &zeros), ("b", &zeros), ("c", &zeros)])).unwrap();
+    let lim = r#"{"max_entries":1000,"max_headers":10000,"max_total":20971520,"max_entry":536870912}"#;
+    let o = extract("archive", &d, lim, 60, 1 << 30);
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((r["outcome"].as_str(), r["reason"].as_str()), (Some("skipped"), Some("archive.limit")));
+    let written: u64 = std::fs::read_dir(d.join("out")).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+    assert!(written <= 20 << 20, "{written}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn too_little_memory_ends_the_child_not_the_caller() {
+    let d = dir("mem");
+    // A TNEF is read into memory whole: 96 MiB against 64 MiB of address space.
+    let mut t = i3cm_unpack::testdata::sample();
+    t.resize(96 << 20, 0);
+    std::fs::write(d.join("in"), &t).unwrap();
+    let lim = r#"{"max_entries":50,"max_headers":10000,"max_total":268435456,"max_entry":67108864}"#;
+    let o = extract("tnef", &d, lim, 60, 64 << 20);
+    // Either the read fails cleanly (the report says so) or the child dies.
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(!o.status.success() || (out.contains(r#""outcome":"failed""#) && out.contains("out of memory")), "{:?} {out}", o.status);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn bad_arguments_are_refused() {
+    let o = Command::new(env!("CARGO_BIN_EXE_i3cm-drone")).args(["--extract", "rar", "a", "b", "{}", "1", "1"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+}
