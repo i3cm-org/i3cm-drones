@@ -288,6 +288,9 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     let r = (|| -> Result<Value, Step> {
         let meta = client.get(&format!("/v1/objects/{}", job.object)).map_err(|e| infra_or_fail(e, "object"))?;
         hash = meta.body["content"]["sha256"].as_str().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).map(|h| format!("sha256:{h}"));
+        if hash.is_none() {
+            eprintln!("unpack: {}: no content hash; a finish after parts is not kept should it fail", job.object);
+        }
         let Place { depth, above, outermost_partial, tree_parts, tree_bytes } = chain(client, cfg, &job.object).map_err(|e| infra_or_fail(e, "references"))?;
         if depth > 0 && outermost_partial && depth < cfg.max_depth {
             return Err(Step::Infra("the outermost archive is still being unpacked; later".into()));
