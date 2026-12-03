@@ -25,7 +25,10 @@ fn kit() -> &'static Loaded {
 }
 
 fn file(name: &str, bytes: &[u8]) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("worker-host-{}-{name}", std::process::id()));
+    // Tests run in parallel: one file per call, not per name.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("worker-host-{}-{n}-{name}", std::process::id()));
     std::fs::write(&p, bytes).unwrap();
     p
 }

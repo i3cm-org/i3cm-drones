@@ -1,6 +1,6 @@
 [package]
 name = "i3cm-worker-mdplain"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Worker component (i3cm:worker): Markdown to mdplain"
@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wit-bindgen = "0.63"
-i3cm-text = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "933a87ab8da2b5f45d621062f6f12c9f39dafc9a", default-features = false }
+i3cm-text = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "f01fbb336d81f1221a0f63387d938abcc8465b1c", default-features = false }
 
 [profile.release]
 opt-level = "s"

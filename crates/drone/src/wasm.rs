@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(w.name(), "mdplain");
         assert!(!w.needs_tools());
         let rn = Runner::new("none:0", "none:0");
-        assert_eq!(w.tool_version(&rn).unwrap(), "mdplain@0.2.0");
+        assert_eq!(w.tool_version(&rn).unwrap(), "mdplain@0.2.1");
         let input = std::env::temp_dir().join(format!("drone-wasm-in-{}.md", std::process::id()));
         let md = "# Rechnung\n\nBetrag **120 €** fällig zum 1. Dezember, bitte überweisen Sie den Betrag auf das angegebene Konto. Vielen Dank.\n";
         std::fs::write(&input, md).unwrap();

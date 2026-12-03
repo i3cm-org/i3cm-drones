@@ -814,7 +814,9 @@ mod tests {
 
     #[test]
     fn html_beyond_the_limits_is_skipped_not_failed() {
-        let e = i3cm_text::html_to_md(&"<td>x</td>".repeat(40_000)).unwrap_err();
+        // 80 000 tags were refused up to 0.1.2; now read.
+        assert!(i3cm_text::html_to_md(&"<td>x</td>".repeat(40_000)).is_ok());
+        let e = i3cm_text::html_to_md(&"<td>x</td>".repeat(200_001)).unwrap_err();
         let r = html_refused("htmd", "v", e, 1);
         assert_eq!(r.outcome, RenditionOutcome::Skipped);
         assert!(r.note.starts_with("html.limit: "), "{}", r.note);

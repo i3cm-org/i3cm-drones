@@ -940,7 +940,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "i3cm-core-client"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "libc",
  "serde",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-drone"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "csv",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-imap"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "i3cm-core-client",
@@ -985,14 +985,14 @@ dependencies = [
 
 [[package]]
 name = "i3cm-mailpage"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "mail-parser",
 ]
 
 [[package]]
 name = "i3cm-runner"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "libc",
  "serde",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-scan"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "i3cm-core-client",
  "serde",
@@ -1013,17 +1013,18 @@ dependencies = [
 [[package]]
 name = "i3cm-text"
 version = "0.11.2"
-source = "git+https://github.com/i3cm-org/i3cm-base.git?rev=933a87ab8da2b5f45d621062f6f12c9f39dafc9a#933a87ab8da2b5f45d621062f6f12c9f39dafc9a"
+source = "git+https://github.com/i3cm-org/i3cm-base.git?rev=f01fbb336d81f1221a0f63387d938abcc8465b1c#f01fbb336d81f1221a0f63387d938abcc8465b1c"
 dependencies = [
  "htmd",
  "html2text",
+ "html5ever 0.35.0",
  "pulldown-cmark",
  "serde",
 ]
 
 [[package]]
 name = "i3cm-unpack"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -1036,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-worker-host"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ed25519-dalek",
  "flate2",
