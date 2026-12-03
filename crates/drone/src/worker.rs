@@ -611,9 +611,11 @@ impl Worker for Convert {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let o = runner.run(&Task::new(&self.soffice, &refs, job, timeout_for(size)))?;
         let ms = o.duration_ms;
-        let html = o.files.iter().find(|f| f.path.starts_with("out/") && f.path.ends_with(".html")).map(|f| f.path.clone());
+        let html = o.files.iter().find(|f| f.path.starts_with("out/") && f.path.ends_with(".html")).map(|f| (f.path.clone(), f.size));
         let r = match (o.exit_code, html) {
-            (Some(0), Some(h)) => {
+            // Not fetched whole into memory beyond the text limit.
+            (Some(0), Some((_, n))) if n > TEXT_MAX_BYTES => Rendition::skipped("soffice", version, format!("html.limit: {n} bytes of HTML, larger than {} MiB", TEXT_MAX_BYTES >> 20)),
+            (Some(0), Some((h, _))) => {
                 let text = decode_text(&runner.fetch(&format!("{job}/{h}"))?);
                 match html_to_md(&text) {
                     Ok(md) => {
