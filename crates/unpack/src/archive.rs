@@ -39,7 +39,7 @@ pub fn extract(input: &Path, out: &Path, limits: Limits) -> Report {
         },
         Some("application/x-7z-compressed") => Report::skipped("7z", "archive.unsupported", "7z is not unpacked"),
         Some("application/vnd.rar") => Report::skipped("rar", "archive.unsupported", "RAR is not unpacked"),
-        Some(other) => Report::skipped(other, "archive.unsupported", format!("the content is {other}, not an archive")),
+        Some(other) => Report::skipped("other", "archive.unsupported", format!("the content is {other}, not an archive")),
         None if head.starts_with(b"BZh") || head.starts_with(b"\xfd7zXZ\0") => Report::skipped("compressed", "archive.unsupported", "bzip2 and xz are not unpacked"),
         None => Report::skipped("unknown", "archive.unsupported", "not a known archive format"),
     }

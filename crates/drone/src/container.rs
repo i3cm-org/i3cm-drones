@@ -126,6 +126,17 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
     let mut lines = stdout.splitn(2, '\n');
     let first = lines.next().unwrap_or("");
     if let Ok(mut r) = serde_json::from_str::<Report>(first) {
+        // Many notes are honest (one per unreadable entry): kept short here.
+        if r.notes.len() > MAX_NOTES {
+            let more = r.notes.len() - MAX_NOTES;
+            r.notes.truncate(MAX_NOTES);
+            r.notes.push(format!("{more} more notes"));
+        }
+        for n in &mut r.notes {
+            if n.len() > 2000 {
+                *n = n.chars().take(500).collect();
+            }
+        }
         if let Err(why) = sane(&r, out) {
             return Report::failed(fam, "unpack.crashed", format!("the extraction's report is not usable: {why}"));
         }
@@ -153,13 +164,13 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
 /// bounded length.
 pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
     use i3cm_unpack::EntryStatus as S;
-    if r.format.is_empty() || r.format.len() > 16 || !r.format.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+    if r.format.is_empty() || r.format.len() > 64 || !r.format.bytes().all(|b| b.is_ascii_alphanumeric() || b"./+-_".contains(&b)) {
         return Err("format".into());
     }
     if r.reason.as_deref().is_some_and(|x| x.len() > 64 || !x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')) {
         return Err("reason".into());
     }
-    if r.notes.len() > 200 || r.notes.iter().any(|n| n.len() > 2000) {
+    if r.notes.len() > MAX_NOTES + 1 || r.notes.iter().any(|n| n.len() > 2000) {
         return Err("notes".into());
     }
     // The body comes as Markdown on its own line, never as HTML in the report.
@@ -195,6 +206,9 @@ pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Notes taken from a report; more are counted.
+pub const MAX_NOTES: usize = 200;
 
 /// Longest Markdown body taken from the child.
 pub const MAX_BODY_MD: usize = 2 << 20;
@@ -249,6 +263,11 @@ fn restrict(cpu_s: u64, memory: u64, file: u64) -> std::io::Result<()> {
     // Ends with the drone; a killed drone leaves no extraction behind.
     // SAFETY: prctl with a plain integer argument.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) };
+    // The drone may have died before that took hold.
+    // SAFETY: getppid has no arguments and cannot fail.
+    if unsafe { libc::getppid() } == 1 {
+        std::process::exit(3);
+    }
     let set_soft_hard = |res, soft: u64, hard: u64| {
         let l = libc::rlimit { rlim_cur: soft as libc::rlim_t, rlim_max: hard as libc::rlim_t };
         // SAFETY: setrlimit with a valid pointer to a local struct.
@@ -406,6 +425,13 @@ mod tests {
         assert!(sane(&r, &d).is_err());
         r.body = None;
         assert!(sane(&r, &d).is_ok());
+        // Not an archive at all: a plain skipped report passes.
+        std::fs::write(d.join("pdf"), b"%PDF-1.7\n%\xe2\xe3\n1 0 obj\n").unwrap();
+        let o = d.join("o");
+        std::fs::create_dir_all(&o).unwrap();
+        let r = i3cm_unpack::extract(Kind::Archive, &d.join("pdf"), &o, Limits::ARCHIVE);
+        assert_eq!(r.reason.as_deref(), Some("archive.unsupported"), "{r:?}");
+        assert!(sane(&r, &o).is_ok(), "{r:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
