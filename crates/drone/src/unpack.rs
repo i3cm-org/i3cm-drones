@@ -20,8 +20,8 @@
 //!
 //! Uploads that no op took are deleted (core 0.11.1). An archive with parts
 //! is not offered again (dms 0.4.1): once a parts op was taken, every way out
-//! ends with the done op, as `failed` with the reason if nothing better is
-//! possible. Before that, infrastructure errors release the lock only, and
+//! ends with the done op, as `skipped` with the reason if nothing better is
+//! possible (`skipped` with `drone.interrupted`: `failed` is a broken archive). Before that, infrastructure errors release the lock only, and
 //! the archive comes again.
 
 use crate::container::Extractor;
@@ -365,6 +365,9 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     })();
     let _ = std::fs::remove_dir_all(&dir);
     let finish = |body: &Value, try_: &str| op_locked(client, &cfg.done_op, body, &idempotency_key(&["unpack", &job.object, &job.lock, "finish", try_]), &job.lock, true);
+    // dms: `failed` is a broken archive; one with parts that could not be
+    // finished is `skipped` with the reason, which closes the attempt.
+    let closing = if sent { "skipped" } else { "failed" };
     let mut body = match r {
         Ok(b) => b,
         Err(Step::Infra(m)) if m.starts_with(CONTENT_CHANGED) => {
@@ -384,7 +387,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
             let _ = client.release_lock(&job.lock);
             return Outcome::Stop(m);
         }
-        Err(Step::Fail(f)) => json!({"id": job.object, "outcome": "failed", "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("{}: {}", f.error_id, f.description).chars().take(2000).collect::<String>()}),
+        Err(Step::Fail(f)) => json!({"id": job.object, "outcome": closing, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("{}: {}", f.error_id, f.description).chars().take(2000).collect::<String>()}),
     };
     if let (Some(h), Some(o)) = (&hash, body.as_object_mut()) {
         o.entry("contentHash").or_insert_with(|| json!(h));
@@ -402,9 +405,12 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         }
         res = finish(&body, "2");
     }
-    if permanent(&res) && body["outcome"] != "failed" {
+    if permanent(&res) && body["outcome"] != closing {
         let why = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
-        body = json!({"id": job.object, "outcome": "failed", "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.finish_refused: {why}").chars().take(2000).collect::<String>()});
+        body = json!({"id": job.object, "outcome": closing, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.finish_refused: {why}").chars().take(2000).collect::<String>()});
+        if let Some(h) = &hash {
+            body["contentHash"] = json!(h);
+        }
         res = finish(&body, "3");
     }
     // With parts, never give up on the finish: repeat while the keeper holds
@@ -424,7 +430,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     }
     let outcome = body["outcome"].as_str().unwrap_or("").to_string();
     match res {
-        Ok(_) if outcome == "failed" => Outcome::Failed(body["note"].as_str().unwrap_or("").split([';', ':']).next().unwrap_or("").to_string()),
+        Ok(_) if outcome == "failed" || body["note"].as_str().is_some_and(|n| n.starts_with("drone.")) => Outcome::Failed(body["note"].as_str().unwrap_or("").split([';', ':']).next().unwrap_or("").to_string()),
         Ok(_) => Outcome::Done,
         Err(Error::Refused { status: 409, ref error_id, .. }) if !PASSING.contains(&error_id.as_str()) => {
             let _ = client.release_lock(&job.lock);
@@ -465,7 +471,7 @@ fn drop_pending(work: &Path, object: &str) {
 /// The finish of an interrupted attempt, kept while parts are being sent:
 /// a drone killed meanwhile sends it on its next start.
 fn interrupted(object: &str, hash: Option<&str>, why: &str) -> Value {
-    let mut b = json!({"id": object, "outcome": "failed", "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.interrupted: {why}").chars().take(2000).collect::<String>()});
+    let mut b = json!({"id": object, "outcome": "skipped", "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.interrupted: {why}").chars().take(2000).collect::<String>()});
     if let Some(h) = hash {
         b["contentHash"] = json!(h);
     }
@@ -517,13 +523,7 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
             // failed without contents once more, then the file goes.
             Err(Error::Refused { status, ref error_id, .. }) if status != 409 && !PASSING.contains(&error_id.as_str()) => {
                 eprintln!("unpack: {object}: kept finish refused ({error_id})");
-                let mut b = interrupted(&object, body["contentHash"].as_str(), &format!("kept finish refused: {error_id}"));
-                if body["outcome"] == "failed" {
-                    b = json!({"id": object, "outcome": "failed", "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION});
-                    if let Some(h) = body["contentHash"].as_str() {
-                        b["contentHash"] = json!(h);
-                    }
-                }
+                let b = interrupted(&object, body["contentHash"].as_str(), &format!("kept finish refused: {error_id}"));
                 let key = idempotency_key(&["unpack", &object, &lock, "finish", "kept-failed"]);
                 if op_locked(client, &cfg.done_op, &b, &key, &lock, true).is_err() {
                     let _ = client.release_lock(&lock);
@@ -845,7 +845,7 @@ mod tests {
         m3.queue("POST /v1/modules/dms/ops/finishUnpack", 422, r#"{"error_id":"dms.bad_param"}"#);
         replay_pending(&c3, &cfg, &work);
         let fin = json_bodies(&m3, "POST /v1/modules/dms/ops/finishUnpack");
-        assert_eq!((fin.len(), fin[1]["outcome"].as_str()), (2, Some("failed")));
+        assert_eq!((fin.len(), fin[1]["outcome"].as_str()), (2, Some("skipped")));
         assert!(!kept.exists());
         // While parts go out, an interrupted finish is kept; a finish that
         // got through removes it.
@@ -867,7 +867,7 @@ mod tests {
         }
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Failed(_)));
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
-        assert_eq!(fin[0]["outcome"], "failed");
+        assert_eq!(fin[0]["outcome"], "skipped");
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -907,13 +907,13 @@ mod tests {
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Failed(_)));
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
         assert_eq!(fin.len(), 1);
-        assert_eq!(fin[0]["outcome"], "failed");
+        assert_eq!(fin[0]["outcome"], "skipped");
         assert!(fin[0]["note"].as_str().unwrap().starts_with("drone.interrupted"), "{}", fin[0]);
         let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn a_refused_finish_ends_once_without_contents_then_failed() {
+    fn a_refused_finish_ends_once_without_contents_then_closed() {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
@@ -923,7 +923,7 @@ mod tests {
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
         assert_eq!(fin.len(), 3);
         assert!(fin[0].get("md").is_some() && fin[1].get("md").is_none());
-        assert_eq!(fin[2]["outcome"], "failed");
+        assert_eq!(fin[2]["outcome"], "skipped");
         let _ = std::fs::remove_dir_all(&work);
         // tenant.busy on the finish: waited out under the same lock.
         let (m, c, cfg, work) = setup(&z);
