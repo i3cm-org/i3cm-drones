@@ -623,7 +623,7 @@ impl Worker for Convert {
                         r.tool = "soffice+htmd".into();
                         r
                     }
-                    Err(e) => Rendition::failed("soffice", version, format!("htmd: {e}"), ms),
+                    Err(e) => html_refused("soffice", version, e, ms),
                 }
             }
             _ => Rendition::failed("soffice", version, short(&o), ms),
@@ -653,6 +653,16 @@ fn decode_text(bytes: &[u8]) -> String {
 
 /// Larger text files are skipped: the conversion runs inside the drone.
 pub const TEXT_MAX_BYTES: u64 = 32 << 20;
+
+/// HTML beyond the limits of `i3cm_text::html_to_md` (too many tags, too
+/// deeply nested) is not converted: `skipped` with the reason, not `failed`.
+fn html_refused(tool: &str, version: &str, e: std::io::Error, ms: u64) -> Rendition {
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        Rendition::skipped(tool, version, format!("html.limit: {e}"))
+    } else {
+        Rendition::failed(tool, version, format!("htmd: {e}"), ms)
+    }
+}
 
 /// CSV → Markdown table; the delimiter is the most frequent of `;`, `,` and
 /// tab in the first line. `|` in cells is escaped.
@@ -703,7 +713,7 @@ impl Worker for Text {
         let (tool, md) = match ext.as_str() {
             "html" | "htm" => match html_to_md(&text) {
                 Ok(md) => ("htmd", md),
-                Err(e) => return Ok(Rendition::failed("htmd", version, format!("htmd: {e}"), t0.elapsed().as_millis() as u64)),
+                Err(e) => return Ok(html_refused("htmd", version, e, t0.elapsed().as_millis() as u64)),
             },
             "csv" => ("csv", csv_to_md(&text)),
             "txt" | "md" | "markdown" => ("copy", text),
@@ -800,6 +810,14 @@ mod tests {
         let md = crate::images::strip_unsafe_links(&md);
         assert!(md.contains("Text") && !md.contains("alert") && !md.contains("p{}") && !md.contains("javascript"), "{md}");
         assert_eq!(decode_text(b"a\0b"), "ab");
+    }
+
+    #[test]
+    fn html_beyond_the_limits_is_skipped_not_failed() {
+        let e = i3cm_text::html_to_md(&"<td>x</td>".repeat(40_000)).unwrap_err();
+        let r = html_refused("htmd", "v", e, 1);
+        assert_eq!(r.outcome, RenditionOutcome::Skipped);
+        assert!(r.note.starts_with("html.limit: "), "{}", r.note);
     }
 
     #[test]

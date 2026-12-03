@@ -1,5 +1,5 @@
 //! Worker `mdplain`: reads the input `md` (Markdown, UTF-8) and returns the
-//! text `mdplain` as the library `i3cm-mdplain` makes it. Needs no tools, so
+//! text `mdplain` as the library `i3cm-text` (core repository) makes it. Needs no tools, so
 //! the core can run it in its preview.
 
 wit_bindgen::generate!({ path: "../../wit/worker.wit", world: "worker" });

@@ -34,7 +34,7 @@ Workers: `ocrmypdf` (scans and images via `img2pdf`, with the text layer of digi
 | `crates/scan-import` | `i3cm-scan`: scan folder → upload → `dms:import`; read-only with a state file, or with a receipt folder |
 | `crates/imap-import` | `i3cm-imap`: mailbox folders, read-only (EXAMINE, BODY.PEEK) → `mail:import`; resumes after an abort |
 
-From the core repository [`i3cm-org/i3cm-base`](https://github.com/i3cm-org/i3cm-base) (over HTTPS, pinned to a commit): `i3cm-text`, the `md` → `mdplain` cutter, the verdict on a rendition (characters per page, replacement characters, empty) and HTML → Markdown, within limits for untrusted HTML. Drones depend on no other repository.
+From the core repository [`i3cm-org/i3cm-base`](https://github.com/i3cm-org/i3cm-base) (over HTTPS, pinned to a commit): `i3cm-text`, the `md` → `mdplain` cutter, the verdict on a rendition (characters per page, replacement characters, empty) and HTML → Markdown, within limits for untrusted HTML. Apart from the core repository, drones depend on no other repository.
 
 ## Drone against the core
 
