@@ -43,14 +43,14 @@ impl Guest for Mdplain {
         }
         let bytes = read_all(input)?;
         let md = String::from_utf8(bytes).map_err(|_| err("worker.bad_input", format!("input {} is not UTF-8", input.name), Some("convert the Markdown to UTF-8")))?;
-        let plain = i3cm_mdplain::to_mdplain(&md);
+        let plain = i3cm_text::to_mdplain(&md);
         let chars = plain.chars().filter(|c| !c.is_whitespace()).count() as u64;
         log(&format!("mdplain: {} bytes in, {chars} visible characters out", md.len()));
         Ok(Output {
             verdict: if chars == 0 { Verdict::Empty } else { Verdict::Ok },
             texts: vec![("mdplain".into(), plain)],
             blobs: vec![],
-            metrics: vec![("chars".into(), chars), ("tables".into(), i3cm_mdplain::count_tables(&md) as u64)],
+            metrics: vec![("chars".into(), chars), ("tables".into(), i3cm_text::count_tables(&md) as u64)],
             note: None,
             tool_version: Some(env!("CARGO_PKG_VERSION").into()),
         })

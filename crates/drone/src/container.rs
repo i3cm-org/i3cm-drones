@@ -260,7 +260,7 @@ pub fn child_main(args: &[String]) -> ! {
     }
     // HTML of a body becomes Markdown here, inside the limits, not in the drone.
     if let Some(h) = html {
-        if let Some(md) = crate::worker::html_to_md(&h).ok().filter(|m| !m.trim().is_empty()) {
+        if let Some(md) = i3cm_text::html_to_md(&h).ok().filter(|m| !m.trim().is_empty()) {
             println!("{}", serde_json::json!({ "md": md }));
         }
     }

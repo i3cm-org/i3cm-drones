@@ -40,11 +40,27 @@ fn mdplain_component_matches_the_library() {
     let md = "# Titel\n\nText mit **fett** und ![Bild](images/a.png/a.png) und [Link](https://x.org).\n\n<!-- page 2 -->\n| a | b |\n|---|---|\n| 1 | 2 |\n";
     let r = host().run(&w, "{}", &[input("md", md.as_bytes())], Arc::new(NoTools), &Limits::default()).unwrap();
     assert_eq!(r.verdict, Verdict::Ok);
-    assert_eq!(r.texts, vec![("mdplain".to_string(), i3cm_mdplain::to_mdplain(md))]);
+    assert_eq!(r.texts, vec![("mdplain".to_string(), i3cm_text::to_mdplain(md))]);
     assert!(r.metrics.contains(&("tables".to_string(), 1)));
     assert!(r.log.contains("visible characters"));
     let r = host().run(&w, "{}", &[input("md", b"<!-- nothing -->")], Arc::new(NoTools), &Limits::default()).unwrap();
     assert_eq!(r.verdict, Verdict::Empty);
+}
+
+#[test]
+fn mdplain_component_reads_raw_html_up_to_the_depth_limit() {
+    // Native frames differ from wasm frames: the depth limit of i3cm-text
+    // (2 000 levels) must also fit the component's stack.
+    let w = host().load(&build("mdplain")).unwrap();
+    for (md, want) in [
+        (format!("Vorher\n\n{}tief\n\nNachher\n", "<div>".repeat(1_900)), true),
+        (format!("Vorher\n\n{}tief\n\nNachher\n", "<table><tr><td>".repeat(450)), true),
+        (format!("Vorher\n\n{}tief\n\nNachher\n", "<div></x>".repeat(5_000)), false),
+    ] {
+        let r = host().run(&w, "{}", &[input("md", md.as_bytes())], Arc::new(NoTools), &Limits::default()).unwrap();
+        assert_eq!(r.texts[0].1.contains("tief"), want, "{}", r.texts[0].1);
+        assert!(r.texts[0].1.contains("Nachher"));
+    }
 }
 
 #[test]
@@ -130,5 +146,5 @@ fn package_from_the_core_packer_opens_and_runs() {
     assert_eq!((m.name.as_str(), m.world.as_str()), ("mdplain", package::WORLD));
     let w = host().load(&wasm).unwrap();
     let r = host().run(&w, "{}", &[input("md", b"# T\n\nx")], Arc::new(NoTools), &Limits::default()).unwrap();
-    assert_eq!(r.texts[0].1, i3cm_mdplain::to_mdplain("# T\n\nx"));
+    assert_eq!(r.texts[0].1, i3cm_text::to_mdplain("# T\n\nx"));
 }

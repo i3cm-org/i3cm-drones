@@ -141,7 +141,7 @@ fn done_body(id: &str, r: &Report, ids: &BTreeMap<String, String>) -> Value {
     }
     if outcome == "ok" || (outcome == "skipped" && !r.entries.is_empty()) {
         let md = crate::container::toc(r, &|name| ids.get(name).cloned());
-        b["mdplain"] = json!(i3cm_mdplain::to_mdplain(&md));
+        b["mdplain"] = json!(i3cm_text::to_mdplain(&md));
         b["md"] = json!(md);
     }
     b

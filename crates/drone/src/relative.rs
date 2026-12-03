@@ -17,7 +17,7 @@
 pub const HAS_NEXT_RUNG: &[&str] = &["textlayer", "ocrmypdf"];
 
 use crate::worker::{Rendition, RenditionOutcome};
-use i3cm_mdplain::Grade;
+use i3cm_text::Grade;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -91,7 +91,7 @@ impl RelativeFloor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use i3cm_mdplain::Thresholds;
+    use i3cm_text::Thresholds;
 
     fn ok(words: usize, pages: u32) -> Rendition {
         let md = vec!["Wort"; words].join(" ");

@@ -379,7 +379,7 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
 
 /// A worker component from the core (`worker:NAME`) or a file (`wasm:PKG`).
 fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
-    let th = i3cm_mdplain::Thresholds::default();
+    let th = i3cm_text::Thresholds::default();
     let mut wk = match a.worker.as_str() {
         w if w.starts_with("worker:") => {
             let url = a.core.as_deref().or(a.packages.as_deref()).unwrap_or_else(|| die("--worker worker:NAME needs --core or --packages"));
@@ -481,7 +481,7 @@ fn unpack_mode(a: &Args) -> ! {
 }
 
 fn make_worker(a: &Args) -> Arc<dyn Worker> {
-    let th = i3cm_mdplain::Thresholds::default();
+    let th = i3cm_text::Thresholds::default();
     if let Some(w) = make_wasm(a) {
         return Arc::new(w);
     }

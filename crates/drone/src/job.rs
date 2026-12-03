@@ -608,7 +608,7 @@ mod tests {
             b.append_data(&mut h, n, d).unwrap();
         }
         let pkg = b.into_inner().unwrap().finish().unwrap();
-        WasmWorker::from_bytes(&pkg, None, &[], true, i3cm_mdplain::Thresholds::default()).unwrap()
+        WasmWorker::from_bytes(&pkg, None, &[], true, i3cm_text::Thresholds::default()).unwrap()
     }
 
     fn cfg(worker: &str) -> JobConfig {

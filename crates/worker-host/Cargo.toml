@@ -16,4 +16,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-i3cm-mdplain = { path = "../mdplain" }
+i3cm-text = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "933a87ab8da2b5f45d621062f6f12c9f39dafc9a" }

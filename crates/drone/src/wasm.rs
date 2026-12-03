@@ -7,7 +7,7 @@
 use crate::runner::{InfraError, Runner};
 use crate::tools::RunnerTools;
 use crate::worker::{timeout_for, Rendition, RenditionOutcome, Worker};
-use i3cm_mdplain::{to_mdplain, verdict, Thresholds};
+use i3cm_text::{to_mdplain, verdict, Thresholds};
 use i3cm_worker_host::package::{self, Manifest};
 use i3cm_worker_host::{Input, Limits, Loaded, RunError, Verdict, WorkerHost};
 use std::collections::HashMap;

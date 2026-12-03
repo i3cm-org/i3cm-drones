@@ -10,14 +10,13 @@ name = "i3cm-drone"
 path = "src/main.rs"
 
 [dependencies]
-i3cm-mdplain = { path = "../mdplain" }
+i3cm-text = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "933a87ab8da2b5f45d621062f6f12c9f39dafc9a", features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["json"] }
 sha2 = "0.10"
 i3cm-core-client = { path = "../core-client" }
 i3cm-worker-host = { path = "../worker-host" }
-htmd = "0.6"
 csv = "1"
 encoding_rs = "0.8"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "rustls-tls"] }
