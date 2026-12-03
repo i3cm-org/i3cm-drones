@@ -336,7 +336,11 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
             // Parts made or confirmed (`existing`): the archive has parts now.
             if !ids.is_empty() && !sent {
                 sent = true;
-                keep_pending(work, &job.object, &interrupted(&job.object, hash.as_deref(), "the drone ended while sending parts"));
+                // Only with a hash: without one, a later finish could close
+                // new content of the same object unseen.
+                if hash.is_some() {
+                    keep_pending(work, &job.object, &interrupted(&job.object, hash.as_deref(), "the drone ended while sending parts"));
+                }
             }
             match res? {
                 Batch::Done => {}
@@ -361,6 +365,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     let mut body = match r {
         Ok(b) => b,
         Err(Step::Infra(m)) if m.starts_with(CONTENT_CHANGED) => {
+            drop_pending(work, &job.object);
             let _ = client.release_lock(&job.lock);
             return Outcome::Infra(m);
         }
@@ -409,7 +414,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 10_000 } * extra.min(6)));
         res = finish(&body, &format!("x{extra}"));
     }
-    if sent && res.is_err() && !permanent(&res) && !closed(&res) {
+    if sent && hash.is_some() && res.is_err() && !permanent(&res) && !closed(&res) {
         keep_pending(work, &job.object, &body);
     } else {
         drop_pending(work, &job.object);
@@ -511,7 +516,10 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
                 eprintln!("unpack: {object}: kept finish refused ({error_id})");
                 let mut b = interrupted(&object, body["contentHash"].as_str(), &format!("kept finish refused: {error_id}"));
                 if body["outcome"] == "failed" {
-                    b = json!({"id": object, "outcome": "failed"});
+                    b = json!({"id": object, "outcome": "failed", "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION});
+                    if let Some(h) = body["contentHash"].as_str() {
+                        b["contentHash"] = json!(h);
+                    }
                 }
                 let key = idempotency_key(&["unpack", &object, &lock, "finish", "kept-failed"]);
                 if op_locked(client, &cfg.done_op, &b, &key, &lock, true).is_err() {
@@ -640,7 +648,7 @@ mod tests {
         cfg.extractor = Extractor::InProcess;
         cfg.batch = 2;
         m.answer("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"arc","references":{}}],"missing":[]}"#, false);
-        m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","content":{{"size":{},"mediaType":"application/zip"}}}}"#, archive.len()), false);
+        m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, archive.len(), "cd".repeat(32)), false);
         m.answer_bytes("GET /v1/objects/arc/content", 200, archive);
         m.answer("POST /v1/modules/dms/ops/finishUnpack", 200, r#"{"id":"arc","tries":1}"#, false);
         m.answer("DELETE /v1/uploads/upl_1", 204, "", false);
@@ -880,6 +888,7 @@ mod tests {
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Infra(_)));
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lk")));
+        assert!(!work.join("pending.unpack").join("arc.json").exists());
         let _ = std::fs::remove_dir_all(&work);
     }
 

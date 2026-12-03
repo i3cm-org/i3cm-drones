@@ -70,6 +70,7 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
+        .env(PARENT_ENV, std::process::id().to_string())
         .spawn()
     {
         Ok(c) => c,
@@ -154,6 +155,8 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
         (_, Some(24)) => Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of CPU time"),
         (_, Some(25)) => Report::skipped(fam, &format!("{fam}.limit"), "an entry exceeded the file size limit"),
         (_, Some(sig)) => Report::failed(fam, "unpack.crashed", format!("the extraction ended on signal {sig} (out of memory or a parser fault){detail}")),
+        // 3: the drone was gone before the child's limits held (or a usage error, 2).
+        (Some(s), None) if matches!(s.code(), Some(2 | 3)) => Report::failed(fam, "unpack.start", format!("the extraction did not start: {s}{detail}")),
         (Some(s), None) => Report::failed(fam, "unpack.crashed", format!("the extraction ended with {s}{detail}")),
         (None, None) => Report::failed(fam, "unpack.crashed", "the extraction could not be awaited"),
     }
@@ -207,6 +210,9 @@ pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The drone's process id, for the child to see whether it is still there.
+const PARENT_ENV: &str = "I3CM_DRONE_PID";
+
 /// Notes taken from a report; more are counted.
 pub const MAX_NOTES: usize = 200;
 
@@ -229,7 +235,10 @@ pub fn child_main(args: &[String]) -> ! {
     let limits: Limits = serde_json::from_str(limits).unwrap_or_else(|e| fail(&format!("limits: {e}")));
     let cpu: u64 = cpu.parse().unwrap_or_else(|_| fail("CPU seconds"));
     let memory: u64 = memory.parse().unwrap_or_else(|_| fail("memory bytes"));
-    if let Err(e) = restrict(cpu, memory, limits.max_entry + (1 << 20)) {
+    // The parent we were started by (the drone may itself be PID 1).
+    // SAFETY: getppid has no arguments and cannot fail.
+    let parent = std::env::var(PARENT_ENV).ok().and_then(|p| p.parse::<i32>().ok()).unwrap_or_else(|| unsafe { libc::getppid() });
+    if let Err(e) = restrict(cpu, memory, limits.max_entry + (1 << 20), parent) {
         fail(&format!("limits not set: {e}"));
     }
     let mut r = i3cm_unpack::extract(kind, Path::new(input), Path::new(out), limits);
@@ -259,13 +268,14 @@ pub fn child_main(args: &[String]) -> ! {
 }
 
 #[cfg(target_os = "linux")]
-fn restrict(cpu_s: u64, memory: u64, file: u64) -> std::io::Result<()> {
+fn restrict(cpu_s: u64, memory: u64, file: u64, parent: i32) -> std::io::Result<()> {
     // Ends with the drone; a killed drone leaves no extraction behind.
     // SAFETY: prctl with a plain integer argument.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) };
-    // The drone may have died before that took hold.
+    // The drone may have died before that took hold: then the parent is
+    // another process (init or a subreaper).
     // SAFETY: getppid has no arguments and cannot fail.
-    if unsafe { libc::getppid() } == 1 {
+    if unsafe { libc::getppid() } != parent {
         std::process::exit(3);
     }
     let set_soft_hard = |res, soft: u64, hard: u64| {
@@ -290,7 +300,7 @@ fn restrict(cpu_s: u64, memory: u64, file: u64) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn restrict(_cpu_s: u64, _memory: u64, _file: u64) -> std::io::Result<()> {
+fn restrict(_cpu_s: u64, _memory: u64, _file: u64, _parent: i32) -> std::io::Result<()> {
     Ok(())
 }
 
