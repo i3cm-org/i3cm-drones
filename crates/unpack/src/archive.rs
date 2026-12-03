@@ -306,12 +306,12 @@ fn tar<R: Read>(r: R, format: &str, out: &Path, limits: Limits) -> Report {
 /// All members of a gzip stream, one after the other. Whatever follows the
 /// last member and does not start like another one (zero padding, junk)
 /// ends the stream instead of breaking it.
-struct Members<R: std::io::BufRead> {
+struct Members<R: std::io::BufRead + std::io::Seek> {
     cur: Option<flate2::bufread::GzDecoder<R>>,
     first: Option<flate2::GzHeader>,
 }
 
-impl<R: std::io::BufRead> Members<R> {
+impl<R: std::io::BufRead + std::io::Seek> Members<R> {
     fn new(r: R) -> Self {
         Members { cur: Some(flate2::bufread::GzDecoder::new(r)), first: None }
     }
@@ -321,7 +321,7 @@ impl<R: std::io::BufRead> Members<R> {
     }
 }
 
-impl<R: std::io::BufRead> Read for Members<R> {
+impl<R: std::io::BufRead + std::io::Seek> Read for Members<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
             let Some(d) = self.cur.as_mut() else { return Ok(0) };
@@ -334,6 +334,12 @@ impl<R: std::io::BufRead> Read for Members<R> {
                 self.first = d.header().cloned();
             }
             let mut r = d.into_inner();
+            // Two bytes are needed to see a next member; at a buffer's edge
+            // only one may show: start the buffer anew at the same place.
+            if r.fill_buf()?.len() == 1 {
+                let at = r.stream_position()?;
+                r.seek(std::io::SeekFrom::Start(at))?;
+            }
             if r.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
                 self.cur = Some(flate2::bufread::GzDecoder::new(r));
             }
@@ -631,6 +637,22 @@ mod tests {
         gz.extend(part(b"second"));
         let (r, d) = run("multi", &gz, Limits::ARCHIVE);
         assert_eq!(r.entries[0].size, 12, "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        // A member ending one byte before the reader's buffer ends (8 KiB).
+        let stored = |b: &[u8]| {
+            let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+            g.write_all(b).unwrap();
+            g.finish().unwrap()
+        };
+        let mut payload = vec![b'y'; 20_000];
+        let n = stored(&payload).len();
+        payload.extend(std::iter::repeat_n(b'z', (8191 + 8192 * 4 - n) % 8192));
+        let g1 = stored(&payload);
+        assert_eq!(g1.len() % 8192, 8191);
+        let mut edge = g1.clone();
+        edge.extend(part(b"tail"));
+        let (r, d) = run("edge", &edge, Limits::ARCHIVE);
+        assert_eq!(r.entries[0].size, payload.len() as u64 + 4, "{r:?}");
         let _ = std::fs::remove_dir_all(&d);
         // Zero padding after the last member (tape blocks): still the same.
         gz.extend([0u8; 512]);

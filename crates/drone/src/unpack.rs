@@ -147,6 +147,18 @@ fn done_body(id: &str, r: &Report, ids: &BTreeMap<String, String>) -> Value {
     b
 }
 
+/// A busy answer, to be repeated after a while (the client reports these
+/// as infrastructure, with the id in the text).
+pub(crate) fn busy(e: &Error) -> bool {
+    matches!(e, Error::Infra(m) if ["tenant.busy", "server.busy", "order.retry", "tenant.syncing"].iter().any(|b| m.contains(b)))
+}
+
+/// A refusal of the core before the op ran: its uploads are still ours.
+/// (`server.busy` and 5xx may come from a gateway after all: left alone.)
+pub(crate) fn not_run(e: &Error) -> bool {
+    matches!(e, Error::Infra(m) if ["tenant.busy", "order.retry", "tenant.syncing"].iter().any(|b| m.contains(b)))
+}
+
 /// An op under the archive's lock; `version.changed`, `order.retry` and
 /// `tenant.busy`
 /// (siblings of a nested archive write the outermost one too) are repeated
@@ -166,7 +178,7 @@ fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str
             // Busy (the client reports these as infrastructure, with the id in
             // the text): nothing was done, a new key, longer waits; the keeper
             // holds the lock meanwhile.
-            Err(Error::Infra(ref m)) if n < 6 && ["tenant.busy", "server.busy", "order.retry", "tenant.syncing"].iter().any(|b| m.contains(b)) => {
+            Err(ref e) if n < 6 && busy(e) => {
                 n += 1;
                 k = format!("{key}-r{n}");
                 std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 5000 } * n));
@@ -228,7 +240,8 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, r: &Report, ou
                 ups = rest;
             }
             Err(e) => {
-                let refused = matches!(&e, Error::Refused { .. } | Error::Auth { .. }) && e.error_id() != "idempotency.in_progress";
+                // Refused, or busy (nothing done): the uploads are still ours.
+                let refused = (matches!(&e, Error::Refused { .. } | Error::Auth { .. }) && e.error_id() != "idempotency.in_progress") || not_run(&e);
                 if refused {
                     drop_uploads(client, &format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.as_str()));
                 }
@@ -251,6 +264,10 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, r: &Report, ou
 
 /// Works on one locked archive.
 pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) -> Outcome {
+    if !is_id(&job.object) {
+        let _ = client.release_lock(&job.lock);
+        return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
+    }
     let dir = work.join(format!("unpack-{}", job.object));
     let _ = std::fs::remove_dir_all(&dir);
     // A parts op was taken: from here on the archive ends with the done op.
@@ -304,7 +321,12 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
         let mut ids = BTreeMap::new();
         for (n, group) in files.chunks(cfg.batch.max(1)).enumerate() {
-            match send_batch(client, cfg, job, &r, &out, group, n, &mut ids)? {
+            let res = send_batch(client, cfg, job, &r, &out, group, n, &mut ids);
+            // Parts made or confirmed (`existing`): the archive has parts now.
+            if !ids.is_empty() {
+                sent = true;
+            }
+            match res? {
                 Batch::Done => sent = true,
                 Batch::Full(d) => {
                     r.outcome = O::Skipped;
@@ -358,6 +380,19 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         body = json!({"id": job.object, "outcome": "failed", "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.finish_refused: {why}").chars().take(2000).collect::<String>()});
         res = finish(&body, "3");
     }
+    // With parts, never give up on the finish: repeat while the keeper holds
+    // the lock; if that is not enough, keep the finish for later.
+    let closed = |r: &Result<i3cm_core_client::Reply, Error>| matches!(r, Err(Error::Refused { status: 409, error_id, .. }) if !PASSING.contains(&error_id.as_str()));
+    let mut extra = 0u64;
+    while sent && res.is_err() && !permanent(&res) && !closed(&res) && extra < FINISH_REPEATS {
+        extra += 1;
+        eprintln!("unpack: {}: {} not through ({:?}); again", job.object, cfg.done_op, res.as_ref().err());
+        std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 10_000 } * extra.min(6)));
+        res = finish(&body, &format!("x{extra}"));
+    }
+    if sent && res.is_err() && !permanent(&res) && !closed(&res) {
+        keep_pending(work, &job.object, &body);
+    }
     let outcome = body["outcome"].as_str().unwrap_or("").to_string();
     match res {
         Ok(_) if outcome == "failed" => Outcome::Failed(body["note"].as_str().unwrap_or("").split([';', ':']).next().unwrap_or("").to_string()),
@@ -374,6 +409,67 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
             let _ = client.release_lock(&job.lock);
             let denied = if i3cm_core_client::is_denied(&e) { DENIED } else { "" };
             Outcome::Infra(format!("{denied}{}: {e:?}", cfg.done_op))
+        }
+    }
+}
+
+/// Extra tries of a finish after parts (about 7 minutes in all).
+const FINISH_REPEATS: u64 = 10;
+
+/// An object id as the core gives them: letters, digits, `-`.
+fn is_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn pending_dir(work: &Path) -> std::path::PathBuf {
+    work.join("unpack-pending")
+}
+
+/// Keeps a finish that did not get through, for the next round.
+fn keep_pending(work: &Path, object: &str, body: &Value) {
+    let d = pending_dir(work);
+    let _ = std::fs::create_dir_all(&d);
+    match std::fs::write(d.join(format!("{object}.json")), body.to_string()) {
+        Ok(()) => eprintln!("unpack: {object}: finish kept for later"),
+        Err(e) => eprintln!("unpack: {object}: finish NOT kept ({e}); the archive has parts and no outcome"),
+    }
+}
+
+/// Sends the finishes kept from earlier rounds, each under a new lock on
+/// its archive. Those that get through, or find the attempt closed, go.
+fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
+    let Ok(rd) = std::fs::read_dir(pending_dir(work)) else { return };
+    for f in rd.flatten() {
+        let path = f.path();
+        let Some(object) = path.file_stem().and_then(|s| s.to_str()).filter(|o| is_id(o)).map(String::from) else { continue };
+        let Ok(body) = std::fs::read_to_string(&path).map_err(|_| ()).and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| ())) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let lock = match client.lock_object(&object, cfg.ttl) {
+            Ok(g) => match g.into_iter().next() {
+                Some(g) => g.lock,
+                None => continue,
+            },
+            Err(e) => {
+                eprintln!("unpack: {object}: kept finish, lock: {e}");
+                continue;
+            }
+        };
+        let key = idempotency_key(&["unpack", &object, &lock, "finish", "kept"]);
+        match op_locked(client, &cfg.done_op, &body, &key, &lock, true) {
+            Ok(_) => {
+                eprintln!("unpack: {object}: kept finish sent");
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(Error::Refused { status: 409, ref error_id, .. }) if !PASSING.contains(&error_id.as_str()) => {
+                let _ = client.release_lock(&lock);
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(e) => {
+                let _ = client.release_lock(&lock);
+                eprintln!("unpack: {object}: kept finish not through: {e}");
+            }
         }
     }
 }
@@ -407,6 +503,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
     let denials = i3cm_core_client::Denials::default();
     let mut cursor: Option<String> = None;
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        replay_pending(client, cfg, work);
         let job = match client.lock_by_filter(&cfg.filter, 1, cfg.ttl) {
             Ok(g) => g.into_iter().next(),
             Err(e @ Error::Auth { .. }) => {
@@ -484,7 +581,8 @@ mod tests {
 
     fn setup(archive: &[u8]) -> (Mock, Client, UnpackConfig, std::path::PathBuf) {
         let m = Mock::start();
-        let c = Client::new(&m.base(), "tok");
+        let mut c = Client::new(&m.base(), "tok");
+        c.backoff = Duration::ZERO;
         let mut cfg = UnpackConfig::new("@dms:needsUnpack");
         cfg.extractor = Extractor::InProcess;
         cfg.batch = 2;
@@ -655,6 +753,41 @@ mod tests {
         assert_eq!(fin[0]["outcome"], "skipped");
         assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.limit; not taken: big.bin"), "{}", fin[0]);
         assert!(fin[0].get("md").is_some());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_finish_after_parts_is_kept_until_it_gets_through() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
+        m.answer("POST /v1/modules/dms/ops/finishUnpack", 503, r#"{"error_id":"core.unavailable"}"#, false);
+        let o = run_one(&c, &cfg, &work, &job());
+        assert!(matches!(o, Outcome::Infra(_)), "{o:?}");
+        let kept = work.join("unpack-pending").join("arc.json");
+        let body: Value = serde_json::from_str(&std::fs::read_to_string(&kept).unwrap()).unwrap();
+        assert_eq!(body["outcome"], "ok");
+        // The next round: a lock on the archive, the same finish, then gone.
+        let (m2, c2, _, _) = setup(&z);
+        m2.answer("POST /v1/locks", 200, r#"{"lock":"lk2","objects":["arc"]}"#, false);
+        replay_pending(&c2, &cfg, &work);
+        assert_eq!(json_bodies(&m2, "POST /v1/modules/dms/ops/finishUnpack")[0], body);
+        assert!(!kept.exists());
+        drop(m);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn parts_confirmed_as_existing_count_as_sent() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"a.txt","id":"p1"}]}}"#);
+        for _ in 0..12 {
+            m.queue("POST /v1/modules/dms/ops/addParts", 503, r#"{"error_id":"core.unavailable"}"#);
+        }
+        assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Failed(_)));
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin[0]["outcome"], "failed");
         let _ = std::fs::remove_dir_all(&work);
     }
 

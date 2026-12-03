@@ -271,16 +271,20 @@ impl<'a> Out<'a> {
     }
 }
 
-/// Longest original path kept for the table of contents.
-pub const MAX_RAW_PATH: usize = 4096;
+/// Longest original path kept for the table of contents (the report of
+/// 10,000 entries stays far below the 64 MiB the drone reads).
+pub const MAX_RAW_PATH: usize = 1024;
 
-/// `raw`, cut to [`MAX_RAW_PATH`] bytes on a character boundary.
+/// `raw` without control characters, cut to [`MAX_RAW_PATH`] bytes on a
+/// character boundary.
 pub(crate) fn cap_raw(raw: &str) -> String {
-    let mut n = raw.len().min(MAX_RAW_PATH);
-    while !raw.is_char_boundary(n) {
+    let mut s: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let mut n = s.len().min(MAX_RAW_PATH);
+    while !s.is_char_boundary(n) {
         n -= 1;
     }
-    raw[..n].to_string()
+    s.truncate(n);
+    s
 }
 
 pub fn hex(b: &[u8]) -> String {

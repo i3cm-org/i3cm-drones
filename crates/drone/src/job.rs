@@ -364,11 +364,9 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted,
     };
     body.insert("outcome".into(), json!(outcome));
     body.insert("parts".into(), Value::Array(parts));
-    if let Some(b) = &r.body {
-        let md = match b {
-            i3cm_unpack::Body::Text(t) => t.clone(),
-            i3cm_unpack::Body::Html(h) => crate::worker::html_to_md(h).unwrap_or_else(|_| h.clone()),
-        };
+    // The child turns HTML into Markdown; HTML itself never goes to the
+    // module as Markdown (only an extraction in this process leaves it).
+    if let Some(i3cm_unpack::Body::Text(md)) = &r.body {
         if !md.trim().is_empty() {
             body.insert("body".into(), json!({"md": md}));
         }
@@ -428,7 +426,8 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
             // it expire). After a network error or idempotency.in_progress the
             // op may still run or have committed: leave the upload alone.
             // The keeper holds the lease meanwhile.
-            if matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") {
+            // Busy answers come before anything is done: the same.
+            if matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") || matches!(&res, Err(e) if crate::unpack::not_run(e)) {
                 let parts = body["parts"].as_array().into_iter().flatten().filter_map(|p| p["upload"].as_str());
                 drop_uploads(client, &format!("{} refused for {}", cfg.done_op, job.object), body["upload"].as_str().into_iter().chain(parts));
             }

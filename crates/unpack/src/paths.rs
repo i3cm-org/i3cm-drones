@@ -77,8 +77,9 @@ impl Unique {
             Some(i) => (&path[..=i], &path[i + 1..]),
             None => ("", path.as_str()),
         };
+        // An extension is short; a long "extension" is part of the name.
         let (stem, ext) = match file.rfind('.') {
-            Some(i) if i > 0 => (&file[..i], &file[i..]),
+            Some(i) if i > 0 && file.len() - i <= 32 => (&file[..i], &file[i..]),
             _ => (file, ""),
         };
         let key = path.to_lowercase();
@@ -97,7 +98,8 @@ impl Unique {
             }
             let room = MAX_PATH.saturating_sub(dir.len() + suffix.len());
             truncate(&mut stem, room);
-            let cand = format!("{dir}{stem}{suffix}");
+            let mut cand = format!("{dir}{stem}{suffix}");
+            truncate(&mut cand, MAX_PATH);
             if self.seen.insert(cand.to_lowercase()) {
                 self.next.insert(key, n + 1);
                 return cand;
@@ -162,5 +164,9 @@ mod tests {
         for _ in 0..3 {
             assert!(u.take(deep.clone()).len() <= MAX_PATH);
         }
+        let long_ext = clean(&format!("a.{}", "x".repeat(1022)), "x");
+        u.take(long_ext.clone());
+        let second = u.take(long_ext.clone());
+        assert!(second.len() <= MAX_PATH && second != long_ext, "{}", second.len());
     }
 }

@@ -120,14 +120,26 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
     if timed_out {
         return Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of time");
     }
+    // Line 1 is the report, line 2 (optional) the body as Markdown. The
+    // report stands once it is complete, even if the body's conversion
+    // after it ended the child.
+    let mut lines = stdout.splitn(2, '\n');
+    let first = lines.next().unwrap_or("");
+    if let Ok(mut r) = serde_json::from_str::<Report>(first) {
+        if let Err(why) = sane(&r, out) {
+            return Report::failed(fam, "unpack.crashed", format!("the extraction's report is not usable: {why}"));
+        }
+        let ended_well = status.is_some_and(|s| s.success());
+        let md = lines.next().and_then(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok()).and_then(|v| v["md"].as_str().map(String::from));
+        match md {
+            Some(m) if ended_well && m.len() <= MAX_BODY_MD && !m.trim().is_empty() => r.body = Some(i3cm_unpack::Body::Text(m)),
+            Some(_) | None if r.body.is_none() && !ended_well => r.notes.push("the body could not be converted".into()),
+            _ => {}
+        }
+        return r;
+    }
     match (status, signal) {
-        (Some(s), _) if s.success() => match serde_json::from_str::<Report>(&stdout) {
-            Ok(r) => match sane(&r, out) {
-                Ok(()) => r,
-                Err(why) => Report::failed(fam, "unpack.crashed", format!("the extraction's report is not usable: {why}")),
-            },
-            Err(e) => Report::failed(fam, "unpack.crashed", format!("no report from the extraction: {e}")),
-        },
+        (Some(s), _) if s.success() => Report::failed(fam, "unpack.crashed", "no report from the extraction"),
         (_, Some(24)) => Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of CPU time"),
         (_, Some(25)) => Report::skipped(fam, &format!("{fam}.limit"), "an entry exceeded the file size limit"),
         (_, Some(sig)) => Report::failed(fam, "unpack.crashed", format!("the extraction ended on signal {sig} (out of memory or a parser fault){detail}")),
@@ -140,12 +152,35 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
 /// as `e-NNNNNN` inside the output directory, plain media types, names of
 /// bounded length.
 pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
+    use i3cm_unpack::EntryStatus as S;
+    if r.format.is_empty() || r.format.len() > 16 || !r.format.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        return Err("format".into());
+    }
+    if r.reason.as_deref().is_some_and(|x| x.len() > 64 || !x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')) {
+        return Err("reason".into());
+    }
+    if r.notes.len() > 200 || r.notes.iter().any(|n| n.len() > 2000) {
+        return Err("notes".into());
+    }
+    // The body comes as Markdown on its own line, never as HTML in the report.
+    match &r.body {
+        Some(i3cm_unpack::Body::Html(_)) => return Err("HTML body".into()),
+        Some(i3cm_unpack::Body::Text(t)) if t.len() > MAX_BODY_MD => return Err("body length".into()),
+        _ => {}
+    }
+    let mut files = std::collections::HashSet::new();
     for e in &r.entries {
         if let Some(f) = &e.file {
             let ok = f.len() == 8 && f.starts_with("e-") && f[2..].bytes().all(|b| b.is_ascii_digit());
-            if !ok || !out.join(f).is_file() {
+            // A plain file of its own, not a link the child could have set to
+            // anything the drone may read.
+            let plain = std::fs::symlink_metadata(out.join(f)).is_ok_and(|m| m.file_type().is_file());
+            if !ok || !plain || e.status != S::Ok || !files.insert(f.as_str()) {
                 return Err(format!("file {f:?}"));
             }
+        }
+        if e.modified.as_deref().is_some_and(|m| m.len() > 32 || !m.bytes().all(|b| b.is_ascii_digit() || b"-:T Z".contains(&b))) {
+            return Err("modified".into());
         }
         let mt_ok = e.media_type.len() <= 255 && e.media_type.contains('/') && e.media_type.bytes().all(|b| b.is_ascii_graphic());
         if !mt_ok {
@@ -160,6 +195,9 @@ pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Longest Markdown body taken from the child.
+pub const MAX_BODY_MD: usize = 2 << 20;
 
 /// `i3cm-drone --extract tnef|archive IN OUT LIMITS_JSON CPU_S MEMORY`: the
 /// child. Sets its own limits first, then extracts and prints the report.
@@ -181,21 +219,36 @@ pub fn child_main(args: &[String]) -> ! {
         fail(&format!("limits not set: {e}"));
     }
     let mut r = i3cm_unpack::extract(kind, Path::new(input), Path::new(out), limits);
-    // HTML of a body becomes Markdown here, inside the limits, not in the drone.
-    if let Some(i3cm_unpack::Body::Html(h)) = &r.body {
-        r.body = crate::worker::html_to_md(h).ok().filter(|m| !m.trim().is_empty()).map(i3cm_unpack::Body::Text);
-    }
-    match serde_json::to_string(&r) {
-        Ok(s) => {
-            println!("{s}");
-            std::process::exit(0)
+    // The report first, without an HTML body: should the conversion below
+    // fail hard, the entries are out already.
+    let html = match r.body.take() {
+        Some(i3cm_unpack::Body::Html(h)) => Some(h),
+        b => {
+            r.body = b;
+            None
         }
-        Err(e) => fail(&format!("report: {e}")),
+    };
+    let s = serde_json::to_string(&r).unwrap_or_else(|e| fail(&format!("report: {e}")));
+    {
+        use std::io::Write;
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{s}");
+        let _ = o.flush();
     }
+    // HTML of a body becomes Markdown here, inside the limits, not in the drone.
+    if let Some(h) = html {
+        if let Some(md) = crate::worker::html_to_md(&h).ok().filter(|m| !m.trim().is_empty()) {
+            println!("{}", serde_json::json!({ "md": md }));
+        }
+    }
+    std::process::exit(0)
 }
 
 #[cfg(target_os = "linux")]
 fn restrict(cpu_s: u64, memory: u64, file: u64) -> std::io::Result<()> {
+    // Ends with the drone; a killed drone leaves no extraction behind.
+    // SAFETY: prctl with a plain integer argument.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) };
     let set_soft_hard = |res, soft: u64, hard: u64| {
         let l = libc::rlimit { rlim_cur: soft as libc::rlim_t, rlim_max: hard as libc::rlim_t };
         // SAFETY: setrlimit with a valid pointer to a local struct.
@@ -342,6 +395,17 @@ mod tests {
             r.entries = vec![e(f, mt)];
             assert!(sane(&r, &d).is_err(), "{f} {mt}");
         }
+        // A link instead of a file, the same file twice, an HTML body.
+        std::os::unix::fs::symlink("/etc/hostname", d.join("e-000003")).unwrap();
+        r.entries = vec![e("e-000003", "text/plain")];
+        assert!(sane(&r, &d).is_err());
+        r.entries = vec![e("e-000001", "text/plain"), e("e-000001", "text/plain")];
+        assert!(sane(&r, &d).is_err());
+        r.entries = vec![e("e-000001", "text/plain")];
+        r.body = Some(i3cm_unpack::Body::Html("<p>x</p>".into()));
+        assert!(sane(&r, &d).is_err());
+        r.body = None;
+        assert!(sane(&r, &d).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
