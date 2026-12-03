@@ -380,6 +380,10 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted,
 
 /// Works on one locked job.
 pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted) -> Outcome {
+    if !crate::unpack::is_id(&job.object) {
+        let _ = client.release_lock(&job.lock);
+        return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
+    }
     let key = |op: &str| idempotency_key(&["job", &job.object, &job.lock, op]);
     let dir = work.join(format!("job-{}", job.object));
     let _ = std::fs::create_dir_all(&dir);
