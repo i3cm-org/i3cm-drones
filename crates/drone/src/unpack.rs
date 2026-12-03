@@ -405,7 +405,9 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         }
         res = finish(&body, "2");
     }
-    if permanent(&res) && body["outcome"] != closing {
+    // Unless the body is that last one already (its note says `drone.`).
+    let minimal = |b: &Value| b["note"].as_str().is_some_and(|n| n.starts_with("drone."));
+    if permanent(&res) && !minimal(&body) {
         let why = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
         body = json!({"id": job.object, "outcome": closing, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.finish_refused: {why}").chars().take(2000).collect::<String>()});
         if let Some(h) = &hash {
@@ -924,6 +926,20 @@ mod tests {
         assert_eq!(fin.len(), 3);
         assert!(fin[0].get("md").is_some() && fin[1].get("md").is_none());
         assert_eq!(fin[2]["outcome"], "skipped");
+        let _ = std::fs::remove_dir_all(&work);
+        // A skipped archive (an entry too large) refused for good: still a
+        // last, minimal finish.
+        let big = vec![b'x'; 100];
+        let z2 = zip_of(&[("a.txt", b"a"), ("big.bin", &big)]);
+        let (m, c, mut cfg, work) = setup(&z2);
+        cfg.limits.max_entry = 50;
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
+        m.queue("POST /v1/modules/dms/ops/finishUnpack", 422, r#"{"error_id":"dms.unpack_payload"}"#);
+        m.queue("POST /v1/modules/dms/ops/finishUnpack", 422, r#"{"error_id":"dms.unpack_payload"}"#);
+        run_one(&c, &cfg, &work, &job());
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin.len(), 3, "{fin:?}");
+        assert!(fin[2]["note"].as_str().unwrap().starts_with("drone.finish_refused"));
         let _ = std::fs::remove_dir_all(&work);
         // tenant.busy on the finish: waited out under the same lock.
         let (m, c, cfg, work) = setup(&z);
