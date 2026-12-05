@@ -123,6 +123,22 @@ docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
 
 `i3cm-runner install DIR` writes `DIR/i3cm-runner` (mode 0555) under a temporary name and renames it, so the file appears complete or not at all. The owner of `/target` carries over only to a volume that is new and empty when first mounted there; a volume created elsewhere first belongs to root and the install fails. The drone ends at once on SIGTERM: it is built to be killed at any point. `deploy/drones.json` describes each kind of drone for a starter: drone image, tool images by digest, size class, data volume, profiles of the drone account (provisional until the starter's schema is published).
 
+### Manifest
+
+`deploy/drones.json` lists the drone kinds for a container starter (`format: 2`), one entry per kind: the drone image, its tools by image name and version, size, data volume, secrets, stop grace and the profiles the drone account needs. It names no digest; a starter takes it from its signed list. Tested tool images:
+
+| Tool | Image | Version | Digest |
+|---|---|---|---|
+| ocrmypdf | `docker.io/jbarlow83/ocrmypdf` | v17.14.2 | `sha256:33dd0f1eebad5d54dad042f30bd700ca3e4bb48e8ff7386126b82b7031dc18ed` |
+| docling | `ghcr.io/docling-project/docling-serve-cpu` | v1.40.0 | `sha256:b41479e52136ae0d0d9aeb1fa68fcb49f022393b3b6472a080c3d7359c7052b6` |
+| soffice | `docker.io/collabora/code` | 26.04.6.2.1 | `sha256:a2f5d4e88addd46033d8440f7a13b82f7e6fe444bf8c6b5a3eadc789f0b5342b` |
+
+- The drone's settings (mode, worker, filter, operations) belong in `base:DroneConfig`, not in the manifest.
+- Every kind needs its data volume: the drone keeps its work directory there (downloads, results, journal).
+- `smtp`: its hosts are data (`mail:Mailbox.smtpServer`), so the manifest asks only for a frame (`egressDynamic`, port 465); the hosts are granted per deployment. A starter that routes TLS by name passes only implicit TLS, although the drone also knows STARTTLS (587).
+- `secrets` names what the deployment must provide; the starter writes each as a file. The keys of signed worker packages are not a secret and not declared: the starter adds them to every drone (`/run/secrets/trusted-keys`, root's or the drone's, not writable by group or others).
+- The drone ends at once on SIGTERM, so `stopGrace` is only an upper bound.
+
 ## Deployment
 
 **Isolation per task.** Run the runner as root inside its container (no `--user`). It then gives every task a fresh UID (40000–59999, `I3CM_RUNNER_UID_BASE` moves the range) and the task's working directory below `/work` with mode 700; the command runs under that UID with `no_new_privs`, and the spool is root's with mode 700. A tool that reads files it was not given (TeX `\input`, office macros, crafted documents) sees neither other tasks nor what they uploaded (tested with TeX Live, collabora/code, docling and OCRmyPDF); files everybody may read, such as `/etc/passwd`, stay readable. Mount `/work` as `tmpfs` with `mode=711`, and start images that set a `USER` of their own (docling, collabora/code, OCRmyPDF) with `--user 0:0`. Files the drone places are root's (directories 700, files 600) until their task gets them. Without root (or with `I3CM_RUNNER_ISOLATE=0`) tasks share one user, and the runner warns at start; then use one runner per drone and tenant.
