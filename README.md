@@ -121,7 +121,7 @@ docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
   -v i3cm-runner:/target ghcr.io/i3cm-org/i3cm-drone:TAG install /target
 ```
 
-`i3cm-runner install DIR` writes `DIR/i3cm-runner` (mode 0555) under a temporary name and renames it, so the file appears complete or not at all. The owner of `/target` carries over only to a volume that is new and empty when first mounted there; a volume created elsewhere first belongs to root and the install fails. The drone ends at once on SIGTERM: it is built to be killed at any point. `deploy/drones.json` describes each kind of drone for a starter: drone image, tool images by digest, size class, data volume, profiles of the drone account (provisional until the starter's schema is published).
+`i3cm-runner install DIR` writes `DIR/i3cm-runner` (mode 0555) under a temporary name and renames it, so the file appears complete or not at all. The owner of `/target` carries over only to a volume that is new and empty when first mounted there; a volume created elsewhere first belongs to root and the install fails. The drone ends at once on SIGTERM: it is built to be killed at any point. `deploy/drones.json` describes each kind of drone for a starter (see *Manifest*).
 
 ### Manifest
 
@@ -136,7 +136,7 @@ docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
 - The drone's settings (mode, worker, filter, operations) belong in `base:DroneConfig`, not in the manifest.
 - Every kind needs its data volume: the drone keeps its work directory there (downloads, results, journal).
 - `smtp`: its hosts are data (`mail:Mailbox.smtpServer`), so the manifest asks only for a frame (`egressDynamic`, port 465); the hosts are granted per deployment. A starter that routes TLS by name passes only implicit TLS, although the drone also knows STARTTLS (587).
-- `secrets` names what the deployment must provide; the starter writes each as a file. The keys of signed worker packages are not a secret and not declared: the starter adds them to every drone (`/run/secrets/trusted-keys`, root's or the drone's, not writable by group or others).
+- `secrets` names what the deployment must provide; the starter writes each as a file (`/run/secrets/secret.<name>`, mode 0400): for `smtp` the secrets file described under *Importers*, passed as `--secrets /run/secrets/secret.smtp-credentials`. The keys of signed worker packages are not a secret and not declared: the starter adds them to every drone (`/run/secrets/trusted-keys`, root's or the drone's, not writable by group or others).
 - The drone ends at once on SIGTERM, so `stopGrace` is only an upper bound.
 
 ## Deployment
