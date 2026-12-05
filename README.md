@@ -121,7 +121,7 @@ docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
   -v i3cm-runner:/target ghcr.io/i3cm-org/i3cm-drone:TAG install /target
 ```
 
-`i3cm-runner install DIR` writes `DIR/i3cm-runner` (mode 0555) under a temporary name and renames it, so the file appears complete or not at all. `deploy/drones.json` describes each kind of drone for a starter: drone image, tool images by digest, size class, data volume, profiles of the drone account (provisional until the starter's schema is published).
+`i3cm-runner install DIR` writes `DIR/i3cm-runner` (mode 0555) under a temporary name and renames it, so the file appears complete or not at all. The owner of `/target` carries over only to a volume that is new and empty when first mounted there; a volume created elsewhere first belongs to root and the install fails. The drone ends at once on SIGTERM: it is built to be killed at any point. `deploy/drones.json` describes each kind of drone for a starter: drone image, tool images by digest, size class, data volume, profiles of the drone account (provisional until the starter's schema is published).
 
 ## Deployment
 

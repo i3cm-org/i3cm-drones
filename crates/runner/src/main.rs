@@ -61,20 +61,26 @@ fn install(dir: &Path) -> std::io::Result<std::path::PathBuf> {
     let me = std::env::current_exe()?;
     let data = std::fs::read(&me)?;
     let dest = dir.join("i3cm-runner");
-    let tmp = dir.join(format!(".i3cm-runner.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    // The pid is 1 in every container: the name also carries the time, and
+    // create_new never takes over another installer's file.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = dir.join(format!(".i3cm-runner.{}.{nanos}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     let res = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(&data)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o555))?;
         f.sync_all()?;
-        std::fs::rename(&tmp, &dest)?;
-        std::fs::File::open(dir)?.sync_all()
+        std::fs::rename(&tmp, &dest)
     })();
-    if res.is_err() {
+    if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    res.map(|_| dest)
+    // Some file systems refuse fsync on a directory; the file is in place.
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        eprintln!("i3cm-runner: install: sync of {}: {e}", dir.display());
+    }
+    Ok(dest)
 }
 
 fn config() -> Config {
@@ -85,7 +91,7 @@ fn config() -> Config {
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("install") {
-        let Some(dir) = args.get(1).filter(|_| args.len() == 2) else {
+        let Some(dir) = args.get(1).filter(|d| args.len() == 2 && !d.starts_with('-')) else {
             eprintln!("usage: i3cm-runner install DIR");
             std::process::exit(2);
         };

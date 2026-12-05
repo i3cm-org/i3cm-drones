@@ -1,11 +1,15 @@
 # Builds the drone image for amd64 and arm64 on a version tag and pushes it to
 # ghcr.io/i3cm-org/i3cm-drone. Signing with cosign follows once its key is set
-# up; until then the image is not admitted by i3cm-start.
+# up; a starter that checks signatures does not admit the image until then.
 name: image
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]*"]
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,20 +26,28 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
           rustup target add ${{ matrix.target }} wasm32-wasip2
+      - name: Version matches the tag
+        run: |
+          v=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print({p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="i3cm-runner"}.pop())')
+          test "v$v" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} but version $v"; exit 1; }
       - name: Test
         run: cargo test --locked --workspace
       - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --locked --release --target ${{ matrix.target }} -p i3cm-drone -p i3cm-runner
           mkdir -p bin/${{ matrix.arch }}
           cp target/${{ matrix.target }}/release/i3cm-drone target/${{ matrix.target }}/release/i3cm-runner bin/${{ matrix.arch }}/
-          ! file bin/${{ matrix.arch }}/* | grep -q "dynamically linked"
+          if file bin/${{ matrix.arch }}/* | grep -q "dynamically linked"; then echo "not static"; exit 1; fi
           bin/${{ matrix.arch }}/i3cm-runner --version
       - uses: actions/upload-artifact@v4
         with:
@@ -46,6 +58,7 @@ jobs:
   image:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write

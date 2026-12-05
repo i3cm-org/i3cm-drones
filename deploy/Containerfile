@@ -1,13 +1,14 @@
 # The drone image: i3cm-drone and i3cm-runner, static, no shell, no CA bundle
-# (both carry their TLS roots). Built by .github/workflows/image.yml from
+# (the drone carries its TLS roots; the runner speaks no TLS). Built by .github/workflows/image.yml from
 # binaries made beforehand: bin/<arch>/i3cm-drone and bin/<arch>/i3cm-runner.
 #
 # The runner goes into tool containers through a read-only volume, filled once
 # from this image:  i3cm-runner install /target
 # /target exists, empty and owned by 10001, so that a new volume mounted there
-# takes over that owner and the runner can write into it.
-FROM busybox:1.37 AS dirs
-RUN mkdir -p /out/target && chown 10001:10001 /out/target && chmod 0755 /out/target
+# takes over that owner and the runner can write into it. /tmp (1777) is for
+# small temporary files; a starter usually mounts a tmpfs there.
+FROM --platform=$BUILDPLATFORM busybox:1.37 AS dirs
+RUN mkdir -p /out/target /out/tmp && chown 10001:10001 /out/target && chmod 0755 /out/target && chmod 1777 /out/tmp
 
 FROM scratch
 ARG TARGETARCH

@@ -505,10 +505,22 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
     }
 }
 
+extern "C" fn on_term(_: libc::c_int) {
+    // SAFETY: async-signal-safe exit. The drone is built to be killed at any
+    // point (journal, leases that run out, finishes kept on disk), so a stop
+    // need not wait: as PID 1 in a container it would otherwise ignore SIGTERM.
+    unsafe { libc::_exit(143) }
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
     if raw.get(1).map(String::as_str) == Some(container::EXTRACT_ARG) {
         container::child_main(&raw[2..]);
+    }
+    // SAFETY: installing a plain handler for SIGTERM/SIGINT.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
     }
     let mut a = parse_args();
     if a.mode == "unpack" {
