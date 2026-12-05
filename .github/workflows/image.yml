@@ -94,7 +94,13 @@ jobs:
             org.opencontainers.image.source=https://github.com/i3cm-org/i3cm-drones
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.licenses=Apache-2.0
-      - uses: sigstore/cosign-installer@v3
+      - name: Digest
+        run: echo "ghcr.io/i3cm-org/i3cm-drone@${{ steps.push.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"
+      # cosign v2 on purpose: its signature lies under the tag sha256-<digest>.sig,
+      # where a starter looks for it; cosign v3 stores it elsewhere.
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: v2.6.6
       - name: Sign
         env:
           COSIGN_KEY: ${{ secrets.I3CM_COSIGN_KEY }}
@@ -102,7 +108,6 @@ jobs:
           IMAGE: ghcr.io/i3cm-org/i3cm-drone@${{ steps.push.outputs.digest }}
         run: |
           test -n "$COSIGN_KEY" || { echo "cosign key missing"; exit 1; }
+          test -n "$COSIGN_PASSWORD" || { echo "cosign password missing"; exit 1; }
           cosign sign --yes --key env://COSIGN_KEY --tlog-upload=false "$IMAGE"
           cosign verify --key deploy/cosign.pub --insecure-ignore-tlog=true "$IMAGE" > /dev/null
-      - name: Digest
-        run: echo "ghcr.io/i3cm-org/i3cm-drone@${{ steps.push.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"
