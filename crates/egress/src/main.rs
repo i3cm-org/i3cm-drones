@@ -21,8 +21,8 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +34,8 @@ const MAX_HELLO: usize = 20 * 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often a waiting direction looks whether the other one still moves.
+const TICK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq)]
 enum Mode {
@@ -119,6 +121,24 @@ fn parse_args(v: &[String]) -> Result<Mode, String> {
     }
 }
 
+/// A stream read against one deadline for all reads together, so a client
+/// that sends a byte now and then cannot hold the connection.
+struct Deadline<'a> {
+    s: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.s.set_read_timeout(Some(left))?;
+        (&mut &*self.s).read(buf)
+    }
+}
+
 /// Reads the TLS records that carry the ClientHello; gives the bytes read
 /// (to be passed on unchanged) and the server name.
 fn read_hello(r: &mut impl Read) -> Result<(Vec<u8>, String), &'static str> {
@@ -147,15 +167,17 @@ fn read_hello(r: &mut impl Read) -> Result<(Vec<u8>, String), &'static str> {
                 return Err("ClientHello too large");
             }
             if hs.len() >= need {
-                let name = sni(&hs[4..need]).ok_or("no server name")?;
-                return Ok((raw, name));
+                return match sni(&hs[4..need]) {
+                    None => Err("no server name"),
+                    Some(n) => host_name(n).map(|n| (raw, n)).ok_or("invalid server name"),
+                };
             }
         }
     }
 }
 
-/// The host name of the server_name extension of a ClientHello body.
-fn sni(b: &[u8]) -> Option<String> {
+/// The host name of the server_name extension of a ClientHello body, as sent.
+fn sni(b: &[u8]) -> Option<&str> {
     let mut p = 2 + 32; // version, random
     let skip = |p: &mut usize, w: usize| -> Option<()> {
         let n = match w {
@@ -184,7 +206,7 @@ fn sni(b: &[u8]) -> Option<String> {
                 let l = u16::from_be_bytes([list[q + 1], list[q + 2]]) as usize;
                 let name = list.get(q + 3..q + 3 + l)?;
                 if list[q] == 0 {
-                    return host_name(std::str::from_utf8(name).ok()?);
+                    return Some(std::str::from_utf8(name).unwrap_or("\u{fffd}"));
                 }
                 q += 3 + l;
             }
@@ -218,14 +240,11 @@ fn public(ip: IpAddr) -> bool {
             if let Some(v4) = a.to_ipv4_mapped() {
                 return public(IpAddr::V4(v4));
             }
+            // Global unicast 2000::/3 only, without Teredo 2001::/32,
+            // documentation 2001:db8::/32 and 3fff::/20, 6to4 2002::/16;
+            // NAT64 64:ff9b::/96 and all else lie outside 2000::/3.
             let s = a.segments();
-            !(a.is_loopback()
-                || a.is_unspecified()
-                || a.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] == 0x2001 && s[1] == 0x0db8)
-                || a == Ipv6Addr::from([0, 0, 0, 0, 0, 0, 0, 1]))
+            (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8)) && s[0] != 0x2002 && (s[0] & 0xfff0) != 0x3ff0
         }
     }
 }
@@ -236,33 +255,66 @@ fn connect(name: &str, port: u16, only_public: bool) -> Result<TcpStream, &'stat
     if usable.is_empty() {
         return Err(if addrs.is_empty() { "name not resolved" } else { "no public address" });
     }
-    usable.iter().find_map(|a| TcpStream::connect_timeout(a, CONNECT_TIMEOUT).ok()).ok_or("target not reachable")
+    let until = Instant::now() + CONNECT_TIMEOUT;
+    for a in usable {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Ok(t) = TcpStream::connect_timeout(a, left) {
+            return Ok(t);
+        }
+    }
+    Err("target not reachable")
 }
 
-/// Copies both ways until both sides are done or idle; gives the bytes
-/// towards the target and from it.
+/// Copies both ways until both sides are done, or until neither has moved
+/// for the idle time; gives the bytes towards the target and from it. A
+/// silent direction does not end a busy one.
 fn pump(client: TcpStream, target: TcpStream) -> (u64, u64) {
+    let started = Instant::now();
+    let last = Arc::new(AtomicU64::new(0));
     for s in [&client, &target] {
-        let _ = s.set_read_timeout(Some(IDLE_TIMEOUT));
+        let _ = s.set_read_timeout(Some(TICK));
+        let _ = s.set_write_timeout(Some(IDLE_TIMEOUT));
         let _ = s.set_nodelay(true);
     }
     let one_way = |mut from: TcpStream, mut to: TcpStream| {
-        std::thread::spawn(move || {
+        let last = last.clone();
+        std::thread::Builder::new().spawn(move || {
             let mut n = 0u64;
             let mut buf = vec![0u8; 16 * 1024];
             loop {
                 match from.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        // A real end: pass the half-close on.
+                        let _ = to.shutdown(Shutdown::Write);
+                        break;
+                    }
                     Ok(k) => {
                         if to.write_all(&buf[..k]).is_err() {
+                            let _ = from.shutdown(Shutdown::Both);
+                            let _ = to.shutdown(Shutdown::Both);
                             break;
                         }
                         n += k as u64;
+                        last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                        let idle = started.elapsed().as_millis() as u64 - last.load(Ordering::Relaxed);
+                        if idle >= IDLE_TIMEOUT.as_millis() as u64 {
+                            let _ = from.shutdown(Shutdown::Both);
+                            let _ = to.shutdown(Shutdown::Both);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = from.shutdown(Shutdown::Both);
+                        let _ = to.shutdown(Shutdown::Both);
+                        break;
                     }
                 }
             }
-            let _ = to.shutdown(Shutdown::Write);
-            let _ = from.shutdown(Shutdown::Read);
             n
         })
     };
@@ -271,7 +323,8 @@ fn pump(client: TcpStream, target: TcpStream) -> (u64, u64) {
     };
     let up = one_way(client, target);
     let down = one_way(t2, c2);
-    (up.join().unwrap_or(0), down.join().unwrap_or(0))
+    let join = |h: io::Result<std::thread::JoinHandle<u64>>| h.ok().and_then(|h| h.join().ok()).unwrap_or(0);
+    (join(up), join(down))
 }
 
 fn now_utc() -> String {
@@ -311,10 +364,10 @@ fn log(l: &Line) {
     let _ = o.flush();
 }
 
-fn serve_out(mut c: TcpStream, port: u16, allow: &BTreeSet<(String, u16)>) {
+fn serve_out(c: TcpStream, port: u16, allow: &BTreeSet<(String, u16)>) {
     let started = Instant::now();
-    let _ = c.set_read_timeout(Some(HELLO_TIMEOUT));
-    let (hello, name) = match read_hello(&mut c) {
+    let read = read_hello(&mut Deadline { s: &c, until: started + HELLO_TIMEOUT });
+    let (hello, name) = match read {
         Ok(x) => x,
         Err(e) => return log(&Line { mode: "out", sni: None, port, refused: Some(e), bytes: (0, 0), started }),
     };
@@ -323,6 +376,7 @@ fn serve_out(mut c: TcpStream, port: u16, allow: &BTreeSet<(String, u16)>) {
         return line(Some("not allowed"), (0, 0));
     }
     let mut t = match connect(&name, port, true) {
+        Ok(t) if t.set_write_timeout(Some(IDLE_TIMEOUT)).is_err() => return line(Some("target not reachable"), (0, 0)),
         Ok(t) => t,
         Err(e) => return line(Some(e), (0, 0)),
     };
@@ -342,20 +396,48 @@ fn serve_relay(c: TcpStream, to: &(String, u16)) {
     }
 }
 
+/// Gives a slot back however the connection ends.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Logs a refusal at the limit at most once a second.
+fn log_limit(port: u16) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if LAST.swap(now, Ordering::Relaxed) != now {
+        log(&Line { mode: "limit", sni: None, port, refused: Some("too many connections"), bytes: (0, 0), started: Instant::now() });
+    }
+}
+
 fn accept_loop(l: TcpListener, live: Arc<AtomicUsize>, serve: Arc<dyn Fn(TcpStream, u16) + Send + Sync>) {
     let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
     for c in l.incoming() {
-        let Ok(c) = c else { continue };
+        let Ok(c) = c else {
+            // e.g. out of file descriptors: do not spin
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             live.fetch_sub(1, Ordering::SeqCst);
-            log(&Line { mode: "limit", sni: None, port, refused: Some("too many connections"), bytes: (0, 0), started: Instant::now() });
+            log_limit(port);
             continue;
         }
-        let (live, serve) = (live.clone(), serve.clone());
-        std::thread::spawn(move || {
-            serve(c, port);
-            live.fetch_sub(1, Ordering::SeqCst);
-        });
+        let slot = Slot(live.clone());
+        let serve = serve.clone();
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _slot = slot;
+                serve(c, port);
+            })
+            .is_err()
+        {
+            log_limit(port);
+        }
     }
 }
 
@@ -385,6 +467,7 @@ fn main() {
         })
     };
     let live = Arc::new(AtomicUsize::new(0));
+    let (ended, any_end) = std::sync::mpsc::channel::<()>();
     let mut threads = Vec::new();
     match mode {
         Mode::Out { allow, listen } => {
@@ -394,19 +477,27 @@ fn main() {
                 let l = bind(SocketAddr::new(listen, p));
                 let allow = allow.clone();
                 let serve: Arc<dyn Fn(TcpStream, u16) + Send + Sync> = Arc::new(move |c, port| serve_out(c, port, &allow));
-                let live = live.clone();
-                threads.push(std::thread::spawn(move || accept_loop(l, live, serve)));
+                let (live, ended) = (live.clone(), ended.clone());
+                threads.push(std::thread::spawn(move || {
+                    accept_loop(l, live, serve);
+                    let _ = ended.send(());
+                }));
             }
         }
         Mode::Relay { listen, to } => {
             let l = bind(listen);
             let serve: Arc<dyn Fn(TcpStream, u16) + Send + Sync> = Arc::new(move |c, _| serve_relay(c, &to));
-            threads.push(std::thread::spawn(move || accept_loop(l, live, serve)));
+            let ended = ended.clone();
+            threads.push(std::thread::spawn(move || {
+                accept_loop(l, live, serve);
+                let _ = ended.send(());
+            }));
         }
     }
-    for t in threads {
-        let _ = t.join();
-    }
+    drop(ended);
+    // A listener that ends (or panics, dropping its sender) ends the program.
+    let _ = any_end.recv();
+    eprintln!("i3cm-egress: a listener ended");
     std::process::exit(2);
 }
 
@@ -461,8 +552,8 @@ mod tests {
         let h = hello(Some("imap.example.org"), 7);
         assert_eq!(read_hello(&mut &h[..]).unwrap().1, "imap.example.org", "split over records");
         assert_eq!(read_hello(&mut &hello(None, 16384)[..]), Err("no server name"));
-        assert_eq!(read_hello(&mut &hello(Some("192.0.2.1"), 16384)[..]), Err("no server name"));
-        assert_eq!(read_hello(&mut &hello(Some("*.example.org"), 16384)[..]), Err("no server name"));
+        assert_eq!(read_hello(&mut &hello(Some("192.0.2.1"), 16384)[..]), Err("invalid server name"));
+        assert_eq!(read_hello(&mut &hello(Some("*.example.org"), 16384)[..]), Err("invalid server name"));
         assert_eq!(read_hello(&mut &b"EHLO x\r\n"[..]), Err("no TLS handshake"));
         let h = hello(Some("imap.example.org"), 16384);
         assert_eq!(read_hello(&mut &h[..h.len() - 1]), Err("ClientHello cut off"));
@@ -496,12 +587,61 @@ mod tests {
 
     #[test]
     fn only_public_addresses() {
-        for a in ["10.1.2.3", "172.16.0.1", "192.168.1.243", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "198.18.0.1", "192.0.2.5", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2001:db8::1"] {
+        for a in ["10.1.2.3", "172.16.0.1", "192.168.1.243", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "198.18.0.1", "192.0.2.5", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2001:db8::1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2001:0:4136:e378::1", "fec0::1", "100::1", "::a9fe:a9fe", "3fff::1"] {
             assert!(!public(a.parse().unwrap()), "{a}");
         }
         for a in ["1.1.1.1", "185.199.108.153", "2a00:1450:4001:80b::200e", "::ffff:8.8.8.8"] {
             assert!(public(a.parse().unwrap()), "{a}");
         }
+    }
+
+    #[test]
+    fn a_slow_client_hello_meets_one_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(a).unwrap();
+            for b in hello(Some("imap.example.org"), 16384) {
+                if c.write_all(&[b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let (s, _) = l.accept().unwrap();
+        let t = Instant::now();
+        let r = read_hello(&mut Deadline { s: &s, until: Instant::now() + Duration::from_millis(500) });
+        assert!(r.is_err() && t.elapsed() < Duration::from_secs(2));
+        drop(s);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_direction_does_not_end_a_busy_one() {
+        // the client sends one request, then only reads a reply that comes in pieces
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ta = target.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = target.accept().unwrap();
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).unwrap();
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(300));
+                s.write_all(b"x").unwrap();
+            }
+        });
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fa = front.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (c, _) = front.accept().unwrap();
+            pump(c, TcpStream::connect(ta).unwrap());
+        });
+        let mut c = TcpStream::connect(fa).unwrap();
+        c.write_all(b"q").unwrap();
+        c.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"xxx", "a half-close of the client keeps the reply coming");
     }
 
     #[test]
