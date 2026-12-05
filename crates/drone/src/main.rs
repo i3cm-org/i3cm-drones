@@ -40,7 +40,8 @@
 //!                   limit as failed, --echo-sha256 the first input's sha256 back with the
 //!                   done op, --retry-ids ID,ID refusals reported as retry; the worker
 //!                   is a component (worker:/wasm:)
-//!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min])
+//!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min]
+//!                    [--smtp-connections 4] [--smtp-held 64])
 //!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat).
 //!        --mode unpack (with --core): archives of --filter (default @dms:needsUnpack) become
 //!                   parts through --parts-op (dms:addParts, --batch N parts per call, at most 50),
@@ -105,6 +106,8 @@ struct Args {
     smtp_plain_hosts: Vec<String>,
     smtp_rate: u32,
     smtp_rate_max: u32,
+    smtp_connections: usize,
+    smtp_held: usize,
     smtp_ca: Option<PathBuf>,
     docling_args: Vec<String>,
     relative_floor: f64,
@@ -148,6 +151,8 @@ fn parse_args() -> Args {
         smtp_plain_hosts: vec![],
         smtp_rate: 30,
         smtp_rate_max: 600,
+        smtp_connections: 4,
+        smtp_held: 64,
         smtp_ca: None,
         docling_args: vec![],
         relative_floor: relative::DEFAULT_FACTOR,
@@ -211,6 +216,8 @@ fn parse_args() -> Args {
             "--median-wpp" => a.median_wpp = Some(val.parse().ok().filter(|m: &f64| *m > 0.0).unwrap_or_else(|| die("--median-wpp N (N > 0)"))),
             "--docling-lang" => a.docling_lang = val,
             "--smtp-ca" => a.smtp_ca = Some(val.into()),
+            "--smtp-connections" => a.smtp_connections = val.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| die("--smtp-connections N (SMTP connections at once, N ≥ 1)")),
+            "--smtp-held" => a.smtp_held = val.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| die("--smtp-held N (send jobs locked at once, N ≥ 1)")),
             "--smtp-rate-max" => a.smtp_rate_max = val.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| die("--smtp-rate-max N (highest sendRate a mailbox may set, mails per minute)")),
             "--smtp-rate" => a.smtp_rate = val.parse().unwrap_or_else(|_| die("--smtp-rate N (mails per minute for a mailbox without sendRate)")),
             "--soffice" => a.soffice = val,
@@ -437,10 +444,10 @@ fn job_mode(a: &Args) -> ! {
         if a.secrets.as_os_str().is_empty() {
             die("--worker smtp needs --secrets FILE (credentialRef → password, mode 0600)");
         }
-        let sender = smtp::SmtpSender::new(&a.secrets, &a.out.join("journal"), a.smtp_plain_hosts.clone(), a.smtp_rate, a.smtp_rate_max, a.smtp_ca.as_deref()).unwrap_or_else(|e| die(&format!("smtp: {e}")));
+        let sender = smtp::SmtpSender::new(&a.secrets, &a.out.join("journal"), a.smtp_plain_hosts.clone(), a.smtp_rate, a.smtp_rate_max, a.smtp_ca.as_deref()).unwrap_or_else(|e| die(&format!("smtp: {e}"))).with_connections(a.smtp_connections);
         cfg.worker = "smtp".into();
         eprintln!("i3cm-drone: job mode, filter {}, smtp, ops {} / {} / {}", cfg.filter, cfg.input_op, cfg.done_op, cfg.fail_op);
-        let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Smtp(&sender), &work, deadline, &stop);
+        let (done, failed, infra) = job::run_lanes(&client, &cfg, &sender, &work, deadline, &stop, a.smtp_held);
         eprintln!("i3cm-drone: job mode done: {done} sent, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
     }

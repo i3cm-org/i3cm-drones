@@ -79,6 +79,20 @@ pub struct SmtpSender {
     min_gap: Duration,
     /// Per mailbox: when its next send may start.
     next: Mutex<HashMap<String, Instant>>,
+    /// SMTP connections open now, and at most (`--smtp-connections`).
+    open: Mutex<usize>,
+    closed: std::sync::Condvar,
+    max_open: usize,
+}
+
+/// One of the sender's SMTP connections in use.
+struct Connection<'a>(&'a SmtpSender);
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        *self.0.open.lock().unwrap() -= 1;
+        self.0.closed.notify_one();
+    }
 }
 
 /// Longest gap a mailbox's rate may set, in seconds (a rate of 1/min).
@@ -140,7 +154,26 @@ impl SmtpSender {
             gap: Duration::from_secs_f64(60.0 / per_minute.max(1) as f64),
             min_gap: Duration::from_secs_f64(60.0 / max_per_minute.max(1) as f64),
             next: Mutex::new(HashMap::new()),
+            open: Mutex::new(0),
+            closed: std::sync::Condvar::new(),
+            max_open: 4,
         })
+    }
+
+    /// At most `n` SMTP connections at once (at least one).
+    pub fn with_connections(mut self, n: usize) -> SmtpSender {
+        self.max_open = n.max(1);
+        self
+    }
+
+    /// Waits for a free connection; it is free again when the guard drops.
+    fn connection(&self) -> Connection<'_> {
+        let mut open = self.open.lock().unwrap();
+        while *open >= self.max_open {
+            open = self.closed.wait(open).unwrap();
+        }
+        *open += 1;
+        Connection(self)
     }
 
     /// Time between two sends through a mailbox: from its rate, at least
@@ -232,6 +265,8 @@ impl SmtpSender {
                 std::thread::sleep(wait);
             }
         }
+        // Only then a connection: waiting for a slot holds none.
+        let _connection = self.connection();
         let tls = || {
             let mut b = TlsParameters::builder(mb.host.clone());
             if let Some(pem) = &self.ca {
@@ -415,6 +450,24 @@ pub(crate) mod tests {
         let ahead = next.duration_since(t);
         assert!(ahead >= Duration::from_secs(60) && ahead < Duration::from_secs(65), "{ahead:?}");
         assert_eq!(s.gap_for(&Mailbox { rate: None, ..mb(1) }), s.gap);
+    }
+
+    #[test]
+    fn connections_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("smtp-conn-{}", std::process::id()));
+        let s = sender(&dir).with_connections(1);
+        let first = s.connection();
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                let t = Instant::now();
+                let _c = s.connection();
+                t.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+            assert!(h.join().unwrap() >= Duration::from_millis(250));
+        });
+        assert_eq!(*s.open.lock().unwrap(), 0);
     }
 
     #[test]

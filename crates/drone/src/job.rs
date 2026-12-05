@@ -22,7 +22,7 @@ use i3cm_core_client::{idempotency_key, Client, Error, Granted};
 use i3cm_worker_host::{Input, RunError, Tools, Verdict};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -383,21 +383,36 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted,
     Ok(Value::Object(body))
 }
 
+/// The idempotency key of one step of a locked job.
+fn job_key(job: &Granted, op: &str) -> String {
+    idempotency_key(&["job", &job.object, &job.lock, op])
+}
+
+/// The job's input, from the module's input op.
+fn fetch_input(client: &Client, cfg: &JobConfig, job: &Granted) -> Result<Value, Step> {
+    let (m, op) = split_op(&cfg.input_op);
+    client.module_op(m, op, &json!({"id": job.object}), &job_key(job, "input"), Some((&job.lock, false))).map(|r| r.body).map_err(|e| infra_or_fail(e, &cfg.input_op))
+}
+
 /// Works on one locked job.
 pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted) -> Outcome {
     if !crate::unpack::is_id(&job.object) {
         let _ = client.release_lock(&job.lock);
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
     }
-    let key = |op: &str| idempotency_key(&["job", &job.object, &job.lock, op]);
+    let _keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
+    let r = fetch_input(client, cfg, job).and_then(|input| execute(client, cfg, exec, work, job, &input));
+    finish(client, cfg, exec, job, r)
+}
+
+/// Runs the executor on a job's input; the body for the done op.
+fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted, input: &Value) -> Result<Value, Step> {
     let dir = work.join(format!("job-{}", job.object));
     let _ = std::fs::create_dir_all(&dir);
-    let _keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
+    let key = |op: &str| job_key(job, op);
     let r = (|| -> Result<Value, Step> {
-        let (m, op) = split_op(&cfg.input_op);
-        let input = client.module_op(m, op, &json!({"id": job.object}), &key("input"), Some((&job.lock, false))).map_err(|e| infra_or_fail(e, &cfg.input_op))?;
         let own = exec.name();
-        let named = input.body["worker"].as_str();
+        let named = input["worker"].as_str();
         // A send job (mail:sendJob) need not name its executor.
         if named.map(|n| n != own).unwrap_or(!matches!(exec, Executor::Smtp(_))) {
             return Err(Step::Fail(fail("drone.worker_mismatch", format!("the job names worker {named:?}, this drone runs {own:?}"))));
@@ -406,17 +421,23 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         base.insert("id".into(), json!(job.object));
         base.insert("status".into(), json!(cfg.done_status));
         if cfg.echo_sha256 {
-            if let Some(sha) = input.body["inputs"][0]["sha256"].as_str() {
+            if let Some(sha) = input["inputs"][0]["sha256"].as_str() {
                 base.insert("sha256".into(), json!(sha));
             }
         }
         match exec {
-            Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), &input.body, &dir, base, &key("upload")),
-            Executor::Smtp(sender) => smtp_result(client, sender, &job.object, &input.body, base),
-            Executor::Tnef(ex) => tnef_result(client, ex, job, &input.body, &dir, base),
+            Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), input, &dir, base, &key("upload")),
+            Executor::Smtp(sender) => smtp_result(client, sender, &job.object, input, base),
+            Executor::Tnef(ex) => tnef_result(client, ex, job, input, &dir, base),
         }
     })();
     let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+/// Reports a job's result (done op or fail op) and releases what is left.
+fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: Result<Value, Step>) -> Outcome {
+    let key = |op: &str| job_key(job, op);
     let report = |op_name: &str, body: &Value| {
         let (m, op) = split_op(op_name);
         client.module_op(m, op, body, &key(op_name), Some((&job.lock, true))).map(|_| ())
@@ -511,73 +532,47 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
     }
 }
 
-/// Works on jobs until the deadline or `stop`; waits on the filter's events
-/// when nothing is free. Answers (done, failed, infrastructure errors).
-pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
-    let (mut done, mut failed, mut infra) = (0, 0, 0);
-    let denials = i3cm_core_client::Denials::default();
-    let mut cursor: Option<String> = None;
-    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-        let grants = match client.lock_by_filter(&cfg.filter, 1, cfg.ttl) {
-            Ok(g) => g,
-            // Any refusal of the filter itself holds for every job.
-            Err(e @ Error::Auth { .. }) => {
-                eprintln!("job: lock {}: {e}; stopping", cfg.filter);
-                stop.store(true, Ordering::Relaxed);
-                break;
-            }
-            Err(e) => {
-                eprintln!("job: lock {}: {e:?}", cfg.filter);
-                infra += 1;
-                std::thread::sleep(Duration::from_secs(10));
-                continue;
-            }
-        };
-        let Some(job) = grants.into_iter().next() else {
-            // At most 55 s: then the lock filter is asked again, so jobs whose
-            // waiting time ran out come back without an event.
-            let ev_filter = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
-            match client.wait_events(ev_filter, cursor.as_deref(), 55) {
-                Ok(ev) => cursor = ev.next.or(cursor),
-                Err(e) if e.error_id() == "events.gone" => cursor = None,
-                Err(e @ Error::Auth { .. }) => {
-                    eprintln!("job: events {ev_filter}: {e}; stopping");
-                    stop.store(true, Ordering::Relaxed);
-                    break;
-                }
-                Err(_) => std::thread::sleep(Duration::from_secs(10)),
-            }
-            continue;
-        };
-        let t = Instant::now();
-        match run_one(client, cfg, exec, work, &job) {
+/// What a run did; shared by the threads of a send run.
+#[derive(Default)]
+struct Tally {
+    done: AtomicUsize,
+    failed: AtomicUsize,
+    infra: AtomicUsize,
+    denials: i3cm_core_client::Denials,
+}
+
+impl Tally {
+    /// Counts one job's outcome and waits as it asks (after a retry or an
+    /// infrastructure error); sets `stop` when the drone has to stop.
+    fn note(&self, job: &Granted, o: Outcome, t: Instant, deadline: Instant, stop: &AtomicBool) {
+        match o {
             Outcome::Done => {
-                done += 1;
-                denials.ok();
+                self.done.fetch_add(1, Ordering::Relaxed);
+                self.denials.ok();
                 eprintln!("job: {} done {:.1}s", job.object, t.elapsed().as_secs_f64());
             }
             Outcome::Failed(id) => {
-                failed += 1;
-                denials.ok();
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                self.denials.ok();
                 eprintln!("job: {} failed: {id}", job.object);
             }
             Outcome::Retry(id) => {
-                infra += 1;
-                denials.ok();
+                self.infra.fetch_add(1, Ordering::Relaxed);
+                self.denials.ok();
                 eprintln!("job: {} retry later: {id}", job.object);
-                std::thread::sleep(Duration::from_secs(10));
+                std::thread::sleep(Duration::from_secs(10).min(deadline.saturating_duration_since(Instant::now())));
             }
             Outcome::Stop(m) => {
                 eprintln!("job: {} stopping: {m}; nothing reported, the job stays", job.object);
                 stop.store(true, Ordering::Relaxed);
             }
             Outcome::Infra(m) => {
-                infra += 1;
+                self.infra.fetch_add(1, Ordering::Relaxed);
                 eprintln!("job: {} infra: {m}", job.object);
-                if m.starts_with(DENIED) && denials.denied(&job.object) {
+                if m.starts_with(DENIED) && self.denials.denied(&job.object) {
                     eprintln!("job: rights refused on {} jobs since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
                     stop.store(true, Ordering::Relaxed);
-                    break;
+                    return;
                 }
                 // The account's upload limits free up slowly (uploads expire after hours).
                 let lasting = i3cm_core_client::is_lasting(&Error::Infra(m));
@@ -586,7 +581,143 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
             }
         }
     }
-    (done, failed, infra)
+
+    fn get(&self) -> (usize, usize, usize) {
+        (self.done.load(Ordering::Relaxed), self.failed.load(Ordering::Relaxed), self.infra.load(Ordering::Relaxed))
+    }
+}
+
+/// Locks up to `limit` jobs of the filter. When none is free it waits for an
+/// event (at most 55 s) and gives none; so after an error.
+fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String>, tally: &Tally, stop: &AtomicBool) -> Vec<Granted> {
+    let grants = match client.lock_by_filter(&cfg.filter, limit, cfg.ttl) {
+        Ok(g) => g,
+        // Any refusal of the filter itself holds for every job.
+        Err(e @ Error::Auth { .. }) => {
+            eprintln!("job: lock {}: {e}; stopping", cfg.filter);
+            stop.store(true, Ordering::Relaxed);
+            return Vec::new();
+        }
+        Err(e) => {
+            eprintln!("job: lock {}: {e:?}", cfg.filter);
+            tally.infra.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(10));
+            return Vec::new();
+        }
+    };
+    if grants.is_empty() {
+        // At most 55 s: then the lock filter is asked again, so jobs whose
+        // waiting time ran out come back without an event.
+        let ev_filter = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
+        match client.wait_events(ev_filter, cursor.as_deref(), 55) {
+            Ok(ev) => *cursor = ev.next.or(cursor.take()),
+            Err(e) if e.error_id() == "events.gone" => *cursor = None,
+            Err(e @ Error::Auth { .. }) => {
+                eprintln!("job: events {ev_filter}: {e}; stopping");
+                stop.store(true, Ordering::Relaxed);
+            }
+            Err(_) => std::thread::sleep(Duration::from_secs(10)),
+        }
+    }
+    grants
+}
+
+/// Works on jobs until the deadline or `stop`; waits on the filter's events
+/// when nothing is free. Answers (done, failed, infrastructure errors).
+pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
+    let tally = Tally::default();
+    let mut cursor: Option<String> = None;
+    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        for job in take(client, cfg, 1, &mut cursor, &tally, stop) {
+            let t = Instant::now();
+            let o = run_one(client, cfg, exec, work, &job);
+            tally.note(&job, o, t, deadline, stop);
+        }
+    }
+    tally.get()
+}
+
+/// A send job waiting in its mailbox's lane, its lease kept meanwhile.
+struct Queued {
+    job: Granted,
+    input: Value,
+    keeper: Keeper,
+}
+
+/// Send jobs: one lane per mailbox. Each lane sends its mails one after the
+/// other at the mailbox's own rate; the sender bounds the connections open
+/// at once. A slow mailbox holds up only its own lane. Up to `max_held`
+/// jobs are locked at a time; jobs of a waiting lane stay locked, so the
+/// filter hands out jobs of other mailboxes meanwhile. At the end, queued
+/// jobs that were not started are given back.
+pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSender, work: &Path, deadline: Instant, stop: &AtomicBool, max_held: usize) -> (usize, usize, usize) {
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+    let tally = Tally::default();
+    let held = AtomicUsize::new(0);
+    let mut cursor: Option<String> = None;
+    let exec = Executor::Smtp(sender);
+    std::thread::scope(|sc| {
+        let mut lanes: HashMap<String, mpsc::Sender<Queued>> = HashMap::new();
+        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+            let free = max_held.saturating_sub(held.load(Ordering::Relaxed));
+            if free == 0 {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            for job in take(client, cfg, free.min(8) as u32, &mut cursor, &tally, stop) {
+                let t = Instant::now();
+                if !crate::unpack::is_id(&job.object) {
+                    let _ = client.release_lock(&job.lock);
+                    tally.note(&job, Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>())), t, deadline, stop);
+                    continue;
+                }
+                let keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
+                let input = match fetch_input(client, cfg, &job) {
+                    Ok(i) => i,
+                    Err(s) => {
+                        let o = finish(client, cfg, &exec, &job, Err(s));
+                        drop(keeper);
+                        tally.note(&job, o, t, deadline, stop);
+                        continue;
+                    }
+                };
+                // A job without a mailbox fails in its lane like any other.
+                let mailbox = input["mailbox"].as_str().unwrap_or("").to_string();
+                let tx = lanes.entry(mailbox).or_insert_with(|| {
+                    let (tx, rx) = mpsc::channel::<Queued>();
+                    let (tally, held) = (&tally, &held);
+                    sc.spawn(move || {
+                        let exec = Executor::Smtp(sender);
+                        for q in rx {
+                            let t = Instant::now();
+                            let o = if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                                // Not started: the lease goes back, the job comes again.
+                                drop(q.keeper);
+                                let _ = client.release_lock(&q.job.lock);
+                                None
+                            } else {
+                                let r = execute(client, cfg, &exec, work, &q.job, &q.input);
+                                let o = finish(client, cfg, &exec, &q.job, r);
+                                drop(q.keeper);
+                                Some(o)
+                            };
+                            held.fetch_sub(1, Ordering::Relaxed);
+                            if let Some(o) = o {
+                                tally.note(&q.job, o, t, deadline, stop);
+                            }
+                        }
+                    });
+                    tx
+                });
+                held.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(Queued { job, input, keeper });
+            }
+        }
+        // Closing the queues ends each lane after what it holds.
+        drop(lanes);
+    });
+    tally.get()
 }
 
 #[cfg(test)]
@@ -944,4 +1075,51 @@ mod tests {
         let j3 = Granted { object: "j3".into(), lock: "L3".into(), expires_at: String::new() };
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &j3), Outcome::Failed("send.bcc_header".into()));
     }
+
+    #[test]
+    fn a_slow_mailbox_does_not_hold_up_another() {
+        use base64::Engine;
+        let slow_c = crate::smtp::tests::catcher(None);
+        let fast_c = crate::smtp::tests::catcher(None);
+        let dir = std::env::temp_dir().join(format!("job-lanes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = dir.join("secrets.json");
+        i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap().with_connections(2);
+        let m = Mock::start();
+        // Lock order: two mails of the slow mailbox first, then two of the fast one.
+        let jobs = [("s1", "mbS", 6), ("s2", "mbS", 6), ("f1", "mbF", 600), ("f2", "mbF", 600)];
+        for (id, mb, rate) in jobs {
+            m.queue("POST /v1/locks", 200, &format!(r#"{{"lock":"L{id}","mode":"write","objects":["{id}"],"expires":"t"}}"#));
+            let eml = format!("From: kasse@example.org\r\nMessage-ID: <{id}@example.org>\r\n\r\nx\r\n");
+            m.queue("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(eml), "rcpt": ["a@example.org"], "mailbox": mb, "sendRate": rate}).to_string());
+        }
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        m.answer("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[]}"#, false);
+        for (mb, c) in [("mbS", &slow_c), ("mbF", &fast_c)] {
+            m.answer(&format!("GET /v1/objects/{mb}"), 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
+        }
+        m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
+        let client = Client::new(&m.base(), "t");
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![] };
+        let stop = AtomicBool::new(false);
+        let t = Instant::now();
+        let deadline = t + Duration::from_secs(3);
+        std::thread::scope(|sc| {
+            let run = sc.spawn(|| run_lanes(&client, &cfg, &sender, &dir.join("work"), deadline, &stop, 16));
+            // The slow mailbox's second mail waits 10 s for its slot; the fast
+            // mailbox's two mails go out meanwhile.
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(fast_c.mails.lock().unwrap().len(), 2, "{:?}", m.log());
+            assert_eq!(slow_c.mails.lock().unwrap().len(), 1);
+            let (done, failed, _) = run.join().unwrap();
+            assert_eq!((done, failed), (4, 0));
+        });
+        // exactly once each, the second slow mail at its slot
+        assert_eq!(slow_c.mails.lock().unwrap().len(), 2);
+        assert_eq!(fast_c.mails.lock().unwrap().len(), 2);
+        assert!(t.elapsed() >= Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!(m.bodies("POST /v1/modules/mail/ops/sent").len(), 4);
+    }
+
 }
