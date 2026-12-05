@@ -68,7 +68,7 @@ struct Entry {
 }
 
 pub struct SmtpSender {
-    secrets: BTreeMap<String, String>,
+    secrets: BTreeMap<String, i3cm_core_client::Secret>,
     plain_hosts: Vec<String>,
     /// A further root certificate (PEM) to trust, e.g. a test CA.
     ca: Option<Vec<u8>>,
@@ -143,8 +143,7 @@ impl SmtpSender {
             }
             None => None,
         };
-        i3cm_core_client::check_private(secrets).map_err(|e| e.to_string())?;
-        let secrets: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(secrets).map_err(|_| "secrets unreadable".to_string())?).map_err(|_| "secrets malformed".to_string())?;
+        let secrets = i3cm_core_client::load_secrets(secrets)?;
         std::fs::create_dir_all(journal).map_err(|e| format!("journal: {e}"))?;
         Ok(SmtpSender {
             secrets,
@@ -238,8 +237,9 @@ impl SmtpSender {
         if mb.security == Security::None && !self.plain_hosts.iter().any(|h| h == &mb.host) {
             return Sent::Permanent(format!("plain SMTP to {} is not allowed (only --smtp-plain-hosts)", mb.host));
         }
-        let Some(password) = self.secrets.get(&mb.credential_ref) else {
-            return Sent::Login(format!("credential {:?} not in the secrets file", mb.credential_ref));
+        let password = match i3cm_core_client::password_for(&self.secrets, &mb.credential_ref, &mb.host) {
+            Ok(p) => p,
+            Err(e) => return Sent::Login(e),
         };
         let from: Option<Address> = mb.account.parse().ok();
         let to: Result<Vec<Address>, _> = rcpt.iter().map(|r| r.parse::<Address>()).collect();

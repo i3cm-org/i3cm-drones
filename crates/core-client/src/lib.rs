@@ -251,6 +251,41 @@ pub struct Uploaded {
     pub size: u64,
 }
 
+/// A password in a secrets file: plain, or bound to the hosts it may be sent
+/// to. Server and credential reference of a mailbox come from the core, so a
+/// bound entry keeps someone who may edit a mailbox from steering another
+/// mailbox's password to a host of their choice.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Secret {
+    Plain(String),
+    Bound { password: String, hosts: Vec<String> },
+}
+
+/// Reads a secrets file (`{reference: password | {password, hosts}}`, mode
+/// 600 or stricter). Warns once if it holds several secrets of which some
+/// are not bound to hosts.
+pub fn load_secrets(path: &Path) -> Result<std::collections::BTreeMap<String, Secret>, String> {
+    check_private(path).map_err(|e| e.to_string())?;
+    let m: std::collections::BTreeMap<String, Secret> =
+        serde_json::from_slice(&std::fs::read(path).map_err(|_| "secrets unreadable".to_string())?).map_err(|_| "secrets malformed".to_string())?;
+    let plain = m.values().filter(|s| matches!(s, Secret::Plain(_))).count();
+    if m.len() > 1 && plain > 0 {
+        eprintln!("warning: {plain} of {} secrets are not bound to hosts; bind them ({{\"password\", \"hosts\"}}) or keep one secret per file", m.len());
+    }
+    Ok(m)
+}
+
+/// The password for `reference`, to be sent to `host`; never part of an error.
+pub fn password_for(secrets: &std::collections::BTreeMap<String, Secret>, reference: &str, host: &str) -> Result<String, String> {
+    match secrets.get(reference) {
+        None => Err(format!("credential {reference:?} not in the secrets file")),
+        Some(Secret::Plain(p)) => Ok(p.clone()),
+        Some(Secret::Bound { password, hosts }) if hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) => Ok(password.clone()),
+        Some(Secret::Bound { .. }) => Err(format!("credential {reference:?} is not bound to host {host:?}")),
+    }
+}
+
 /// One object handed out with its own lock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Granted {
@@ -743,6 +778,16 @@ mod tests {
         drop(l);
         // A lock file left behind by a dead process does not block.
         assert!(StateLock::take(&st).is_ok());
+    }
+
+    #[test]
+    fn a_bound_password_goes_only_to_its_hosts() {
+        let s: std::collections::BTreeMap<String, Secret> = serde_json::from_str(r#"{"a": "pa", "b": {"password": "pb", "hosts": ["imap.example.org"]}}"#).unwrap();
+        assert_eq!(password_for(&s, "a", "anywhere").unwrap(), "pa");
+        assert_eq!(password_for(&s, "b", "IMAP.example.org").unwrap(), "pb");
+        let e = password_for(&s, "b", "evil.example").unwrap_err();
+        assert!(!e.contains("pb"), "{e}");
+        assert!(password_for(&s, "c", "h").is_err());
     }
 
     #[test]

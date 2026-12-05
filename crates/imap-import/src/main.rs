@@ -30,7 +30,7 @@
 mod big;
 
 use base64::Engine;
-use i3cm_core_client::{check_private, idempotency_key, sha256_file, write_private, Client, Error, StateLock};
+use i3cm_core_client::{idempotency_key, sha256_file, write_private, Client, Error, StateLock};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -68,17 +68,24 @@ fn mailbox_def_of(id: &str, a: &serde_json::Value) -> Result<MailboxDef, String>
         "" | "imap-password" => {}
         x => return Err(format!("mailbox {id}: access {x:?} is not reached by this importer")),
     }
+    if !s("connection").is_empty() {
+        return Err(format!("mailbox {id}: reached through a connection, not by this importer"));
+    }
     let server = s("server");
-    let (host, port) = match server.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| format!("mailbox {id}: server {server:?}"))?),
+    let (host, port) = match server.split_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("mailbox {id}: server {server:?} (host or host:port; IPv6 literals are not supported)"))?),
         None => (server.clone(), 993),
     };
+    if host.contains(['[', ']', '/']) || host.contains(char::is_whitespace) {
+        return Err(format!("mailbox {id}: server {server:?} (host or host:port; IPv6 literals are not supported)"));
+    }
     let (account, secret_ref) = (s("account"), s("credentialRef"));
     if host.is_empty() || account.is_empty() || secret_ref.is_empty() {
         return Err(format!("mailbox {id}: server, account and credentialRef are needed"));
     }
-    let name = if s("name").is_empty() { id.to_string() } else { s("name") };
-    Ok(MailboxDef { name, server: host, port, account, secret_ref, tls: true })
+    // The id, not the name: a rename in the core keeps the state file and
+    // the keys of what was imported.
+    Ok(MailboxDef { name: id.to_string(), server: host, port, account, secret_ref, tls: true })
 }
 
 fn yes() -> bool {
@@ -244,9 +251,9 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
     if a.state.as_os_str().is_empty() || a.secrets.as_os_str().is_empty() {
         return Err("--state and --secrets are required".into());
     }
-    let from_object = !a.dry_run && matches!(a.target, Some(Target::Mailbox(_))) && a.mailboxes.as_os_str().is_empty();
+    let from_object = matches!(a.target, Some(Target::Mailbox(_))) && a.mailboxes.as_os_str().is_empty() && !a.server.is_empty() && !a.token_file.as_os_str().is_empty();
     if !from_object && (a.mailboxes.as_os_str().is_empty() || a.mailbox.is_empty()) {
-        return Err("--mailboxes and --mailbox are needed unless --target-mailbox names the mailbox in the core".into());
+        return Err("--mailboxes and --mailbox are needed unless --target-mailbox (with --server and --token-file) names the mailbox in the core".into());
     }
     if a.folders.is_empty() && !a.all_folders {
         a.folders.push("INBOX".into());
@@ -609,12 +616,8 @@ fn book(state: &mut State, folder: &str, uid: u32, entry: Entry, a: &Args, t: &m
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = parse_args(&argv).unwrap_or_else(|e| die(&e));
-    let client = if a.dry_run {
-        None
-    } else {
-        Some(Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))))
-    };
-    let def = match (&a.target, &client) {
+    let core = (!a.server.is_empty() && !a.token_file.as_os_str().is_empty()).then(|| Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))));
+    let def = match (&a.target, &core) {
         (Some(Target::Mailbox(id)), Some(c)) if a.mailboxes.as_os_str().is_empty() => {
             let o = c.get(&format!("/v1/objects/{id}")).unwrap_or_else(|e| die(&format!("mailbox {id}: {e}")));
             let parts = o.body["parts"].as_array().cloned().unwrap_or_default();
@@ -630,11 +633,11 @@ fn main() {
     if !def.tls {
         die("mailbox without TLS refused: only IMAPS with certificate check is supported");
     }
-    check_private(&a.secrets).unwrap_or_else(|e| die(&e.to_string()));
-    let secrets: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(&a.secrets).unwrap_or_else(|_| die("secrets unreadable")))
-        .unwrap_or_else(|_| die("secrets malformed"));
-    let password = secrets.get(&def.secret_ref).cloned().unwrap_or_else(|| die("secretRef not found"));
+    let secrets = i3cm_core_client::load_secrets(&a.secrets).unwrap_or_else(|e| die(&e));
+    let password = i3cm_core_client::password_for(&secrets, &def.secret_ref, &def.server).unwrap_or_else(|e| die(&e));
     drop(secrets);
+    // The import goes on with a client only outside a dry run.
+    let client = if a.dry_run { None } else { core };
 
     let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
     let mut state = State::load(&a.state).unwrap_or_else(|e| die(&e));
@@ -824,10 +827,14 @@ mod tests {
     #[test]
     fn the_connection_comes_from_the_mailbox_object() {
         let d = mailbox_def_of("m1", &json!({"name": "Info", "server": "imap.example.org", "account": "info@example.org", "credentialRef": "info"})).unwrap();
-        assert_eq!((d.name.as_str(), d.server.as_str(), d.port, d.account.as_str(), d.secret_ref.as_str(), d.tls), ("Info", "imap.example.org", 993, "info@example.org", "info", true));
+        assert_eq!((d.name.as_str(), d.server.as_str(), d.port, d.account.as_str(), d.secret_ref.as_str(), d.tls), ("m1", "imap.example.org", 993, "info@example.org", "info", true));
         let d = mailbox_def_of("m1", &json!({"server": "imap.example.org:1993", "account": "a", "credentialRef": "r", "access": "imap-password"})).unwrap();
         assert_eq!((d.name.as_str(), d.port), ("m1", 1993));
-        assert!(mailbox_def_of("m1", &json!({"server": "s", "account": "a", "access": "davmail"})).is_err());
+        assert!(mailbox_def_of("m1", &json!({"server": "s", "account": "a", "credentialRef": "r", "access": "davmail"})).is_err());
+        assert!(mailbox_def_of("m1", &json!({"server": "s", "account": "a", "credentialRef": "r", "connection": "c1"})).is_err());
+        for bad in ["::1", "[::1]:993", "2001:db8::1", "s:0", ":993", "s:", "imaps://s"] {
+            assert!(mailbox_def_of("m1", &json!({"server": bad, "account": "a", "credentialRef": "r"})).is_err(), "{bad}");
+        }
         assert!(mailbox_def_of("m1", &json!({"server": "s", "account": "a"})).is_err(), "no credentialRef");
         assert!(mailbox_def_of("m1", &json!({"server": "s:x", "account": "a", "credentialRef": "r"})).is_err());
     }
@@ -839,6 +846,8 @@ mod tests {
         assert!(parse_args(&v("--secrets s --state st --server http://c --token-file t --room r1")).is_err());
         assert!(parse_args(&v("--secrets s --state st --server http://c --token-file t --room r1 --mailboxes f --mailbox n")).is_ok());
         assert!(parse_args(&v("--secrets s --state st --dry-run")).is_err());
+        assert!(parse_args(&v("--secrets s --state st --dry-run --server http://c --token-file t --target-mailbox m1")).is_ok());
+        assert!(parse_args(&v("--secrets s --state st --dry-run --target-mailbox m1")).is_err());
     }
 
     #[test]
