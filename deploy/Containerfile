@@ -7,10 +7,11 @@
 # The runner goes into tool containers through a read-only volume, filled once
 # from this image:  i3cm-runner install /target
 # /target exists, empty and owned by 10001, so that a new volume mounted there
-# takes over that owner and the runner can write into it. /tmp (1777) is for
+# takes over that owner and the runner can write into it; /data likewise
+# (0700) for the drone's own volume. /tmp (1777) is for
 # small temporary files; a starter usually mounts a tmpfs there.
 FROM --platform=$BUILDPLATFORM busybox:1.37 AS dirs
-RUN mkdir -p /out/target /out/tmp && chown 10001:10001 /out/target && chmod 0755 /out/target && chmod 1777 /out/tmp
+RUN mkdir -p /out/target /out/data /out/tmp && chown 10001:10001 /out/target /out/data && chmod 0755 /out/target && chmod 0700 /out/data && chmod 1777 /out/tmp
 
 FROM scratch
 ARG TARGETARCH
