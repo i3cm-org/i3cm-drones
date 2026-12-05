@@ -38,6 +38,9 @@ pub struct Mailbox {
     pub security: Security,
     pub account: String,
     pub credential_ref: String,
+    /// Mails per minute through this mailbox (`sendRate`), if it sets one;
+    /// otherwise the drone's `--smtp-rate` applies.
+    pub rate: Option<u32>,
 }
 
 pub enum MailboxError {
@@ -73,6 +76,12 @@ pub struct SmtpSender {
     /// Least time between two sends through one mailbox.
     gap: Duration,
     last: Mutex<HashMap<String, Instant>>,
+}
+
+/// A send rate (mails per minute) as the mail module gives it; none for
+/// anything but a positive whole number.
+pub fn rate(v: &serde_json::Value) -> Option<u32> {
+    v.as_u64().filter(|&n| n > 0).map(|n| n.min(u32::MAX as u64) as u32)
 }
 
 /// A header of the mail's header section (case-insensitive name), unfolded.
@@ -152,7 +161,7 @@ impl SmtpSender {
             }),
         };
         let pick = |a: String, b: String| if a.is_empty() { b } else { a };
-        Ok(Mailbox { id: id.into(), host, port, security, account: pick(s("smtpAccount"), s("account")), credential_ref: pick(s("smtpCredentialRef"), s("credentialRef")) })
+        Ok(Mailbox { id: id.into(), host, port, security, account: pick(s("smtpAccount"), s("account")), credential_ref: pick(s("smtpCredentialRef"), s("credentialRef")), rate: rate(&a["sendRate"]) })
     }
 
     fn entry_path(&self, job: &str) -> PathBuf {
@@ -191,11 +200,12 @@ impl SmtpSender {
             },
             _ => return Sent::Permanent("sender or recipient is no address".into()),
         };
-        // Pace per mailbox.
+        // Pace per mailbox: its own rate, else the drone's.
         {
+            let gap = mb.rate.map_or(self.gap, |r| Duration::from_secs_f64(60.0 / r as f64));
             let mut last = self.last.lock().unwrap();
             if let Some(t) = last.get(&mb.id) {
-                let wait = self.gap.saturating_sub(t.elapsed());
+                let wait = gap.saturating_sub(t.elapsed());
                 if !wait.is_zero() {
                     std::thread::sleep(wait);
                 }
@@ -332,10 +342,35 @@ pub(crate) mod tests {
     }
 
     fn mb(port: u16) -> Mailbox {
-        Mailbox { id: "m1".into(), host: "127.0.0.1".into(), port, security: Security::None, account: "kasse@example.org".into(), credential_ref: "mb-1".into() }
+        Mailbox { id: "m1".into(), host: "127.0.0.1".into(), port, security: Security::None, account: "kasse@example.org".into(), credential_ref: "mb-1".into(), rate: None }
     }
 
     const EML: &[u8] = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <m1@example.org>\r\nSubject: Test\r\n\r\nHallo\r\n";
+
+    #[test]
+    fn the_mailbox_rate_paces_its_sends() {
+        let dir = std::env::temp_dir().join(format!("smtp-rate-{}", std::process::id()));
+        let c = catcher(None);
+        let s = sender(&dir);
+        let rcpt = vec!["a@example.org".to_string()];
+        // 300 per minute: 0.2 s between two mails of this mailbox
+        let m = Mailbox { rate: Some(300), ..mb(c.port) };
+        let t = Instant::now();
+        for i in 0..3 {
+            let id = format!("<r{i}@example.org>");
+            assert!(matches!(s.send(&format!("r{i}"), &m, &rcpt, EML, &id), Sent::Accepted(_)));
+        }
+        assert!(t.elapsed() >= Duration::from_millis(400), "{:?}", t.elapsed());
+        // another mailbox is not held up by it
+        let other = Mailbox { id: "m2".into(), ..mb(c.port) };
+        let t = Instant::now();
+        assert!(matches!(s.send("o1", &other, &rcpt, EML, "<o1@example.org>"), Sent::Accepted(_)));
+        assert!(t.elapsed() < Duration::from_millis(200), "{:?}", t.elapsed());
+        assert_eq!(rate(&serde_json::json!(30)), Some(30));
+        assert_eq!(rate(&serde_json::json!(0)), None);
+        assert_eq!(rate(&serde_json::json!("30")), None);
+        assert_eq!(rate(&serde_json::Value::Null), None);
+    }
 
     #[test]
     fn sends_once_and_keeps_bcc_in_the_envelope() {

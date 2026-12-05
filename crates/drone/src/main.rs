@@ -209,7 +209,7 @@ fn parse_args() -> Args {
             "--median-wpp" => a.median_wpp = Some(val.parse().ok().filter(|m: &f64| *m > 0.0).unwrap_or_else(|| die("--median-wpp N (N > 0)"))),
             "--docling-lang" => a.docling_lang = val,
             "--smtp-ca" => a.smtp_ca = Some(val.into()),
-            "--smtp-rate" => a.smtp_rate = val.parse().unwrap_or_else(|_| die("--smtp-rate N (mails per minute and mailbox)")),
+            "--smtp-rate" => a.smtp_rate = val.parse().unwrap_or_else(|_| die("--smtp-rate N (mails per minute for a mailbox without sendRate)")),
             "--soffice" => a.soffice = val,
             "--token-file" => a.token_file = val.into(),
             "--filter" => a.filter = val,

@@ -277,10 +277,15 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
     if crate::smtp::header(&eml, "bcc").is_some() {
         return Err(Step::Fail(fail("send.bcc_header", "the mail carries a Bcc header; Bcc belongs into the envelope only")));
     }
-    let mb = sender.mailbox(client, mailbox).map_err(|e| match e {
+    let mut mb = sender.mailbox(client, mailbox).map_err(|e| match e {
         crate::smtp::MailboxError::Core(e) => infra_or_fail(e, &format!("mailbox {mailbox}")),
         crate::smtp::MailboxError::Bad(d) => Step::Fail(fail("send.bad_mailbox", d)),
     })?;
+    // The job's sendRate (mail 0.12 and later, default applied) wins over
+    // the mailbox attribute.
+    if let Some(r) = crate::smtp::rate(&input["sendRate"]) {
+        mb.rate = Some(r);
+    }
     let mut body = base;
     match sender.send(job, &mb, &rcpt, &eml, &message_id) {
         Sent::Accepted(response) => {
