@@ -14,9 +14,9 @@
 
 **Contributions welcome.** Ideas, questions, bug reports and code are all welcome. Topics where help is especially wanted are collected as Discussions. The wiki explains the concepts.
 
-**This repository** holds the drones of [i3cm](https://github.com/i3cm-org/i3cm-base): programs outside the kernel that take work from it, run tools on it and write the results back. Modules bring the business functions, such as tasks, documents and mail. The kernel provides objects, versions, rights and the interfaces for people and agents.
+**This repository** holds the drones of [i3cm](https://github.com/i3cm-org/i3cm-base): programs outside the kernel (called the core below) that fetch work from it, run tools on that work and write the results back. Modules bring the business functions, such as tasks, documents and mail. The kernel provides objects, versions, rights and the interfaces for people and agents.
 
-Helpers for [i3cm](https://github.com/i3cm-org): a static runner that drives unmodified official tool images, a generic drone frame, and workers for tools such as OCRmyPDF and docling.
+Helpers for i3cm: a static runner that drives unmodified official tool images, a generic drone frame, and workers for tools such as OCRmyPDF and docling.
 
 Status: 0.1.5. Licensed under Apache-2.0.
 
@@ -141,5 +141,4 @@ TNEF and archives are untrusted input. The drone never parses them itself: it st
 ## Limits
 
 - Workers are native in 0.1; the WebAssembly form follows.
-- The binding to the i3cm core (named filters, leases, upload, orders with idempotency keys, drone accounts) is not built yet; `Source` and `Sink` are the seams for it.
 - Verdict thresholds (100 visible characters per page, 1 % replacement characters, 20 characters in total) are starting values.
