@@ -59,17 +59,17 @@ pub fn sha256_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// A hex public key as the package check reads it; `None` if it is not one.
+pub fn parse_key(hex: &str) -> Option<VerifyingKey> {
+    unhex(hex).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).and_then(|b| VerifyingKey::from_bytes(&b).ok())
+}
+
 /// Whether `sig_hex` is a signature of one of `keys` (hex public keys) over
 /// the SHA-256 of `pkg`.
 pub fn signed_by(pkg: &[u8], sig_hex: &str, keys: &[String]) -> bool {
     let digest = Sha256::digest(pkg);
     let Some(sig) = unhex(sig_hex).and_then(|b| Signature::from_slice(&b).ok()) else { return false };
-    keys.iter().any(|k| {
-        unhex(k)
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-            .and_then(|b| VerifyingKey::from_bytes(&b).ok())
-            .is_some_and(|vk| vk.verify(&digest, &sig).is_ok())
-    })
+    keys.iter().any(|k| parse_key(k).is_some_and(|vk| vk.verify(&digest, &sig).is_ok()))
 }
 
 /// Same package and the same major.minor as [`WORLD`].

@@ -1,5 +1,5 @@
 {
-  "comment": "The drones of this repository for a container starter, one entry per kind. Provisional until the starter's schema is published. The drone's settings (mode, worker, filter, operations) belong in base:DroneConfig, not here. Every kind needs data: the drone keeps its work directory there (downloads, results, journal). smtp: its hosts are data (mail:Mailbox.smtpServer), so egress is set per deployment, not here; under a starter whose egress routes TLS by name, only implicit TLS (port 465) passes, although the drone also knows STARTTLS (587). secrets names what the deployment must provide; the starter writes it as a file, and like the token file it must be owned by the drone's user with mode 0600. The drone ends at once on SIGTERM, so stopGrace is only an upper bound.",
+  "comment": "The drones of this repository for a container starter, one entry per kind. Provisional until the starter's schema is published. The drone's settings (mode, worker, filter, operations) belong in base:DroneConfig, not here. Every kind needs data: the drone keeps its work directory there (downloads, results, journal). smtp: its hosts are data (mail:Mailbox.smtpServer), so egress is set per deployment, not here; under a starter whose egress routes TLS by name, only implicit TLS (port 465) passes, although the drone also knows STARTTLS (587). secrets names what the deployment must provide; the starter writes each as a file. Secrets and the token file must be owned by the drone's user with mode 0600; trusted-keys (public keys of signed worker packages, for kinds that run a component) may be root's, not writable by group or others. The drone ends at once on SIGTERM, so stopGrace is only an upper bound.",
   "drones": {
     "ocrmypdf": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
@@ -142,13 +142,16 @@
         }
       ],
       "egress": [],
-      "size": "S",
+      "size": "M",
       "data": "required",
       "dataMb": 1024,
       "hostSecret": false,
       "stopGrace": 300,
       "profiles": [
         "mail:archiver"
+      ],
+      "secrets": [
+        "trusted-keys"
       ]
     }
   }

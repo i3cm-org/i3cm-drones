@@ -24,7 +24,9 @@
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
 //!                   checked against --trusted HEXKEY ... and the keys in --trusted-file PATH
 //!                   (one hex key per line, # comments; default /run/secrets/trusted-keys when it
-//!                   exists; refused if others may write it); --allow-unsigned for development);
+//!                   exists, none for no file; owned by the drone's user or root, not writable
+//!                   by group or others; read only where a package is checked);
+//!                   --allow-unsigned for development);
 //!                   a component without tools needs no --runner;
 //!        --objects ID,ID (with --core): work on these objects only (locked by id), then end;
 //!                   --filter is then only shown, not used
@@ -121,6 +123,8 @@ struct Args {
     metrics: core::Metrics,
     soffice: String,
     trusted: Vec<String>,
+    /// `--trusted-file`; `none` switches the default file off.
+    trusted_file: Option<std::path::PathBuf>,
     allow_unsigned: bool,
     input: String,
     objects: Vec<String>,
@@ -130,21 +134,71 @@ struct Args {
 const DEFAULT_TRUSTED_FILE: &str = "/run/secrets/trusted-keys";
 
 /// One hex key per line; blank lines and `#` comments are skipped. The file
-/// grants trust, so a file others may write is refused.
+/// grants trust: it is opened once and must be a regular file owned by this
+/// user or root that nobody else may write, and every key must be one the
+/// package check accepts.
 fn read_trusted_file(p: &std::path::Path) -> Result<Vec<String>, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
-    if meta.permissions().mode() & 0o022 != 0 {
-        return Err("writable by group or others".into());
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    // Opened once and checked through the handle: a symlink (as in secret
+    // volumes) is judged by the file it leads to.
+    let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
     }
-    let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
-    let keys: Vec<String> = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()).map(String::from).collect();
-    for k in &keys {
-        if k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("not an ed25519 key in hex: {k}"));
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    if meta.uid() != me && meta.uid() != 0 {
+        return Err(format!("owned by uid {}, not by this user or root", meta.uid()));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!("mode {:o}: group or others may write it (chmod go-w)", meta.mode() & 0o777));
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    let mut keys = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let k = line.split('#').next().unwrap_or("").trim();
+        if k.is_empty() {
+            continue;
+        }
+        // The line itself is never shown: the path may name the wrong file.
+        if i3cm_worker_host::package::parse_key(k).is_none() {
+            return Err(format!("line {}: not an ed25519 public key in hex", n + 1));
+        }
+        keys.push(k.to_string());
+    }
+    eprintln!("i3cm-drone: {} trusted key(s) from {}", keys.len(), p.display());
+    Ok(keys)
+}
+
+/// The keys a worker package may be signed with: `--trusted`, then the key
+/// file (`--trusted-file`, else the default when it is there; `none` for
+/// neither). Read only where a package is checked; a bad key ends the drone.
+fn trusted_keys(a: &Args) -> Vec<String> {
+    let mut keys = a.trusted.clone();
+    for (i, k) in keys.iter().enumerate() {
+        if i3cm_worker_host::package::parse_key(k).is_none() {
+            die(&format!("--trusted number {}: not an ed25519 public key in hex", i + 1));
         }
     }
-    Ok(keys)
+    let file = match &a.trusted_file {
+        Some(p) if p.as_os_str() == "none" => None,
+        Some(p) => Some(p.clone()),
+        None => {
+            let d = std::path::PathBuf::from(DEFAULT_TRUSTED_FILE);
+            // Present but unreadable still counts as present.
+            std::fs::symlink_metadata(&d).is_ok().then_some(d)
+        }
+    };
+    if let Some(p) = file {
+        match read_trusted_file(&p) {
+            Ok(k) => keys.extend(k),
+            Err(e) => die(&format!("trusted keys {}: {e}", p.display())),
+        }
+    }
+    keys
 }
 
 fn parse_args() -> Args {
@@ -187,6 +241,7 @@ fn parse_args() -> Args {
         metrics: core::Metrics::Note,
         soffice: worker::DEFAULT_SOFFICE.into(),
         trusted: vec![],
+        trusted_file: None,
         allow_unsigned: false,
         input: String::new(),
         objects: vec![],
@@ -264,13 +319,7 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
-    let tf = trusted_file.or_else(|| Some(std::path::PathBuf::from(DEFAULT_TRUSTED_FILE)).filter(|p| p.exists()));
-    if let Some(p) = tf {
-        match read_trusted_file(&p) {
-            Ok(keys) => a.trusted.extend(keys),
-            Err(e) => die(&format!("--trusted-file {}: {e}", p.display())),
-        }
-    }
+    a.trusted_file = trusted_file;
     if a.out.as_os_str().is_empty() {
         die("--out is required");
     }
@@ -427,9 +476,9 @@ fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
             let url = a.core.as_deref().or(a.packages.as_deref()).unwrap_or_else(|| die("--worker worker:NAME needs --core or --packages"));
             let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
             let p = until_up(&format!("worker package {}", &w[7..]), || client.worker_package(&w[7..]));
-            wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")))
+            wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &trusted_keys(a), a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")))
         }
-        w if w.starts_with("wasm:") => wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &a.trusted, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}"))),
+        w if w.starts_with("wasm:") => wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &trusted_keys(a), a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}"))),
         _ => return None,
     };
     if !a.input.is_empty() {
@@ -761,7 +810,8 @@ mod tests {
     fn trusted_keys_come_from_a_file_nobody_else_may_write() {
         use std::os::unix::fs::PermissionsExt;
         let p = std::env::temp_dir().join(format!("i3cm-trusted-{}", std::process::id()));
-        let k = "ab".repeat(32);
+        // A valid ed25519 public key (the base point).
+        let k = "5866666666666666666666666666666666666666666666666666666666666666".to_string();
         std::fs::write(&p, format!("# keys\n{k}\n\n{k} # again\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(read_trusted_file(&p).unwrap(), vec![k.clone(), k.clone()]);
@@ -770,7 +820,24 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&p, "not-a-key\n").unwrap();
         assert!(read_trusted_file(&p).is_err());
+        // wrong length; the error names the line, not its content
+        std::fs::write(&p, "# c\nabcd\n").unwrap();
+        let e = read_trusted_file(&p).unwrap_err();
+        assert!(e.contains("line 2") && !e.contains("abcd"), "{e}");
+        // group may write: refused
+        std::fs::write(&p, format!("{k}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(read_trusted_file(&p).is_err());
+        // a symlink is judged by its target
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let l = p.with_extension("link");
+        let _ = std::fs::remove_file(&l);
+        std::os::unix::fs::symlink(&p, &l).unwrap();
+        assert_eq!(read_trusted_file(&l).unwrap(), vec![k.clone()]);
+        std::fs::remove_file(&l).unwrap();
         std::fs::remove_file(&p).unwrap();
+        // a directory is refused
+        assert!(read_trusted_file(&std::env::temp_dir()).is_err());
     }
 
     #[test]
