@@ -14,7 +14,7 @@
 
 **Free as a base, open for business.** We believe that base software like this should be free: it opens up many possibilities and leaves users in control of their own systems. That is why i3cm is open source under Apache-2.0. We invite everyone to contribute general-purpose modules as open source too, and we also want specialised software on top of i3cm to be offered under commercial licenses. Apache-2.0 allows both, and its explicit patent grant protects everyone who uses or contributes to i3cm.
 
-**Contributions welcome.** Ideas, questions, bug reports and code are all welcome. Topics where help is especially wanted are collected as Discussions. The wiki explains the concepts.
+**Contributions welcome.** Ideas, questions, bug reports and code are all welcome. Topics where help is especially wanted will be collected as Discussions, and a wiki will explain the concepts; both are being set up.
 
 **This repository** holds the drones of [i3cm](https://github.com/i3cm-org/i3cm-base): programs outside the kernel (called the core below) that fetch work from it, run tools on that work and write the results back. Modules bring the business functions, such as tasks, documents and mail. The kernel provides objects, versions, rights and the interfaces for people and agents.
 
