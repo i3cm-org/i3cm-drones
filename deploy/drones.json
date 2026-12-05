@@ -1,0 +1,136 @@
+{
+  "comment": "The drones of this repository for i3cm-start, one entry per kind, in the form of the drones section of module.json. Provisional until i3cm-start publishes its schema. The drone's settings (mode, worker, filter, operations) belong in base:DroneConfig, not here.",
+  "drones": {
+    "ocrmypdf": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "tools": [
+        {
+          "name": "ocrmypdf",
+          "image": "docker.io/jbarlow83/ocrmypdf:v17.14.2@sha256:33dd0f1eebad5d54dad042f30bd700ca3e4bb48e8ff7386126b82b7031dc18ed",
+          "size": "L"
+        }
+      ],
+      "egress": [],
+      "size": "S",
+      "data": "optional",
+      "dataMb": 1024,
+      "hostSecret": false,
+      "stopGrace": 300,
+      "profiles": [
+        "dms:renderer"
+      ]
+    },
+    "textlayer": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "tools": [
+        {
+          "name": "ocrmypdf",
+          "image": "docker.io/jbarlow83/ocrmypdf:v17.14.2@sha256:33dd0f1eebad5d54dad042f30bd700ca3e4bb48e8ff7386126b82b7031dc18ed",
+          "size": "M"
+        }
+      ],
+      "egress": [],
+      "size": "S",
+      "data": "optional",
+      "dataMb": 1024,
+      "hostSecret": false,
+      "stopGrace": 120,
+      "profiles": [
+        "dms:renderer"
+      ]
+    },
+    "docling": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "tools": [
+        {
+          "name": "docling",
+          "image": "ghcr.io/docling-project/docling-serve-cpu:v1.40.0@sha256:b41479e52136ae0d0d9aeb1fa68fcb49f022393b3b6472a080c3d7359c7052b6",
+          "size": "L"
+        }
+      ],
+      "egress": [],
+      "size": "S",
+      "data": "optional",
+      "dataMb": 1024,
+      "hostSecret": false,
+      "stopGrace": 600,
+      "profiles": [
+        "dms:renderer"
+      ]
+    },
+    "convert": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "tools": [
+        {
+          "name": "soffice",
+          "image": "docker.io/collabora/code:26.04.6.2.1@sha256:a2f5d4e88addd46033d8440f7a13b82f7e6fe444bf8c6b5a3eadc789f0b5342b",
+          "size": "L"
+        }
+      ],
+      "egress": [],
+      "size": "S",
+      "data": "optional",
+      "dataMb": 1024,
+      "hostSecret": false,
+      "stopGrace": 300,
+      "profiles": [
+        "dms:renderer"
+      ]
+    },
+    "text": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "tools": [],
+      "egress": [],
+      "size": "M",
+      "data": "optional",
+      "dataMb": 512,
+      "hostSecret": false,
+      "stopGrace": 60,
+      "profiles": [
+        "dms:renderer"
+      ]
+    },
+    "unpack": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "tools": [],
+      "egress": [],
+      "size": "L",
+      "data": "required",
+      "dataMb": 8192,
+      "hostSecret": false,
+      "stopGrace": 120,
+      "profiles": [
+        "dms:unpacker"
+      ]
+    },
+    "tnef": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "tools": [],
+      "egress": [],
+      "size": "L",
+      "data": "required",
+      "dataMb": 1024,
+      "hostSecret": false,
+      "stopGrace": 120,
+      "profiles": [
+        "mail:tnefReader"
+      ]
+    },
+    "smtp": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "tools": [],
+      "egress": [],
+      "size": "S",
+      "data": "required",
+      "dataMb": 256,
+      "hostSecret": false,
+      "stopGrace": 120,
+      "secrets": [
+        "smtp-credentials"
+      ],
+      "profiles": [
+        "mail:dispatcher"
+      ]
+    }
+  }
+}

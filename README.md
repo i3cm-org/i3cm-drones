@@ -112,6 +112,17 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
   cargo build --release -p i3cm-runner --target aarch64-unknown-linux-musl
 ```
 
+## Image
+
+`ghcr.io/i3cm-org/i3cm-drone` holds `/i3cm/i3cm-drone` (the entrypoint) and `/i3cm/i3cm-runner`, both static, for amd64 and arm64, with no shell and user 10001; `/target` is an empty directory of that user, so a new volume mounted there can be written by the runner. `.github/workflows/image.yml` builds it on a version tag from `deploy/Containerfile`. The runner reaches a tool container through a read-only volume, filled once from the image:
+
+```sh
+docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
+  -v i3cm-runner:/target ghcr.io/i3cm-org/i3cm-drone:TAG install /target
+```
+
+`i3cm-runner install DIR` writes `DIR/i3cm-runner` (mode 0555) under a temporary name and renames it, so the file appears complete or not at all. `deploy/drones.json` describes each kind of drone for a starter: drone image, tool images by digest, size class, data volume, profiles of the drone account (provisional until the starter's schema is published).
+
 ## Deployment
 
 **Isolation per task.** Run the runner as root inside its container (no `--user`). It then gives every task a fresh UID (40000–59999, `I3CM_RUNNER_UID_BASE` moves the range) and the task's working directory below `/work` with mode 700; the command runs under that UID with `no_new_privs`, and the spool is root's with mode 700. A tool that reads files it was not given (TeX `\input`, office macros, crafted documents) sees neither other tasks nor what they uploaded (tested with TeX Live, collabora/code, docling and OCRmyPDF); files everybody may read, such as `/etc/passwd`, stay readable. Mount `/work` as `tmpfs` with `mode=711`, and start images that set a `USER` of their own (docling, collabora/code, OCRmyPDF) with `--user 0:0`. Files the drone places are root's (directories 700, files 600) until their task gets them. Without root (or with `I3CM_RUNNER_ISOLATE=0`) tasks share one user, and the runner warns at start; then use one runner per drone and tenant.

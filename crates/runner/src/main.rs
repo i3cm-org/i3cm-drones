@@ -15,6 +15,10 @@
 //!
 //! There is no authentication of any kind. Never publish these ports
 //! outside a protected network.
+//!
+//! `i3cm-runner install DIR` copies the runner into DIR as `i3cm-runner`
+//! (mode 0555, written under a temporary name and renamed) and ends: for
+//! filling a read-only volume from an image that has no shell.
 
 mod exec;
 mod isolate;
@@ -49,6 +53,30 @@ struct Config {
     spool: String,
 }
 
+/// Copy the running binary into `dir` as `i3cm-runner`, mode 0555.
+/// The file appears complete or not at all.
+fn install(dir: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let me = std::env::current_exe()?;
+    let data = std::fs::read(&me)?;
+    let dest = dir.join("i3cm-runner");
+    let tmp = dir.join(format!(".i3cm-runner.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(&data)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o555))?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &dest)?;
+        std::fs::File::open(dir)?.sync_all()
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.map(|_| dest)
+}
+
 fn config() -> Config {
     let mut c = Config {
         http: std::env::var("I3CM_RUNNER_HTTP").unwrap_or_else(|_| "0.0.0.0:8700".into()),
@@ -56,6 +84,22 @@ fn config() -> Config {
         spool: std::env::var("I3CM_RUNNER_SPOOL").unwrap_or_else(|_| "/tmp/i3cm-runner/spool".into()),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("install") {
+        let Some(dir) = args.get(1).filter(|_| args.len() == 2) else {
+            eprintln!("usage: i3cm-runner install DIR");
+            std::process::exit(2);
+        };
+        match install(Path::new(dir)) {
+            Ok(p) => {
+                println!("i3cm-runner {VERSION}: installed {}", p.display());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("i3cm-runner: install into {dir}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -68,7 +112,7 @@ fn config() -> Config {
                 std::process::exit(0);
             }
             "-h" | "--help" => {
-                println!("i3cm-runner {VERSION}\nusage: i3cm-runner [--http ADDR] [--raw ADDR] [--spool DIR]");
+                println!("i3cm-runner {VERSION}\nusage: i3cm-runner [--http ADDR] [--raw ADDR] [--spool DIR]\n       i3cm-runner install DIR");
                 std::process::exit(0);
             }
             other => {
@@ -282,5 +326,21 @@ mod tests {
         assert_eq!(query_param("/file?x=1&path=/w/x", "path").unwrap(), "/w/x");
         assert_eq!(percent_decode("100%"), "100%");
         assert!(query_param("/file", "path").is_none());
+    }
+
+    #[test]
+    fn installs_itself_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("i3cm-runner-install-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = install(&dir).unwrap();
+        let meta = std::fs::metadata(&p).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o555);
+        assert_eq!(meta.len(), std::fs::metadata(std::env::current_exe().unwrap()).unwrap().len());
+        // a second install replaces the read-only file
+        install(&dir).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("i3cm-runner")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
