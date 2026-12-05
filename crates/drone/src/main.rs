@@ -505,11 +505,11 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
     }
 }
 
-extern "C" fn on_term(_: libc::c_int) {
+extern "C" fn on_term(sig: libc::c_int) {
     // SAFETY: async-signal-safe exit. The drone is built to be killed at any
     // point (journal, leases that run out, finishes kept on disk), so a stop
     // need not wait: as PID 1 in a container it would otherwise ignore SIGTERM.
-    unsafe { libc::_exit(143) }
+    unsafe { libc::_exit(128 + sig) }
 }
 
 fn main() {
