@@ -661,15 +661,20 @@ impl Leases {
     }
 
     /// Refreshes the lease now; false when it is lost or the refresh fails.
+    /// Only a refusal (the lock expired or was taken, or rights) loses the
+    /// lease; after a network error the keeper tries again in 10 s.
     fn renew(&self, client: &Client, lock: &str) -> bool {
         if self.held.lock().unwrap().get(lock).is_none_or(|(_, lost)| *lost) {
             return false;
         }
-        let ok = client.refresh_lock(lock, self.ttl).is_ok();
+        let r = client.refresh_lock(lock, self.ttl);
+        let lost = matches!(r, Err(Error::Refused { .. } | Error::Auth { .. }));
         if let Some(e) = self.held.lock().unwrap().get_mut(lock) {
-            *e = (Instant::now(), !ok);
+            let every = Duration::from_secs((self.ttl / 2).max(1) as u64);
+            let again = Instant::now().checked_sub(every.saturating_sub(Duration::from_secs(10))).unwrap_or_else(Instant::now);
+            *e = (if r.is_ok() { Instant::now() } else { again }, lost);
         }
-        ok
+        r.is_ok()
     }
 
     /// Refreshes the leases that are due (at half their time).
@@ -741,6 +746,9 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                         let exec = Executor::Smtp(sender);
                         for q in rx {
                             let t = Instant::now();
+                            let lock = q.job.lock.clone();
+                            let object = q.job.object.clone();
+                            let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let o = if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
                                 // Not started: the lease goes back, the job comes again.
                                 leases.remove(&q.job.lock);
@@ -763,13 +771,23 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                             if let Some(o) = o {
                                 tally.note(&q.job, o, t, deadline, stop);
                             }
+                            }));
+                            if one.is_err() {
+                                // A bug, not the mail: give the job back, keep the lane.
+                                eprintln!("job: {object}: the send lane panicked; given back");
+                                if leases.held.lock().unwrap().remove(&lock).is_some() {
+                                    held.fetch_sub(1, Ordering::Relaxed);
+                                }
+                                let _ = client.release_lock(&lock);
+                                tally.infra.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }));
                     tx
                 });
                 held.fetch_add(1, Ordering::Relaxed);
                 if let Err(mpsc::SendError(q)) = tx.send(Queued { job, input }) {
-                    // The lane is gone (it cannot end before its queue closes): give back.
+                    // The lane is gone (it does not end before its queue closes): give back.
                     held.fetch_sub(1, Ordering::Relaxed);
                     leases.remove(&q.job.lock);
                     let _ = client.release_lock(&q.job.lock);
@@ -1197,6 +1215,11 @@ mod tests {
         let leases = Leases { ttl: 600, held: std::sync::Mutex::new(std::collections::HashMap::new()) };
         m.answer("POST /v1/locks/L1/refresh", 200, "{}", false);
         leases.add("L1");
+        assert!(leases.renew(&client, "L1"));
+        // a network or server error is not a loss: the next renewal may succeed
+        m.answer("POST /v1/locks/L1/refresh", 503, r#"{"error_id":"core.unavailable"}"#, false);
+        assert!(!leases.renew(&client, "L1"));
+        m.answer("POST /v1/locks/L1/refresh", 200, "{}", false);
         assert!(leases.renew(&client, "L1"));
         m.answer("POST /v1/locks/L1/refresh", 409, r#"{"error_id":"lock.expired"}"#, false);
         assert!(!leases.renew(&client, "L1"));

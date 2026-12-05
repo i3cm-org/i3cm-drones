@@ -167,13 +167,15 @@ impl SmtpSender {
     }
 
     /// Waits for a free connection; it is free again when the guard drops.
-    fn connection(&self) -> Connection<'_> {
+    /// True when it had to wait.
+    fn connection(&self) -> (Connection<'_>, bool) {
         let mut open = self.open.lock().unwrap();
+        let waited = *open >= self.max_open;
         while *open >= self.max_open {
             open = self.closed.wait(open).unwrap();
         }
         *open += 1;
-        Connection(self)
+        (Connection(self), waited)
     }
 
     /// Time between two sends through a mailbox: from its rate, at least
@@ -268,8 +270,8 @@ impl SmtpSender {
         // Only then a connection: waiting for a slot holds none. A send that
         // had to wait for one moves the mailbox's next slot on, so the
         // mailbox does not catch up in a burst.
-        let _connection = self.connection();
-        {
+        let (_connection, waited) = self.connection();
+        if waited {
             let after = Instant::now() + self.gap_for(mb);
             let mut next = self.next.lock().unwrap();
             let e = next.entry(mb.id.clone()).or_insert(after);
@@ -466,11 +468,13 @@ pub(crate) mod tests {
     fn connections_are_bounded() {
         let dir = std::env::temp_dir().join(format!("smtp-conn-{}", std::process::id()));
         let s = sender(&dir).with_connections(1);
-        let first = s.connection();
+        let (first, waited) = s.connection();
+        assert!(!waited);
         let got = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
             let h = sc.spawn(|| {
-                let _c = s.connection();
+                let (_c, waited) = s.connection();
+                assert!(waited);
                 got.store(true, std::sync::atomic::Ordering::SeqCst);
             });
             std::thread::sleep(Duration::from_millis(300));
