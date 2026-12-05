@@ -22,7 +22,9 @@
 //!        --worker textlayer reads a PDF's text layer without OCR (pdfminer, OCRmyPDF image;
 //!          dms stage "text", filter @dms:needsMdTextLayer)
 //!        --worker wasm:PKG.tar.gz runs a worker component (signature in PKG.tar.gz.sig,
-//!                   checked against --trusted HEXKEY ...; --allow-unsigned for development);
+//!                   checked against --trusted HEXKEY ... and the keys in --trusted-file PATH
+//!                   (one hex key per line, # comments; default /run/secrets/trusted-keys when it
+//!                   exists; refused if others may write it); --allow-unsigned for development);
 //!                   a component without tools needs no --runner;
 //!        --objects ID,ID (with --core): work on these objects only (locked by id), then end;
 //!                   --filter is then only shown, not used
@@ -124,6 +126,27 @@ struct Args {
     objects: Vec<String>,
 }
 
+/// Where a starter puts the keys of trusted worker packages.
+const DEFAULT_TRUSTED_FILE: &str = "/run/secrets/trusted-keys";
+
+/// One hex key per line; blank lines and `#` comments are skipped. The file
+/// grants trust, so a file others may write is refused.
+fn read_trusted_file(p: &std::path::Path) -> Result<Vec<String>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
+    if meta.permissions().mode() & 0o022 != 0 {
+        return Err("writable by group or others".into());
+    }
+    let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+    let keys: Vec<String> = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()).map(String::from).collect();
+    for k in &keys {
+        if k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("not an ed25519 key in hex: {k}"));
+        }
+    }
+    Ok(keys)
+}
+
 fn parse_args() -> Args {
     let mut a = Args {
         queue: PathBuf::new(),
@@ -169,6 +192,7 @@ fn parse_args() -> Args {
         objects: vec![],
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
+    let mut trusted_file: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < v.len() {
         let val = v.get(i + 1).cloned().unwrap_or_default();
@@ -184,6 +208,7 @@ fn parse_args() -> Args {
         }
         match v[i].as_str() {
             "--trusted" => a.trusted.push(val),
+            "--trusted-file" => trusted_file = Some(val.into()),
             "--input" => a.input = val,
             "--objects" => a.objects = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--queue" => a.queue = val.into(),
@@ -238,6 +263,13 @@ fn parse_args() -> Args {
             o => die(&format!("unknown argument {o}")),
         }
         i += 2;
+    }
+    let tf = trusted_file.or_else(|| Some(std::path::PathBuf::from(DEFAULT_TRUSTED_FILE)).filter(|p| p.exists()));
+    if let Some(p) = tf {
+        match read_trusted_file(&p) {
+            Ok(keys) => a.trusted.extend(keys),
+            Err(e) => die(&format!("--trusted-file {}: {e}", p.display())),
+        }
     }
     if a.out.as_os_str().is_empty() {
         die("--out is required");
@@ -724,6 +756,22 @@ fn write_stats(s: &Stats, path: &std::path::Path) {
 mod tests {
     use super::*;
     use i3cm_core_client::Error;
+
+    #[test]
+    fn trusted_keys_come_from_a_file_nobody_else_may_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("i3cm-trusted-{}", std::process::id()));
+        let k = "ab".repeat(32);
+        std::fs::write(&p, format!("# keys\n{k}\n\n{k} # again\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_trusted_file(&p).unwrap(), vec![k.clone(), k.clone()]);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read_trusted_file(&p).is_err());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&p, "not-a-key\n").unwrap();
+        assert!(read_trusted_file(&p).is_err());
+        std::fs::remove_file(&p).unwrap();
+    }
 
     #[test]
     fn start_up_waits_out_a_syncing_tenant() {
