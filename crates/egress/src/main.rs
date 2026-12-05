@@ -1,9 +1,9 @@
 //! i3cm-egress: the way out of a drone's network, and its way to the core.
 //!
-//! usage: i3cm-egress out --allow NAME:PORT [--allow NAME:PORT]... [--listen ADDR]
+//! usage: i3cm-egress egress --allow NAME:PORT [--allow NAME:PORT]... [--listen ADDR]
 //!        i3cm-egress relay --listen ADDR:PORT --to NAME:PORT
 //!
-//! `out` listens on every port named in the allow list (443, 465, 993) and
+//! `egress` (also `out`) listens on every port named in the allow list (443, 465, 993) and
 //! reads the server name (SNI) from the TLS ClientHello. A connection goes on
 //! only if name and port are on the list, and only to public addresses of
 //! that name; TLS is not opened, nothing is read beyond the ClientHello.
@@ -17,7 +17,8 @@
 //! decision (`allowed` or `refused`), reason, bytesOut (towards the target),
 //! bytesIn (from it), ms. Never any content.
 //!
-//! Exit codes: 0 never (it serves until stopped), 1 bad arguments, 2 cannot listen.
+//! Exit codes: 0 only for `--version` (it serves until stopped), 1 bad
+//! arguments, 2 cannot listen or a listener ended.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -44,7 +45,7 @@ enum Mode {
 }
 
 fn usage() -> String {
-    "usage: i3cm-egress out --allow NAME:PORT [--allow NAME:PORT]... [--listen ADDR]\n       i3cm-egress relay --listen ADDR:PORT --to NAME:PORT".into()
+    "usage: i3cm-egress egress --allow NAME:PORT [--allow NAME:PORT]... [--listen ADDR]\n       i3cm-egress relay --listen ADDR:PORT --to NAME:PORT".into()
 }
 
 /// A full host name: labels of letters, digits and hyphens, at least two,
@@ -89,12 +90,12 @@ fn parse_args(v: &[String]) -> Result<Mode, String> {
         }
     }
     match mode.as_str() {
-        "out" => {
+        "egress" | "out" => {
             if to.is_some() {
-                return Err("out takes no --to".into());
+                return Err("egress takes no --to".into());
             }
             if allow.is_empty() || allow.len() > MAX_ALLOW {
-                return Err(format!("out needs 1 to {MAX_ALLOW} --allow"));
+                return Err(format!("egress needs 1 to {MAX_ALLOW} --allow"));
             }
             let listen = match listen {
                 None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -167,17 +168,18 @@ fn read_hello(r: &mut impl Read) -> Result<(Vec<u8>, String), &'static str> {
                 return Err("ClientHello too large");
             }
             if hs.len() >= need {
-                return match sni(&hs[4..need]) {
-                    None => Err("no server name"),
-                    Some(n) => host_name(n).map(|n| (raw, n)).ok_or("invalid server name"),
-                };
+                let n = sni(&hs[4..need])?;
+                return host_name(n).map(|n| (raw, n)).ok_or("invalid server name");
             }
         }
     }
 }
 
-/// The host name of the server_name extension of a ClientHello body, as sent.
-fn sni(b: &[u8]) -> Option<&str> {
+/// The host name of the server_name extension of a ClientHello body, as
+/// sent. Refused: no or several server_name extensions, and an encrypted
+/// ClientHello (extension 0xfe0d), whose real name the proxy cannot see.
+fn sni(b: &[u8]) -> Result<&str, &'static str> {
+    const NONE: &str = "no server name";
     let mut p = 2 + 32; // version, random
     let skip = |p: &mut usize, w: usize| -> Option<()> {
         let n = match w {
@@ -187,34 +189,47 @@ fn sni(b: &[u8]) -> Option<&str> {
         *p += w + n;
         (*p <= b.len()).then_some(())
     };
-    skip(&mut p, 1)?; // session id
-    skip(&mut p, 2)?; // cipher suites
-    skip(&mut p, 1)?; // compression
-    let end = p + 2 + u16::from_be_bytes([*b.get(p)?, *b.get(p + 1)?]) as usize;
+    skip(&mut p, 1).ok_or(NONE)?; // session id
+    skip(&mut p, 2).ok_or(NONE)?; // cipher suites
+    skip(&mut p, 1).ok_or(NONE)?; // compression
+    let (Some(&h), Some(&l)) = (b.get(p), b.get(p + 1)) else { return Err(NONE) };
+    let end = p + 2 + u16::from_be_bytes([h, l]) as usize;
     if end > b.len() {
-        return None;
+        return Err(NONE);
     }
     p += 2;
+    let mut found = None;
     while p + 4 <= end {
         let (t, n) = (u16::from_be_bytes([b[p], b[p + 1]]), u16::from_be_bytes([b[p + 2], b[p + 3]]) as usize);
-        let e = b.get(p + 4..p + 4 + n)?;
-        if t == 0 {
-            // server_name_list: length, then entries of type, length, name
-            let list = e.get(2..2 + u16::from_be_bytes([*e.first()?, *e.get(1)?]) as usize)?;
-            let mut q = 0;
-            while q + 3 <= list.len() {
-                let l = u16::from_be_bytes([list[q + 1], list[q + 2]]) as usize;
-                let name = list.get(q + 3..q + 3 + l)?;
-                if list[q] == 0 {
-                    return Some(std::str::from_utf8(name).unwrap_or("\u{fffd}"));
-                }
-                q += 3 + l;
-            }
-            return None;
+        let e = b.get(p + 4..p + 4 + n).ok_or(NONE)?;
+        match t {
+            0xfe0d => return Err("encrypted ClientHello"),
+            0 if found.is_some() => return Err("several server names"),
+            0 => found = Some(host_entry(e).ok_or(NONE)?),
+            _ => {}
         }
         p += 4 + n;
     }
-    None
+    found.ok_or(NONE)
+}
+
+/// The host_name entry of a server_name_list (length, then entries of type,
+/// length, name); exactly one.
+fn host_entry(e: &[u8]) -> Option<&str> {
+    let list = e.get(2..2 + u16::from_be_bytes([*e.first()?, *e.get(1)?]) as usize)?;
+    let (mut q, mut name) = (0, None);
+    while q + 3 <= list.len() {
+        let l = u16::from_be_bytes([list[q + 1], list[q + 2]]) as usize;
+        let n = list.get(q + 3..q + 3 + l)?;
+        if list[q] == 0 {
+            if name.is_some() {
+                return None;
+            }
+            name = Some(std::str::from_utf8(n).unwrap_or("\u{fffd}"));
+        }
+        q += 3 + l;
+    }
+    name
 }
 
 /// An address on the public internet (not private, loopback, link-local,
@@ -234,17 +249,18 @@ fn public(ip: IpAddr) -> bool {
                 || o[0] >= 240
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 198 && (o[1] & 0xfe) == 18))
         }
         IpAddr::V6(a) => {
             if let Some(v4) = a.to_ipv4_mapped() {
                 return public(IpAddr::V4(v4));
             }
-            // Global unicast 2000::/3 only, without Teredo 2001::/32,
+            // Global unicast 2000::/3 only, without the special blocks 2001::/23 (Teredo and others),
             // documentation 2001:db8::/32 and 3fff::/20, 6to4 2002::/16;
             // NAT64 64:ff9b::/96 and all else lie outside 2000::/3.
             let s = a.segments();
-            (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8)) && s[0] != 0x2002 && (s[0] & 0xfff0) != 0x3ff0
+            (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0x0db8)) && s[0] != 0x2002 && (s[0] & 0xfff0) != 0x3ff0
         }
     }
 }
@@ -301,7 +317,7 @@ fn pump(client: TcpStream, target: TcpStream) -> (u64, u64) {
                         last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                     }
                     Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
-                        let idle = started.elapsed().as_millis() as u64 - last.load(Ordering::Relaxed);
+                        let idle = (started.elapsed().as_millis() as u64).saturating_sub(last.load(Ordering::Relaxed));
                         if idle >= IDLE_TIMEOUT.as_millis() as u64 {
                             let _ = from.shutdown(Shutdown::Both);
                             let _ = to.shutdown(Shutdown::Both);
@@ -369,9 +385,9 @@ fn serve_out(c: TcpStream, port: u16, allow: &BTreeSet<(String, u16)>) {
     let read = read_hello(&mut Deadline { s: &c, until: started + HELLO_TIMEOUT });
     let (hello, name) = match read {
         Ok(x) => x,
-        Err(e) => return log(&Line { mode: "out", sni: None, port, refused: Some(e), bytes: (0, 0), started }),
+        Err(e) => return log(&Line { mode: "egress", sni: None, port, refused: Some(e), bytes: (0, 0), started }),
     };
-    let line = |refused, bytes| log(&Line { mode: "out", sni: Some(&name), port, refused, bytes, started });
+    let line = |refused, bytes| log(&Line { mode: "egress", sni: Some(&name), port, refused, bytes, started });
     if !allow.contains(&(name.clone(), port)) {
         return line(Some("not allowed"), (0, 0));
     }
@@ -456,7 +472,13 @@ fn main() {
         eprintln!("i3cm-egress: {e}");
         std::process::exit(1)
     });
+    // Four descriptors per connection (two sockets, two clones).
     unsafe {
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 && r.rlim_cur < r.rlim_max {
+            r.rlim_cur = r.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+        }
         libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
     }
@@ -512,6 +534,11 @@ mod tests {
     /// A ClientHello with the given server name (or none), as TLS records of
     /// at most `frag` bytes each.
     fn hello(name: Option<&str>, frag: usize) -> Vec<u8> {
+        hello_with(name, &[], frag)
+    }
+
+    /// The same with further extensions after the server name.
+    fn hello_with(name: Option<&str>, extra: &[(u16, &[u8])], frag: usize) -> Vec<u8> {
         let mut body = vec![3, 3];
         body.extend([7u8; 32]);
         body.push(0); // session id
@@ -529,6 +556,11 @@ mod tests {
             ext.extend([0, 0]);
             ext.extend((sn.len() as u16).to_be_bytes());
             ext.extend(sn);
+        }
+        for (t, e) in extra {
+            ext.extend(t.to_be_bytes());
+            ext.extend((e.len() as u16).to_be_bytes());
+            ext.extend(*e);
         }
         body.extend((ext.len() as u16).to_be_bytes());
         body.extend(ext);
@@ -555,6 +587,10 @@ mod tests {
         assert_eq!(read_hello(&mut &hello(Some("192.0.2.1"), 16384)[..]), Err("invalid server name"));
         assert_eq!(read_hello(&mut &hello(Some("*.example.org"), 16384)[..]), Err("invalid server name"));
         assert_eq!(read_hello(&mut &b"EHLO x\r\n"[..]), Err("no TLS handshake"));
+        assert_eq!(read_hello(&mut &hello_with(Some("imap.example.org"), &[(0xfe0d, &[0, 1, 2])], 16384)[..]), Err("encrypted ClientHello"));
+        let mut sn = vec![0, 19, 0, 0, 16];
+        sn.extend(b"evil.example.org");
+        assert_eq!(read_hello(&mut &hello_with(Some("imap.example.org"), &[(0, &sn)], 16384)[..]), Err("several server names"));
         let h = hello(Some("imap.example.org"), 16384);
         assert_eq!(read_hello(&mut &h[..h.len() - 1]), Err("ClientHello cut off"));
     }
@@ -573,6 +609,7 @@ mod tests {
 
     #[test]
     fn arguments() {
+        assert!(parse_args(&v("egress --allow smtp.example.org:465")).is_ok());
         let m = parse_args(&v("out --allow smtp.example.org:465 --allow IMAP.example.org.:993")).unwrap();
         let Mode::Out { allow, listen } = m else { panic!() };
         assert_eq!(allow.into_iter().collect::<Vec<_>>(), vec![("imap.example.org".into(), 993), ("smtp.example.org".into(), 465)]);
@@ -587,7 +624,7 @@ mod tests {
 
     #[test]
     fn only_public_addresses() {
-        for a in ["10.1.2.3", "172.16.0.1", "192.168.1.243", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "198.18.0.1", "192.0.2.5", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2001:db8::1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2001:0:4136:e378::1", "fec0::1", "100::1", "::a9fe:a9fe", "3fff::1"] {
+        for a in ["10.1.2.3", "172.16.0.1", "192.168.1.243", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "198.18.0.1", "192.0.2.5", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2001:db8::1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2001:0:4136:e378::1", "fec0::1", "100::1", "::a9fe:a9fe", "3fff::1", "2001:2::1", "2001:10::1"] {
             assert!(!public(a.parse().unwrap()), "{a}");
         }
         for a in ["1.1.1.1", "185.199.108.153", "2a00:1450:4001:80b::200e", "::ffff:8.8.8.8"] {

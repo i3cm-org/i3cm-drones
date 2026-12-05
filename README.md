@@ -143,15 +143,15 @@ docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
 ### Egress
 
 ```sh
-i3cm-egress out --allow smtp.example.org:465 --allow imap.example.org:993 [--listen 0.0.0.0]
+i3cm-egress egress --allow smtp.example.org:465 --allow imap.example.org:993 [--listen 0.0.0.0]
 i3cm-egress relay --listen 0.0.0.0:8480 --to kern:8480
 ```
 
-- `out` listens on each port of the allow list (only 443, 465 and 993, at most 30 entries, full host names) and reads the server name (SNI) from the TLS ClientHello. The connection goes on only if name and port are on the list, and only to public addresses of that name; TLS is not opened. Without a server name, for an IP literal, or for a name that resolves only to private, loopback or link-local addresses, it is refused. The list is fixed at start: a new list means a new container, so drones retry when the way out is briefly gone.
+- `egress` (also `out`) listens on each port of the allow list (only 443, 465 and 993, at most 30 entries, full host names) and reads the server name (SNI) from the TLS ClientHello. The connection goes on only if name and port are on the list, and only to public addresses of that name; TLS is not opened. Without a server name, with several, with an encrypted ClientHello (ECH), for an IP literal, or for a name that resolves only to private, loopback or link-local addresses, it is refused. The list is fixed at start: a new list means a new container, so drones retry when the way out is briefly gone.
 - `relay` passes TCP from its address to the one target, resolved anew for each connection; nothing else.
 - Each connection writes one JSON line to stdout: `time`, `mode`, `sni`, `port`, `decision` (`allowed` or `refused`), `reason`, `bytesOut` (towards the target), `bytesIn`, `ms`. Never any content.
 - At most 256 connections at once; 10 s for the whole ClientHello and for connecting, and a connection ends when neither direction has moved for 300 s.
-- Filtering by server name trusts the name the client sends: any name served from an allowed name's addresses (domain fronting, or the outer name of Encrypted Client Hello) passes too. Ports below 1024 need the right to bind them (`CAP_NET_BIND_SERVICE`, or `net.ipv4.ip_unprivileged_port_start`).
+- Filtering by server name trusts the name the client sends: any name served from an allowed name's addresses (domain fronting) passes too. Ports below 1024 need the right to bind them (`CAP_NET_BIND_SERVICE`, or `net.ipv4.ip_unprivileged_port_start`).
 
 ## Deployment
 
