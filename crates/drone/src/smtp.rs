@@ -129,6 +129,20 @@ pub fn header(eml: &[u8], name: &str) -> Option<String> {
     found
 }
 
+/// `host` or `host:port` (port above 0); IPv6 literals, schemes and
+/// whitespace give `None`.
+pub fn split_server(server: &str, default_port: u16) -> Option<(String, u16)> {
+    if server.contains(['[', ']', '/']) || server.contains(char::is_whitespace) {
+        return None;
+    }
+    match server.split_once(':') {
+        Some((h, p)) if !h.is_empty() => p.parse::<u16>().ok().filter(|p| *p > 0).map(|p| (h.to_string(), p)),
+        Some(_) => None,
+        None if server.is_empty() => None,
+        None => Some((server.to_string(), default_port)),
+    }
+}
+
 pub fn now_rfc3339() -> String {
     crate::now_utc()
 }
@@ -201,19 +215,12 @@ impl SmtpSender {
             "none" => Security::None,
             x => return Err(MailboxError::Bad(format!("smtpSecurity {x:?}"))),
         };
-        let bad = || MailboxError::Bad(format!("smtpServer {server:?} (host or host:port; IPv6 literals are not supported)"));
-        if server.contains(['[', ']', '/']) || server.contains(char::is_whitespace) {
-            return Err(bad());
-        }
-        let (host, port) = match server.split_once(':') {
-            Some((h, p)) if !h.is_empty() => (h.to_string(), p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(bad)?),
-            Some(_) => return Err(bad()),
-            None => (server.clone(), match security {
-                Security::Tls => 465,
-                Security::StartTls => 587,
-                Security::None => 25,
-            }),
-        };
+        let (host, port) = split_server(&server, match security {
+            Security::Tls => 465,
+            Security::StartTls => 587,
+            Security::None => 25,
+        })
+        .ok_or_else(|| MailboxError::Bad(format!("smtpServer {server:?} (host or host:port; IPv6 literals are not supported)")))?;
         let pick = |a: String, b: String| if a.is_empty() { b } else { a };
         Ok(Mailbox { id: id.into(), host, port, security, account: pick(s("smtpAccount"), s("account")), credential_ref: pick(s("smtpCredentialRef"), s("credentialRef")), rate: rate(&a["sendRate"]) })
     }
@@ -542,6 +549,15 @@ pub(crate) mod tests {
         let mut nocred = mb(catcher(None).port);
         nocred.credential_ref = "missing".into();
         assert!(matches!(s.send("j5", &nocred, &rcpt, EML, "<m5@x>"), Sent::Login(_)));
+    }
+
+    #[test]
+    fn smtp_server_is_host_or_host_port() {
+        assert_eq!(split_server("smtp.example.org", 465), Some(("smtp.example.org".into(), 465)));
+        assert_eq!(split_server("smtp.example.org:2525", 465), Some(("smtp.example.org".into(), 2525)));
+        for bad in ["::1", "[::1]:465", "h:0", ":25", "h:", "a b", "smtps://h", "h:1:2", ""] {
+            assert_eq!(split_server(bad, 465), None, "{bad}");
+        }
     }
 
     #[test]

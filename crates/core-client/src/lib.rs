@@ -288,10 +288,14 @@ pub fn load_secrets(path: &Path) -> Result<std::collections::BTreeMap<String, Se
 ///
 /// `host_from_core`: the host was named by the core, so whoever may edit the
 /// mailbox could point it at a host of their own; an unbound password then
-/// draws a warning (once per reference and host in a process).
+/// draws a warning (once per reference and host in a process), or is
+/// refused with `I3CM_BOUND_SECRETS_ONLY=1`.
 pub fn password_for(secrets: &std::collections::BTreeMap<String, Secret>, reference: &str, host: &str, host_from_core: bool) -> Result<String, String> {
     match secrets.get(reference) {
         None => Err(format!("credential {reference:?} not usable for host {host:?}")),
+        Some(Secret::Plain(_)) if host_from_core && std::env::var_os("I3CM_BOUND_SECRETS_ONLY").is_some_and(|v| v == "1") => {
+            Err(format!("credential {reference:?} not usable for host {host:?}"))
+        }
         Some(Secret::Plain(p)) => {
             static WARNED: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> = std::sync::Mutex::new(None);
             let first = host_from_core && WARNED.lock().map(|mut w| w.get_or_insert_with(Default::default).insert((reference.to_string(), host.to_string()))).unwrap_or(true);
