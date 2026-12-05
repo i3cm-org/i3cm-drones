@@ -624,12 +624,13 @@ impl Sink for CoreSink {
         // may still be running or have committed: then the uploads are left to
         // the core (consumed, or expired after their time).
         let mut unassigned = matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress");
-        // A dms before 0.3.1 takes texts only with ok: report the poor result
+        // A dms that takes texts only with ok (before 0.3.1, and later ones
+        // saying `dms.render_payload_without_ok`): report the poor result
         // without them rather than leave the object in the filter. The lock
         // still holds: the core releases it only when the order commits.
         if r.outcome == RenditionOutcome::Poor && texts {
             if let Err(e @ Error::Refused { .. }) = &res {
-                if matches!(e.error_id(), "dms.bad_param" | "dms.poor_not_final") {
+                if matches!(e.error_id(), "dms.bad_param" | "dms.poor_not_final" | "dms.render_payload_without_ok") {
                     eprintln!("core: {object}: poor with text refused ({}); sent without text", e.error_id());
                     for k in ["md", "mdplain", "images"] {
                         body.as_object_mut().map(|o| o.remove(k));
@@ -925,6 +926,15 @@ mod tests {
         assert!(b1.get("md").is_none() && b1.get("mdplain").is_none() && b1["outcome"] == "poor");
         let keys: Vec<String> = m.log().iter().filter(|l| l.contains("/ops/render")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
         assert_ne!(keys[0], keys[1], "a new key for the request without text");
+        // the same with the id of a later dms
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.render_payload_without_ok"}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Poor, "weak text")).unwrap();
+        let b = m.bodies("POST /v1/modules/dms/ops/render");
+        assert_eq!(b.len(), 2);
+        let b1: Value = serde_json::from_slice(&b[1]).unwrap();
+        assert!(b1.get("md").is_none() && b1["outcome"] == "poor");
         // ok is never resent
         let m = Mock::start();
         m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_param"}"#, false);
