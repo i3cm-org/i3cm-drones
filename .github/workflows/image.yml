@@ -1,6 +1,8 @@
-# Builds the drone image for amd64 and arm64 on a version tag and pushes it to
-# ghcr.io/i3cm-org/i3cm-drone. Signing with cosign follows once its key is set
-# up; a starter that checks signatures does not admit the image until then.
+# Builds the drone image for amd64 and arm64 on a version tag, pushes it to
+# ghcr.io/i3cm-org/i3cm-drone and signs it by digest with the organisation's
+# cosign key (secrets I3CM_COSIGN_KEY, I3CM_COSIGN_PASSWORD); the signature is
+# checked against deploy/cosign.pub before the job ends. Nothing goes to a
+# public transparency log: a starter verifies with the key.
 name: image
 
 on:
@@ -92,5 +94,15 @@ jobs:
             org.opencontainers.image.source=https://github.com/i3cm-org/i3cm-drones
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.licenses=Apache-2.0
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign
+        env:
+          COSIGN_KEY: ${{ secrets.I3CM_COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.I3CM_COSIGN_PASSWORD }}
+          IMAGE: ghcr.io/i3cm-org/i3cm-drone@${{ steps.push.outputs.digest }}
+        run: |
+          test -n "$COSIGN_KEY" || { echo "cosign key missing"; exit 1; }
+          cosign sign --yes --key env://COSIGN_KEY --tlog-upload=false "$IMAGE"
+          cosign verify --key deploy/cosign.pub --insecure-ignore-tlog=true "$IMAGE" > /dev/null
       - name: Digest
         run: echo "ghcr.io/i3cm-org/i3cm-drone@${{ steps.push.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"

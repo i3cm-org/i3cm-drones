@@ -115,7 +115,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 
 ## Image
 
-`ghcr.io/i3cm-org/i3cm-drone` holds `/i3cm/i3cm-drone` (the entrypoint), `/i3cm/i3cm-runner` and `/i3cm/i3cm-egress`, all static, for amd64 and arm64, with no shell and user 10001; `/target` and `/data` (the drone's own volume, mode 0700) are empty directories of that user, so a new volume mounted there can be written by the runner and the drone. `.github/workflows/image.yml` builds it on a version tag from `deploy/Containerfile`. The runner reaches a tool container through a read-only volume, filled once from the image:
+`ghcr.io/i3cm-org/i3cm-drone` holds `/i3cm/i3cm-drone` (the entrypoint), `/i3cm/i3cm-runner` and `/i3cm/i3cm-egress`, all static, for amd64 and arm64, with no shell and user 10001; `/target` and `/data` (the drone's own volume, mode 0700) are empty directories of that user, so a new volume mounted there can be written by the runner and the drone. `.github/workflows/image.yml` builds it on a version tag from `deploy/Containerfile` and signs it by digest with cosign; check with `cosign verify --key deploy/cosign.pub --insecure-ignore-tlog=true ghcr.io/i3cm-org/i3cm-drone@sha256:…` (the signature is not in a public transparency log). The runner reaches a tool container through a read-only volume, filled once from the image:
 
 ```sh
 docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
