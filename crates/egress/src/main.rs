@@ -1,0 +1,551 @@
+//! i3cm-egress: the way out of a drone's network, and its way to the core.
+//!
+//! usage: i3cm-egress out --allow NAME:PORT [--allow NAME:PORT]... [--listen ADDR]
+//!        i3cm-egress relay --listen ADDR:PORT --to NAME:PORT
+//!
+//! `out` listens on every port named in the allow list (443, 465, 993) and
+//! reads the server name (SNI) from the TLS ClientHello. A connection goes on
+//! only if name and port are on the list, and only to public addresses of
+//! that name; TLS is not opened, nothing is read beyond the ClientHello.
+//! A connection without a server name, to an IP literal or to a name that
+//! resolves only to private, loopback or link-local addresses is refused.
+//!
+//! `relay` passes TCP from its listening address to one target and nowhere
+//! else; the target is resolved anew for each connection, so it may restart.
+//!
+//! Each connection gives one JSON line on stdout: time, mode, sni, port,
+//! decision (`allowed` or `refused`), reason, bytesOut (towards the target),
+//! bytesIn (from it), ms. Never any content.
+//!
+//! Exit codes: 0 never (it serves until stopped), 1 bad arguments, 2 cannot listen.
+
+use std::collections::BTreeSet;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PORTS: [u16; 3] = [443, 465, 993];
+const MAX_ALLOW: usize = 30;
+const MAX_CONNECTIONS: usize = 256;
+/// Bytes of a ClientHello (its records with headers) read at most.
+const MAX_HELLO: usize = 20 * 1024;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, PartialEq)]
+enum Mode {
+    Out { allow: BTreeSet<(String, u16)>, listen: IpAddr },
+    Relay { listen: SocketAddr, to: (String, u16) },
+}
+
+fn usage() -> String {
+    "usage: i3cm-egress out --allow NAME:PORT [--allow NAME:PORT]... [--listen ADDR]\n       i3cm-egress relay --listen ADDR:PORT --to NAME:PORT".into()
+}
+
+/// A full host name: labels of letters, digits and hyphens, at least two,
+/// the last not numeric; no wildcard, no IP literal. Lower case.
+fn host_name(s: &str) -> Option<String> {
+    let s = s.strip_suffix('.').unwrap_or(s).to_ascii_lowercase();
+    if s.len() > 253 || s.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = s.split('.').collect();
+    let label_ok = |l: &&str| {
+        !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let last = labels.last()?;
+    (labels.len() >= 2 && labels.iter().all(label_ok) && last.bytes().next()?.is_ascii_lowercase()).then_some(s)
+}
+
+fn name_port(s: &str) -> Option<(String, u16)> {
+    let (n, p) = s.rsplit_once(':')?;
+    Some((host_name(n)?, p.parse::<u16>().ok().filter(|p| *p > 0)?))
+}
+
+fn parse_args(v: &[String]) -> Result<Mode, String> {
+    let mut it = v.iter();
+    let mode = it.next().ok_or_else(usage)?.clone();
+    let (mut allow, mut listen, mut to) = (BTreeSet::new(), None::<String>, None::<String>);
+    while let Some(k) = it.next() {
+        let mut val = || it.next().cloned().ok_or_else(|| format!("{k} needs a value"));
+        match k.as_str() {
+            "--allow" => {
+                let a = val()?;
+                let (n, p) = name_port(&a).ok_or_else(|| format!("--allow {a:?}: a full host name and a port"))?;
+                if !PORTS.contains(&p) {
+                    return Err(format!("--allow {a:?}: only ports 443, 465 and 993"));
+                }
+                allow.insert((n, p));
+            }
+            "--listen" => listen = Some(val()?),
+            "--to" => to = Some(val()?),
+            "-h" | "--help" => return Err(usage()),
+            x => return Err(format!("unknown argument {x:?}\n{}", usage())),
+        }
+    }
+    match mode.as_str() {
+        "out" => {
+            if to.is_some() {
+                return Err("out takes no --to".into());
+            }
+            if allow.is_empty() || allow.len() > MAX_ALLOW {
+                return Err(format!("out needs 1 to {MAX_ALLOW} --allow"));
+            }
+            let listen = match listen {
+                None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                Some(l) => l.parse().map_err(|_| format!("--listen {l:?}: an address without port"))?,
+            };
+            Ok(Mode::Out { allow, listen })
+        }
+        "relay" => {
+            if !allow.is_empty() {
+                return Err("relay takes no --allow".into());
+            }
+            let l = listen.ok_or("relay needs --listen ADDR:PORT")?;
+            let listen = l.parse().map_err(|_| format!("--listen {l:?}: ADDR:PORT"))?;
+            let t = to.ok_or("relay needs --to NAME:PORT")?;
+            // An inner name (a container) is fine here, so no full host name is asked.
+            let to = t
+                .rsplit_once(':')
+                .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+                .and_then(|(n, p)| Some((n.to_ascii_lowercase(), p.parse::<u16>().ok().filter(|p| *p > 0)?)))
+                .ok_or_else(|| format!("--to {t:?}: NAME:PORT"))?;
+            Ok(Mode::Relay { listen, to })
+        }
+        _ => Err(usage()),
+    }
+}
+
+/// Reads the TLS records that carry the ClientHello; gives the bytes read
+/// (to be passed on unchanged) and the server name.
+fn read_hello(r: &mut impl Read) -> Result<(Vec<u8>, String), &'static str> {
+    let (mut raw, mut hs) = (Vec::new(), Vec::new());
+    loop {
+        let mut h = [0u8; 5];
+        r.read_exact(&mut h).map_err(|_| "no TLS")?;
+        if h[0] != 22 || h[1] != 3 {
+            return Err("no TLS handshake");
+        }
+        let len = u16::from_be_bytes([h[3], h[4]]) as usize;
+        if len == 0 || len > 16384 || raw.len() + 5 + len > MAX_HELLO {
+            return Err("ClientHello too large");
+        }
+        let mut frag = vec![0u8; len];
+        r.read_exact(&mut frag).map_err(|_| "ClientHello cut off")?;
+        raw.extend_from_slice(&h);
+        raw.extend_from_slice(&frag);
+        hs.extend_from_slice(&frag);
+        if hs.len() >= 4 {
+            if hs[0] != 1 {
+                return Err("no ClientHello");
+            }
+            let need = 4 + (u32::from_be_bytes([0, hs[1], hs[2], hs[3]]) as usize);
+            if need > MAX_HELLO {
+                return Err("ClientHello too large");
+            }
+            if hs.len() >= need {
+                let name = sni(&hs[4..need]).ok_or("no server name")?;
+                return Ok((raw, name));
+            }
+        }
+    }
+}
+
+/// The host name of the server_name extension of a ClientHello body.
+fn sni(b: &[u8]) -> Option<String> {
+    let mut p = 2 + 32; // version, random
+    let skip = |p: &mut usize, w: usize| -> Option<()> {
+        let n = match w {
+            1 => *b.get(*p)? as usize,
+            _ => u16::from_be_bytes([*b.get(*p)?, *b.get(*p + 1)?]) as usize,
+        };
+        *p += w + n;
+        (*p <= b.len()).then_some(())
+    };
+    skip(&mut p, 1)?; // session id
+    skip(&mut p, 2)?; // cipher suites
+    skip(&mut p, 1)?; // compression
+    let end = p + 2 + u16::from_be_bytes([*b.get(p)?, *b.get(p + 1)?]) as usize;
+    if end > b.len() {
+        return None;
+    }
+    p += 2;
+    while p + 4 <= end {
+        let (t, n) = (u16::from_be_bytes([b[p], b[p + 1]]), u16::from_be_bytes([b[p + 2], b[p + 3]]) as usize);
+        let e = b.get(p + 4..p + 4 + n)?;
+        if t == 0 {
+            // server_name_list: length, then entries of type, length, name
+            let list = e.get(2..2 + u16::from_be_bytes([*e.first()?, *e.get(1)?]) as usize)?;
+            let mut q = 0;
+            while q + 3 <= list.len() {
+                let l = u16::from_be_bytes([list[q + 1], list[q + 2]]) as usize;
+                let name = list.get(q + 3..q + 3 + l)?;
+                if list[q] == 0 {
+                    return host_name(std::str::from_utf8(name).ok()?);
+                }
+                q += 3 + l;
+            }
+            return None;
+        }
+        p += 4 + n;
+    }
+    None
+}
+
+/// An address on the public internet (not private, loopback, link-local,
+/// shared, documentation, multicast or reserved).
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            !(a.is_private()
+                || a.is_loopback()
+                || a.is_link_local()
+                || a.is_broadcast()
+                || a.is_documentation()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18))
+        }
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return public(IpAddr::V4(v4));
+            }
+            let s = a.segments();
+            !(a.is_loopback()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || a == Ipv6Addr::from([0, 0, 0, 0, 0, 0, 0, 1]))
+        }
+    }
+}
+
+fn connect(name: &str, port: u16, only_public: bool) -> Result<TcpStream, &'static str> {
+    let addrs: Vec<SocketAddr> = (name, port).to_socket_addrs().map_err(|_| "name not resolved")?.collect();
+    let usable: Vec<&SocketAddr> = addrs.iter().filter(|a| !only_public || public(a.ip())).collect();
+    if usable.is_empty() {
+        return Err(if addrs.is_empty() { "name not resolved" } else { "no public address" });
+    }
+    usable.iter().find_map(|a| TcpStream::connect_timeout(a, CONNECT_TIMEOUT).ok()).ok_or("target not reachable")
+}
+
+/// Copies both ways until both sides are done or idle; gives the bytes
+/// towards the target and from it.
+fn pump(client: TcpStream, target: TcpStream) -> (u64, u64) {
+    for s in [&client, &target] {
+        let _ = s.set_read_timeout(Some(IDLE_TIMEOUT));
+        let _ = s.set_nodelay(true);
+    }
+    let one_way = |mut from: TcpStream, mut to: TcpStream| {
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match from.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => {
+                        if to.write_all(&buf[..k]).is_err() {
+                            break;
+                        }
+                        n += k as u64;
+                    }
+                }
+            }
+            let _ = to.shutdown(Shutdown::Write);
+            let _ = from.shutdown(Shutdown::Read);
+            n
+        })
+    };
+    let (Ok(c2), Ok(t2)) = (client.try_clone(), target.try_clone()) else {
+        return (0, 0);
+    };
+    let up = one_way(client, target);
+    let down = one_way(t2, c2);
+    (up.join().unwrap_or(0), down.join().unwrap_or(0))
+}
+
+fn now_utc() -> String {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let s = t.as_secs() as i64;
+    let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
+    // Civil from days (Howard Hinnant).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, t.subsec_millis())
+}
+
+struct Line<'a> {
+    mode: &'a str,
+    sni: Option<&'a str>,
+    port: u16,
+    refused: Option<&'a str>,
+    bytes: (u64, u64),
+    started: Instant,
+}
+
+fn log(l: &Line) {
+    let v = serde_json::json!({
+        "time": now_utc(), "mode": l.mode, "sni": l.sni, "port": l.port,
+        "decision": if l.refused.is_some() { "refused" } else { "allowed" }, "reason": l.refused,
+        "bytesOut": l.bytes.0, "bytesIn": l.bytes.1, "ms": l.started.elapsed().as_millis() as u64,
+    });
+    let mut o = io::stdout().lock();
+    let _ = writeln!(o, "{v}");
+    let _ = o.flush();
+}
+
+fn serve_out(mut c: TcpStream, port: u16, allow: &BTreeSet<(String, u16)>) {
+    let started = Instant::now();
+    let _ = c.set_read_timeout(Some(HELLO_TIMEOUT));
+    let (hello, name) = match read_hello(&mut c) {
+        Ok(x) => x,
+        Err(e) => return log(&Line { mode: "out", sni: None, port, refused: Some(e), bytes: (0, 0), started }),
+    };
+    let line = |refused, bytes| log(&Line { mode: "out", sni: Some(&name), port, refused, bytes, started });
+    if !allow.contains(&(name.clone(), port)) {
+        return line(Some("not allowed"), (0, 0));
+    }
+    let mut t = match connect(&name, port, true) {
+        Ok(t) => t,
+        Err(e) => return line(Some(e), (0, 0)),
+    };
+    if t.write_all(&hello).is_err() {
+        return line(Some("target closed"), (0, 0));
+    }
+    let (up, down) = pump(c, t);
+    line(None, (up + hello.len() as u64, down));
+}
+
+fn serve_relay(c: TcpStream, to: &(String, u16)) {
+    let started = Instant::now();
+    let line = |refused, bytes| log(&Line { mode: "relay", sni: None, port: to.1, refused, bytes, started });
+    match connect(&to.0, to.1, false) {
+        Ok(t) => line(None, pump(c, t)),
+        Err(e) => line(Some(e), (0, 0)),
+    }
+}
+
+fn accept_loop(l: TcpListener, live: Arc<AtomicUsize>, serve: Arc<dyn Fn(TcpStream, u16) + Send + Sync>) {
+    let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
+    for c in l.incoming() {
+        let Ok(c) = c else { continue };
+        if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            live.fetch_sub(1, Ordering::SeqCst);
+            log(&Line { mode: "limit", sni: None, port, refused: Some("too many connections"), bytes: (0, 0), started: Instant::now() });
+            continue;
+        }
+        let (live, serve) = (live.clone(), serve.clone());
+        std::thread::spawn(move || {
+            serve(c, port);
+            live.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+extern "C" fn on_term(sig: libc::c_int) {
+    // As PID 1 a signal without a handler is ignored; end at once.
+    unsafe { libc::_exit(128 + sig) }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("i3cm-egress {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let mode = parse_args(&args).unwrap_or_else(|e| {
+        eprintln!("i3cm-egress: {e}");
+        std::process::exit(1)
+    });
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
+    }
+    let bind = |a: SocketAddr| {
+        TcpListener::bind(a).unwrap_or_else(|e| {
+            eprintln!("i3cm-egress: cannot listen on {a}: {e}");
+            std::process::exit(2)
+        })
+    };
+    let live = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+    match mode {
+        Mode::Out { allow, listen } => {
+            let ports: BTreeSet<u16> = allow.iter().map(|(_, p)| *p).collect();
+            let allow = Arc::new(allow);
+            for p in ports {
+                let l = bind(SocketAddr::new(listen, p));
+                let allow = allow.clone();
+                let serve: Arc<dyn Fn(TcpStream, u16) + Send + Sync> = Arc::new(move |c, port| serve_out(c, port, &allow));
+                let live = live.clone();
+                threads.push(std::thread::spawn(move || accept_loop(l, live, serve)));
+            }
+        }
+        Mode::Relay { listen, to } => {
+            let l = bind(listen);
+            let serve: Arc<dyn Fn(TcpStream, u16) + Send + Sync> = Arc::new(move |c, _| serve_relay(c, &to));
+            threads.push(std::thread::spawn(move || accept_loop(l, live, serve)));
+        }
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    std::process::exit(2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    /// A ClientHello with the given server name (or none), as TLS records of
+    /// at most `frag` bytes each.
+    fn hello(name: Option<&str>, frag: usize) -> Vec<u8> {
+        let mut body = vec![3, 3];
+        body.extend([7u8; 32]);
+        body.push(0); // session id
+        body.extend([0, 2, 0x13, 0x01]); // one cipher suite
+        body.extend([1, 0]); // null compression
+        let mut ext = Vec::new();
+        ext.extend([0x00, 0x0b, 0, 2, 1, 0]); // ec_point_formats, before the name
+        if let Some(n) = name {
+            let n = n.as_bytes();
+            let mut list = vec![0u8];
+            list.extend((n.len() as u16).to_be_bytes());
+            list.extend(n);
+            let mut sn = (list.len() as u16).to_be_bytes().to_vec();
+            sn.extend(list);
+            ext.extend([0, 0]);
+            ext.extend((sn.len() as u16).to_be_bytes());
+            ext.extend(sn);
+        }
+        body.extend((ext.len() as u16).to_be_bytes());
+        body.extend(ext);
+        let mut hs = vec![1];
+        hs.extend(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend(body);
+        let mut out = Vec::new();
+        for c in hs.chunks(frag) {
+            out.extend([22, 3, 1]);
+            out.extend((c.len() as u16).to_be_bytes());
+            out.extend(c);
+        }
+        out
+    }
+
+    #[test]
+    fn the_server_name_is_read_from_the_client_hello() {
+        let h = hello(Some("SMTP.Example.org"), 16384);
+        let (raw, name) = read_hello(&mut &h[..]).unwrap();
+        assert_eq!((raw, name.as_str()), (h.clone(), "smtp.example.org"));
+        let h = hello(Some("imap.example.org"), 7);
+        assert_eq!(read_hello(&mut &h[..]).unwrap().1, "imap.example.org", "split over records");
+        assert_eq!(read_hello(&mut &hello(None, 16384)[..]), Err("no server name"));
+        assert_eq!(read_hello(&mut &hello(Some("192.0.2.1"), 16384)[..]), Err("no server name"));
+        assert_eq!(read_hello(&mut &hello(Some("*.example.org"), 16384)[..]), Err("no server name"));
+        assert_eq!(read_hello(&mut &b"EHLO x\r\n"[..]), Err("no TLS handshake"));
+        let h = hello(Some("imap.example.org"), 16384);
+        assert_eq!(read_hello(&mut &h[..h.len() - 1]), Err("ClientHello cut off"));
+    }
+
+    #[test]
+    fn an_endless_hello_is_cut_off() {
+        let mut h = vec![22, 3, 1, 0x40, 0x00, 1, 0xff, 0xff, 0xff];
+        h.extend(vec![0u8; 0x4000 - 4]);
+        let mut more = h.clone();
+        for _ in 0..2 {
+            more.extend([22, 3, 1, 0x40, 0x00]);
+            more.extend(vec![0u8; 0x4000]);
+        }
+        assert_eq!(read_hello(&mut &more[..]), Err("ClientHello too large"));
+    }
+
+    #[test]
+    fn arguments() {
+        let m = parse_args(&v("out --allow smtp.example.org:465 --allow IMAP.example.org.:993")).unwrap();
+        let Mode::Out { allow, listen } = m else { panic!() };
+        assert_eq!(allow.into_iter().collect::<Vec<_>>(), vec![("imap.example.org".into(), 993), ("smtp.example.org".into(), 465)]);
+        assert_eq!(listen, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        for bad in ["out", "out --allow smtp.example.org:587", "out --allow 192.0.2.1:443", "out --allow *.example.org:443", "out --allow localhost:443", "out --allow a.b:443 --to k:1", "relay --listen 0.0.0.0:8480", "relay --to kern:8480", "relay --listen 0.0.0.0:8480 --to kern:0", "relay --listen x --to kern:8480", "other"] {
+            assert!(parse_args(&v(bad)).is_err(), "{bad}");
+        }
+        let many: String = (0..31).map(|i| format!(" --allow h{i}.example.org:443")).collect();
+        assert!(parse_args(&v(&format!("out{many}"))).is_err());
+        assert_eq!(parse_args(&v("relay --listen 0.0.0.0:8480 --to kern:8480")).unwrap(), Mode::Relay { listen: "0.0.0.0:8480".parse().unwrap(), to: ("kern".into(), 8480) });
+    }
+
+    #[test]
+    fn only_public_addresses() {
+        for a in ["10.1.2.3", "172.16.0.1", "192.168.1.243", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "198.18.0.1", "192.0.2.5", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2001:db8::1"] {
+            assert!(!public(a.parse().unwrap()), "{a}");
+        }
+        for a in ["1.1.1.1", "185.199.108.153", "2a00:1450:4001:80b::200e", "::ffff:8.8.8.8"] {
+            assert!(public(a.parse().unwrap()), "{a}");
+        }
+    }
+
+    #[test]
+    fn the_relay_passes_both_ways() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tp = target.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = target.accept().unwrap();
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).unwrap();
+            s.write_all(&[b[0] + 1, b[1] + 1, b[2] + 1, b[3] + 1]).unwrap();
+        });
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fa = front.local_addr().unwrap();
+        let to = ("localhost".to_string(), tp);
+        std::thread::spawn(move || {
+            let (c, _) = front.accept().unwrap();
+            serve_relay(c, &to);
+        });
+        let mut c = TcpStream::connect(fa).unwrap();
+        c.write_all(&[1, 2, 3, 4]).unwrap();
+        let mut b = [0u8; 4];
+        c.read_exact(&mut b).unwrap();
+        assert_eq!(b, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn out_refuses_names_off_the_list_and_private_targets() {
+        let allow: BTreeSet<(String, u16)> = [("localhost.example.org".to_string(), 443)].into();
+        for (name, port) in [("other.example.org", 443), ("localhost.example.org", 465)] {
+            let front = TcpListener::bind("127.0.0.1:0").unwrap();
+            let fa = front.local_addr().unwrap();
+            let a = allow.clone();
+            let h = std::thread::spawn(move || {
+                let (c, _) = front.accept().unwrap();
+                serve_out(c, port, &a);
+            });
+            let mut c = TcpStream::connect(fa).unwrap();
+            c.write_all(&hello(Some(name), 16384)).unwrap();
+            let mut b = Vec::new();
+            let _ = c.read_to_end(&mut b);
+            h.join().unwrap();
+            assert!(b.is_empty(), "nothing comes back from a refused name");
+        }
+        assert_eq!(connect("localhost", 443, true).unwrap_err(), "no public address");
+    }
+}

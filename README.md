@@ -48,6 +48,7 @@ Workers: `ocrmypdf` (scans and images via `img2pdf`, with the text layer of digi
 | `workers/mdplain` | worker component `mdplain` (wasm32-wasip2), built on `i3cm-text`; `workers/testkit` is a test component for the host |
 | `crates/core-client` | client for the i3cm core as drones use it: uploads with resume, idempotent calls, error classes, locks by filter, events |
 | `crates/scan-import` | `i3cm-scan`: scan folder → upload → `dms:import`; read-only with a state file, or with a receipt folder |
+| `crates/egress` | `i3cm-egress`: the way out of a drone network and the relay to the core, static; see *Egress* |
 | `crates/imap-import` | `i3cm-imap`: mailbox folders, read-only (EXAMINE, BODY.PEEK) → `mail:import`; resumes after an abort |
 
 From the core repository [`i3cm-org/i3cm-base`](https://github.com/i3cm-org/i3cm-base) (over HTTPS, pinned to a commit): `i3cm-text`, the `md` → `mdplain` cutter, the verdict on a rendition (characters per page, replacement characters, empty) and HTML → Markdown, within limits for untrusted HTML. Apart from the core repository, drones depend on no other repository.
@@ -114,7 +115,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 
 ## Image
 
-`ghcr.io/i3cm-org/i3cm-drone` holds `/i3cm/i3cm-drone` (the entrypoint) and `/i3cm/i3cm-runner`, both static, for amd64 and arm64, with no shell and user 10001; `/target` is an empty directory of that user, so a new volume mounted there can be written by the runner. `.github/workflows/image.yml` builds it on a version tag from `deploy/Containerfile`. The runner reaches a tool container through a read-only volume, filled once from the image:
+`ghcr.io/i3cm-org/i3cm-drone` holds `/i3cm/i3cm-drone` (the entrypoint), `/i3cm/i3cm-runner` and `/i3cm/i3cm-egress`, all static, for amd64 and arm64, with no shell and user 10001; `/target` is an empty directory of that user, so a new volume mounted there can be written by the runner. `.github/workflows/image.yml` builds it on a version tag from `deploy/Containerfile`. The runner reaches a tool container through a read-only volume, filled once from the image:
 
 ```sh
 docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
@@ -138,6 +139,18 @@ docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
 - `smtp`: its hosts are data (`mail:Mailbox.smtpServer`), so the manifest asks only for a frame (`egressDynamic`, port 465); the hosts are granted per deployment. A starter that routes TLS by name passes only implicit TLS, although the drone also knows STARTTLS (587).
 - `secrets` names what the deployment must provide; the starter writes each as a file (`/run/secrets/secret.<name>`, readable by the drone's user 10001 and by no group or others): for `smtp` the secrets file described under *Importers*, passed as `--secrets /run/secrets/secret.smtp-credentials`. The keys of signed worker packages are not a secret and not declared: the starter adds them to every drone (`/run/secrets/trusted-keys`, root's or the drone's, not writable by group or others).
 - The drone ends at once on SIGTERM, so `stopGrace` is only an upper bound.
+
+### Egress
+
+```sh
+i3cm-egress out --allow smtp.example.org:465 --allow imap.example.org:993 [--listen 0.0.0.0]
+i3cm-egress relay --listen 0.0.0.0:8480 --to kern:8480
+```
+
+- `out` listens on each port of the allow list (only 443, 465 and 993, at most 30 entries, full host names) and reads the server name (SNI) from the TLS ClientHello. The connection goes on only if name and port are on the list, and only to public addresses of that name; TLS is not opened. Without a server name, for an IP literal, or for a name that resolves only to private, loopback or link-local addresses, it is refused. The list is fixed at start: a new list means a new container, so drones retry when the way out is briefly gone.
+- `relay` passes TCP from its address to the one target, resolved anew for each connection; nothing else.
+- Each connection writes one JSON line to stdout: `time`, `mode`, `sni`, `port`, `decision` (`allowed` or `refused`), `reason`, `bytesOut` (towards the target), `bytesIn`, `ms`. Never any content.
+- At most 256 connections at once; 10 s for the ClientHello and for connecting, 300 s idle. Ports below 1024 need the right to bind them (`CAP_NET_BIND_SERVICE`, or `net.ipv4.ip_unprivileged_port_start`).
 
 ## Deployment
 

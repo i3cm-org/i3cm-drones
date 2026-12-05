@@ -972,6 +972,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "i3cm-egress"
+version = "0.1.5"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "i3cm-imap"
 version = "0.1.5"
 dependencies = [

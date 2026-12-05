@@ -1,0 +1,10 @@
+[package]
+name = "i3cm-egress"
+description = "Way out of a drone network: TLS passed on by its server name to allowed targets only, and a plain relay to the core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+libc = "0.2"

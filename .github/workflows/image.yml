@@ -44,11 +44,12 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --locked --release --target ${{ matrix.target }} -p i3cm-drone -p i3cm-runner
+          cargo build --locked --release --target ${{ matrix.target }} -p i3cm-drone -p i3cm-runner -p i3cm-egress
           mkdir -p bin/${{ matrix.arch }}
-          cp target/${{ matrix.target }}/release/i3cm-drone target/${{ matrix.target }}/release/i3cm-runner bin/${{ matrix.arch }}/
+          cp target/${{ matrix.target }}/release/i3cm-drone target/${{ matrix.target }}/release/i3cm-runner target/${{ matrix.target }}/release/i3cm-egress bin/${{ matrix.arch }}/
           if file bin/${{ matrix.arch }}/* | grep -q "dynamically linked"; then echo "not static"; exit 1; fi
           bin/${{ matrix.arch }}/i3cm-runner --version
+          bin/${{ matrix.arch }}/i3cm-egress --version
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.arch }}
