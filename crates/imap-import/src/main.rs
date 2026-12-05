@@ -14,7 +14,7 @@
 //! The connection (IMAP server, account, credential reference) comes from the
 //! `mail:Mailbox` named by `--target-mailbox`; `server` is `host` or
 //! `host:port` (IMAPS, port 993 by default). Without a target mailbox (mail
-//! 0.2 `--room`, or `--dry-run`) a local `--mailboxes` file with `--mailbox
+//! 0.2 `--room`, or a dry run without `--server` and `--token-file`) a local `--mailboxes` file with `--mailbox
 //! NAME` names it instead. The password is read from the secrets file by
 //! reference and never printed.
 //!
@@ -634,7 +634,7 @@ fn main() {
         die("mailbox without TLS refused: only IMAPS with certificate check is supported");
     }
     let secrets = i3cm_core_client::load_secrets(&a.secrets).unwrap_or_else(|e| die(&e));
-    let password = i3cm_core_client::password_for(&secrets, &def.secret_ref, &def.server).unwrap_or_else(|e| die(&e));
+    let password = i3cm_core_client::password_for(&secrets, &def.secret_ref, &def.server, a.mailboxes.as_os_str().is_empty()).unwrap_or_else(|e| die(&e));
     drop(secrets);
     // The import goes on with a client only outside a dry run.
     let client = if a.dry_run { None } else { core };

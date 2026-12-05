@@ -255,34 +255,53 @@ pub struct Uploaded {
 /// to. Server and credential reference of a mailbox come from the core, so a
 /// bound entry keeps someone who may edit a mailbox from steering another
 /// mailbox's password to a host of their choice.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(untagged)]
 pub enum Secret {
     Plain(String),
     Bound { password: String, hosts: Vec<String> },
 }
 
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The password never shows up in logs.
+        match self {
+            Secret::Plain(_) => f.write_str("Secret(plain)"),
+            Secret::Bound { hosts, .. } => f.debug_struct("Secret").field("hosts", hosts).finish_non_exhaustive(),
+        }
+    }
+}
+
 /// Reads a secrets file (`{reference: password | {password, hosts}}`, mode
-/// 600 or stricter). Warns once if it holds several secrets of which some
-/// are not bound to hosts.
+/// 600 or stricter).
 pub fn load_secrets(path: &Path) -> Result<std::collections::BTreeMap<String, Secret>, String> {
     check_private(path).map_err(|e| e.to_string())?;
     let m: std::collections::BTreeMap<String, Secret> =
         serde_json::from_slice(&std::fs::read(path).map_err(|_| "secrets unreadable".to_string())?).map_err(|_| "secrets malformed".to_string())?;
-    let plain = m.values().filter(|s| matches!(s, Secret::Plain(_))).count();
-    if m.len() > 1 && plain > 0 {
-        eprintln!("warning: {plain} of {} secrets are not bound to hosts; bind them ({{\"password\", \"hosts\"}}) or keep one secret per file", m.len());
-    }
     Ok(m)
 }
 
-/// The password for `reference`, to be sent to `host`; never part of an error.
-pub fn password_for(secrets: &std::collections::BTreeMap<String, Secret>, reference: &str, host: &str) -> Result<String, String> {
+/// The password for `reference`, to be sent to `host`; never part of an
+/// error. Missing and not bound give the same text, so whoever may edit a
+/// mailbox cannot probe which references the file holds. A binding is by
+/// host, not by port.
+///
+/// `host_from_core`: the host was named by the core, so whoever may edit the
+/// mailbox could point it at a host of their own; an unbound password then
+/// draws a warning (once per reference and host in a process).
+pub fn password_for(secrets: &std::collections::BTreeMap<String, Secret>, reference: &str, host: &str, host_from_core: bool) -> Result<String, String> {
     match secrets.get(reference) {
-        None => Err(format!("credential {reference:?} not in the secrets file")),
-        Some(Secret::Plain(p)) => Ok(p.clone()),
+        None => Err(format!("credential {reference:?} not usable for host {host:?}")),
+        Some(Secret::Plain(p)) => {
+            static WARNED: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> = std::sync::Mutex::new(None);
+            let first = host_from_core && WARNED.lock().map(|mut w| w.get_or_insert_with(Default::default).insert((reference.to_string(), host.to_string()))).unwrap_or(true);
+            if first {
+                eprintln!("warning: credential {reference:?} is not bound to a host and goes to {host:?}, which the core names; bind it ({{\"password\", \"hosts\"}})");
+            }
+            Ok(p.clone())
+        }
         Some(Secret::Bound { password, hosts }) if hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) => Ok(password.clone()),
-        Some(Secret::Bound { .. }) => Err(format!("credential {reference:?} is not bound to host {host:?}")),
+        Some(Secret::Bound { .. }) => Err(format!("credential {reference:?} not usable for host {host:?}")),
     }
 }
 
@@ -783,11 +802,13 @@ mod tests {
     #[test]
     fn a_bound_password_goes_only_to_its_hosts() {
         let s: std::collections::BTreeMap<String, Secret> = serde_json::from_str(r#"{"a": "pa", "b": {"password": "pb", "hosts": ["imap.example.org"]}}"#).unwrap();
-        assert_eq!(password_for(&s, "a", "anywhere").unwrap(), "pa");
-        assert_eq!(password_for(&s, "b", "IMAP.example.org").unwrap(), "pb");
-        let e = password_for(&s, "b", "evil.example").unwrap_err();
+        assert_eq!(password_for(&s, "a", "anywhere", true).unwrap(), "pa");
+        assert_eq!(password_for(&s, "b", "IMAP.example.org", true).unwrap(), "pb");
+        let e = password_for(&s, "b", "evil.example", true).unwrap_err();
         assert!(!e.contains("pb"), "{e}");
-        assert!(password_for(&s, "c", "h").is_err());
+        // the same words for missing and not bound
+        assert_eq!(password_for(&s, "c", "evil.example", true).unwrap_err(), e.replace("\"b\"", "\"c\""));
+        assert!(!format!("{:?}", s).contains("pa") && !format!("{:?}", s).contains("pb"));
     }
 
     #[test]

@@ -201,8 +201,13 @@ impl SmtpSender {
             "none" => Security::None,
             x => return Err(MailboxError::Bad(format!("smtpSecurity {x:?}"))),
         };
-        let (host, port) = match server.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse().map_err(|_| MailboxError::Bad(format!("smtpServer {server:?}")))?),
+        let bad = || MailboxError::Bad(format!("smtpServer {server:?} (host or host:port; IPv6 literals are not supported)"));
+        if server.contains(['[', ']', '/']) || server.contains(char::is_whitespace) {
+            return Err(bad());
+        }
+        let (host, port) = match server.split_once(':') {
+            Some((h, p)) if !h.is_empty() => (h.to_string(), p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(bad)?),
+            Some(_) => return Err(bad()),
             None => (server.clone(), match security {
                 Security::Tls => 465,
                 Security::StartTls => 587,
@@ -237,7 +242,7 @@ impl SmtpSender {
         if mb.security == Security::None && !self.plain_hosts.iter().any(|h| h == &mb.host) {
             return Sent::Permanent(format!("plain SMTP to {} is not allowed (only --smtp-plain-hosts)", mb.host));
         }
-        let password = match i3cm_core_client::password_for(&self.secrets, &mb.credential_ref, &mb.host) {
+        let password = match i3cm_core_client::password_for(&self.secrets, &mb.credential_ref, &mb.host, true) {
             Ok(p) => p,
             Err(e) => return Sent::Login(e),
         };
