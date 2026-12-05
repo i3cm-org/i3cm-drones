@@ -4,7 +4,7 @@
 //! The frame checks the signature itself; an unsigned package is refused
 //! unless the caller allows it explicitly (development tenants).
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -52,6 +52,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
@@ -60,8 +63,9 @@ pub fn sha256_hex(b: &[u8]) -> String {
 }
 
 /// A hex public key as the package check reads it; `None` if it is not one.
+/// Weak keys (small order) are refused.
 pub fn parse_key(hex: &str) -> Option<VerifyingKey> {
-    unhex(hex).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).and_then(|b| VerifyingKey::from_bytes(&b).ok())
+    unhex(hex).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).and_then(|b| VerifyingKey::from_bytes(&b).ok()).filter(|k| !k.is_weak())
 }
 
 /// Whether `sig_hex` is a signature of one of `keys` (hex public keys) over
@@ -69,7 +73,7 @@ pub fn parse_key(hex: &str) -> Option<VerifyingKey> {
 pub fn signed_by(pkg: &[u8], sig_hex: &str, keys: &[String]) -> bool {
     let digest = Sha256::digest(pkg);
     let Some(sig) = unhex(sig_hex).and_then(|b| Signature::from_slice(&b).ok()) else { return false };
-    keys.iter().any(|k| parse_key(k).is_some_and(|vk| vk.verify(&digest, &sig).is_ok()))
+    keys.iter().any(|k| parse_key(k).is_some_and(|vk| vk.verify_strict(&digest, &sig).is_ok()))
 }
 
 /// Same package and the same major.minor as [`WORLD`].

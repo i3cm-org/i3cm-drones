@@ -142,7 +142,9 @@ fn read_trusted_file(p: &std::path::Path) -> Result<Vec<String>, String> {
     use std::os::unix::fs::MetadataExt;
     // Opened once and checked through the handle: a symlink (as in secret
     // volumes) is judged by the file it leads to.
-    let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+    // O_NONBLOCK: a FIFO at the path must not block before it is refused.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).map_err(|e| e.to_string())?;
     let meta = f.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".into());
@@ -188,8 +190,12 @@ fn trusted_keys(a: &Args) -> Vec<String> {
         Some(p) => Some(p.clone()),
         None => {
             let d = std::path::PathBuf::from(DEFAULT_TRUSTED_FILE);
-            // Present but unreadable still counts as present.
-            std::fs::symlink_metadata(&d).is_ok().then_some(d)
+            // Only a file that is not there is absent; anything else (an
+            // unreadable directory, a broken link) is an error to see.
+            match std::fs::symlink_metadata(&d) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                _ => Some(d),
+            }
         }
     };
     if let Some(p) = file {
@@ -471,14 +477,16 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
 /// A worker component from the core (`worker:NAME`) or a file (`wasm:PKG`).
 fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
     let th = i3cm_text::Thresholds::default();
+    // Keys first: a bad key file ends the drone before it waits for the core.
+    let keys = if a.worker.starts_with("worker:") || a.worker.starts_with("wasm:") { trusted_keys(a) } else { Vec::new() };
     let mut wk = match a.worker.as_str() {
         w if w.starts_with("worker:") => {
             let url = a.core.as_deref().or(a.packages.as_deref()).unwrap_or_else(|| die("--worker worker:NAME needs --core or --packages"));
             let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
             let p = until_up(&format!("worker package {}", &w[7..]), || client.worker_package(&w[7..]));
-            wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &trusted_keys(a), a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")))
+            wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &keys, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")))
         }
-        w if w.starts_with("wasm:") => wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &trusted_keys(a), a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}"))),
+        w if w.starts_with("wasm:") => wasm::WasmWorker::open(std::path::Path::new(&w[5..]), &keys, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}"))),
         _ => return None,
     };
     if !a.input.is_empty() {
