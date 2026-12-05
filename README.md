@@ -136,7 +136,7 @@ docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
 - The drone's settings (mode, worker, filter, operations) belong in `base:DroneConfig`, not in the manifest.
 - Every kind needs its data volume: the drone keeps its work directory there (downloads, results, journal).
 - `smtp`: its hosts are data (`mail:Mailbox.smtpServer`), so the manifest asks only for a frame (`egressDynamic`, port 465); the hosts are granted per deployment. A starter that routes TLS by name passes only implicit TLS, although the drone also knows STARTTLS (587).
-- `secrets` names what the deployment must provide; the starter writes each as a file (`/run/secrets/secret.<name>`, mode 0400): for `smtp` the secrets file described under *Importers*, passed as `--secrets /run/secrets/secret.smtp-credentials`. The keys of signed worker packages are not a secret and not declared: the starter adds them to every drone (`/run/secrets/trusted-keys`, root's or the drone's, not writable by group or others).
+- `secrets` names what the deployment must provide; the starter writes each as a file (`/run/secrets/secret.<name>`, readable by the drone's user 10001 and by no group or others): for `smtp` the secrets file described under *Importers*, passed as `--secrets /run/secrets/secret.smtp-credentials`. The keys of signed worker packages are not a secret and not declared: the starter adds them to every drone (`/run/secrets/trusted-keys`, root's or the drone's, not writable by group or others).
 - The drone ends at once on SIGTERM, so `stopGrace` is only an upper bound.
 
 ## Deployment
