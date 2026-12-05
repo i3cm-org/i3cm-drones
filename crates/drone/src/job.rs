@@ -888,7 +888,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let secrets = dir.join("secrets.json");
         i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
-        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, None).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
         let m = Mock::start();
         use base64::Engine;
         m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(b"Message-ID: <l@x>\r\n\r\nx\r\n"), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
@@ -916,7 +916,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let secrets = dir.join("secrets.json");
         i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
-        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, None).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
         let m = Mock::start();
         let eml = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <s1@example.org>\r\n\r\nHallo\r\n";
         m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(eml), "rcpt": ["a@example.org", "b@example.org"], "mailbox": "mb1", "messageId": "<s1@example.org>"}).to_string(), false);

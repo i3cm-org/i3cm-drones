@@ -40,7 +40,7 @@ pub struct Mailbox {
     pub credential_ref: String,
     /// Mails per minute through this mailbox (`sendRate`), if it sets one;
     /// otherwise the drone's `--smtp-rate` applies.
-    pub rate: Option<u32>,
+    pub rate: Option<f64>,
 }
 
 pub enum MailboxError {
@@ -75,13 +75,16 @@ pub struct SmtpSender {
     journal: PathBuf,
     /// Least time between two sends through one mailbox.
     gap: Duration,
-    last: Mutex<HashMap<String, Instant>>,
+    /// Least gap a mailbox's own rate may set (`--smtp-rate-max`).
+    min_gap: Duration,
+    /// Per mailbox: when its next send may start.
+    next: Mutex<HashMap<String, Instant>>,
 }
 
 /// A send rate (mails per minute) as the mail module gives it; none for
-/// anything but a positive whole number.
-pub fn rate(v: &serde_json::Value) -> Option<u32> {
-    v.as_u64().filter(|&n| n > 0).map(|n| n.min(u32::MAX as u64) as u32)
+/// anything but a positive finite number.
+pub fn rate(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite() && *n > 0.0)
 }
 
 /// A header of the mail's header section (case-insensitive name), unfolded.
@@ -114,7 +117,7 @@ pub fn now_rfc3339() -> String {
 }
 
 impl SmtpSender {
-    pub fn new(secrets: &Path, journal: &Path, plain_hosts: Vec<String>, per_minute: u32, ca: Option<&Path>) -> Result<SmtpSender, String> {
+    pub fn new(secrets: &Path, journal: &Path, plain_hosts: Vec<String>, per_minute: u32, max_per_minute: u32, ca: Option<&Path>) -> Result<SmtpSender, String> {
         let ca = match ca {
             Some(p) => {
                 let pem = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -132,7 +135,8 @@ impl SmtpSender {
             ca,
             journal: journal.to_path_buf(),
             gap: Duration::from_secs_f64(60.0 / per_minute.max(1) as f64),
-            last: Mutex::new(HashMap::new()),
+            min_gap: Duration::from_secs_f64(60.0 / max_per_minute.max(1) as f64),
+            next: Mutex::new(HashMap::new()),
         })
     }
 
@@ -200,17 +204,22 @@ impl SmtpSender {
             },
             _ => return Sent::Permanent("sender or recipient is no address".into()),
         };
-        // Pace per mailbox: its own rate, else the drone's.
+        // Pace per mailbox: its own rate (at most --smtp-rate-max), else the
+        // drone's. The slot is taken under the lock, the wait is outside it,
+        // so one slow mailbox does not hold up the others.
         {
-            let gap = mb.rate.map_or(self.gap, |r| Duration::from_secs_f64(60.0 / r as f64));
-            let mut last = self.last.lock().unwrap();
-            if let Some(t) = last.get(&mb.id) {
-                let wait = gap.saturating_sub(t.elapsed());
-                if !wait.is_zero() {
-                    std::thread::sleep(wait);
-                }
+            let gap = mb.rate.map_or(self.gap, |r| Duration::from_secs_f64((60.0 / r).min(86_400.0)).max(self.min_gap));
+            let now = Instant::now();
+            let slot = {
+                let mut next = self.next.lock().unwrap();
+                let slot = next.get(&mb.id).copied().filter(|t| *t > now).unwrap_or(now);
+                next.insert(mb.id.clone(), slot + gap);
+                slot
+            };
+            let wait = slot.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
             }
-            last.insert(mb.id.clone(), Instant::now());
         }
         let tls = || {
             let mut b = TlsParameters::builder(mb.host.clone());
@@ -338,7 +347,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let s = dir.join("secrets.json");
         i3cm_core_client::write_private(&s, br#"{"mb-1": "pw"}"#).unwrap();
-        SmtpSender::new(&s, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, None).unwrap()
+        SmtpSender::new(&s, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap()
     }
 
     fn mb(port: u16) -> Mailbox {
@@ -354,22 +363,49 @@ pub(crate) mod tests {
         let s = sender(&dir);
         let rcpt = vec!["a@example.org".to_string()];
         // 300 per minute: 0.2 s between two mails of this mailbox
-        let m = Mailbox { rate: Some(300), ..mb(c.port) };
+        let m = Mailbox { rate: Some(300.0), ..mb(c.port) };
         let t = Instant::now();
         for i in 0..3 {
             let id = format!("<r{i}@example.org>");
             assert!(matches!(s.send(&format!("r{i}"), &m, &rcpt, EML, &id), Sent::Accepted(_)));
         }
         assert!(t.elapsed() >= Duration::from_millis(400), "{:?}", t.elapsed());
-        // another mailbox is not held up by it
-        let other = Mailbox { id: "m2".into(), ..mb(c.port) };
-        let t = Instant::now();
-        assert!(matches!(s.send("o1", &other, &rcpt, EML, "<o1@example.org>"), Sent::Accepted(_)));
-        assert!(t.elapsed() < Duration::from_millis(200), "{:?}", t.elapsed());
-        assert_eq!(rate(&serde_json::json!(30)), Some(30));
+        // While one mailbox waits for its slot in another thread, a second
+        // mailbox is not held up.
+        let slow = Mailbox { rate: Some(6.0), ..mb(c.port) }; // 10 s apart
+        assert!(matches!(s.send("s0", &slow, &rcpt, EML, "<s0@example.org>"), Sent::Accepted(_)));
+        std::thread::scope(|sc| {
+            sc.spawn(|| s.send("s1", &slow, &rcpt, EML, "<s1@example.org>"));
+            std::thread::sleep(Duration::from_millis(100));
+            let other = Mailbox { id: "m2".into(), ..mb(c.port) };
+            let t = Instant::now();
+            assert!(matches!(s.send("o1", &other, &rcpt, EML, "<o1@example.org>"), Sent::Accepted(_)));
+            assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        });
+        assert_eq!(rate(&serde_json::json!(30)), Some(30.0));
+        assert_eq!(rate(&serde_json::json!(0.5)), Some(0.5));
         assert_eq!(rate(&serde_json::json!(0)), None);
+        assert_eq!(rate(&serde_json::json!(-3)), None);
         assert_eq!(rate(&serde_json::json!("30")), None);
         assert_eq!(rate(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn the_operator_ceiling_bounds_a_mailbox_rate() {
+        let dir = std::env::temp_dir().join(format!("smtp-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sp = dir.join("secrets.json");
+        i3cm_core_client::write_private(&sp, br#"{"mb-1": "pw"}"#).unwrap();
+        // at most 300 per minute, whatever the mailbox says
+        let s = SmtpSender::new(&sp, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 300, None).unwrap();
+        let c = catcher(None);
+        let m = Mailbox { rate: Some(1e9), ..mb(c.port) };
+        let rcpt = vec!["a@example.org".to_string()];
+        let t = Instant::now();
+        for i in 0..3 {
+            assert!(matches!(s.send(&format!("c{i}"), &m, &rcpt, EML, &format!("<c{i}@example.org>")), Sent::Accepted(_)));
+        }
+        assert!(t.elapsed() >= Duration::from_millis(400), "{:?}", t.elapsed());
     }
 
     #[test]
