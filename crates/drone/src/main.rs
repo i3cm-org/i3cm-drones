@@ -41,7 +41,7 @@
 //!                   done op, --retry-ids ID,ID refusals reported as retry; the worker
 //!                   is a component (worker:/wasm:)
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min]
-//!                    [--smtp-connections 4] [--smtp-held 64])
+//!                    [--smtp-connections 4] [--smtp-held 500])
 //!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat).
 //!        --mode unpack (with --core): archives of --filter (default @dms:needsUnpack) become
 //!                   parts through --parts-op (dms:addParts, --batch N parts per call, at most 50),
@@ -152,7 +152,7 @@ fn parse_args() -> Args {
         smtp_rate: 30,
         smtp_rate_max: 600,
         smtp_connections: 4,
-        smtp_held: 64,
+        smtp_held: 500,
         smtp_ca: None,
         docling_args: vec![],
         relative_floor: relative::DEFAULT_FACTOR,
@@ -232,7 +232,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(42).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             o => die(&format!("unknown argument {o}")),

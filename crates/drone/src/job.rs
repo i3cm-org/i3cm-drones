@@ -637,19 +637,59 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
     tally.get()
 }
 
-/// A send job waiting in its mailbox's lane, its lease kept meanwhile.
+/// A send job waiting in its mailbox's lane.
 struct Queued {
     job: Granted,
     input: Value,
-    keeper: Keeper,
+}
+
+/// The leases of the jobs a send run holds, kept by one thread: when a
+/// refresh fails, the lease counts as lost (another drone may have the job).
+struct Leases {
+    ttl: u32,
+    /// lock → (last refresh, lost)
+    held: std::sync::Mutex<std::collections::HashMap<String, (Instant, bool)>>,
+}
+
+impl Leases {
+    fn add(&self, lock: &str) {
+        self.held.lock().unwrap().insert(lock.to_string(), (Instant::now(), false));
+    }
+
+    fn remove(&self, lock: &str) {
+        self.held.lock().unwrap().remove(lock);
+    }
+
+    /// Refreshes the lease now; false when it is lost or the refresh fails.
+    fn renew(&self, client: &Client, lock: &str) -> bool {
+        if self.held.lock().unwrap().get(lock).is_none_or(|(_, lost)| *lost) {
+            return false;
+        }
+        let ok = client.refresh_lock(lock, self.ttl).is_ok();
+        if let Some(e) = self.held.lock().unwrap().get_mut(lock) {
+            *e = (Instant::now(), !ok);
+        }
+        ok
+    }
+
+    /// Refreshes the leases that are due (at half their time).
+    fn tick(&self, client: &Client) {
+        let every = Duration::from_secs((self.ttl / 2).max(1) as u64);
+        let due: Vec<String> = self.held.lock().unwrap().iter().filter(|(_, (t, lost))| !lost && t.elapsed() >= every).map(|(l, _)| l.clone()).collect();
+        for lock in due {
+            self.renew(client, &lock);
+        }
+    }
 }
 
 /// Send jobs: one lane per mailbox. Each lane sends its mails one after the
 /// other at the mailbox's own rate; the sender bounds the connections open
-/// at once. A slow mailbox holds up only its own lane. Up to `max_held`
-/// jobs are locked at a time; jobs of a waiting lane stay locked, so the
-/// filter hands out jobs of other mailboxes meanwhile. At the end, queued
-/// jobs that were not started are given back.
+/// at once. A slow mailbox holds up only its own lane while fewer than
+/// `max_held` of its jobs wait: jobs of a waiting lane stay locked (one
+/// thread keeps all leases), so the filter hands out jobs of other
+/// mailboxes meanwhile. Right before a send the lease is renewed; a job
+/// whose lease is lost is not sent. At the end, queued jobs that were not
+/// started are given back.
 pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSender, work: &Path, deadline: Instant, stop: &AtomicBool, max_held: usize) -> (usize, usize, usize) {
     use std::collections::HashMap;
     use std::sync::mpsc;
@@ -657,8 +697,18 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
     let held = AtomicUsize::new(0);
     let mut cursor: Option<String> = None;
     let exec = Executor::Smtp(sender);
+    let leases = Leases { ttl: cfg.ttl, held: std::sync::Mutex::new(HashMap::new()) };
+    let ended = AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let (leases, ended) = (&leases, &ended);
+        sc.spawn(move || {
+            while !ended.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                leases.tick(client);
+            }
+        });
         let mut lanes: HashMap<String, mpsc::Sender<Queued>> = HashMap::new();
+        let mut threads = Vec::new();
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             let free = max_held.saturating_sub(held.load(Ordering::Relaxed));
             if free == 0 {
@@ -672,12 +722,12 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                     tally.note(&job, Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>())), t, deadline, stop);
                     continue;
                 }
-                let keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
+                leases.add(&job.lock);
                 let input = match fetch_input(client, cfg, &job) {
                     Ok(i) => i,
                     Err(s) => {
                         let o = finish(client, cfg, &exec, &job, Err(s));
-                        drop(keeper);
+                        leases.remove(&job.lock);
                         tally.note(&job, o, t, deadline, stop);
                         continue;
                     }
@@ -687,19 +737,26 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                 let tx = lanes.entry(mailbox).or_insert_with(|| {
                     let (tx, rx) = mpsc::channel::<Queued>();
                     let (tally, held) = (&tally, &held);
-                    sc.spawn(move || {
+                    threads.push(sc.spawn(move || {
                         let exec = Executor::Smtp(sender);
                         for q in rx {
                             let t = Instant::now();
                             let o = if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
                                 // Not started: the lease goes back, the job comes again.
-                                drop(q.keeper);
+                                leases.remove(&q.job.lock);
                                 let _ = client.release_lock(&q.job.lock);
+                                None
+                            } else if !leases.renew(client, &q.job.lock) {
+                                // Another drone may have it now: not sent, not reported.
+                                leases.remove(&q.job.lock);
+                                let _ = client.release_lock(&q.job.lock);
+                                tally.infra.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("job: {} lease lost while queued; not sent", q.job.object);
                                 None
                             } else {
                                 let r = execute(client, cfg, &exec, work, &q.job, &q.input);
                                 let o = finish(client, cfg, &exec, &q.job, r);
-                                drop(q.keeper);
+                                leases.remove(&q.job.lock);
                                 Some(o)
                             };
                             held.fetch_sub(1, Ordering::Relaxed);
@@ -707,15 +764,25 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                                 tally.note(&q.job, o, t, deadline, stop);
                             }
                         }
-                    });
+                    }));
                     tx
                 });
                 held.fetch_add(1, Ordering::Relaxed);
-                let _ = tx.send(Queued { job, input, keeper });
+                if let Err(mpsc::SendError(q)) = tx.send(Queued { job, input }) {
+                    // The lane is gone (it cannot end before its queue closes): give back.
+                    held.fetch_sub(1, Ordering::Relaxed);
+                    leases.remove(&q.job.lock);
+                    let _ = client.release_lock(&q.job.lock);
+                }
             }
         }
-        // Closing the queues ends each lane after what it holds.
+        // Closing the queues ends each lane after what it holds; then the
+        // lease keeper ends.
         drop(lanes);
+        for t in threads {
+            let _ = t.join();
+        }
+        ended.store(true, Ordering::Relaxed);
     });
     tally.get()
 }
@@ -1091,6 +1158,7 @@ mod tests {
         let jobs = [("s1", "mbS", 6), ("s2", "mbS", 6), ("f1", "mbF", 600), ("f2", "mbF", 600)];
         for (id, mb, rate) in jobs {
             m.queue("POST /v1/locks", 200, &format!(r#"{{"lock":"L{id}","mode":"write","objects":["{id}"],"expires":"t"}}"#));
+            m.answer(&format!("POST /v1/locks/L{id}/refresh"), 200, "{}", false);
             let eml = format!("From: kasse@example.org\r\nMessage-ID: <{id}@example.org>\r\n\r\nx\r\n");
             m.queue("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(eml), "rcpt": ["a@example.org"], "mailbox": mb, "sendRate": rate}).to_string());
         }
@@ -1120,6 +1188,22 @@ mod tests {
         assert_eq!(fast_c.mails.lock().unwrap().len(), 2);
         assert!(t.elapsed() >= Duration::from_secs(10), "{:?}", t.elapsed());
         assert_eq!(m.bodies("POST /v1/modules/mail/ops/sent").len(), 4);
+    }
+
+    #[test]
+    fn a_lost_lease_is_not_sent() {
+        let m = Mock::start();
+        let client = Client::new(&m.base(), "t");
+        let leases = Leases { ttl: 600, held: std::sync::Mutex::new(std::collections::HashMap::new()) };
+        m.answer("POST /v1/locks/L1/refresh", 200, "{}", false);
+        leases.add("L1");
+        assert!(leases.renew(&client, "L1"));
+        m.answer("POST /v1/locks/L1/refresh", 409, r#"{"error_id":"lock.expired"}"#, false);
+        assert!(!leases.renew(&client, "L1"));
+        // once lost, it stays lost (no further refresh asked)
+        m.answer("POST /v1/locks/L1/refresh", 200, "{}", false);
+        assert!(!leases.renew(&client, "L1"));
+        assert!(!leases.renew(&client, "unknown"));
     }
 
 }

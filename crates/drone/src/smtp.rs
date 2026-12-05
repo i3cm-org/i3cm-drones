@@ -265,8 +265,18 @@ impl SmtpSender {
                 std::thread::sleep(wait);
             }
         }
-        // Only then a connection: waiting for a slot holds none.
+        // Only then a connection: waiting for a slot holds none. A send that
+        // had to wait for one moves the mailbox's next slot on, so the
+        // mailbox does not catch up in a burst.
         let _connection = self.connection();
+        {
+            let after = Instant::now() + self.gap_for(mb);
+            let mut next = self.next.lock().unwrap();
+            let e = next.entry(mb.id.clone()).or_insert(after);
+            if *e < after {
+                *e = after;
+            }
+        }
         let tls = || {
             let mut b = TlsParameters::builder(mb.host.clone());
             if let Some(pem) = &self.ca {
@@ -457,15 +467,17 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("smtp-conn-{}", std::process::id()));
         let s = sender(&dir).with_connections(1);
         let first = s.connection();
+        let got = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
             let h = sc.spawn(|| {
-                let t = Instant::now();
                 let _c = s.connection();
-                t.elapsed()
+                got.store(true, std::sync::atomic::Ordering::SeqCst);
             });
             std::thread::sleep(Duration::from_millis(300));
+            assert!(!got.load(std::sync::atomic::Ordering::SeqCst), "a second connection while the first is open");
             drop(first);
-            assert!(h.join().unwrap() >= Duration::from_millis(250));
+            h.join().unwrap();
+            assert!(got.load(std::sync::atomic::Ordering::SeqCst));
         });
         assert_eq!(*s.open.lock().unwrap(), 0);
     }
