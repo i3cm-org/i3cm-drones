@@ -624,8 +624,9 @@ impl Sink for CoreSink {
         // may still be running or have committed: then the uploads are left to
         // the core (consumed, or expired after their time).
         let mut unassigned = matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress");
-        // A dms that takes texts only with ok (before 0.3.1, and later ones
-        // saying `dms.render_payload_without_ok`): report the poor result
+        // A dms before 0.3.1 takes texts only with ok and refuses them with
+        // `dms.render_payload_without_ok`; a later one says `dms.poor_not_final`
+        // where poor is not the last rung. Report the poor result
         // without them rather than leave the object in the filter. The lock
         // still holds: the core releases it only when the order commits.
         if r.outcome == RenditionOutcome::Poor && texts {
@@ -934,7 +935,9 @@ mod tests {
         let b = m.bodies("POST /v1/modules/dms/ops/render");
         assert_eq!(b.len(), 2);
         let b1: Value = serde_json::from_slice(&b[1]).unwrap();
-        assert!(b1.get("md").is_none() && b1["outcome"] == "poor");
+        assert!(b1.get("md").is_none() && b1.get("mdplain").is_none() && b1.get("images").is_none() && b1["outcome"] == "poor");
+        let keys: Vec<String> = m.log().iter().filter(|l| l.contains("/ops/render")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
+        assert_ne!(keys[0], keys[1]);
         // ok is never resent
         let m = Mock::start();
         m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_param"}"#, false);
