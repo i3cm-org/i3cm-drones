@@ -143,6 +143,14 @@ impl SmtpSender {
         })
     }
 
+    /// Time between two sends through a mailbox: from its rate, at least
+    /// `--smtp-rate-max` apart and at most one minute (the job loop is
+    /// sequential, a longer wait would hold up every other mailbox and the
+    /// drone's stop); without a rate, `--smtp-rate`.
+    fn gap_for(&self, mb: &Mailbox) -> Duration {
+        mb.rate.map_or(self.gap, |r| Duration::from_secs_f64((60.0 / r).min(MAX_GAP_S)).max(self.min_gap))
+    }
+
     /// The SMTP access of a `mail:Mailbox`.
     pub fn mailbox(&self, client: &Client, id: &str) -> Result<Mailbox, MailboxError> {
         let o = client.get(&format!("/v1/objects/{id}")).map_err(MailboxError::Core)?;
@@ -211,9 +219,7 @@ impl SmtpSender {
         // drone's. The slot is taken under the lock, the wait is outside it,
         // so one slow mailbox does not hold up the others.
         {
-            // At most one minute: the job loop is sequential, a longer wait
-            // would hold up every other mailbox (and the drone's stop).
-            let gap = mb.rate.map_or(self.gap, |r| Duration::from_secs_f64((60.0 / r).min(MAX_GAP_S)).max(self.min_gap));
+            let gap = self.gap_for(mb);
             let now = Instant::now();
             let slot = {
                 let mut next = self.next.lock().unwrap();
@@ -399,12 +405,16 @@ pub(crate) mod tests {
     fn a_tiny_rate_waits_at_most_a_minute() {
         let dir = std::env::temp_dir().join(format!("smtp-tiny-{}", std::process::id()));
         let s = sender(&dir);
-        let m = Mailbox { rate: Some(0.001), ..mb(1) };
-        let now = Instant::now();
-        s.next.lock().unwrap().insert(m.id.clone(), now);
-        // the gap reserved after a slot is one minute, not 1000 minutes
-        let gap = m.rate.map_or(s.gap, |r| Duration::from_secs_f64((60.0 / r).min(MAX_GAP_S)).max(s.min_gap));
-        assert_eq!(gap, Duration::from_secs(60));
+        let c = catcher(None);
+        let m = Mailbox { rate: Some(0.001), ..mb(c.port) };
+        let rcpt = vec!["a@example.org".to_string()];
+        let t = Instant::now();
+        assert!(matches!(s.send("t0", &m, &rcpt, EML, "<t0@example.org>"), Sent::Accepted(_)));
+        // the next slot reserved by the send is one minute on, not 1000 minutes
+        let next = *s.next.lock().unwrap().get("m1").unwrap();
+        let ahead = next.duration_since(t);
+        assert!(ahead >= Duration::from_secs(60) && ahead < Duration::from_secs(65), "{ahead:?}");
+        assert_eq!(s.gap_for(&Mailbox { rate: None, ..mb(1) }), s.gap);
     }
 
     #[test]
