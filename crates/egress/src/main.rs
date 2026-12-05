@@ -8,7 +8,8 @@
 //! only if name and port are on the list, and only to public addresses of
 //! that name; TLS is not opened, nothing is read beyond the ClientHello.
 //! A connection without a server name, to an IP literal or to a name that
-//! resolves only to private, loopback or link-local addresses is refused.
+//! resolves only to private, loopback or link-local addresses is refused, and
+//! so are several server names and an encrypted ClientHello (ECH).
 //!
 //! `relay` passes TCP from its listening address to one target and nowhere
 //! else; the target is resolved anew for each connection, so it may restart.
@@ -34,7 +35,8 @@ const MAX_CONNECTIONS: usize = 256;
 const MAX_HELLO: usize = 20 * 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// As long as the core client waits for an answer.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// How often a waiting direction looks whether the other one still moves.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -201,7 +203,7 @@ fn sni(b: &[u8]) -> Result<&str, &'static str> {
     let mut found = None;
     while p + 4 <= end {
         let (t, n) = (u16::from_be_bytes([b[p], b[p + 1]]), u16::from_be_bytes([b[p + 2], b[p + 3]]) as usize);
-        let e = b.get(p + 4..p + 4 + n).ok_or(NONE)?;
+        let e = b.get(p + 4..p + 4 + n).filter(|_| p + 4 + n <= end).ok_or(NONE)?;
         match t {
             0xfe0d => return Err("encrypted ClientHello"),
             0 if found.is_some() => return Err("several server names"),
@@ -272,12 +274,15 @@ fn connect(name: &str, port: u16, only_public: bool) -> Result<TcpStream, &'stat
         return Err(if addrs.is_empty() { "name not resolved" } else { "no public address" });
     }
     let until = Instant::now() + CONNECT_TIMEOUT;
-    for a in usable {
+    let count = usable.len() as u32;
+    for (i, a) in usable.into_iter().enumerate() {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        if let Ok(t) = TcpStream::connect_timeout(a, left) {
+        // an address that drops packets must not starve the next ones
+        let share = (left / (count - i as u32)).max(Duration::from_secs(2)).min(left);
+        if let Ok(t) = TcpStream::connect_timeout(a, share) {
             return Ok(t);
         }
     }
@@ -337,8 +342,15 @@ fn pump(client: TcpStream, target: TcpStream) -> (u64, u64) {
     let (Ok(c2), Ok(t2)) = (client.try_clone(), target.try_clone()) else {
         return (0, 0);
     };
+    let (c3, t3) = (c2.try_clone(), t2.try_clone());
     let up = one_way(client, target);
     let down = one_way(t2, c2);
+    if up.is_err() || down.is_err() {
+        // no way back (or forth): close rather than run one way
+        for s in [c3, t3].into_iter().flatten() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
     let join = |h: io::Result<std::thread::JoinHandle<u64>>| h.ok().and_then(|h| h.join().ok()).unwrap_or(0);
     (join(up), join(down))
 }
@@ -624,7 +636,7 @@ mod tests {
 
     #[test]
     fn only_public_addresses() {
-        for a in ["10.1.2.3", "172.16.0.1", "192.168.1.243", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "198.18.0.1", "192.0.2.5", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2001:db8::1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2001:0:4136:e378::1", "fec0::1", "100::1", "::a9fe:a9fe", "3fff::1", "2001:2::1", "2001:10::1"] {
+        for a in ["10.1.2.3", "172.16.0.1", "192.168.1.243", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "198.18.0.1", "192.0.2.5", "192.88.99.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2001:db8::1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2001:0:4136:e378::1", "fec0::1", "100::1", "::a9fe:a9fe", "3fff::1", "2001:2::1", "2001:10::1"] {
             assert!(!public(a.parse().unwrap()), "{a}");
         }
         for a in ["1.1.1.1", "185.199.108.153", "2a00:1450:4001:80b::200e", "::ffff:8.8.8.8"] {
