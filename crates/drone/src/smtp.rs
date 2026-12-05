@@ -81,6 +81,9 @@ pub struct SmtpSender {
     next: Mutex<HashMap<String, Instant>>,
 }
 
+/// Longest gap a mailbox's rate may set, in seconds (a rate of 1/min).
+const MAX_GAP_S: f64 = 60.0;
+
 /// A send rate (mails per minute) as the mail module gives it; none for
 /// anything but a positive finite number.
 pub fn rate(v: &serde_json::Value) -> Option<f64> {
@@ -208,7 +211,9 @@ impl SmtpSender {
         // drone's. The slot is taken under the lock, the wait is outside it,
         // so one slow mailbox does not hold up the others.
         {
-            let gap = mb.rate.map_or(self.gap, |r| Duration::from_secs_f64((60.0 / r).min(86_400.0)).max(self.min_gap));
+            // At most one minute: the job loop is sequential, a longer wait
+            // would hold up every other mailbox (and the drone's stop).
+            let gap = mb.rate.map_or(self.gap, |r| Duration::from_secs_f64((60.0 / r).min(MAX_GAP_S)).max(self.min_gap));
             let now = Instant::now();
             let slot = {
                 let mut next = self.next.lock().unwrap();
@@ -388,6 +393,18 @@ pub(crate) mod tests {
         assert_eq!(rate(&serde_json::json!(-3)), None);
         assert_eq!(rate(&serde_json::json!("30")), None);
         assert_eq!(rate(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn a_tiny_rate_waits_at_most_a_minute() {
+        let dir = std::env::temp_dir().join(format!("smtp-tiny-{}", std::process::id()));
+        let s = sender(&dir);
+        let m = Mailbox { rate: Some(0.001), ..mb(1) };
+        let now = Instant::now();
+        s.next.lock().unwrap().insert(m.id.clone(), now);
+        // the gap reserved after a slot is one minute, not 1000 minutes
+        let gap = m.rate.map_or(s.gap, |r| Duration::from_secs_f64((60.0 / r).min(MAX_GAP_S)).max(s.min_gap));
+        assert_eq!(gap, Duration::from_secs(60));
     }
 
     #[test]
