@@ -774,6 +774,8 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                             }));
                             if one.is_err() {
                                 // A bug, not the mail: give the job back, keep the lane.
+                                // (Release builds abort on a panic: the leases then
+                                // run out and the journal keeps a mail from going twice.)
                                 eprintln!("job: {object}: the send lane panicked; given back");
                                 if leases.held.lock().unwrap().remove(&lock).is_some() {
                                     held.fetch_sub(1, Ordering::Relaxed);
