@@ -815,10 +815,7 @@ mod tests {
 
     /// The testkit component (echo, fail, blobs:n) as an unsigned package.
     fn testkit() -> WasmWorker {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/testkit");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        assert!(std::process::Command::new(cargo).args(["build", "--release", "--target", "wasm32-wasip2", "-q"]).current_dir(&root).status().unwrap().success());
-        let wasm = std::fs::read(root.join("target/wasm32-wasip2/release/i3cm_worker_testkit.wasm")).unwrap();
+        let wasm = crate::wasm::build_test_worker("testkit");
         let manifest = br#"{"name": "testkit", "version": "0.1.0", "world": "i3cm:worker@0.1.0", "tools": []}"#.to_vec();
         let sha = |b: &[u8]| i3cm_worker_host::package::sha256_hex(b);
         let sums = format!("{}  worker.json\n{}  worker.wasm\n", sha(&manifest), sha(&wasm));

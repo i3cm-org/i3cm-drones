@@ -9,9 +9,20 @@ use std::time::Duration;
 fn build(name: &str) -> Vec<u8> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers").join(name);
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let st = Command::new(cargo).args(["build", "--release", "--target", "wasm32-wasip2", "-q"]).current_dir(&dir).status().expect("cargo");
+    // An inherited CARGO_TARGET_DIR (CI sets one) would move the output: name the
+    // directory explicitly, one per worker below it when set, else the worker's own.
+    let target = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(t) => PathBuf::from(t).join("workers").join(name),
+        None => dir.join("target"),
+    };
+    let st = Command::new(cargo)
+        .args(["build", "--release", "--target", "wasm32-wasip2", "-q", "--target-dir"])
+        .arg(&target)
+        .current_dir(&dir)
+        .status()
+        .expect("cargo");
     assert!(st.success(), "build of {name} failed");
-    std::fs::read(dir.join(format!("target/wasm32-wasip2/release/i3cm_worker_{name}.wasm"))).unwrap()
+    std::fs::read(target.join(format!("wasm32-wasip2/release/i3cm_worker_{name}.wasm"))).unwrap()
 }
 
 fn host() -> &'static WorkerHost {

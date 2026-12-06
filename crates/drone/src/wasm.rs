@@ -143,6 +143,28 @@ impl Worker for WasmWorker {
     }
 }
 
+/// Builds the worker `workers/<name>` for wasm32-wasip2 and returns the
+/// component. An inherited CARGO_TARGET_DIR (CI sets one) would move the
+/// output, so the directory is named explicitly: one per worker below it when
+/// set, else the worker's own `target`.
+#[cfg(test)]
+pub(crate) fn build_test_worker(name: &str) -> Vec<u8> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers").join(name);
+    let target = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(t) => std::path::PathBuf::from(t).join("workers").join(name),
+        None => root.join("target"),
+    };
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let st = std::process::Command::new(cargo)
+        .args(["build", "--release", "--target", "wasm32-wasip2", "-q", "--target-dir"])
+        .arg(&target)
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(st.success(), "build of {name} failed");
+    std::fs::read(target.join(format!("wasm32-wasip2/release/i3cm_worker_{name}.wasm"))).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,9 +173,7 @@ mod tests {
     /// from `workers/mdplain`.
     fn mdplain_pkg() -> std::path::PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/mdplain");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        assert!(std::process::Command::new(cargo).args(["build", "--release", "--target", "wasm32-wasip2", "-q"]).current_dir(&root).status().unwrap().success());
-        let wasm = std::fs::read(root.join("target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm")).unwrap();
+        let wasm = build_test_worker("mdplain");
         let manifest = std::fs::read(root.join("worker.json")).unwrap();
         let sha = |b: &[u8]| package::sha256_hex(b);
         let sums = format!("{}  worker.json\n{}  worker.wasm\n", sha(&manifest), sha(&wasm));
