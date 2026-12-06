@@ -1,0 +1,22 @@
+# Checks every branch push with the organisation's shared workflow: clippy, build, test.
+# The repository is private, so branch pushes run on the self-hosted rustcompile runners.
+# Tags are still released by image.yml.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: i3cm-org/.github/.github/workflows/push.yml@29bc570e83d6ad6dc507e58fe564dd6b85eaf7f2
+    with:
+      kind: rust-workspace
+      public: false
+      rust-toolchain: stable
+      # the worker-host tests build the WASM workers under workers/
+      rust-targets: wasm32-wasip2
+      fmt: false
