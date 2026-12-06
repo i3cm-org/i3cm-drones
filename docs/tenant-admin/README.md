@@ -1,0 +1,124 @@
+# Tenant administrator guide
+
+A tenant administrator creates the accounts the drones run under, gives them their profiles and
+configuration, rotates their tokens and watches them. All of it happens in the core's API (and the
+**Drones** page of the core's web interface). Running the containers is the operator's part
+([../operator/README.md](../operator/README.md)).
+
+The requests below need an administrator token in `$TOKEN`, and the right to grant rights at the
+root room for creating accounts.
+
+## Creating a drone account
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"name": "ocr-1", "profiles": ["dms:renderer"], "ttl": 90}' \
+     https://i3cm.example/v1/drones
+```
+
+| Field | Rule |
+|---|---|
+| `name` | 1 to 100 bytes after trimming (`drone.bad_name` otherwise); letters, digits and dashes are recommended; the account's login becomes `drone:<name>` |
+| `profiles` | profiles of the active modules (`GET /v1/profiles` lists them); an unknown one is refused with `profile.unknown` |
+| `ttl` | the token's life in days, 1 to 365, default 90 |
+
+The answer holds `id`, `name`, `profiles` and `token` (`id`, `token`, `expiresAt`). **The token is
+shown once.** Hand it to the operator, who stores it in the drone's token file
+([../operator/tokens.md](../operator/tokens.md)). A drone account has no password and no
+interactive login, and never grants rights or issues tokens, whatever its profiles say.
+
+Create one account per drone and per importer, so that each can be switched off and rotated on its
+own and the control panel shows each on its own (see
+[decision 0005](../decisions/0005-own-account-and-token-file.md)).
+
+## Profiles per kind of drone
+
+From `deploy/drones.json` ([../operator/manifest.md](../operator/manifest.md)):
+
+| Kind | Profile |
+|---|---|
+| `ocrmypdf`, `textlayer`, `docling`, `convert`, `text` | `dms:renderer` |
+| `unpack` | `dms:unpacker` |
+| `tnef` | `mail:tnefReader` |
+| `smtp` | `mail:dispatcher` |
+| `archive-pdf` | `mail:archiver` |
+
+The profiles are defined by the modules dms and mail; a profile is available when its module is
+active. The importers `i3cm-scan` and `i3cm-imap` need the profiles of dms and mail that allow
+`dms:import` and `mail:import`; this repository does not name them (see the modules'
+documentation).
+
+## Configuring a drone
+
+Attach `base:DroneConfig` to the drone account to name its filters and worker. The drone reads it
+at start (`GET /v1/drones/me`) when its flags leave `--filter` or `--worker` open.
+
+| Value | Meaning |
+|---|---|
+| `filters` | named filters, `ns:name`; the drone uses the first, and the control panel shows the queue of each |
+| `worker` | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, or the name of an installed worker component |
+| `concurrency`, `pollSeconds` | stored and shown; `pollSeconds` sets when a drone counts as idle. The drone itself takes neither: its threads follow its `--runner` flags |
+
+Free settings go into the text `base:settings` of the account (a JSON object). The core refuses
+values that look like credentials (`droneconfig.secret`): credentials stay in files next to the
+drone. **The drone on `main` does not read `base:settings`**: give job-mode settings (mode,
+operations, done status, attempts) as flags to the drone.
+
+## Rotating a drone token
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"ttl": 90}' https://i3cm.example/v1/drones/<id>/rotate-token
+```
+
+`ttl` is optional, in days (1 to 365, default 90). The answer holds the new `token` (shown once)
+and `revoked`, the number of other tokens of the drone that were revoked **at once**. The running
+drone stops on its next request until the operator writes the new token into its file and restarts
+it ([../operator/tokens.md](../operator/tokens.md#rotation-today)). Agree on the moment with the
+operator. This holds for kernel 0.12 as well: rotation by an administrator always revokes the
+other tokens at once. A rotation without a gap is planned only through a container starter's token
+bridge ([../operator/tokens.md](../operator/tokens.md#planned-token-bridge)).
+
+Rotate when a token nears its expiry, and at once when a machine that held it is no longer
+trusted. A token unused for 90 days lapses.
+
+## Switching a drone off and on
+
+`POST /v1/drones/{id}/deactivate` stops a drone at once: its tokens no longer work, its locks are
+released, its open event streams end. `POST /v1/drones/{id}/activate` switches it on again. Switch
+a drone off before you change its profiles or configuration.
+
+## Watching drones: the control panel
+
+`GET /v1/drones` lists the drone accounts; `GET /v1/drones/{id}` shows one. The **Drones** page
+shows the same.
+
+| Field | Meaning |
+|---|---|
+| `id`, `name` | the account's id, and its name without the prefix `drone:` |
+| `profiles` | the account's profiles |
+| `state` | `active`, `idle` (no contact for three poll intervals, at least 5 minutes) or `deactivated` |
+| `idleAfterSeconds` | the time after which the drone counts as idle (300 s, or three times `pollSeconds` if that is longer) |
+| `deactivated` | `true` when the drone is switched off |
+| `lastContact` | the last use of one of its tokens |
+| `openLocks` | locks it holds now |
+| `validTokens` | tokens neither revoked nor expired nor lapsed |
+| `errors` | its last 20 errors: `at`, `errorId`, `description`, `hint` |
+| `config` | `filters`, `worker`, `concurrency`, `pollSeconds`, `settings` |
+| `queue` | per configured filter (the first 10): `filter`, `open` (counted up to 10,000, `more` beyond), or `open: null` with `errorId` and `description` when the filter cannot be read |
+
+The queue figures are cached for 30 seconds.
+
+**Reading the panel:**
+
+* A queue that grows while the drone is `idle` means the drone or its tool is down. Look at its
+  last errors, then ask the operator to look at the containers. Infrastructure failures release the
+  lock and write nothing, so the objects come back into the queue by themselves.
+* A queue that grows while the drone is `active` means it is too slow: the operator adds tool
+  containers and `--runner` flags, or a second drone on the same filter.
+* Locks of a drone that was killed stay in `openLocks` until their ttl ends (default 600 s); then
+  their objects are free again.
+* `validTokens` of 0 means the drone cannot work: rotate its token.
+
+`GET /v1/workers` lists installed worker components and those named in drone configurations, with
+their signature and the drones using them.

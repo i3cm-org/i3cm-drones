@@ -1,0 +1,83 @@
+# The manifest: `deploy/drones.json`
+
+`deploy/drones.json` describes each kind of drone for a container starter: which image, which
+tool containers, how much data space, which secrets, how long to wait on stop, and which profiles
+the drone account needs. It holds no settings of the drone (mode, worker, filter, operations):
+those belong in the drone's `base:DroneConfig` or its flags.
+
+## Format
+
+```json
+{
+  "format": 2,
+  "drones": {
+    "<kind>": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "S",
+      "tools": [{"name": "ocrmypdf", "image": "docker.io/jbarlow83/ocrmypdf", "version": "v17.14.2", "size": "L"}],
+      "data": "required",
+      "dataMb": 1024,
+      "secrets": ["smtp-credentials"],
+      "stopGrace": 300,
+      "profiles": ["dms:renderer"],
+      "egressDynamic": [{"port": 465, "max": 20}]
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `format` | 2 |
+| `image` | the drone image, without tag or digest |
+| `size` | a size class of the drone container (`S`, `M`, `L`); the starter maps it to resources |
+| `tools` | tool containers to start next to the drone: `name` (as the worker calls it), `image`, tested `version`, `size` |
+| `data` | `required`: the drone needs its own data volume, mounted at `/data` |
+| `dataMb` | the size of that volume in MiB |
+| `secrets` | names of secrets the deployment must provide, each written as a file |
+| `stopGrace` | seconds to wait after SIGTERM; the drone ends at once, so this is an upper bound |
+| `profiles` | profiles for the drone account (see [../tenant-admin/README.md](../tenant-admin/README.md)) |
+| `egressDynamic` | a frame for egress whose names are data: a port and the most names; the names are granted per deployment |
+
+The manifest names no digests. A starter takes digests from its own signed list.
+
+## Kinds
+
+| Kind | Size | Tools | `dataMb` | `stopGrace` | Profiles | Extras |
+|---|---|---|---|---|---|---|
+| `ocrmypdf` | S | ocrmypdf (L) | 1024 | 300 | `dms:renderer` | |
+| `textlayer` | S | ocrmypdf (M) | 1024 | 120 | `dms:renderer` | |
+| `docling` | S | docling (L) | 1024 | 600 | `dms:renderer` | |
+| `convert` | S | soffice (L) | 1024 | 300 | `dms:renderer` | |
+| `text` | M | none | 512 | 60 | `dms:renderer` | |
+| `unpack` | L | none | 8192 | 120 | `dms:unpacker` | |
+| `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
+| `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
+| `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiver` | |
+
+`archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
+the other kinds use built-in workers or executors (see
+[../developer/drone-modes.md](../developer/drone-modes.md)).
+
+## Tested tool images
+
+| Tool | Image | Version | Digest |
+|---|---|---|---|
+| ocrmypdf | `docker.io/jbarlow83/ocrmypdf` | v17.14.2 | `sha256:33dd0f1eebad5d54dad042f30bd700ca3e4bb48e8ff7386126b82b7031dc18ed` |
+| docling | `ghcr.io/docling-project/docling-serve-cpu` | v1.40.0 | `sha256:b41479e52136ae0d0d9aeb1fa68fcb49f022393b3b6472a080c3d7359c7052b6` |
+| soffice | `docker.io/collabora/code` | 26.04.6.2.1 | `sha256:a2f5d4e88addd46033d8440f7a13b82f7e6fe444bf8c6b5a3eadc789f0b5342b` |
+
+The tool images are the projects' official images, unchanged. The drone drives them through the
+runner (see [README.md](README.md#a-drone-with-a-tool-step-by-step)).
+
+## Secrets as files
+
+* Each name under `secrets` is written by the starter as a file `/run/secrets/secret.<name>`,
+  readable by the drone's user 10001 and by no group or others.
+* `smtp`: the secrets file described in [importers.md](importers.md#secrets-files), passed as
+  `--secrets /run/secrets/secret.smtp-credentials`.
+* The drone's token is not declared here: every drone has one, as a file for `--token-file`
+  (see [tokens.md](tokens.md)).
+* The public keys of signed worker packages are not secret and not declared. The starter adds them
+  to every drone as `/run/secrets/trusted-keys` (owned by root or the drone's user, not writable by
+  group or others), which the drone reads by default.

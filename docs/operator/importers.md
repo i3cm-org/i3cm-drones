@@ -1,0 +1,178 @@
+# Importers
+
+Two importers bring outside data into the core: `i3cm-scan` (a scan folder into dms) and
+`i3cm-imap` (IMAP folders into mail). They run under a drone account of their own, like a drone.
+Flags and exit codes are in [configuration.md](configuration.md#i3cm-scan); the reasons in
+[decision 0006](../decisions/0006-idempotency-from-business-facts.md) and
+[decision 0007](../decisions/0007-importers-read-only-towards-their-source.md).
+
+Both share these rules:
+
+* **Read-only towards the source.** The scan importer never changes the folder unless told to
+  move files to a receipt folder; the IMAP importer opens folders with `EXAMINE` and fetches with
+  `BODY.PEEK[]`, so no flag is set and nothing is moved or deleted.
+* **A state file** (mode 600, written atomically through a temporary file with the extension
+  `.tmp`) records what was handled. A lock file next to it keeps a second importer off the same
+  state file: the state file's extension is replaced by `.lock` (`scan.json` → `scan.lock`), and
+  the importer holds an exclusive `flock` on it. The operating system drops the lock however the
+  process ends, so a lock file left behind does not block. Give state files of different importers
+  different base names in one directory: `a.json` and `a.state` would share `a.lock`.
+* `i3cm-imap` writes each upload through a private temporary file next to the state file, again
+  with the extension replaced (`imap.json` → `imap.upload.tmp`), and removes it afterwards.
+* **Idempotency from business facts.** Every write carries a key derived from what identifies the
+  item, so a retry after a break never imports twice. Beyond the core's replay window, the
+  modules' own duplicate checks (`dms.duplicate`, `mail.duplicate`) catch a repeat.
+* **Stops.** A refusal that holds for every item (401, 403, `rights.denied`, an inactive module)
+  stops the run with exit code 1, and so do five equal failures in a row. Network and server
+  trouble end the round with nothing booked as done; the next run continues.
+* **Token** from `--token-file` (mode 600 or 400), never from argv.
+
+## i3cm-scan
+
+```sh
+i3cm-scan --dir /srv/scans --source <scan source id> --server https://i3cm.example \
+          --token-file /etc/i3cm/scan.token --state /var/lib/i3cm-scan/scan.json \
+          [--receipt /srv/scans-done] [--watch 60]
+```
+
+Per round the importer walks `--dir` (sorted, symlinks not followed; names starting with `.` or
+`~`, ending in `.tmp`, `.part`, `.crdownload`, and `Thumbs.db` left out) and handles each file
+that is new, changed (size or modification time) or failed before, once it has not changed for
+`--settle` seconds (default 30).
+
+| Step | What |
+|---|---|
+| media type | from the first bytes (PDF, TIFF, JPEG, PNG, WebP, GIF; BMP only with the extension `.bmp`), else from the extension checked against the content (DOCX, XLSX, PPTX, ODT, ODS, ODP, DOC, XLS, PPT, RTF), else from the extension (TXT, MD, CSV, HTML); otherwise `skipped` |
+| upload | key from `i3cm-scan`, `upload`, source, SHA-256; an interrupted upload is resumed with the missing parts only (same content only) |
+| import | `dms:import {upload, mediaType, filename, source}`, key from `i3cm-scan`, `v1`, source, SHA-256 |
+
+| Status in the state file | When |
+|---|---|
+| `imported` | `dms:import` answered; `document` names the document, `duplicateOf` if dms linked a duplicate |
+| `duplicate` | `dms.duplicate`; `document` names the existing one |
+| `skipped` | empty file, larger than 16 GiB, unknown media type, or a final refusal (`upload.too_large`, `dms.bad_params`, `dms.unsupported_media_type`, `content.bad_media_type`) |
+| `failed` | any other refusal; tried again in the next round |
+
+The state file names its scan source; a state file of another source is refused. With
+`--receipt DIR` an imported or duplicate file is moved there, keeping its relative path and never
+overwriting (a taken name gets a number before its extension: `a.pdf`, `a.1.pdf`, `a.2.pdf`, …). The receipt folder must be outside `--dir` and on
+the same file system. Each round prints one JSON line with the counts.
+
+## i3cm-imap
+
+```sh
+i3cm-imap --secrets /etc/i3cm/secrets.json --folders all \
+          --server https://i3cm.example --token-file /etc/i3cm/imap.token \
+          --target-mailbox <mail:Mailbox id> --state /var/lib/i3cm-imap/imap.json
+```
+
+### The connection
+
+With `--target-mailbox` (and `--server`, `--token-file`, no `--mailboxes`), the connection comes
+from that `mail:Mailbox` in the core:
+
+| Attribute | Meaning |
+|---|---|
+| `server` | `host` or `host:port`; IMAPS on 993 by default; no IPv6 literals |
+| `account` | the login |
+| `credentialRef` | the key of the password in the secrets file |
+| `access` | empty or `imap-password`; any other value is refused |
+| `connection` | must be empty; a mailbox reached through a connection is refused |
+
+Only the password stays local. The state file and the keys of imported messages follow the
+mailbox's id, so a rename in the core changes nothing.
+
+Without a target mailbox in the core (`--room`, or a dry run without `--server` and
+`--token-file`), or to keep a state file written under another name,
+`--mailboxes mailboxes.json --mailbox <name>` names it instead:
+
+```json
+[{"name": "office", "server": "imap.example.org", "port": 993,
+  "account": "office@example.org", "secretRef": "office"}]
+```
+
+Only IMAPS with certificate check is supported; an entry with `"tls": false` is refused.
+
+### What is imported
+
+* **Folders:** `--folder` (repeatable, default `INBOX`), or `--folders all`: every selectable
+  folder, INBOX first, then by name. Folders the server marks as trash or junk, folders below
+  them, and folders named Trash, Papierkorb, Spam, Junk, Junk-E-Mail, Deleted Items or Gelöschte
+  Elemente are left out unless `--include-trash`. Folder names are decoded from IMAP's modified
+  UTF-7, the separator becomes `/`.
+* **Per folder** the state keeps UIDVALIDITY and every UID handled. When UIDVALIDITY changes, the
+  folder starts again. Failed and deferred messages are tried again on every run.
+* **Fetching:** groups of at most `--batch` (20) messages and 64 MiB.
+* **Key** per message: `i3cm-imap`, `v3`, target, mailbox, folder, UIDVALIDITY, UID.
+* **`--new-only`:** the first such run records the highest UID of each folder and takes only
+  messages above it, for a standing run next to a mailbox imported only in part.
+
+### Target mailbox
+
+`mail:import {mailbox, upload, receivedAt, folder, flags}`: every original goes as an upload.
+
+* A message above 16 MiB also goes as a `stripped` copy (the bodies of leaf parts above 4 MiB left
+  empty, every header kept) and those parts decoded, by their MIME path in IMAP style (`1`, `1.2`,
+  `2.1.3`): `parts: [{part, upload, size, sha256}]`. A large part inside an attached mail cuts the
+  whole attached mail. The importer does not delete the `stripped` upload; it counts against the
+  account's open uploads until it expires.
+* A message above 512 MiB is kept as `deferred` and tried again on every run.
+
+With `--room` (older mail contract) the original goes as base64 (`{room, base64, receivedAt}`) up
+to 25 MiB; larger messages are `deferred`.
+
+| Status | When |
+|---|---|
+| `imported` | imported |
+| `duplicate` | `mail.duplicate`, or the core's uniqueness check on the mail's content hash |
+| `skipped` | `mail.too_many_parts`, `mail.too_large`, or a dry run |
+| `deferred` | larger than the target takes |
+| `failed` | any other refusal; tried again on every run |
+
+The account's upload limits (`upload.too_many_open`, `upload.staging_full`) are infrastructure:
+the run ends and continues later. Each run prints one JSON line with counts, bytes and messages
+per minute.
+
+## Secrets files
+
+The IMAP importer and the SMTP drone read passwords from a secrets file. It maps a credential
+reference to a password, plainly or bound to hosts:
+
+```json
+{
+  "office": {"password": "…", "hosts": ["imap.example.org", "smtp.example.org"]},
+  "legacy": "…"
+}
+```
+
+* The file must not be accessible to group or others (mode 600 or stricter), or the program
+  refuses to start.
+* A password never appears in a log or an error. A missing reference and a binding that does not
+  fit give the same message, so whoever may edit a mailbox cannot probe which references the file
+  holds.
+
+### Host binding
+
+Server and reference of a mailbox come from the core, so whoever may edit a mailbox could point
+it at a host of their own. Therefore:
+
+| Entry | Host named by the core | Host from a local `--mailboxes` file |
+|---|---|---|
+| bound (`{password, hosts}`) | sent only if the host is in `hosts` (exact names, case ignored, no wildcards) | the same |
+| plain | sent, with a warning once per reference and host; refused with `I3CM_BOUND_SECRETS_ONLY` | sent |
+
+`I3CM_BOUND_SECRETS_ONLY=1` (any value but empty or `0`) refuses unbound passwords where the core
+names the host. It is recommended for new deployments.
+
+A binding is by host (punycode for international names), not by port. A mailbox whose SMTP
+access falls back to `credentialRef` (no `smtpCredentialRef`) needs its SMTP host in `hosts` too.
+
+## Running the importers
+
+* Run one importer per state file; give each mailbox and each scan source a state file of its own.
+* `i3cm-scan --watch N` runs until stopped; `i3cm-imap` runs once per call, so start it on a timer.
+* Both keep the state after every item; killing them at any point loses at most the item in hand,
+  which the idempotency key makes safe to repeat.
+* Their drone accounts need the right profiles: the dms module's profile that may call
+  `dms:import` for a scan source, the mail module's profile that may call `mail:import` into the
+  mailbox. The profile names belong to those modules; see their documentation.

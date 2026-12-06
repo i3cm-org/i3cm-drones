@@ -1,5 +1,4 @@
 # Checks every branch push with the organisation's shared workflow: clippy, build, test.
-# The repository is private, so branch pushes run on the self-hosted rustcompile runners.
 # Tags are still released by image.yml.
 name: ci
 

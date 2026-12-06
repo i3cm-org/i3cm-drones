@@ -1,0 +1,336 @@
+# Drone modes and their contracts
+
+`i3cm-drone` is one binary with several modes. This page states, per mode, what the drone sends
+to a module and what it expects back. Flags and defaults are listed in
+[../operator/configuration.md](../operator/configuration.md#i3cm-drone). The client calls used
+here are described in [core-client.md](core-client.md).
+
+| Mode | Selected by | Contract with |
+|---|---|---|
+| [core](#core-mode) | `--core` (default mode with a core) | dms: a renderer filter and `dms:render` |
+| [files](#files-mode) | `--queue` | none: local files in, files out |
+| [job](#job-mode) | `--mode job` | any module: input, done and fail operation |
+| [unpack](#unpack-mode) | `--mode unpack` | dms: `needsUnpack`, `dms:addParts`, `dms:finishUnpack` |
+| [extract child](#extract-child) | `--extract` | the parent drone only |
+
+## Configuration from the core
+
+With `--core`, the drone reads its own entry (`GET /v1/drones/me`, the attached
+`base:DroneConfig`) only when something is missing: `--filter` or `--worker`, or, in job mode,
+`--input-op` or `--done-op`. With all of these given, the drone does not read its configuration at
+all, so `config.mode` is never consulted. When it reads the entry, it fills only what its flags
+left open:
+
+* `config.filters`: the first filter is used (with a note when there are more); `@` is added.
+* `config.worker`: `ocrmypdf`, `docling`, `text`, `textlayer` and `convert` are the built-in
+  workers (outside the job mode); any other name is fetched as `worker:<name>`.
+
+**Known issue.** The drone also looks for `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`,
+`eventsFilter`, `attemptsAttr`, `maxAttempts`, `echoSha256` and `retryIds` at the top level of
+`config`. The kernel delivers free settings (the text `base:settings`) under `config.settings`,
+which the drone does not read. These keys therefore never arrive today. Pass them as flags.
+
+`--mode` takes `job` and `unpack`; any other value, or none, means the core mode (or the files
+mode with `--queue`), without a warning.
+
+## Core mode
+
+The drone works on the objects of one dms filter with one worker that stands for one rung of the
+ladder (`textlayer`, `ocrmypdf`, `docling`, `convert`, `text`). It refuses to start with a worker
+of another name, or one that reads an input other than `content`.
+
+**Taking work.** Each runner (`--runner`, repeatable) is one thread; a worker that needs no runner
+gets one thread. The drone asks for locks with `POST /v1/locks {"filter", "limit": 1, "mode":
+"write", "ttl"}`, once per free thread, so that every object has a lock of its own. `--lock-ttl`
+(default 600 s, clamped to 10–3600 s) is refreshed at half its time while the work runs. With
+nothing to lock, the drone long-polls the filter's events for at most 55 s; an expired cursor
+(`events.gone`) starts again at the end. `--objects ID,…` works on the named objects only
+(locked by id) and then ends.
+
+**Preparing the input.** The drone reads the object, downloads its content into
+`<out>/work/<id>.<ext>` and picks the extension from the media type (parameters ignored, case
+ignored). Without a usable type (`application/octet-stream`, or an extension no worker takes),
+the first bytes decide for PDF, PNG, JPEG, GIF, TIFF and WebP. A content above 2 GiB is not
+downloaded; dms gets `skipped`.
+
+**Writing the result.** `POST /v1/modules/dms/ops/render` with `I3cm-Lock` and
+`I3cm-Lock-Release: true`:
+
+| Field | When | Value |
+|---|---|---|
+| `id` | always | the object |
+| `stage` | always | `text` (textlayer, text), `ocr`, `docling`, `convert` |
+| `outcome` | always | `ok`, `poor`, `empty`, `skipped`, `failed` |
+| `tool`, `toolVersion` | always | for example `ocrmypdf` and its `--version` line; `ocrmypdf+pdfminer` when pages came from the text layer |
+| `pages`, `chars`, `tables` | `--metrics fields` | the verdict's figures |
+| `note` | when not empty | at most 500 characters; with `--metrics note` (default) it starts with `pages=…; chars=…; tables=…` |
+| `md`, `mdplain` | `ok`, and `poor` on the last rung | the texts; links and images to `data:`, `javascript:`, `vbscript:` removed |
+| `images` | with `md`, when the tool extracted images | `[{upload, mediaType, name}]`; PNG, JPEG, GIF, WebP only |
+
+Images are uploaded first (as upload ids; valid for kernel 0.11, see
+[../README.md](../README.md#compatibility-with-the-kernel)), at most 50 per rendition, named `img-001.<ext>` in the order `md` first refers to them, and every
+reference becomes `images/<name>/<name>`. Images beyond the 50th are not uploaded, and their
+image constructs (`![alt](…)`) are removed from `md`. The render's idempotency key is built from object,
+content SHA-256, stage, the object's version when it was taken, tool and tool version: a repeat of
+the same attempt replays, a new attempt gets a new key.
+
+**Poor on the last rung.** `poor` carries `md` and `mdplain` only where it is the last word for
+the content: `docling`, `convert`, `text`, and `ocrmypdf` for images (not for PDFs, which climb on
+to docling). If dms refuses that (`dms.poor_not_final`, `dms.render_payload_without_ok`,
+`dms.bad_param`), the drone sends the same result again without texts and images.
+
+**Afterwards.** An object reported `failed` is left alone for 10 minutes: if the filter offers it
+again, its lock is freed at the end of the round so the drone takes the objects behind it. Images
+the render surely did not assign (a refusal) are deleted again (`DELETE /v1/uploads/{id}`); after
+a network error or `idempotency.in_progress` they are left to the core.
+
+**Relative floor.** For `textlayer` and `ocrmypdf` an `ok` result with fewer words per page than
+`--relative-floor` (default 0.333) × the median becomes `poor`. The median is `--median-wpp`, or
+that of this drone's last 200 `ok` results once there are 30. `--relative-floor 0` switches it off.
+
+## Files mode
+
+`--queue FILE` names a JSONL file, one object per line:
+
+```json
+{"key": "<stable key, e.g. sha256>", "path": "/data/in/scan-001.pdf", "tags": {"year": 2021}}
+```
+
+The drone writes into `--out`:
+
+| File | Content |
+|---|---|
+| `md/<key>.md`, `mdplain/<key>.md` | the texts of each attempt that produced them |
+| `records.jsonl` | one record per attempt: `key`, `path`, `tags`, `worker`, `runner`, …, and `rendition` (`outcome`, `tool`, `tool_version`, `source`, `note`, `verdict`, `images`, `tool_ms`) |
+| `stats.json` | counts per outcome, infrastructure errors, pages, bytes, documents and pages per hour, runners down; rewritten after every attempt |
+
+It resumes where it stopped: keys the output already has are skipped. A worker component from the
+core can be used here with `--worker worker:NAME --packages URL --token-file F`, without working on
+the core's objects.
+
+## Job mode
+
+The job mode serves any module that offers three operations and a named filter of jobs. The
+frame knows no module: filter, worker and operations come from flags (see
+[Configuration from the core](#configuration-from-the-core)). It runs one job at a time (the `smtp`
+executor runs lanes, see below).
+
+| Flag | Meaning |
+|---|---|
+| `--filter` | the named filter jobs are locked from |
+| `--events-filter` | the filter whose events wake the drone (default `--filter`); a filter with `now()` gives no events, so a module may lock from one and announce through another |
+| `--input-op`, `--done-op` | `ns:op` of the module (required) |
+| `--fail-op` | `ns:op` for failures (default: the done operation) |
+| `--done-status` | the word for success in the done operation (default `done`) |
+| `--attempts-attr A`, `--max-attempts N` | a `retry` that would reach N reports (read from the job's attribute A) is reported as `failed` |
+| `--retry-ids ID,…` | module refusals reported as `retry` instead of `failed` |
+| `--echo-sha256` | send the first input's `sha256` back with the done operation |
+
+### The three operations
+
+Every call carries the job's lock in `I3cm-Lock`; the done and fail operation release it. Each
+step has an idempotency key from the job, its lock and the step.
+
+| Operation | Request | Answer |
+|---|---|---|
+| input | `{"id": "<job>"}` | `{"worker": "<name>", "task": <JSON or string>, "inputs": [{"name", "object", "text"?, "sha256"?}]}` |
+| done | `{"id", "status": "<done-status>", "upload"?, "mediaType"?, "filename"?, "texts"?, "metrics"?, "toolVersion", "note"?, "warnings"?, "sha256"?}` | any 2xx |
+| fail | `{"id", "status": "failed" \| "retry", "errorId", "description", "error", "hint"?}` | any 2xx |
+
+* `worker` must be the worker this drone runs (`drone.worker_mismatch` otherwise); a send job may
+  leave it out.
+* Each input names an `object`. Without `text` the drone downloads the object's content (media type
+  from the object); with `text` it downloads that text (as `text/markdown`). With `sha256`, the
+  downloaded bytes must still have it (`drone.input_changed` otherwise). All inputs together at most
+  64 MiB (`drone.inputs_too_large`).
+* `error` repeats `errorId: description` in one line, for modules that keep one field. The
+  description is cut at 2000 characters.
+
+### Outcomes of a job
+
+| Outcome | When | What the drone does |
+|---|---|---|
+| done | the done operation succeeded, or the fail operation answered 409 with the module's own id (closed before, after a lost answer) | next job |
+| failed | the worker, the executor or a module refusal (4xx) of the input or done operation failed the job | fail operation with `status: "failed"` |
+| retry | `send.transient`, an id in `--retry-ids`, a TNEF extraction that crashed | fail operation with `status: "retry"`; the job stays in the filter; 10 s pause |
+| infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`; a rights refusal on this job | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
+| stop | a refusal for every job (token, module, `mail.kernel_too_old`, any refusal of the filter itself), or rights refused on 20 distinct jobs without a success between | lock released, nothing written, exit code 3 |
+
+The drone's own error ids: `drone.worker_mismatch`, `drone.bad_input` (an input without name or
+object), `drone.input_changed`, `drone.inputs_too_large`, `drone.too_many_outputs` (more than one
+blob), `drone.refused` (a refusal without id), `worker.failed` (verdict `failed`), and the worker
+host's ids (see [workers.md](workers.md#limits-in-a-drone)).
+
+The upload of a done operation that was refused is deleted again; after a network error or
+`idempotency.in_progress` it is left to the core. Parts a module did not take after a successful
+done operation are deleted as well.
+
+### Executor: worker component
+
+`--worker worker:NAME` or `wasm:PKG`. The task and inputs go to the component unchanged; its output
+fills the done operation (at most one blob). See [workers.md](workers.md#how-the-drone-runs-a-worker).
+
+### Executor: `smtp`
+
+`--worker smtp --secrets FILE` sends finished mails over the SMTP access of their mailbox, for
+example for mail's `mail:sendJob` → `mail:sent`.
+
+| Input field | Meaning |
+|---|---|
+| `eml` | the mail, base64; sent unchanged |
+| `rcpt` | the envelope recipients (never taken from the headers) |
+| `mailbox` | the id of a `mail:Mailbox` |
+| `messageId` | optional; else the mail's `Message-ID` header |
+| `sendRate` | optional, mails per minute; wins over the mailbox's attribute |
+
+* A mail with a `Bcc` header is refused (`send.bcc_header`); missing fields give `send.bad_job`.
+* The mailbox gives `smtpServer` (`host` or `host:port`; no IPv6 literals), `smtpSecurity`
+  (`tls`, the default, port 465; `starttls`, port 587; `none`, port 25, only for hosts in
+  `--smtp-plain-hosts`), the envelope sender `smtpAccount` (else `account`) and the credential
+  reference `smtpCredentialRef` (else `credentialRef`). Problems give `send.bad_mailbox`.
+* The password is looked up in the secrets file and never leaves the process; see
+  [../operator/importers.md](../operator/importers.md#secrets-files).
+* **Exactly once.** A journal entry per job (`<out>/journal/<job>.json`, mode 600) records the
+  Message-ID before the send and `accepted` once the server took the mail. Finding `accepted` for
+  the same Message-ID again (the report was lost), the drone reports without sending again.
+* Done operation: `smtpResponse` (the server's answer, at most 2000 characters) and `at`.
+  A 4xx or no connection is `send.transient` (retry); a 5xx is `send.rejected`; a refused login
+  is infrastructure (the job stays).
+* **Lanes.** One lane per mailbox sends one mail after the other at the mailbox's rate (at least
+  1/min, at most `--smtp-rate-max`, default 600/min; without a rate `--smtp-rate`, default 30/min).
+  At most `--smtp-connections` (4) connections are open and `--smtp-held` (500) jobs locked at
+  once; one thread keeps all leases. A lease is renewed right before its send; a job whose lease
+  was lost is not sent.
+
+### Executor: `tnef`
+
+`--worker tnef` reads a TNEF attachment (`winmail.dat`), for example mail's `mail:tnefJob` →
+`mail:addTnefParts`, failures through `mail:failTnef`. The first input is the TNEF file; it is read
+in an [extract child](#extract-child) with at most 50 parts, 64 MiB each, 256 MiB together.
+
+The done operation carries `sha256` (of the TNEF input), `outcome` (`ok`, `partial`, `skipped`),
+`parts` (`[{upload, filename, mediaType, size, sha256}]`; an embedded message is one part of type
+`application/vnd.ms-tnef`), `body` (`{"md": …}`: the compressed RTF, encapsulated HTML or text
+body as Markdown), `note` and `toolVersion` (`i3cm-unpack <version>`). A broken file is `failed`
+with its reason (for example `tnef.broken`); a crash of the child is reported as `retry`.
+
+## Unpack mode
+
+`--mode unpack` turns archives of `@dms:needsUnpack` (default filter) into parts of the archive:
+ZIP (with ZIP64 and deflate64), tar, tar.gz, and gzip as one packed file. 7z and RAR are
+`skipped` (`archive.unsupported`), as are ZIPs that are documents (OOXML, ODF, EPUB:
+`archive.office`) or programs (JAR: `archive.program`). Encrypted entries are listed only; an
+archive of encrypted entries only is `skipped` (`archive.encrypted`).
+
+Per archive, under its lock:
+
+1. **Place.** The drone follows the `container` references upwards. An archive with two archives
+   above it is not unpacked (`archive.too_deep`). While the outermost archive is still `partial`,
+   the lock goes back without a report.
+2. **Extract** in a child process (below).
+3. **Parts** go in groups of at most `--batch` (default and maximum 50) through `--parts-op`
+   (default `dms:addParts`): `{id, parts: [{upload, mediaType, path, size}], tool, toolVersion,
+   contentHash}`. Parts that exist already (`409 dms.duplicate_part`, `params.existing`) are left
+   out and the rest sent again. `version.changed`, `order.retry` and `tenant.busy` are repeated
+   under the same lock. New content (`dms.content_changed`) gives the lock back without a report.
+4. **Finish** with `--done-op` (default `dms:finishUnpack`): `{id, outcome, tool, toolVersion,
+   total, note?, md?, mdplain?, contentHash?}`. `ok`, and `skipped` once entries were read, carry
+   the table of contents as `md`; names in it are escaped, so they never become links, images or
+   HTML.
+
+| Limit | Value |
+|---|---|
+| files per archive | 1000, less what the archives above made |
+| bytes read per archive | 1 GiB |
+| bytes per entry | 512 MiB (a larger entry is listed, not read) |
+| headers read | 10,000 |
+| whole tree of the outermost archive | what is left of dms's 10,000 parts and 4 GiB |
+| nesting | at most two archives above |
+| child process | 600 s CPU time, 2 GiB address space |
+
+**Once an archive has parts, it always gets its finish.** dms no longer offers an archive with
+parts, so every way out ends with the done operation. A failure after the first part ends as
+`skipped` (`drone.interrupted`; `failed` is for a broken archive). A finish that does not get
+through is repeated for some minutes, then kept in `<out>/work/pending.unpack/<id>.json` and sent
+under a new lock at the start of every round until it does. From the first part on, a
+`skipped` finish is kept there in advance, so even a killed drone sends it on its next start. A
+finish refused for good goes once more without the table of contents, then as a minimal finish
+with the note `drone.finish_refused: <reason>` and the outcome `failed` (`skipped` once the
+archive has parts).
+
+## Extract child
+
+TNEF and archives are untrusted input. The drone never parses them in its own process: it starts
+itself again as `i3cm-drone --extract tnef|archive IN OUT LIMITS_JSON CPU_S MEMORY` with an
+emptied environment (`env_clear`) that holds only `I3CM_DRONE_PID`, the parent's process id. The child sets its own limits first:
+
+| Limit | Value |
+|---|---|
+| CPU time | 60 s (TNEF), 600 s (archives); soft limit, so the child gets SIGXCPU; hard limit 5 s above |
+| address space | 2 GiB |
+| file size | the entry limit plus 1 MiB |
+| open files | 64 |
+| new processes | none |
+| core dumps | none |
+| parent | SIGKILL when the drone dies; ends at once if the drone is already gone |
+
+A wall clock of twice the CPU time plus 10 s ends a child that sleeps. The child writes each entry
+to `OUT/e-NNNNNN`, never under a path from the container, and prints a JSON report, then, on a line
+of its own, an HTML body converted to Markdown. The drone checks the report before it uses it:
+files named `e-NNNNNN`, plain files inside the output directory, each once; plain media types;
+bounded names, notes (at most 200 kept) and body (at most 2 MiB).
+
+| Child ends | Result |
+|---|---|
+| out of CPU time or wall clock | `skipped`, `tnef.limit` or `archive.limit` |
+| an entry over the file size limit | `skipped`, `*.limit` |
+| on another signal (memory, parser fault) | `failed`, `unpack.crashed` |
+| report not usable | `failed`, `unpack.crashed` |
+| did not start | `unpack.start`: infrastructure, nothing reported |
+
+Sizes in a container's directory are not believed: entries, headers and bytes are counted as they
+are read, and the bytes of skipped and broken entries count as well. Paths become cleaned labels:
+`/` only, no leading `/`, drive or UNC prefix, `..` as `_`, no control characters, at most 1024
+bytes, unique within the container.
+
+## Outcomes and verdicts
+
+| Outcome | Meaning | Next |
+|---|---|---|
+| `ok` | text produced, verdict passed | done |
+| `poor` | text produced, verdict below threshold | the next rung tries; on the last rung the text is kept |
+| `empty` | no text (a scan without text layer on `textlayer`) | the next rung tries |
+| `skipped` | not for this tool: wrong type, encrypted (`pdf.encrypted`), too large, a limit | the module decides |
+| `failed` | the tool or worker failed on this input | dms retries up to its limit; this drone pauses the object for 10 min |
+
+The fixed verdict thresholds (from `i3cm-text`): at least 100 visible characters per page, at most
+1 % replacement characters, at least 20 characters in total. They are starting values.
+
+## Error classes
+
+The class is decided by `error_id` first, then by status. See
+[core-client.md](core-client.md#error-classes).
+
+| Class | Examples | Effect |
+|---|---|---|
+| infrastructure | network, 5xx, 408, 429, `server.busy`, `order.retry`, `tenant.busy`, `tenant.syncing`, `upload.too_many_open`, `upload.staging_full` | free the lock, write nothing; the attempt does not count |
+| stop for every object | 401, `auth.*`, `module.inactive`, `module.unknown_operation`, `mail.kernel_too_old`, any refusal of the filter itself | free the lock, stop with exit code 3 |
+| rights on one object | 403, `rights.denied` (sent as 404) | leave the object; 20 distinct objects without a success between stop the drone |
+| refusal of this request | other 4xx | core mode: free the lock and go on; job mode: the job fails |
+
+At start-up (`GET /v1/drones/me`, the worker package) the drone waits out infrastructure trouble,
+trying every 10 s until `--max-minutes` has passed (counted from the start of the process), and
+stops at once on any other error. In the core and files modes, an object that fails on
+infrastructure three times is given up for this run without being recorded.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | normal end: the queue is done, `--objects` are done, or `--max-minutes` has passed |
+| 2 | bad arguments; token file, trusted keys, worker package or work directory not usable; a start-up request refused, or still failing at the deadline |
+| 3 | stopped on a refusal that holds for every object or job, on rights refused for 20 distinct objects, or because results could not be written |
+| 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
+
+An extract child exits with 2 on bad arguments or limits it could not set, and with 3 when its
+parent was gone before its limits held.

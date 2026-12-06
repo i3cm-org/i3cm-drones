@@ -1,0 +1,220 @@
+# Configuration
+
+Every flag, environment variable, default and exit code of the programs in this repository, taken
+from the code. All programs take flags as separate words (`--flag value`); an unknown flag is an
+error.
+
+## i3cm-drone
+
+```
+i3cm-drone --core URL --token-file F --out DIR [--filter @ns:name] [--worker W] [--runner A,B]...
+i3cm-drone --queue Q.jsonl --out DIR [--worker W] [--runner A,B]...
+i3cm-drone --core URL --token-file F --out DIR --mode job|unpack ...
+i3cm-drone --help
+```
+
+`--out` is always required, and one of `--queue` and `--core`. `--core` and `--packages` need
+`--token-file`. `i3cm-drone --help` prints the usage from the source.
+
+### Common flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--core URL` | — | the core; selects the core mode (or `--mode`) |
+| `--queue FILE` | — | a JSONL queue of local files; selects the files mode |
+| `--out DIR` | required | work directory and results; `<out>/work` holds downloads, `<out>/journal` the SMTP journal |
+| `--token-file FILE` | — | the drone's token; mode 600 or 400 (group and others no access) |
+| `--filter @ns:name` | from `base:DroneConfig`; `@dms:needsUnpack` in unpack mode | the named filter to lock from |
+| `--worker W` | from `base:DroneConfig`; `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `wasm:PKG.tar.gz`, `worker:NAME` |
+| `--runner HOST:PORT,HOST:PORT` | — (repeatable) | port A and port B of one runner; one thread per runner. Required for workers that run tools |
+| `--max-minutes N` | unlimited | run time from the start of the process, start-up included; `N ≥ 0` |
+| `--lock-ttl SECONDS` | 600 | lock time, refreshed at half; clamped to 10–3600 in the core mode |
+| `--objects ID,ID` | — | core mode: work on these objects only (locked by id), then end; `--filter` is then only shown |
+| `--mode job\|unpack` | core or files | any other value silently means core (or files) mode; see [../developer/drone-modes.md](../developer/drone-modes.md) |
+| `--events-filter @ns:name` | `--filter` | job and unpack mode: the filter whose events wake the drone |
+
+### Workers of the ladder
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--langs L` | `deu+eng` | OCR languages for `ocrmypdf` (`-l`) |
+| `--jobs N` | 2 | `ocrmypdf --jobs`, docling `--num-threads`; a value that is no number gives 2 |
+| `--docling-lang L` | `de,en` | docling `--ocr-lang` |
+| `--docling-args "A B …"` | — | further docling options after the frame's own, split at whitespace |
+| `--soffice PATH` | `/opt/collaboraoffice/program/soffice.bin` | LibreOffice for `convert` (the binary itself: the official image has no shell for the wrapper script) |
+| `--metrics note\|fields` | `note` | `pages`, `chars`, `tables` in the note of `dms:render`, or as fields |
+| `--relative-floor F` | 0.333 | `0 ≤ F < 1`, `0` switches it off; only `textlayer` and `ocrmypdf` against the core |
+| `--median-wpp N` | from the last 200 `ok` results, once there are 30 | fixed median of words per page, `N > 0` |
+
+Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skips files above
+32 MiB.
+
+### Worker components
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--trusted HEXKEY` | — (repeatable) | an ed25519 public key in hex for worker packages |
+| `--trusted-file PATH\|none` | `/run/secrets/trusted-keys` if it exists | one hex key per line, `#` comments; owned by the drone's user or root, not writable by group or others; `none`: no file |
+| `--allow-unsigned` | off | development: accept a package without signature |
+| `--input NAME` | first of `inputs` in `worker.json`, else `content` | the input name the document goes in under |
+| `--packages URL` | — | files mode: the core to fetch `worker:NAME` packages from, without working on its objects |
+
+### Job mode
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--input-op ns:op` | required | the module's input operation |
+| `--done-op ns:op` | required (job); `dms:finishUnpack` (unpack) | the done operation |
+| `--fail-op ns:op` | the done operation | the fail operation |
+| `--done-status WORD` | `done` | status of success in the done operation |
+| `--attempts-attr A` | — | the job's attribute that counts its reports |
+| `--max-attempts N` | 0 (no limit) | with `--attempts-attr`: a `retry` that would reach N is `failed` |
+| `--retry-ids ID,ID` | — | module refusals reported as `retry` |
+| `--echo-sha256` | off | send the first input's `sha256` back with the done operation |
+
+### SMTP executor (`--mode job --worker smtp`)
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--secrets FILE` | required | credential reference → password; mode 600 or stricter |
+| `--smtp-rate N` | 30 | mails per minute for a mailbox without `sendRate` |
+| `--smtp-rate-max N` | 600 | highest `sendRate` a mailbox may set, mails per minute; `N > 0` |
+| `--smtp-connections N` | 4 | SMTP connections at once; `N ≥ 1` |
+| `--smtp-held N` | 500 | send jobs locked at once; `N ≥ 1` |
+| `--smtp-plain-hosts H,H` | — | hosts allowed with `smtpSecurity: none` (plain SMTP) |
+| `--smtp-ca FILE` | — | a further root certificate (PEM) to trust |
+
+A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
+
+### Unpack mode
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--parts-op ns:op` | `dms:addParts` | the operation that takes a group of parts |
+| `--batch N` | 50 | parts per call, 1 to 50 |
+
+### Environment
+
+| Variable | Meaning |
+|---|---|
+| `I3CM_BOUND_SECRETS_ONLY` | any value but empty or `0`: refuse passwords not bound to hosts where the core names the host (SMTP executor); see [importers.md](importers.md#secrets-files) |
+| `I3CM_DRONE_PID` | internal: set by the drone for its extract child |
+| `I3CM_DRONE_TEST_ABORT_AFTER_SMTP` | test hook: aborts the process right after an SMTP server accepted a mail; never set it in production |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | normal end (queue done, `--objects` done, `--max-minutes` passed) |
+| 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline |
+| 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects, or because results could not be written |
+| 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
+
+## i3cm-runner
+
+```
+i3cm-runner [--http ADDR] [--raw ADDR] [--spool DIR]
+i3cm-runner install DIR
+i3cm-runner --version | --help
+```
+
+| Flag | Variable | Default | Meaning |
+|---|---|---|---|
+| `--http ADDR` | `I3CM_RUNNER_HTTP` | `0.0.0.0:8700` | port A |
+| `--raw ADDR` | `I3CM_RUNNER_RAW` | `0.0.0.0:8701` | port B |
+| `--spool DIR` | `I3CM_RUNNER_SPOOL` | `/tmp/i3cm-runner/spool` | uploads until placed; mode 700 with isolation |
+| — | `I3CM_RUNNER_ISOLATE` | on when root | `0` switches isolation per task off |
+| — | `I3CM_RUNNER_UID_BASE` | 40000 | first task UID; 20,000 follow before the range wraps |
+| — | `I3CM_RUNNER_WORK` | `/work` | work root: a task's `cwd` below it gets the task's UID and mode 700 |
+
+A flag wins over its variable.
+
+| Code | Meaning |
+|---|---|
+| 0 | `--version`, `--help`, a successful `install`, or ended by SIGTERM or SIGINT |
+| 1 | spool or a port not usable; `install` failed |
+| 2 | bad arguments |
+
+## i3cm-egress
+
+```
+i3cm-egress egress --allow NAME:PORT [--allow NAME:PORT]... [--listen ADDR]
+i3cm-egress relay --listen ADDR:PORT --to NAME:PORT
+i3cm-egress --version
+```
+
+| Flag | Mode | Default | Meaning |
+|---|---|---|---|
+| `--allow NAME:PORT` | `egress` (alias `out`) | required, 1 to 30 | a full host name (at least two labels, no wildcard, no IP literal) and port 443, 465 or 993 |
+| `--listen ADDR` | `egress` | `0.0.0.0` | address without port; the program listens on every port of the allow list |
+| `--listen ADDR:PORT` | `relay` | required | where the relay listens |
+| `--to NAME:PORT` | `relay` | required | the one target; an inner name (a container) is fine |
+
+| Code | Meaning |
+|---|---|
+| 0 | `--version` (it serves until stopped) |
+| 1 | bad arguments (also `--help`, which prints the usage) |
+| 2 | cannot listen, or a listener ended |
+| 128 + signal | ended by SIGTERM or SIGINT |
+
+Details: [egress.md](egress.md).
+
+## i3cm-scan
+
+```
+i3cm-scan --dir D --source ID --server URL --token-file F --state S
+          [--receipt DIR] [--watch SECONDS] [--settle SECONDS] [--max N] [--dry-run]
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--dir D` | required | the scan folder, walked recursively; symlinks not followed |
+| `--source ID` | required | the dms scan source, part of every key |
+| `--state S` | required | the state file; its lock file replaces the extension by `.lock` (`scan.json` → `scan.lock`) |
+| `--server URL`, `--token-file F` | required unless `--dry-run` | the core and the drone's token |
+| `--receipt DIR` | — | move imported files there (same file system as `--dir`, outside it) |
+| `--readonly` | on | the default: never change the folder (clears an earlier `--receipt`) |
+| `--watch SECONDS` | — (one round) | repeat rounds with this pause, at least 5 |
+| `--settle SECONDS` | 30 | a file changed more recently waits for a later round |
+| `--max N` | unlimited | files handled per round |
+| `--dry-run` | off | read and classify, write nothing to the core or the state |
+
+| Code | Meaning |
+|---|---|
+| 0 | the run ended normally (also after network trouble, which ends a round) |
+| 1 | stopped on a refusal that holds for every file (token, rights), or after five equal failures in a row |
+| 2 | bad arguments, a folder, token file or state not usable, the state file in use or belonging to another source |
+
+## i3cm-imap
+
+```
+i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
+          (--target-mailbox ID | --room ID | --mailboxes FILE --mailbox NAME)
+          [--folder F]... | [--folders all [--include-trash]]
+          [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run] [--new-only]
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--secrets FILE` | required | credential reference → password; mode 600 or stricter |
+| `--state FILE` | required | the state file (a lock file next to it) |
+| `--server URL`, `--token-file F` | required unless `--dry-run` | the core and the drone's token |
+| `--target-mailbox ID` | — | import into this `mail:Mailbox`; also the source of the IMAP connection |
+| `--room ID` | — | import into a room (older mail contract: base64 up to 25 MiB) |
+| `--mailboxes FILE`, `--mailbox NAME` | — | a local connection definition, needed without `--target-mailbox` in the core |
+| `--folder F` | `INBOX` (repeatable) | folders to import |
+| `--folders all` | off | every selectable folder, INBOX first; trash and junk left out |
+| `--include-trash` | off | with `--folders all`: trash and junk too |
+| `--max N` | unlimited | messages handled per run |
+| `--batch N` | 20 | messages per IMAP fetch (and at most 64 MiB) |
+| `--max-bytes BYTES` | unlimited | stop the run once this many message bytes were handled |
+| `--dry-run` | off | connect and read, import nothing |
+| `--new-only` | off | leave what a folder held at the first such run, take only later messages |
+
+| Code | Meaning |
+|---|---|
+| 0 | the run ended normally (also after network trouble, which ends the run) |
+| 1 | stopped on a refusal that holds for every message (token, rights), after five equal failures in a row, or at `--max-bytes` |
+| 2 | bad arguments; secrets, mailbox definition, connection, login or state not usable; the state file in use or belonging to another mailbox or target |
+
+Details on both importers: [importers.md](importers.md).
