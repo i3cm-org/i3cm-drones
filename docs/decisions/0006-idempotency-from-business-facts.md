@@ -28,6 +28,7 @@ gone, and a repeat would import a mail twice or send it twice.
 
 ## Consequences
 
-A repeat after any break replays the first answer. A new attempt (a new lock, a new tool version)
+On kernel 0.11, a repeat after any break replays the first answer; with pickup tickets on kernel
+0.12 a repeated body differs, see [0015](0015-idempotency-with-pickup-tickets.md). A new attempt (a new lock, a new tool version)
 gets a new key on purpose. The modules' own duplicate checks remain as a second line beyond the
 core's replay window. The SMTP journal must survive restarts: it lives in the drone's data volume.

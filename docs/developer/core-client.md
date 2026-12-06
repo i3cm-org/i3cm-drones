@@ -45,7 +45,8 @@ let key = idempotency_key(&["i3cm-scan", "v1", &source, &sha256]);
 
 `idempotency_key` gives 32 hex characters of SHA-256 over the parts joined with NUL. The same
 facts give the same key, also after a restart, so a repeat after a broken connection replays the
-first answer instead of writing twice. Callers build keys from business facts:
+first answer instead of writing twice. This holds on kernel 0.11; for kernel 0.12 see
+[decision 0015](../decisions/0015-idempotency-with-pickup-tickets.md). Callers build keys from business facts:
 
 | Caller | Key parts |
 |---|---|
@@ -165,6 +166,7 @@ and of the drones.
 repository instead of this crate. Operations that hand over a file then name a pickup ticket
 instead of an upload id, uploads no longer carry idempotency keys of their own, and
 `delete_upload` goes away. The kernel's client also learns to swap the token while it runs, for
-the token bridge (see [../operator/tokens.md](../operator/tokens.md#planned-token-bridge)). The
-0.12 drones speak only pickup tickets, with no dual operation, and stop on an older kernel with
-`upload.kernel_too_old`.
+the token bridge (see [../operator/tokens.md](../operator/tokens.md#planned-token-bridge)). It is
+proposed, not yet confirmed, that the 0.12 drones speak only pickup tickets, with no dual
+operation, and stop on an older kernel with `upload.kernel_too_old`
+([decision 0013](../decisions/0013-pickup-tickets-without-dual-mode.md)).

@@ -2,8 +2,9 @@
 
 `deploy/drones.json` describes each kind of drone for a container starter: which image, which
 tool containers, how much data space, which secrets, how long to wait on stop, and which profiles
-the drone account needs. It holds no settings of the drone (mode, worker, filter, operations):
-those belong in the drone's `base:DroneConfig` or its flags.
+the drone account needs. It holds no settings of the drone. Today only `filters` and `worker` come from the drone's
+`base:DroneConfig`; everything else (mode, operations, rates) comes from flags (a known issue, see
+[../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)).
 
 ## Format
 
@@ -28,7 +29,7 @@ those belong in the drone's `base:DroneConfig` or its flags.
 
 | Field | Meaning |
 |---|---|
-| `format` | 2 |
+| `format` | 2; provisional until the container starter's schema is fixed |
 | `image` | the drone image, without tag or digest |
 | `size` | a size class of the drone container (`S`, `M`, `L`); the starter maps it to resources |
 | `tools` | tool containers to start next to the drone: `name` (as the worker calls it), `image`, tested `version`, `size` |

@@ -17,7 +17,8 @@ the command line show up in process lists, shell histories and container inspect
    takes a token in argv or the environment.
 3. A drone account never grants rights or issues tokens, whatever its profiles.
 4. Settings that are not secret may come from the account's `base:DroneConfig`; secrets stay in
-   files next to the drone.
+   files next to the drone. Known issue: today the drone takes only `filters` and `worker` from
+   it, and all other settings must be given as flags.
 
 ## Alternatives considered
 

@@ -1,6 +1,6 @@
 # 0009 — Egress filters by server name against a fixed allow list; the relay goes to the core
 
-- Status: accepted
+- Status: proposed
 - Date: 2026-12-05
 
 ## Context

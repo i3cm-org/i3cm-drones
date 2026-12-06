@@ -13,10 +13,11 @@ Pin exact versions.
 | This repository | Kernel | Files are handed over as |
 |---|---|---|
 | `main` (0.1.x) | 0.11; 0.11.1 or later for deleting unassigned uploads (`DELETE /v1/uploads/{id}`) | upload ids (`POST /v1/uploads`) |
-| planned drones for kernel 0.12 | 0.12 only | pickup tickets only |
+| planned drones for kernel 0.12 | 0.12 only (proposed) | pickup tickets only (proposed) |
 
-The planned 0.12 drones speak only pickup tickets; there is no mode that serves both. On an older
-kernel they stop (`upload.kernel_too_old`). Everything on these pages that uses upload ids is valid
+It is proposed, not yet confirmed, that the 0.12 drones speak only pickup tickets, with no mode
+that serves both, and stop on an older kernel (`upload.kernel_too_old`); see
+[decision 0013](decisions/0013-pickup-tickets-without-dual-mode.md). Everything on these pages that uses upload ids is valid
 for kernel 0.11.
 
 | You want to | Read |

@@ -173,7 +173,22 @@ fills the done operation (at most one blob). See [workers.md](workers.md#how-the
 ### Executor: `smtp`
 
 `--worker smtp --secrets FILE` sends finished mails over the SMTP access of their mailbox, for
-example for mail's `mail:sendJob` → `mail:sent`.
+example for mail's `mail:sendJob` → `mail:sent`. Like every job, it knows no module: filter and
+operations come from flags, and any module that offers the send contract can use it (see
+[decision 0018](../decisions/0018-module-neutral-job-mode-and-send-contract.md)).
+
+```sh
+i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /data \
+  --mode job --worker smtp --secrets /run/secrets/secret.smtp-credentials \
+  --filter @mail:readyToSend --events-filter @mail:needsSend \
+  --input-op mail:sendJob --done-op mail:sent \
+  --attempts-attr sendAttempts --max-attempts 27
+```
+
+**A send job must be stable.** The input operation must return the same `eml` with the same
+Message-ID every time it is called for the same job, because the exactly-once journal is keyed on
+the Message-ID. A module that builds a new mail on every call breaks the contract; it builds the
+mail once, when the send is released, and stores it.
 
 | Input field | Meaning |
 |---|---|
@@ -201,6 +216,8 @@ example for mail's `mail:sendJob` → `mail:sent`.
   At most `--smtp-connections` (4) connections are open and `--smtp-held` (500) jobs locked at
   once; one thread keeps all leases. A lease is renewed right before its send; a job whose lease
   was lost is not sent.
+* **Not built:** storing a copy of the sent mail in the mailbox's IMAP folder (for example
+  "Sent"). The executor only sends and reports.
 
 ### Executor: `tnef`
 

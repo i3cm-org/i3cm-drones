@@ -1,6 +1,6 @@
 # 0011 — Images and worker packages are signed
 
-- Status: accepted
+- Status: proposed
 - Date: 2026-12-05
 
 ## Context

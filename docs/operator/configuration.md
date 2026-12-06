@@ -13,7 +13,9 @@ i3cm-drone --core URL --token-file F --out DIR --mode job|unpack ...
 i3cm-drone --help
 ```
 
-`--out` is always required, and one of `--queue` and `--core`. `--core` and `--packages` need
+`--out` is always required, and one of `--queue` and `--core`. From `base:DroneConfig` only
+`filters` and `worker` reach the drone today; every other setting comes from flags (a known issue,
+see [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)). `--core` and `--packages` need
 `--token-file`. `i3cm-drone --help` prints the usage from the source.
 
 ### Common flags
@@ -24,8 +26,8 @@ i3cm-drone --help
 | `--queue FILE` | — | a JSONL queue of local files; selects the files mode |
 | `--out DIR` | required | work directory and results; `<out>/work` holds downloads, `<out>/journal` the SMTP journal |
 | `--token-file FILE` | — | the drone's token; mode 600 or 400 (group and others no access) |
-| `--filter @ns:name` | from `base:DroneConfig`; `@dms:needsUnpack` in unpack mode | the named filter to lock from |
-| `--worker W` | from `base:DroneConfig`; `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `wasm:PKG.tar.gz`, `worker:NAME` |
+| `--filter @ns:name` | first of `filters` in `base:DroneConfig` (read only when a flag is missing); `@dms:needsUnpack` in unpack mode | the named filter to lock from |
+| `--worker W` | `worker` in `base:DroneConfig` (read only when a flag is missing); `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `wasm:PKG.tar.gz`, `worker:NAME` |
 | `--runner HOST:PORT,HOST:PORT` | — (repeatable) | port A and port B of one runner; one thread per runner. Required for workers that run tools |
 | `--max-minutes N` | unlimited | run time from the start of the process, start-up included; `N ≥ 0` |
 | `--lock-ttl SECONDS` | 600 | lock time, refreshed at half; clamped to 10–3600 in the core mode |

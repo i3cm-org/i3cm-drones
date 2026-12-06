@@ -1,6 +1,6 @@
 # 0012 — Weak text beats no text on the last rung
 
-- Status: accepted
+- Status: proposed
 - Date: 2026-12-02
 
 ## Context
@@ -17,7 +17,8 @@ there is no next rung: a `poor` result without text leaves the document unsearch
    which have a successor.
 2. If dms refuses a poor result with text, the drone sends the same result again without text.
 3. A relative floor applies only to the rungs with a successor (text layer, OCR): an `ok` result
-   with fewer words per page than a share (default 0.333) of the median becomes `poor`.
+   with fewer words per page than a share (default 0.333) of the median of the drone's last 200
+   `ok` results becomes `poor`. The share 0.333 and the window of 200 are starting values.
 
 ## Alternatives considered
 

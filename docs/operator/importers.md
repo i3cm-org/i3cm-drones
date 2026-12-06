@@ -20,7 +20,8 @@ Both share these rules:
 * `i3cm-imap` writes each upload through a private temporary file next to the state file, again
   with the extension replaced (`imap.json` → `imap.upload.tmp`), and removes it afterwards.
 * **Idempotency from business facts.** Every write carries a key derived from what identifies the
-  item, so a retry after a break never imports twice. Beyond the core's replay window, the
+  item, so on kernel 0.11 a retry after a break never imports twice (for kernel 0.12 see
+  [decision 0015](../decisions/0015-idempotency-with-pickup-tickets.md)). Beyond the core's replay window, the
   modules' own duplicate checks (`dms.duplicate`, `mail.duplicate`) catch a repeat.
 * **Stops.** A refusal that holds for every item (401, 403, `rights.denied`, an inactive module)
   stops the run with exit code 1, and so do five equal failures in a row. Network and server
@@ -115,7 +116,8 @@ Only IMAPS with certificate check is supported; an entry with `"tls": false` is 
   empty, every header kept) and those parts decoded, by their MIME path in IMAP style (`1`, `1.2`,
   `2.1.3`): `parts: [{part, upload, size, sha256}]`. A large part inside an attached mail cuts the
   whole attached mail. The importer does not delete the `stripped` upload; it counts against the
-  account's open uploads until it expires.
+  account's open uploads until it expires. Whether the mail module should consume it is under
+  discussion with that module.
 * A message above 512 MiB is kept as `deferred` and tried again on every run.
 
 With `--room` (older mail contract) the original goes as base64 (`{room, base64, receivedAt}`) up
@@ -162,7 +164,8 @@ it at a host of their own. Therefore:
 | plain | sent, with a warning once per reference and host; refused with `I3CM_BOUND_SECRETS_ONLY` | sent |
 
 `I3CM_BOUND_SECRETS_ONLY=1` (any value but empty or `0`) refuses unbound passwords where the core
-names the host. It is recommended for new deployments.
+names the host. It is opt-in and recommended for new deployments; whether it becomes the default
+is open ([decision 0020](../decisions/0020-host-bound-passwords.md)).
 
 A binding is by host (punycode for international names), not by port. A mailbox whose SMTP
 access falls back to `credentialRef` (no `smtpCredentialRef`) needs its SMTP host in `hosts` too.

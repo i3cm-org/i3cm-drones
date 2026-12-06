@@ -61,8 +61,8 @@ rotated). Rotate before the expiry; `GET /v1/drones` shows the number of valid t
 
 ## Planned: token bridge
 
-**Planned for kernel 0.12, not on `main`.** `main` works with kernel 0.11; the 0.12 drones will
-not work with an older kernel (they stop with `upload.kernel_too_old`).
+**Planned for kernel 0.12, not on `main`.** `main` works with kernel 0.11. It is proposed, not
+yet confirmed, that the 0.12 drones stop on an older kernel (`upload.kernel_too_old`).
 
 Rotation by an administrator (`POST /v1/drones/{id}/rotate-token`) stays as it is, also with
 kernel 0.12: it revokes every other token of the drone at once. The bridge is a second way, used
@@ -70,11 +70,19 @@ by a container starter:
 
 * The starter asks for a provisional token. The old token stays valid until the new one is
   acknowledged; a provisional token that is not acknowledged within 10 minutes expires.
-* The starter writes the new token into the token file. Drones and importers (`i3cm-drone`,
-  `i3cm-scan`, `i3cm-imap`) re-read their token file regularly (planned: every 60 s) and switch to a
-  new token; their first request with it acknowledges it, and only then are the other tokens
-  revoked.
-* Drones and importers for which no token is accepted are planned to end with a code of their own
-  (4), so a supervisor can tell a token problem from other refusals.
+* The starter writes the new token into the token file. It is proposed that drones and importers
+  (`i3cm-drone`, `i3cm-scan`, `i3cm-imap`) re-read their token file every 60 s and on a 401 with an
+  `auth.*` id, and confirm a new token with `GET /v1/drones/me`. That this first request counts as
+  the kernel's acknowledgement is an assumption, not yet confirmed by the kernel.
+* It is proposed that drones and importers for which no token is accepted wait up to 120 s for a
+  new file and then end with exit code 4, so a supervisor can tell a token problem from other
+  refusals.
+
+The details are in [decision 0014](../decisions/0014-token-bridge-handling.md). After exit code 4
+the container starter restarts the drone only once it has written a new token file. Open points:
+
+* the kernel's acknowledgement semantics (whether any accepted request with the new token counts);
+* the error id of a provisional token that expired or was replaced;
+* how a drone outside a starter learns when its token expires.
 
 Until then, and for every rotation by an administrator, use the restart procedure above.
