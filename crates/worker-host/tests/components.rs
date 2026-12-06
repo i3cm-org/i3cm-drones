@@ -11,6 +11,7 @@ fn build(name: &str) -> Vec<u8> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     // An inherited CARGO_TARGET_DIR (CI sets one) would move the output: name the
     // directory explicitly, one per worker below it when set, else the worker's own.
+    // Keep in step with `build_test_worker` in `crates/drone/src/wasm.rs`.
     let target = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(t) => PathBuf::from(t).join("workers").join(name),
         None => dir.join("target"),

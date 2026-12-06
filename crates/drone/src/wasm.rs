@@ -146,7 +146,8 @@ impl Worker for WasmWorker {
 /// Builds the worker `workers/<name>` for wasm32-wasip2 and returns the
 /// component. An inherited CARGO_TARGET_DIR (CI sets one) would move the
 /// output, so the directory is named explicitly: one per worker below it when
-/// set, else the worker's own `target`.
+/// set, else the worker's own `target`. Keep in step with `build` in
+/// `crates/worker-host/tests/components.rs`.
 #[cfg(test)]
 pub(crate) fn build_test_worker(name: &str) -> Vec<u8> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers").join(name);
