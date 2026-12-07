@@ -10,6 +10,7 @@ name = "i3cm-scan"
 path = "src/main.rs"
 
 [dependencies]
+i3cm-tickets = { path = "../tickets" }
 i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "8b9af4cc3bc0f9b93c77ac84bfd72ef257e595e5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

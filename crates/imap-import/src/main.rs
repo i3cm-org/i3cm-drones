@@ -6,7 +6,7 @@
 //! UIDVALIDITY and every UID it handled, so a second run (after an abort as
 //! well) skips what is done. One importer per state file (lock file).
 //!
-//! Target: `--target-mailbox ID` (mail 0.3c: `{mailbox, upload, receivedAt,
+//! Target: `--target-mailbox ID` (mail 0.3c: `{mailbox, ticket, receivedAt,
 //! folder, flags}`; above 16 MiB also `stripped` and `parts`, see [`big`]) or
 //! `--room ID` (mail 0.2: `{room, base64, receivedAt}`). Messages above the
 //! limit of the target wait as `deferred` and are tried again on every run.
@@ -31,6 +31,7 @@ mod big;
 
 use base64::Engine;
 use i3cm_core_client::{idempotency_key, sha256_file, write_private, Client, Error, StateLock};
+use i3cm_tickets::redact;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -331,8 +332,8 @@ fn skip_folder(attrs: &[imap_proto::NameAttribute], name: &str, include_trash: b
     special || below_special || named
 }
 
-/// The body of `mail:import`. For a mailbox the original goes as upload
-/// handle `upload` (and `stripped`/`parts` for a large one, filled by
+/// The body of `mail:import`. For a mailbox the original goes as pickup
+/// ticket `ticket` (and `stripped`/`parts` for a large one, filled by
 /// [`upload_message`]); for a room of mail 0.2 as base64.
 fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &str, flags: &[String]) -> serde_json::Value {
     let mut body = match target {
@@ -346,38 +347,84 @@ fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &s
 }
 
 /// Uploads one file of a message from memory through a private temporary
-/// file next to the state; returns the completed handle.
+/// file next to the state; returns the ticket and the SHA-256.
 fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], media_type: Option<&str>) -> Result<(String, String), Error> {
     write_private(tmp, bytes).map_err(|e| Error::Infra(format!("{}: {e}", tmp.display())))?;
     let r = sha256_file(tmp).map_err(|e| Error::Infra(e.to_string())).and_then(|sha| c.upload(tmp, &sha, media_type, None, None, &mut |_| {}).map(|u| (u.ticket, sha)));
     let _ = std::fs::remove_file(tmp);
+    if let Err(Error::Infra(m)) = &r {
+        i3cm_tickets::interrupted("i3cm-imap", m, bytes.len() as u64);
+    }
     r
 }
 
+/// Sizes of the tickets a body of `mail:import` names: the original, and
+/// for a large mail the stripped copy and the parts.
+#[derive(Debug, Default, PartialEq)]
+struct Sizes {
+    original: u64,
+    stripped: Option<u64>,
+    parts: Vec<u64>,
+}
+
+impl Sizes {
+    fn all(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.original).chain(self.stripped).chain(self.parts.iter().copied())
+    }
+}
+
 /// Uploads the original (and for a mail above 16 MiB the stripped copy and
-/// its large parts) and puts the handles into `body`. Keys derive from the
-/// message key, so a repeat after a break gets the same handles back.
-/// Returns the handle of `stripped`, which mail reads but does not consume:
-/// it counts against the account's open uploads until it expires.
-fn upload_message(c: &Client, tmp: &Path, raw: &[u8], body: &mut serde_json::Value) -> Result<Option<String>, Error> {
-    let (id, _) = upload_bytes(c, tmp, raw, Some("message/rfc822"))?;
-    body["upload"] = json!(id);
-    if raw.len() <= big::ORIGINAL_LIMIT {
-        return Ok(None);
+/// its large parts) and puts the tickets into `body`. When one upload fails,
+/// the tickets got so far are forgotten.
+fn upload_message(c: &Client, tmp: &Path, raw: &[u8], body: &mut serde_json::Value) -> Result<Sizes, Error> {
+    let mut sizes = Sizes::default();
+    let r = (|| {
+        let (ticket, _) = upload_bytes(c, tmp, raw, Some("message/rfc822"))?;
+        body["ticket"] = json!(ticket);
+        sizes.original = raw.len() as u64;
+        if raw.len() <= big::ORIGINAL_LIMIT {
+            return Ok(());
+        }
+        let cut = big::cut(raw, big::PART_LIMIT);
+        if cut.parts.is_empty() {
+            return Ok(()); // nothing to cut: mail answers mail.too_large
+        }
+        let (st, _) = upload_bytes(c, tmp, &cut.stripped, Some("message/rfc822"))?;
+        body["stripped"] = json!(st);
+        sizes.stripped = Some(cut.stripped.len() as u64);
+        let mut parts = Vec::new();
+        for p in &cut.parts {
+            let (pt, sha) = upload_bytes(c, tmp, &p.decoded, None)?;
+            parts.push(json!({"part": p.path, "ticket": pt, "size": p.decoded.len(), "sha256": sha}));
+            sizes.parts.push(p.decoded.len() as u64);
+        }
+        body["parts"] = json!(parts);
+        Ok(())
+    })();
+    match r {
+        Ok(()) => Ok(sizes),
+        Err(e) => {
+            for size in sizes.all().filter(|s| *s > 0) {
+                i3cm_tickets::forgotten("i3cm-imap", "another upload of the same mail failed", size);
+            }
+            Err(e)
+        }
     }
-    let cut = big::cut(raw, big::PART_LIMIT);
-    if cut.parts.is_empty() {
-        return Ok(None); // nothing to cut: mail answers mail.too_large
+}
+
+/// Forgets the tickets of a body after `mail:import` answered: all of them
+/// when the mail was not taken (duplicate, refusal), else only the stripped
+/// copy, which mail reads without consuming it.
+fn forget_after(entry: &Entry, sizes: &Sizes) {
+    match entry.status {
+        Status::Imported => {
+            if let Some(s) = sizes.stripped {
+                i3cm_tickets::forgotten("i3cm-imap", "stripped copy, read by mail without consuming", s);
+            }
+        }
+        Status::Duplicate => sizes.all().for_each(|s| i3cm_tickets::forgotten("i3cm-imap", "duplicate", s)),
+        _ => sizes.all().for_each(|s| i3cm_tickets::forgotten("i3cm-imap", "mail:import refused", s)),
     }
-    let (sid, _) = upload_bytes(c, tmp, &cut.stripped, Some("message/rfc822"))?;
-    body["stripped"] = json!(sid);
-    let mut parts = Vec::new();
-    for p in &cut.parts {
-        let (pid, sha) = upload_bytes(c, tmp, &p.decoded, None)?;
-        parts.push(json!({"part": p.path, "upload": pid, "size": p.decoded.len(), "sha256": sha}));
-    }
-    body["parts"] = json!(parts);
-    Ok(Some(sid))
 }
 
 /// Groups UIDs (ascending) so that one fetch holds at most [`FETCH_BYTES`]
@@ -430,8 +477,8 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
                 if rep.replay { "replay".into() } else { String::new() },
             )
         }
-        Err(Error::Infra(m)) => Import::Infra(m),
-        Err(e @ Error::Auth { .. }) => Import::Stop(e.to_string()),
+        Err(Error::Infra(m)) => Import::Infra(redact(&m)),
+        Err(e @ Error::Auth { .. }) => Import::Stop(redact(&e.to_string())),
         // Two imports of the same mail at once: the core's uniqueness check
         // answers the later one (mail 0.4.1); the mail is stored once.
         Err(Error::Refused { error_id, params, .. })
@@ -443,7 +490,7 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
             entry(Status::Duplicate, params.get("existing").and_then(|e| e.as_str()).map(String::from), 0, error_id)
         }
         Err(Error::Refused { ref error_id, .. }) if final_refusal(error_id) => entry(Status::Skipped, None, 0, error_id.clone()),
-        Err(e) => entry(Status::Failed, None, 0, e.to_string().chars().take(400).collect()),
+        Err(e) => entry(Status::Failed, None, 0, redact(&e.to_string()).chars().take(400).collect()),
     }
 }
 
@@ -552,21 +599,20 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                         let mkey = message_key(&tkey, &def.name, folder, uv, uid);
                         let mut body = import_body(&target, &raw, received, folder, &flags);
                         let up = match target {
-                            Target::Mailbox(_) => upload_message(c, &a.state.with_extension("upload.tmp"), &raw, &mut body),
+                            Target::Mailbox(_) => upload_message(c, &a.state.with_extension("upload.tmp"), &raw, &mut body).map(Some),
                             Target::Room(_) => Ok(None),
                         };
                         let done = match up {
-                            Ok(stripped) => {
-                                // mail reads `stripped` without consuming it; the core has no
-                                // way to delete an upload, so it counts against the account's
-                                // open uploads until it expires (`upload.too_many_open` is
-                                // infrastructure: the run retries later).
-                                let _ = stripped;
-                                import(c, &body, &mkey, raw.len() as u64)
+                            Ok(sizes) => {
+                                let done = import(c, &body, &mkey, raw.len() as u64);
+                                if let (Import::Done(e), Some(sizes)) = (&done, &sizes) {
+                                    forget_after(e, sizes);
+                                }
+                                done
                             }
-                            Err(Error::Infra(m)) => Import::Infra(m),
-                            Err(e @ Error::Auth { .. }) => Import::Stop(e.to_string()),
-                            Err(e) => Import::Done(Entry { status: Status::Failed, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: format!("upload: {}", e.to_string().chars().take(380).collect::<String>()) }),
+                            Err(Error::Infra(m)) => Import::Infra(redact(&m)),
+                            Err(e @ Error::Auth { .. }) => Import::Stop(redact(&e.to_string())),
+                            Err(e) => Import::Done(Entry { status: Status::Failed, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: format!("upload: {}", redact(&e.to_string()).chars().take(380).collect::<String>()) }),
                         };
                         match done {
                             Import::Done(e) => e,
@@ -764,7 +810,7 @@ mod tests {
         assert_eq!(b["mailbox"], "m1");
         assert_eq!(b["folder"], "INBOX/Rechnungen");
         assert_eq!(b["flags"][0], "\\Seen");
-        assert!(b.get("base64").is_none(), "mail 0.3c: the original goes as upload");
+        assert!(b.get("base64").is_none(), "mail 0.3c: the original goes as a ticket");
         let b = import_body(&Target::Room("r1".into()), b"x", None, "INBOX", &[]);
         assert_eq!(b["room"], "r1");
         assert_eq!(b["base64"], "eA==");
@@ -864,8 +910,10 @@ mod tests {
         c.backoff = Duration::ZERO;
         let tmp = std::env::temp_dir().join(format!("imap-up-{}.tmp", std::process::id()));
         let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
-        assert_eq!(upload_message(&c, &tmp, b"Subject: x\r\n\r\nhi", &mut body).unwrap(), None);
-        assert!(body["upload"].as_str().unwrap().starts_with("tk_"));
+        let sizes = upload_message(&c, &tmp, b"Subject: x\r\n\r\nhi", &mut body).unwrap();
+        assert_eq!(sizes, Sizes { original: 16, stripped: None, parts: vec![] });
+        assert!(body["ticket"].as_str().unwrap().starts_with("tk_"));
+        assert!(body.get("upload").is_none() && body.get("base64").is_none());
         assert!(body.get("stripped").is_none() && body.get("parts").is_none());
         assert!(!tmp.exists(), "temporary file removed");
     }
@@ -881,8 +929,9 @@ mod tests {
         let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
         assert!(raw.len() > big::ORIGINAL_LIMIT);
         let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
-        let sid = upload_message(&c, &tmp, raw.as_bytes(), &mut body).unwrap();
-        assert_eq!(sid.as_deref(), body["stripped"].as_str());
+        let sizes = upload_message(&c, &tmp, raw.as_bytes(), &mut body).unwrap();
+        assert_eq!((sizes.stripped.is_some(), sizes.parts.len()), (true, 1));
+        assert!(body["ticket"].as_str().unwrap().starts_with("tk_") && body["stripped"].as_str().unwrap().starts_with("tk_"));
         let parts = body["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0]["part"], "2");
@@ -890,8 +939,16 @@ mod tests {
         let sid = body["stripped"].as_str().unwrap();
         let stripped = m.assembled(sid);
         assert!(stripped.len() < 200, "stripped keeps headers only: {}", stripped.len());
-        assert_eq!(m.assembled(parts[0]["upload"].as_str().unwrap()), data);
-        assert_eq!(m.assembled(body["upload"].as_str().unwrap()).len(), raw.len());
+        assert_eq!(m.assembled(parts[0]["ticket"].as_str().unwrap()), data);
+        assert!(parts[0].get("upload").is_none() && parts[0]["sha256"].as_str().unwrap().len() == 64);
+        assert_eq!(m.assembled(body["ticket"].as_str().unwrap()).len(), raw.len());
+        // after the import: the stripped copy is forgotten; a duplicate forgets all three
+        let e = |status| Entry { status, mail: None, attachments: 0, bytes: 0, ms: 0, note: String::new() };
+        let ((), said) = i3cm_tickets::capture(|| forget_after(&e(Status::Imported), &sizes));
+        assert_eq!(said, [format!("i3cm-imap: ticket forgotten: stripped copy, read by mail without consuming; {} bytes", sizes.stripped.unwrap())]);
+        let ((), said) = i3cm_tickets::capture(|| forget_after(&e(Status::Duplicate), &sizes));
+        assert_eq!(said.len(), 3);
+        assert!(said.iter().all(|l| l.contains("duplicate") && !l.contains("tk_")));
     }
 
     #[test]

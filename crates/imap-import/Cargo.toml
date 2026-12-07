@@ -10,6 +10,7 @@ name = "i3cm-imap"
 path = "src/main.rs"
 
 [dependencies]
+i3cm-tickets = { path = "../tickets" }
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
 imap-proto = "0.16"
 serde = { version = "1", features = ["derive"] }

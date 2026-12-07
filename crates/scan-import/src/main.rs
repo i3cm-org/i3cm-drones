@@ -14,6 +14,7 @@
 //! arguments or an unusable state.
 
 use i3cm_core_client::{idempotency_key, sha256_file, write_private, Client, Error, StateLock};
+use i3cm_tickets::redact;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -277,12 +278,15 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
     let mut opened: Option<String> = None;
     let up = match c.upload(path, &sha, Some(mt), Some(&name), resume.as_deref(), &mut |id| opened = Some(id.to_string())) {
         Ok(u) => u,
-        Err(Error::Infra(m)) => return Outcome::Infra(m, opened.or(resume)),
-        Err(e @ Error::Auth { .. }) => return Outcome::Stop(e.to_string()),
-        Err(e) if FINAL_IDS.contains(&e.error_id()) => return Outcome::Done(Entry { status: Status::Skipped, note: e.to_string(), ..base }),
-        Err(e) => return Outcome::Done(Entry { status: Status::Failed, note: e.to_string(), ..base }),
+        Err(Error::Infra(m)) => {
+            i3cm_tickets::interrupted("i3cm-scan", &m, size);
+            return Outcome::Infra(redact(&m), opened.or(resume));
+        }
+        Err(e @ Error::Auth { .. }) => return Outcome::Stop(redact(&e.to_string())),
+        Err(e) if FINAL_IDS.contains(&e.error_id()) => return Outcome::Done(Entry { status: Status::Skipped, note: redact(&e.to_string()), ..base }),
+        Err(e) => return Outcome::Done(Entry { status: Status::Failed, note: redact(&e.to_string()), ..base }),
     };
-    let body = json!({"upload": up.ticket, "mediaType": mt, "filename": name, "source": a.source});
+    let body = json!({"ticket": up.ticket, "mediaType": mt, "filename": name, "source": a.source});
     let key = idempotency_key(&["i3cm-scan", "v1", &a.source, &sha]);
     let entry = match c.module_op("dms", "import", &body, &key, None) {
         Ok(r) => Entry {
@@ -293,16 +297,14 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
             ..base
         },
         // The upload is complete; a new round uploads again (cheap: single or replay).
-        Err(Error::Infra(m)) => return Outcome::Infra(m, None),
-        Err(e @ Error::Auth { .. }) => return Outcome::Stop(e.to_string()),
-        Err(Error::Refused { error_id, params, .. }) if error_id == "dms.duplicate" => Entry {
-            status: Status::Duplicate,
-            document: params.get("existing").and_then(|x| x.as_str()).map(String::from),
-            note: "dms.duplicate".into(),
-            ..base
-        },
-        Err(e) if FINAL_IDS.contains(&e.error_id()) => Entry { status: Status::Skipped, note: e.to_string().chars().take(400).collect(), ..base },
-        Err(e) => Entry { status: Status::Failed, note: e.to_string().chars().take(400).collect(), ..base },
+        Err(Error::Infra(m)) => return Outcome::Infra(redact(&m), None),
+        Err(e @ Error::Auth { .. }) => return Outcome::Stop(redact(&e.to_string())),
+        Err(Error::Refused { error_id, params, .. }) if error_id == "dms.duplicate" => {
+            i3cm_tickets::forgotten("i3cm-scan", "dms.duplicate", up.size);
+            Entry { status: Status::Duplicate, document: params.get("existing").and_then(|x| x.as_str()).map(String::from), note: "dms.duplicate".into(), ..base }
+        }
+        Err(e) if FINAL_IDS.contains(&e.error_id()) => Entry { status: Status::Skipped, note: redact(&e.to_string()).chars().take(400).collect(), ..base },
+        Err(e) => Entry { status: Status::Failed, note: redact(&e.to_string()).chars().take(400).collect(), ..base },
     };
     Outcome::Done(entry)
 }
@@ -539,14 +541,19 @@ mod tests {
         // The import call carries media type, file name and source.
         let imports: Vec<String> = m.log().into_iter().filter(|l| l.contains("/ops/import")).collect();
         assert_eq!(imports.len(), 2);
+        let b: serde_json::Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/import")[0]).unwrap();
+        assert_eq!((b["mediaType"].as_str(), b["filename"].as_str(), b["source"].as_str()), (Some("application/pdf"), Some("a.pdf"), Some("src1")));
+        assert!(b.get("upload").is_none());
+        assert_eq!(m.assembled(b["ticket"].as_str().unwrap()), b"%PDF-1.4 a");
         // Second round: nothing new.
         let r = round(Some(&c), &a, &mut State::load(&st));
         assert!(r.counts.is_empty(), "{:?}", r.counts);
         // A fresh state: the module says duplicate; booked as done.
         m.answer("POST /v1/modules/dms/ops/import", 400, r#"{"error_id":"dms.duplicate","params":{}}"#, false);
         let mut fresh = State::default();
-        let r = round(Some(&c), &a, &mut fresh);
+        let (r, said) = i3cm_tickets::capture(|| round(Some(&c), &a, &mut fresh));
         assert_eq!(r.counts.get("duplicate"), Some(&2));
+        assert_eq!(said, ["i3cm-scan: ticket forgotten: dms.duplicate; 10 bytes", "i3cm-scan: ticket forgotten: dms.duplicate; 10 bytes"]);
         assert!(dir.join("a.pdf").exists(), "read-only: the folder is untouched");
     }
 
@@ -621,7 +628,7 @@ mod tests {
         assert_eq!(puts.len(), 3, "only the missing parts again: {puts:?}");
         assert!(!puts.iter().any(|l| l.contains("/parts/1 ")), "{puts:?}");
         let b: serde_json::Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/import")[0]).unwrap();
-        assert_eq!(m.assembled(b["upload"].as_str().unwrap()), data);
+        assert_eq!(m.assembled(b["ticket"].as_str().unwrap()), data);
     }
 
     #[test]
