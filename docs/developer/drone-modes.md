@@ -16,19 +16,21 @@ here are described in [core-client.md](core-client.md).
 ## Configuration from the core
 
 With `--core`, the drone reads its own entry (`GET /v1/drones/me`, the attached
-`base:DroneConfig`) only when something is missing: `--filter` or `--worker`, or, in job mode,
-`--input-op` or `--done-op`. With all of these given, the drone does not read its configuration at
-all, so `config.mode` is never consulted. When it reads the entry, it fills only what its flags
-left open:
+`base:DroneConfig`) when something is missing: `--filter` or `--worker`, or, in job mode,
+`--input-op` or `--done-op`; then a refusal ends it. With all of these given but no `--mode`, it
+reads the entry once more for the mode and goes on with its flags if the core refuses. With
+`--mode` and all of the others given, it does not read its configuration. When it reads the entry,
+it fills only what its flags left open:
 
 * `config.filters`: the first filter is used (with a note when there are more); `@` is added.
 * `config.worker`: `ocrmypdf`, `docling`, `text`, `textlayer` and `convert` are the built-in
   workers (outside the job mode); any other name is fetched as `worker:<name>`.
 
-**Known issue.** The drone also looks for `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`,
-`eventsFilter`, `attemptsAttr`, `maxAttempts`, `echoSha256` and `retryIds` at the top level of
-`config`. The kernel delivers free settings (the text `base:settings`) under `config.settings`,
-which the drone does not read. These keys therefore never arrive today. Pass them as flags.
+* `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`, `eventsFilter`, `attemptsAttr`,
+  `maxAttempts`, `echoSha256` and `retryIds`: from `config.settings` (the account's free settings,
+  the text `base:settings`, which the kernel delivers there as an object), else from the top of
+  `config`. A flag always wins. With `mode` `unpack` and no worker or filter in the entry, the
+  drone takes `unpack` and `@dms:needsUnpack`.
 
 `--mode` takes `job` and `unpack`; any other value, or none, means the core mode (or the files
 mode with `--queue`), without a warning.

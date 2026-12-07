@@ -207,8 +207,8 @@ fn trusted_keys(a: &Args) -> Vec<String> {
     keys
 }
 
-fn parse_args() -> Args {
-    let mut a = Args {
+fn defaults() -> Args {
+    Args {
         queue: PathBuf::new(),
         out: PathBuf::new(),
         worker: String::new(),
@@ -251,7 +251,11 @@ fn parse_args() -> Args {
         allow_unsigned: false,
         input: String::new(),
         objects: vec![],
-    };
+    }
+}
+
+fn parse_args() -> Args {
+    let mut a = defaults();
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut trusted_file: Option<std::path::PathBuf> = None;
     let mut i = 0;
@@ -431,28 +435,71 @@ struct Stats {
     runners_down: Vec<String>,
 }
 
-/// Fills a missing `--filter` / `--worker` from `base:DroneConfig`.
-fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
+/// Fills what the flags left open from the drone's entry (`base:DroneConfig`,
+/// `GET /v1/drones/me`). Without `--filter`, `--worker` or (in the job mode)
+/// the operations the entry is needed, and a refusal ends the drone. Without
+/// only `--mode` it is read once and a refusal is noted, not fatal. Gives back
+/// the entry when it was read.
+fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) -> Option<serde_json::Value> {
     let job_complete = a.mode != "job" || (!a.input_op.is_empty() && !a.done_op.is_empty());
     if !a.filter.is_empty() && !a.worker.is_empty() && job_complete {
-        return;
+        if !a.mode.is_empty() {
+            return None;
+        }
+        return match until_up_every("GET /v1/drones/me", START_PAUSE, Some(run_until()), || client.drone_me()) {
+            Ok(me) => {
+                apply_drone_config(a, &me);
+                Some(me)
+            }
+            Err(e) => {
+                eprintln!("i3cm-drone: GET /v1/drones/me: {e}; going on with the flags");
+                None
+            }
+        };
     }
     let me = until_up("GET /v1/drones/me", || client.drone_me());
-    let cfg = &me["config"];
-    let text = |k: &str| cfg[k].as_str().unwrap_or("").to_string();
+    apply_drone_config(a, &me);
+    Some(me)
+}
+
+/// A setting of the drone: under `config.settings` (the account's free
+/// settings, where the kernel delivers them), else at the top of `config`.
+fn setting<'a>(cfg: &'a serde_json::Value, k: &str) -> &'a serde_json::Value {
+    match cfg["settings"].get(k) {
+        Some(v) if !v.is_null() => v,
+        _ => &cfg[k],
+    }
+}
+
+fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
+    let mut cfg = me["config"].clone();
+    // A settings text that arrives unparsed is read as JSON.
+    if let Some(t) = cfg["settings"].as_str() {
+        cfg["settings"] = serde_json::from_str(t).unwrap_or(serde_json::Value::Null);
+    }
+    let cfg = &cfg;
+    let text = |k: &str| setting(cfg, k).as_str().unwrap_or("").to_string();
     if a.mode.is_empty() {
         a.mode = text("mode");
     }
     if a.max_attempts == 0 {
-        a.max_attempts = cfg["maxAttempts"].as_u64().unwrap_or(0);
+        a.max_attempts = setting(cfg, "maxAttempts").as_u64().unwrap_or(0);
     }
-    a.echo_sha256 |= cfg["echoSha256"].as_bool().unwrap_or(false);
+    a.echo_sha256 |= setting(cfg, "echoSha256").as_bool().unwrap_or(false);
     if a.retry_ids.is_empty() {
-        a.retry_ids = cfg["retryIds"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        a.retry_ids = setting(cfg, "retryIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
     for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr")] {
         if field.is_empty() {
             *field = text(key);
+        }
+    }
+    if a.mode == "unpack" {
+        if a.worker.is_empty() && cfg["worker"].is_null() {
+            a.worker = "unpack".into();
+        }
+        if a.filter.is_empty() && cfg["filters"].as_array().is_none_or(|f| f.is_empty()) {
+            a.filter = "@dms:needsUnpack".into();
         }
     }
     if a.filter.is_empty() {
@@ -471,7 +518,7 @@ fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) {
         let w = cfg["worker"].as_str().unwrap_or_else(|| die("no --worker and no worker in the drone's configuration"));
         a.worker = if ["ocrmypdf", "docling", "text", "textlayer", "convert"].contains(&w) && a.mode != "job" { w.to_string() } else { format!("worker:{w}") };
     }
-    eprintln!("i3cm-drone: configuration of {}: filter {}, worker {}", me["name"].as_str().unwrap_or("?"), a.filter, a.worker);
+    eprintln!("i3cm-drone: configuration of {}: mode {}, filter {}, worker {}", me["name"].as_str().unwrap_or("?"), if a.mode.is_empty() { "core" } else { &a.mode }, a.filter, a.worker);
 }
 
 /// A worker component from the core (`worker:NAME`) or a file (`wasm:PKG`).
@@ -623,7 +670,7 @@ fn main() {
     let _ = RUN_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9)));
     if let Some(url) = &a.core {
         let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
-        apply_config(&mut a, &client);
+        let _me = apply_config(&mut a, &client);
     } else if a.worker.is_empty() {
         a.worker = "ocrmypdf".into();
     }
@@ -846,6 +893,40 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         // a directory is refused
         assert!(read_trusted_file(&std::env::temp_dir()).is_err());
+    }
+
+    #[test]
+    fn settings_come_from_config_settings_first() {
+        let me = json!({"name": "d1", "config": {"filters": ["mail:sendJobs"], "worker": "smtp",
+            "settings": {"mode": "job", "inputOp": "mail:sendInput", "doneOp": "mail:sent", "failOp": "mail:sendFailed",
+                         "doneStatus": "sent", "eventsFilter": "mail:sendEvents", "attemptsAttr": "attempts",
+                         "maxAttempts": 5, "echoSha256": true, "retryIds": ["smtp.busy"]},
+            "doneOp": "top:ignored", "maxAttempts": 9}});
+        let mut a = defaults();
+        apply_drone_config(&mut a, &me);
+        assert_eq!((a.mode.as_str(), a.input_op.as_str(), a.done_op.as_str(), a.fail_op.as_str()), ("job", "mail:sendInput", "mail:sent", "mail:sendFailed"));
+        assert_eq!((a.done_status.as_str(), a.events_filter.as_str(), a.attempts_attr.as_str()), ("sent", "mail:sendEvents", "attempts"));
+        assert_eq!((a.max_attempts, a.echo_sha256, a.retry_ids.clone()), (5, true, vec!["smtp.busy".to_string()]));
+        assert_eq!((a.filter.as_str(), a.worker.as_str()), ("@mail:sendJobs", "worker:smtp"));
+    }
+
+    #[test]
+    fn settings_fall_back_to_the_top_of_config_and_flags_win() {
+        let me = json!({"config": {"filters": ["x:y"], "worker": "w", "mode": "job", "doneOp": "x:done", "maxAttempts": 3,
+            "settings": {"inputOp": "x:input"}}});
+        let mut a = defaults();
+        a.fail_op = "x:flagFail".into();
+        apply_drone_config(&mut a, &me);
+        assert_eq!((a.mode.as_str(), a.input_op.as_str(), a.done_op.as_str(), a.fail_op.as_str(), a.max_attempts), ("job", "x:input", "x:done", "x:flagFail", 3));
+        // settings as a text, as stored in the account
+        let me = json!({"config": {"filters": ["x:y"], "worker": "w", "settings": "{\"mode\":\"unpack\"}"}});
+        let mut a = defaults();
+        apply_drone_config(&mut a, &me);
+        assert_eq!(a.mode, "unpack");
+        // no settings at all
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"config": {"filters": ["x:y"], "worker": "text"}}));
+        assert_eq!((a.mode.as_str(), a.worker.as_str()), ("", "text"));
     }
 
     #[test]

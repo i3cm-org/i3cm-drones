@@ -13,9 +13,10 @@ i3cm-drone --core URL --token-file F --out DIR --mode job|unpack ...
 i3cm-drone --help
 ```
 
-`--out` is always required, and one of `--queue` and `--core`. From `base:DroneConfig` only
-`filters` and `worker` reach the drone today; every other setting comes from flags (a known issue,
-see [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)). `--core` and `--packages` need
+`--out` is always required, and one of `--queue` and `--core`. What the flags leave open comes
+from `base:DroneConfig`: `filters` and `worker`, and the job settings (`mode`, operations, done
+status, attempts) from the account's free settings (see
+[../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)). `--core` and `--packages` need
 `--token-file`. `i3cm-drone --help` prints the usage from the source.
 
 ### Common flags

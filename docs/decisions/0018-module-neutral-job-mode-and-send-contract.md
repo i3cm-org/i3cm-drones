@@ -32,5 +32,5 @@ and its report.
 ## Consequences
 
 A module that rebuilds the mail on each call breaks the journal and may cause double sends; the
-contract says so. Storing a copy of the sent mail in an IMAP folder is not built. Job settings are
-given as flags today.
+contract says so. Storing a copy of the sent mail in an IMAP folder is not built. Job settings come
+from the drone account's free settings or from flags.

@@ -2,8 +2,9 @@
 
 `deploy/drones.json` describes each kind of drone for a container starter: which image, which
 tool containers, how much data space, which secrets, how long to wait on stop, and which profiles
-the drone account needs. It holds no settings of the drone. Today only `filters` and `worker` come from the drone's
-`base:DroneConfig`; everything else (mode, operations, rates) comes from flags (a known issue, see
+the drone account needs. It holds no settings of the drone: `filters` and `worker` come from the drone's
+`base:DroneConfig`, the job settings (mode, operations, done status, attempts) from the account's
+free settings, everything else (rates, runners) from flags (see
 [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)).
 
 ## Format
