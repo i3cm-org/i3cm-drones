@@ -403,11 +403,22 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
                 }
                 Err(Error::Infra(m)) => {
                     i3cm_tickets::interrupted("i3cm-scan", &m, size);
+                    // Nothing reached the core's store (no connection, or
+                    // the core said it did not take it): the try is taken
+                    // back, so an outage does not use up the day's uploads.
+                    if resume.is_none() && i3cm_tickets::nothing_stored(&m) {
+                        e.uploads.pop();
+                    }
                     e.upload = opened.or(resume);
                     e.note = "upload interrupted".into();
                     return Outcome::Infra(redact(&m), e);
                 }
-                Err(err @ Error::Auth { .. }) => return Outcome::Stop(redact(&err.to_string()), e),
+                Err(err @ Error::Auth { .. }) => {
+                    if resume.is_none() {
+                        e.uploads.pop();
+                    }
+                    return Outcome::Stop(redact(&err.to_string()), e);
+                }
                 Err(err) if FINAL_IDS.contains(&err.error_id()) => return Outcome::Done(e.settle(Status::Skipped, redact(&err.to_string()))),
                 Err(err) => return Outcome::Done(e.fail(redact(&err.to_string()), a.max_uploads)),
             }
@@ -545,17 +556,13 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
             Outcome::Done(e) => e,
             Outcome::Infra(m, e) => {
                 eprintln!("i3cm-scan: {rel}: server unreachable or the account's staging space full ({m}); round ends, state is saved");
-                if e.ticket.is_some() || e.upload.is_some() || !e.uploads.is_empty() {
-                    save(state, e);
-                }
+                save(state, e);
                 res.infra = Some(m);
                 break;
             }
             Outcome::Stop(m, e) => {
                 eprintln!("i3cm-scan: {rel}: refused ({m}); stopping, state is saved");
-                if e.ticket.is_some() || e.upload.is_some() || !e.uploads.is_empty() {
-                    save(state, e);
-                }
+                save(state, e);
                 res.stopped = Some(m);
                 break;
             }
@@ -762,8 +769,9 @@ mod tests {
         let mut state = State::default();
         let r = round(Some(&client(&m)), &args(&dir, &st, &m.base()), &mut state);
         assert!(r.stopped.is_some());
-        // only the started upload is counted; nothing is booked
-        assert!(state.files.values().all(|e| e.status == Status::Pending && e.uploads.len() == 1 && e.ticket.is_none()));
+        // the refused upload is not counted; nothing is booked
+        assert!(state.files.values().all(|e| e.status == Status::Pending && e.uploads.is_empty() && e.ticket.is_none()));
+        assert!(State::load(&st).files.values().all(|e| e.uploads.is_empty()), "the saved entry too");
     }
 
     #[test]
@@ -1025,9 +1033,39 @@ mod tests {
         let (m, dir, st, c) = one_file("full");
         m.answer("POST /upload/t1", 507, r#"{"error_id":"upload.staging_full"}"#, false);
         let mut state = State::default();
-        let r = round(Some(&c), &args(&dir, &st, &m.base()), &mut state);
+        let (r, said) = i3cm_tickets::capture(|| round(Some(&c), &args(&dir, &st, &m.base()), &mut state));
         assert!(r.infra.is_some() && r.stopped.is_none());
         assert!(!state.files.values().any(|e| e.status == Status::Failed));
+        assert!(state.files.values().all(|e| e.uploads.is_empty()), "nothing stored: the try is taken back");
+        assert!(State::load(&st).files.values().all(|e| e.uploads.is_empty()));
+        assert!(said.is_empty(), "no interrupted line: {said:?}");
+    }
+
+    #[test]
+    fn an_outage_does_not_use_up_the_uploads() {
+        // the core says it is busy when asked for an upload token
+        let (m, dir, st, c) = one_file("busy");
+        let a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/upload-tokens", 503, r#"{"error_id":"server.busy"}"#, false);
+        let mut state = State::default();
+        for _ in 0..5 {
+            assert!(round(Some(&c), &a, &mut state).infra.is_some());
+        }
+        assert_eq!(state.files["a.pdf"].uploads.len(), 0);
+        // no connection at all
+        let mut far = Client::new("http://127.0.0.1:9", "tok");
+        far.backoff = Duration::ZERO;
+        let mut state = State::default();
+        let (r, said) = i3cm_tickets::capture(|| round(Some(&far), &a, &mut state));
+        assert!(r.infra.as_deref().is_some_and(|m| m.contains("Connection Failed")), "{:?}", r.infra);
+        assert_eq!(state.files["a.pdf"].uploads.len(), 0);
+        assert!(said.is_empty(), "{said:?}");
+        // an answer lost after the request went out still counts
+        let (m, dir, st, c) = one_file("lostcount");
+        m.queue("POST /upload/t1", 502, "");
+        let mut state = State::default();
+        round(Some(&c), &args(&dir, &st, &m.base()), &mut state);
+        assert_eq!(state.files["a.pdf"].uploads.len(), 1);
     }
 
     #[test]

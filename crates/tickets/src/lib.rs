@@ -75,6 +75,29 @@ pub fn redact(text: &str) -> String {
     out
 }
 
+/// Markers in the text of an infrastructure error after which no ticket can
+/// exist: the connection never opened (`Dns Failed`, `Connection Failed`), or
+/// the core answered that it did not take the request (busy, syncing, too
+/// many uploads at once, the account's staging space full).
+const NOT_STORED: &[&str] = &[
+    "Dns Failed",
+    "Connection Failed",
+    "server.busy",
+    "upload.too_many",
+    "tenant.busy",
+    "tenant.syncing",
+    "order.retry",
+    "upload.staging_full",
+    "ticket.too_many",
+];
+
+/// Whether an upload that ended with this infrastructure error left nothing
+/// in the core: no ticket can exist for it. A bare 5xx, a reset or a
+/// timeout may come after the core stored the upload, so they say no.
+pub fn nothing_stored(error_text: &str) -> bool {
+    NOT_STORED.iter().any(|m| error_text.contains(m))
+}
+
 thread_local! {
     static CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
@@ -95,9 +118,12 @@ pub fn forgotten(who: &str, why: &str, size: u64) {
 }
 
 /// An upload whose answer did not come: the core may hold a ticket for it
-/// that the drone never learnt; it expires by itself.
+/// that the drone never learnt; it expires by itself. Says nothing when the
+/// error proves that nothing was stored ([`nothing_stored`]).
 pub fn interrupted(who: &str, why: &str, size: u64) {
-    say(format!("{who}: upload interrupted: {}; {size} bytes", redact(why)));
+    if !nothing_stored(why) {
+        say(format!("{who}: upload interrupted: {}; {size} bytes", redact(why)));
+    }
 }
 
 /// Runs `f` and gives back the lines [`forgotten`] and [`interrupted`] wrote
@@ -120,6 +146,21 @@ mod tests {
         assert_eq!(redact("ticket.invalid; network_tk_1; tk_; ok"), "ticket.invalid; network_tk_1; tk_; ok");
         assert_eq!(redact("Größe tk_ä"), "Größe tk_ä");
         assert_eq!(redact(""), "");
+    }
+
+    #[test]
+    fn errors_that_prove_nothing_was_stored() {
+        for t in ["http://core/v1/upload-tokens: Dns Failed: no such host", "x: Connection Failed: refused", "HTTP 503 server.busy", "HTTP 507 upload.staging_full full", "HTTP 429 ticket.too_many"] {
+            assert!(nothing_stored(t), "{t}");
+        }
+        for t in ["HTTP 502", "x: Network Error: reset", "HTTP 504 gateway timeout", ""] {
+            assert!(!nothing_stored(t), "{t}");
+        }
+        let ((), lines) = capture(|| {
+            interrupted("scan", "x: Connection Failed: refused", 5);
+            interrupted("scan", "HTTP 507 upload.staging_full", 5);
+        });
+        assert!(lines.is_empty(), "{lines:?}");
     }
 
     #[test]

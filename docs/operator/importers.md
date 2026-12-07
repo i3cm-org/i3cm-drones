@@ -38,7 +38,13 @@ Both share these rules:
   well: it keeps its count, and once the count is used up it waits (`retry_at`) until the oldest
   upload is a day old; only `imported`, `duplicate` and `skipped` clear the count. Every new upload counts, also one whose
   answer was lost, and the count is saved before the upload starts; resuming an interrupted
-  session adds none.
+  session adds none. A try is taken back when the error proves that nothing reached the core: no
+  connection (DNS, connection refused), the core's answer that it did not take the request
+  (`server.busy`, `tenant.syncing`, `upload.too_many`, `upload.staging_full`, `ticket.too_many`,
+  also on the request for an upload token), or a stop (token, rights, a kernel before 0.12). A
+  bare 5xx, a reset or a timeout may come after the core stored the upload and still counts, so an
+  outage does not use up an item's uploads, but a flaky link that loses answers cannot upload it
+  without end.
 * **State files and 0.1.x.** A state file written by 0.2 cannot be read by 0.1.x once an entry is
   `pending`: 0.1.x does not know that status. To be able to go back, keep a copy of the state
   files from before the switch to 0.2.

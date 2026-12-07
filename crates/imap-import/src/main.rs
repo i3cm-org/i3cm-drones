@@ -531,7 +531,8 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
     let pend = |h: &Held, note: &str| Entry { status: Status::Pending, mail: None, attachments: 0, bytes, ms: 0, note: note.into(), held: Some(h.clone()) };
     let mut renewed = false;
     loop {
-        if h.ticket.is_none() {
+        let counted = h.ticket.is_none();
+        if counted {
             if h.uploads.len() >= max_uploads {
                 h.retry_at = Some(h.uploads[0] + DAY);
                 return Import::Done(pend(&h, &format!("{} uploads in 24 hours; deferred", h.uploads.len())));
@@ -545,10 +546,26 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
             let mut k = |h: &Held| keep(&pend(h, "uploading"));
             upload_message(c, tmp, msg.raw, &mut h, &mut k)
         };
+        // The original's upload left nothing in the core (no connection, or
+        // the core said it did not take it, or a stop): the try is taken
+        // back, so an outage does not use up the day's uploads.
+        let take_back = |h: &mut Held| {
+            if counted && h.ticket.is_none() {
+                h.uploads.pop();
+            }
+        };
         match up {
             Ok(()) => {}
-            Err(Error::Infra(m)) => return Import::Infra(redact(&m), Some(pend(&h, "upload interrupted"))),
-            Err(e @ Error::Auth { .. }) => return Import::Stop(redact(&e.to_string()), Some(pend(&h, "stopped"))),
+            Err(Error::Infra(m)) => {
+                if i3cm_tickets::nothing_stored(&m) {
+                    take_back(&mut h);
+                }
+                return Import::Infra(redact(&m), Some(pend(&h, "upload interrupted")));
+            }
+            Err(e @ Error::Auth { .. }) => {
+                take_back(&mut h);
+                return Import::Stop(redact(&e.to_string()), Some(pend(&h, "stopped")));
+            }
             Err(e) => {
                 h.forget("an upload of the same mail was refused", bytes);
                 let note = format!("upload: {}", redact(&e.to_string()).chars().take(380).collect::<String>());
@@ -1267,6 +1284,32 @@ mod tests {
             prev = Some(held_of(&r));
         }
         assert_eq!(uploads(&m), 3);
+    }
+
+    #[test]
+    fn an_outage_does_not_use_up_the_uploads() {
+        let flags = ["\\Seen".to_string()];
+        let msg = small(&flags, "2026-01-01T00:00:00+00:00");
+        for (route, status, answer) in [("POST /upload/t1", 507, r#"{"error_id":"upload.staging_full"}"#), ("POST /v1/upload-tokens", 503, r#"{"error_id":"server.busy"}"#), ("POST /v1/upload-tokens", 401, r#"{"error_id":"auth.invalid_token"}"#)] {
+            let (m, c, tmp) = setup("outage");
+            m.answer(route, status, answer, false);
+            let mut saved = Vec::new();
+            let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &msg, None, 0, &mut |e| saved.push(e.clone())));
+            assert!(matches!(r, Import::Infra(..) | Import::Stop(..)), "{route}");
+            assert!(held_of(&r).held.unwrap().uploads.is_empty(), "{route}: taken back");
+            assert_eq!(saved[0].held.as_ref().unwrap().uploads.len(), 1, "counted before the upload");
+            assert!(said.is_empty(), "{said:?}");
+        }
+        let mut far = Client::new("http://127.0.0.1:9", "t");
+        far.backoff = Duration::ZERO;
+        let tmp = std::env::temp_dir().join(format!("imap-far-{}.tmp", std::process::id()));
+        let r = import_message(&far, &tmp, 3, &msg, None, 0, &mut |_| {});
+        assert!(held_of(&r).held.unwrap().uploads.is_empty());
+        // an answer lost after the request went out still counts
+        let (m, c, tmp) = setup("outage-lost");
+        m.queue("POST /upload/t1", 502, "");
+        let r = import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {});
+        assert_eq!(held_of(&r).held.unwrap().uploads.len(), 1);
     }
 
     #[test]
