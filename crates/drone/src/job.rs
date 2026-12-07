@@ -18,6 +18,7 @@
 //! passing one) means the job is closed already: it counts as done.
 
 use crate::wasm::WasmWorker;
+use crate::skip::{Reason, SkipList, TICKETS};
 use i3cm_core_client::{idempotency_key, Client, Error, Granted, Uploaded};
 use i3cm_worker_host::{Input, RunError, Tools, Verdict};
 use serde_json::{json, Map, Value};
@@ -57,6 +58,11 @@ pub struct JobConfig {
     /// Refusals of the module that pass: reported as `retry`, not `failed`
     /// (mail: `mail.content_changed`, the next job takes the new original).
     pub retry_ids: Vec<String>,
+    /// Jobs passed over (frozen objects of TNEF, `ticket.invalid` twice).
+    pub skip: Arc<SkipList>,
+    /// TNEF parts go to a frozen object as to any other (the module makes
+    /// objects of their own for them).
+    pub work_on_frozen: bool,
 }
 
 /// The job's report count so far, from its attribute.
@@ -77,6 +83,8 @@ pub enum Outcome {
     Infra(String),
     /// Nothing written, the lock released; the drone has to stop.
     Stop(String),
+    /// Left alone and put on the skip list; the lock released.
+    Skipped(String),
 }
 
 fn split_op(op: &str) -> (&str, &str) {
@@ -417,11 +425,27 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         let _ = client.release_lock(&job.lock);
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
     }
+    // TNEF parts would hang on the object: a frozen one is left alone.
+    if matches!(exec, Executor::Tnef(_)) && !cfg.work_on_frozen {
+        match client.get(&format!("/v1/objects/{}", job.object)) {
+            Ok(o) if o.body["frozen"].as_bool() == Some(true) => return leave_frozen(client, cfg, job),
+            Ok(_) => {}
+            Err(e) => return finish(client, cfg, exec, job, Err(infra_or_fail(e, "object")), &[]),
+        }
+    }
     let _keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
     // Sizes of the tickets the body for the done op carries.
     let mut tickets = Vec::new();
     let r = fetch_input(client, cfg, job).and_then(|input| execute(client, cfg, exec, work, job, &input, &mut tickets));
     finish(client, cfg, exec, job, r, &tickets)
+}
+
+/// A frozen object: no extraction, no upload, no op; the lock is freed and
+/// the object listed.
+fn leave_frozen(client: &Client, cfg: &JobConfig, job: &Granted) -> Outcome {
+    let _ = client.release_lock(&job.lock);
+    cfg.skip.add(&job.object, Reason::Frozen);
+    Outcome::Skipped("frozen".into())
 }
 
 /// Runs the executor on a job's input; the body for the done op.
@@ -482,7 +506,27 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
                     // partial run); their tickets expire unused. The answer
                     // does not say which, so nothing is logged for them.
                     forget();
+                    TICKETS.ok(&job.object);
                     return Outcome::Done;
+                }
+                // Frozen between the read and the op: left alone as frozen.
+                Err(e) if matches!(exec, Executor::Tnef(_)) && e.error_id() == "object.frozen" => return leave_frozen(client, cfg, job),
+                // A ticket the core does not know: a new attempt uploads
+                // anew; twice in a row on the job, it is reported as retry
+                // and passed over for a while; on many jobs in a row the
+                // drone stops.
+                Err(e) if i3cm_core_client::is_ticket_invalid(&e) => {
+                    let t = TICKETS.invalid(&job.object);
+                    if t.stop {
+                        let _ = client.release_lock(&job.lock);
+                        return Outcome::Stop(format!("ticket.invalid on {} jobs in a row", i3cm_core_client::MAX_DENIED_IN_A_ROW));
+                    }
+                    if t.twice {
+                        cfg.skip.add(&job.object, Reason::TicketInvalid);
+                        Err(Step::Fail(Fail { error_id: "drone.ticket_invalid".into(), description: format!("{}: ticket.invalid twice in a row", cfg.done_op), hint: None, retry: true }))
+                    } else {
+                        Err(infra_or_fail(e, &cfg.done_op))
+                    }
                 }
                 Err(e @ (Error::Refused { .. } | Error::Auth { .. })) => Err(infra_or_fail(e, &cfg.done_op)),
                 Err(e) => Err(Step::Infra(i3cm_tickets::redact(&format!("{}: {e:?}", cfg.done_op)))),
@@ -579,6 +623,7 @@ impl Tally {
                 eprintln!("job: {} stopping: {m}; nothing reported, the job stays", job.object);
                 stop.store(true, Ordering::Relaxed);
             }
+            Outcome::Skipped(why) => eprintln!("job: {} left alone: {why}", job.object),
             Outcome::Infra(m) => {
                 self.infra.fetch_add(1, Ordering::Relaxed);
                 eprintln!("job: {} infra: {m}", job.object);
@@ -641,13 +686,44 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
     let tally = Tally::default();
     let mut cursor: Option<String> = None;
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-        for job in take(client, cfg, 1, &mut cursor, &tally, stop) {
-            let t = Instant::now();
-            let o = run_one(client, cfg, exec, work, &job);
-            tally.note(&job, o, t, deadline, stop);
-        }
+        let grants = take(client, cfg, cfg.skip.limit(1, 0), &mut cursor, &tally, stop);
+        let Some(job) = pass_listed("job", client, &cfg.skip, grants, stop, deadline) else { continue };
+        let t = Instant::now();
+        let o = run_one(client, cfg, exec, work, &job);
+        tally.note(&job, o, t, deadline, stop);
     }
     tally.get()
+}
+
+/// The first granted object not on the skip list; the other locks are
+/// freed (the listed ones were asked for so the filter hands out what lies
+/// behind them). A full window of listed objects, rounds in a row, halts the
+/// drone; only listed objects is a pause, not a halt.
+pub(crate) fn pass_listed(who: &str, client: &Client, skip: &SkipList, grants: Vec<Granted>, stop: &AtomicBool, deadline: Instant) -> Option<Granted> {
+    if grants.is_empty() {
+        return None;
+    }
+    let count = grants.len();
+    let mut listed = 0;
+    let mut first = None;
+    for g in grants {
+        if skip.reason(&g.object).is_some() {
+            listed += 1;
+        } else if first.is_none() {
+            first = Some(g);
+            continue;
+        }
+        let _ = client.release_lock(&g.lock);
+    }
+    if skip.after_round(who, count, listed) {
+        stop.store(true, Ordering::Relaxed);
+        return None;
+    }
+    if first.is_none() {
+        // Their own events would wake the drone at once: wait a while.
+        std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 30 }).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    first
 }
 
 /// A send job waiting in its mailbox's lane.
@@ -860,6 +936,8 @@ mod tests {
             max_attempts: 0,
             echo_sha256: false,
             retry_ids: vec![],
+            skip: Default::default(),
+            work_on_frozen: false,
         }
     }
 
@@ -1023,6 +1101,61 @@ mod tests {
     }
 
     #[test]
+    fn ticket_invalid_twice_on_a_job_is_reported_as_retry_and_listed() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-tinv-{}", std::process::id()));
+        let m = Mock::start();
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+        m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "ticket.invalid"}"#, false);
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+        // an id of its own: the count is per object and shared by the process
+        let j = Granted { object: "jtinv".into(), lock: "L1".into(), expires_at: String::new() };
+        let c = cfg(&name);
+        let client = Client::new(&m.base(), "t");
+        assert!(matches!(run_one(&client, &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &j), Outcome::Infra(_)));
+        assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty());
+        assert_eq!(run_one(&client, &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &j), Outcome::Retry("drone.ticket_invalid".into()));
+        let f: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/tpl/ops/fail")[0]).unwrap();
+        assert_eq!((f["status"].as_str(), f["errorId"].as_str()), (Some("retry"), Some("drone.ticket_invalid")));
+        assert_eq!(c.skip.reason("jtinv"), Some(Reason::TicketInvalid));
+    }
+
+    #[test]
+    fn a_frozen_object_is_left_alone_by_tnef() {
+        let work = std::env::temp_dir().join(format!("job-test-tnef-frozen-{}", std::process::id()));
+        let ex = Executor::Tnef(crate::container::Extractor::InProcess);
+        let m = Mock::start();
+        m.answer("GET /v1/objects/jfz", 200, r#"{"id": "jfz", "_version": 1, "frozen": true}"#, false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        let j = Granted { object: "jfz".into(), lock: "L1".into(), expires_at: String::new() };
+        let c = cfg("tnef");
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &j), Outcome::Skipped("frozen".into()));
+        let log = m.log();
+        assert!(!log.iter().any(|l| l.contains("/ops/") || l.contains("/upload")), "no input, no upload, no op: {log:?}");
+        assert!(log.iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+        assert_eq!(c.skip.reason("jfz"), Some(Reason::Frozen));
+        // the run passes over it: a full window of listed objects, three rounds, halts
+        let ids: Vec<String> = (0..50).map(|i| format!("z{i}")).collect();
+        for id in &ids {
+            c.skip.add(id, Reason::Frozen);
+        }
+        for _ in 0..3 {
+            for id in &ids {
+                m.queue("POST /v1/locks", 200, &json!({"lock": format!("L_{id}"), "objects": [id]}).to_string());
+            }
+        }
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        let stop = AtomicBool::new(false);
+        crate::skip::HALT.store(false, Ordering::Relaxed);
+        run(&Client::new(&m.base(), "t"), &c, &ex, &work, Instant::now() + Duration::from_secs(20), &stop);
+        assert!(stop.load(Ordering::Relaxed) && crate::skip::HALT.load(Ordering::Relaxed), "halted");
+        assert_eq!(m.bodies("POST /v1/locks").len(), 150, "50 locks a round, three rounds");
+        assert!(!m.log().iter().any(|l| l.contains("/ops/")));
+        crate::skip::HALT.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
     fn a_ticket_in_an_error_text_never_reaches_the_fail_op() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
@@ -1151,7 +1284,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![] };
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
         m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
         assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
@@ -1179,7 +1312,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![] };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");
@@ -1227,7 +1360,7 @@ mod tests {
         }
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![] };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
         let stop = AtomicBool::new(false);
         let t = Instant::now();
         let deadline = t + Duration::from_secs(3);

@@ -51,6 +51,10 @@
 //!                   parts through --parts-op (dms:addParts, --batch N parts per call, at most 50),
 //!                   closed by --done-op (dms:finishUnpack).
 //!        Containers are read in a child process with limits (--extract, internal).
+//!        --work-on-frozen: images, archive parts and TNEF parts go to frozen objects as to
+//!                   any other (only for a module that makes objects of their own for them).
+//!        Objects passed over are kept in OUT/work/skip-<filter>.json; a filter that offers
+//!        only those (50 locks, three rounds in a row) ends the drone with exit code 5.
 
 mod container;
 mod core;
@@ -60,6 +64,7 @@ mod images;
 mod queue;
 mod relative;
 mod runner;
+mod skip;
 mod smtp;
 mod tools;
 mod unpack;
@@ -129,6 +134,9 @@ struct Args {
     allow_unsigned: bool,
     input: String,
     objects: Vec<String>,
+    /// The module makes objects of their own for what the drone sends about
+    /// a frozen object: images, parts and TNEF parts go as for any other.
+    work_on_frozen: bool,
 }
 
 /// Where a starter puts the keys of trusted worker packages.
@@ -252,6 +260,7 @@ fn defaults() -> Args {
         allow_unsigned: false,
         input: String::new(),
         objects: vec![],
+        work_on_frozen: false,
     }
 }
 
@@ -264,6 +273,11 @@ fn parse_args() -> Args {
         let val = v.get(i + 1).cloned().unwrap_or_default();
         if v[i] == "--echo-sha256" {
             a.echo_sha256 = true;
+            i += 1;
+            continue;
+        }
+        if v[i] == "--work-on-frozen" {
+            a.work_on_frozen = true;
             i += 1;
             continue;
         }
@@ -396,6 +410,30 @@ fn until_up_every<T>(what: &str, pause: Duration, until: Option<Instant>, mut f:
 
 const START_PAUSE: Duration = Duration::from_secs(10);
 
+/// The drone's entry as read at start, if it was.
+static DRONE_ME: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
+
+/// The skip list of `filter` in `work`, checked against the setup and probed.
+fn open_skip(client: &i3cm_core_client::Client, work: &std::path::Path, filter: &str, worker: &str, work_on_frozen: bool) -> Arc<skip::SkipList> {
+    std::fs::create_dir_all(work).unwrap_or_else(|e| die(&format!("work dir: {e}")));
+    let me = DRONE_ME.get().and_then(|m| m.as_ref());
+    let s = skip::SkipList::open(work, filter, &skip::fingerprint(filter, worker, work_on_frozen, me));
+    s.probe(client, work_on_frozen);
+    Arc::new(s)
+}
+
+/// The exit code of a drone that ended: 5 when its filter offered only
+/// listed objects, 3 after a stop, else 0.
+fn exit_code(stopped: bool) -> i32 {
+    if skip::HALT.load(Ordering::Relaxed) {
+        skip::HALTED
+    } else if stopped {
+        STOPPED
+    } else {
+        0
+    }
+}
+
 /// UTC timestamp, RFC 3339, seconds.
 fn now_utc() -> String {
     let s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
@@ -487,6 +525,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
         a.max_attempts = setting(cfg, "maxAttempts").as_u64().unwrap_or(0);
     }
     a.echo_sha256 |= setting(cfg, "echoSha256").as_bool().unwrap_or(false);
+    a.work_on_frozen |= setting(cfg, "workOnFrozen").as_bool().unwrap_or(false);
     if a.retry_ids.is_empty() {
         a.retry_ids = setting(cfg, "retryIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
@@ -564,18 +603,23 @@ fn job_mode(a: &Args) -> ! {
         done_status: if a.done_status.is_empty() { "done".into() } else { a.done_status.clone() },
         ttl: a.lock_ttl,
         budget: std::time::Duration::from_secs(600),
+        skip: Default::default(),
+        work_on_frozen: a.work_on_frozen,
     };
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
     let deadline = run_until();
     let stop = AtomicBool::new(false);
+    if a.worker != "smtp" && a.worker != "worker:smtp" {
+        cfg.skip = open_skip(&client, &work, &cfg.filter, &a.worker, a.work_on_frozen);
+    }
     if a.worker == "tnef" || a.worker == "worker:tnef" {
         cfg.worker = "tnef".into();
         eprintln!("i3cm-drone: job mode, filter {}, tnef ({} {}), ops {} / {} / {}", cfg.filter, container::TOOL, container::TOOL_VERSION, cfg.input_op, cfg.done_op, cfg.fail_op);
         let ex = container::Extractor::child(i3cm_unpack::Kind::Tnef);
         let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Tnef(ex), &work, deadline, &stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
-        std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
+        std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
     }
     if a.worker == "smtp" || a.worker == "worker:smtp" {
         if a.secrets.as_os_str().is_empty() {
@@ -586,7 +630,7 @@ fn job_mode(a: &Args) -> ! {
         eprintln!("i3cm-drone: job mode, filter {}, smtp, ops {} / {} / {}", cfg.filter, cfg.input_op, cfg.done_op, cfg.fail_op);
         let (done, failed, infra) = job::run_lanes(&client, &cfg, &sender, &work, deadline, &stop, a.smtp_held);
         eprintln!("i3cm-drone: job mode done: {done} sent, {failed} failed, {infra} retries or infrastructure errors");
-        std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
+        std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
     }
     let wk = make_wasm(a).unwrap_or_else(|| die("--mode job runs a worker component (--worker worker:NAME or wasm:PKG) or smtp"));
     let runners: Vec<runner::Runner> = a.runners.iter().filter(|(h, _)| h != "none:0").map(|(h, r)| runner::Runner::new(h, r)).collect();
@@ -601,7 +645,7 @@ fn job_mode(a: &Args) -> ! {
     let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Wasm(&wk, tools.clone()), &work, deadline, &stop);
     tools.cleanup();
     eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} infrastructure errors");
-    std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
+    std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
 }
 
 /// The unpack mode: archives become parts; runs until the deadline.
@@ -620,11 +664,13 @@ fn unpack_mode(a: &Args) -> ! {
     }
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
+    cfg.work_on_frozen = a.work_on_frozen;
+    cfg.skip = open_skip(&client, &work, &cfg.filter, "unpack", a.work_on_frozen);
     let stop = AtomicBool::new(false);
     eprintln!("i3cm-drone: unpack mode, filter {}, ops {} / {}, {} {}", cfg.filter, cfg.parts_op, cfg.done_op, container::TOOL, container::TOOL_VERSION);
     let (done, failed, infra) = unpack::run(&client, &cfg, &work, run_until(), &stop);
     eprintln!("i3cm-drone: unpack mode done: {done} done, {failed} failed, {infra} infrastructure errors");
-    std::process::exit(if stop.load(Ordering::Relaxed) { STOPPED } else { 0 })
+    std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
 }
 
 fn make_worker(a: &Args) -> Arc<dyn Worker> {
@@ -671,7 +717,10 @@ fn main() {
     let _ = RUN_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9)));
     if let Some(url) = &a.core {
         let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
-        let _me = apply_config(&mut a, &client);
+        // The entry also gives the account's profiles for the skip list's
+        // fingerprint; read once more when the flags needed nothing from it.
+        let me = apply_config(&mut a, &client).or_else(|| client.drone_me().ok());
+        let _ = DRONE_ME.set(me);
     } else if a.worker.is_empty() {
         a.worker = "ocrmypdf".into();
     }
@@ -711,7 +760,9 @@ fn main() {
             if !a.objects.is_empty() {
                 cs.only_objects(a.objects.clone());
             }
-            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_cooling(cs.cooling()));
+            let skip = open_skip(&client, &a.out.join("work"), &a.filter, wk.name(), a.work_on_frozen);
+            cs.use_skip(skip.clone(), a.work_on_frozen);
+            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_cooling(cs.cooling()).with_skip(skip));
             (cs as Arc<dyn Source>, sink)
         }
     };
@@ -813,9 +864,10 @@ fn main() {
     write_stats(&s, &stats_path);
     eprintln!("i3cm-drone: done: {}", serde_json::to_string(&*s).unwrap());
     // A stop (refusal for every object, rights refused on many, a sink that
-    // cannot write) is not a normal end.
-    if stop.load(Ordering::Relaxed) {
-        std::process::exit(STOPPED);
+    // cannot write) is not a normal end; nor is a filter of listed objects.
+    let code = exit_code(stop.load(Ordering::Relaxed));
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 

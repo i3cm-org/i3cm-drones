@@ -8,8 +8,12 @@
 //!   `I3cm-Lock-Release: true`; images are uploaded first and renamed
 //!   (`images/<name>/<name>`). Infrastructure trouble frees the lock and
 //!   writes nothing, so the try never counts.
+//! * A frozen object gets its texts without images (unless `--work-on-frozen`
+//!   says the module makes objects of their own for them); objects on the
+//!   [`SkipList`] are passed over.
 
 use crate::images;
+use crate::skip::{Reason, SkipList, TICKETS};
 use crate::queue::{Item, Record, Sink, Source};
 use crate::worker::{Rendition, RenditionOutcome};
 use i3cm_core_client::{idempotency_key, Client, Error, Uploaded};
@@ -31,8 +35,6 @@ pub type Cooling = Arc<Mutex<HashMap<String, Instant>>>;
 /// How long an object reported `failed` is left alone.
 pub const FAILED_PAUSE: Duration = Duration::from_secs(600);
 
-/// Most locks asked for in one round, cooling objects included.
-const MAX_LOCKS_PER_ROUND: u32 = 50;
 
 /// Where the verdict's numbers go until dms has fields for them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,6 +66,7 @@ pub struct CoreSource {
     /// Named objects instead of the filter (`--objects`): taken one by one,
     /// then the source ends.
     objects: Mutex<Option<VecDeque<String>>>,
+    skip: std::sync::OnceLock<(Arc<SkipList>, bool)>,
 }
 
 /// Default limit for one content: the runner's scratch space is a tmpfs.
@@ -90,6 +93,7 @@ impl CoreSource {
             stage: stage_of(worker).to_string(),
             tool: worker.to_string(),
             objects: Mutex::new(None),
+            skip: std::sync::OnceLock::new(),
         });
         // Keep the locks alive at half their time.
         let me = Arc::downgrade(&s);
@@ -109,6 +113,17 @@ impl CoreSource {
 
     pub fn held(&self) -> Held {
         self.held.clone()
+    }
+
+    /// The skip list, and whether frozen objects get images as any other
+    /// (`--work-on-frozen`). Without it: an empty list in memory, no images
+    /// for frozen objects.
+    pub fn use_skip(&self, skip: Arc<SkipList>, work_on_frozen: bool) {
+        let _ = self.skip.set((skip, work_on_frozen));
+    }
+
+    fn skip(&self) -> &(Arc<SkipList>, bool) {
+        self.skip.get_or_init(|| (Arc::new(SkipList::in_memory()), false))
     }
 
     /// The objects left alone after `failed`; the sink adds to it.
@@ -156,7 +171,7 @@ impl CoreSource {
             self.held.lock().unwrap().remove(object);
             match self.client.module_op("dms", "render", &body, &key, Some((lock, true))) {
                 Ok(_) => {
-                    DENIALS.ok();
+                    success(object);
                     eprintln!("core: {object}: {size} bytes, skipped");
                 }
                 Err(e) => {
@@ -166,7 +181,7 @@ impl CoreSource {
                         return Err(e);
                     }
                     if i3cm_core_client::is_denied(&e) {
-                        denied_one(object, &self.stop);
+                        denied_one(object, &self.stop, false);
                     }
                 }
             }
@@ -234,6 +249,11 @@ impl CoreSource {
         tags.insert("mediaType".into(), json!(mt));
         tags.insert("filename".into(), json!(filename));
         tags.insert("version".into(), json!(version));
+        // Frozen: texts only, no images (the module cannot hang them on it),
+        // unless the switch says the module makes objects of their own.
+        let frozen = o.get("frozen").and_then(Value::as_bool).unwrap_or(false);
+        tags.insert("frozen".into(), json!(frozen));
+        tags.insert("noImages".into(), json!(frozen && !self.skip().1));
         Ok(Some(Item { key: object.to_string(), path, tags }))
     }
 
@@ -252,10 +272,13 @@ impl CoreSource {
         let named: Option<Vec<String>> = self.objects.lock().unwrap().as_mut().map(|q| (0..self.batch).filter_map(|_| q.pop_front()).collect());
         // Named objects are asked for on purpose: no pause for them.
         let cooling = if named.is_none() { self.cooling_now() } else { Default::default() };
+        let by_filter = named.is_none();
+        let skip = self.skip().0.clone();
         let granted = match named {
-            // Locks on cooling objects are held until the round ends, so the
-            // filter hands out the objects behind them; then they are freed.
-            None => self.client.lock_by_filter(&self.filter, (self.batch + cooling.len() as u32).min(MAX_LOCKS_PER_ROUND.max(self.batch)), self.ttl)?,
+            // Locks on cooling and listed objects are held until the round
+            // ends, so the filter hands out the objects behind them; then
+            // they are freed.
+            None => self.client.lock_by_filter(&self.filter, skip.limit(self.batch, cooling.len() as u32), self.ttl)?,
             Some(ids) => {
                 let mut g = Vec::new();
                 for id in ids {
@@ -271,8 +294,16 @@ impl CoreSource {
         let mut n = 0;
         let mut later = Vec::new();
         let mut cooled = 0;
+        let mut listed = 0;
+        let count = granted.len();
         let mut granted = granted.into_iter();
         while let Some(g) = granted.next() {
+            // Named objects are asked for on purpose: the list is not used.
+            if by_filter && skip.reason(&g.object).is_some() {
+                listed += 1;
+                later.push(g.lock);
+                continue;
+            }
             if cooling.contains(&g.object) || n >= self.batch as usize {
                 if cooling.contains(&g.object) {
                     cooled += 1;
@@ -297,13 +328,16 @@ impl CoreSource {
                         return Err(e);
                     }
                     if i3cm_core_client::is_denied(&e) {
-                        denied_one(&g.object, &self.stop);
+                        denied_one(&g.object, &self.stop, false);
                     }
                 }
             }
         }
         self.release_all(&later);
-        Ok((n, cooled))
+        if by_filter && skip.after_round("core", count, listed) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        Ok((n, cooled + listed))
     }
 
     fn release_all(&self, locks: &[String]) {
@@ -343,8 +377,8 @@ impl Source for CoreSource {
                         return None;
                     }
                 }
-                // Only cooling objects left: their own events would wake us at
-                // once, so wait a while instead.
+                // Only cooling or listed objects left: their own events would
+                // wake us at once, so wait a while instead.
                 Ok((_, cooled)) if cooled > 0 => {
                     let left = self.until.saturating_duration_since(Instant::now()).min(Duration::from_secs(30));
                     if left.is_zero() {
@@ -411,23 +445,50 @@ pub struct CoreSink {
     metrics: Metrics,
     stop: Arc<AtomicBool>,
     cooling: Option<Cooling>,
+    skip: Arc<SkipList>,
 }
 
 /// Objects refused for rights since the last success, for the whole drone
 /// (source and sink): reaching the limit stops it.
 pub static DENIALS: std::sync::LazyLock<i3cm_core_client::Denials> = std::sync::LazyLock::new(Default::default);
 
+/// Refusals of rights on frozen objects since the last success.
+static FROZEN_DENIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Counts a refusal of rights on `object`; stops the drone at the limit.
-fn denied_one(object: &str, stop: &AtomicBool) {
+/// When the refused objects were frozen, the line names the likely cause.
+fn denied_one(object: &str, stop: &AtomicBool, frozen: bool) {
+    let f = if frozen { FROZEN_DENIED.fetch_add(1, Ordering::Relaxed) + 1 } else { FROZEN_DENIED.load(Ordering::Relaxed) };
     if DENIALS.denied(object) {
-        eprintln!("core: rights refused on {} objects since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
+        let n = i3cm_core_client::MAX_DENIED_IN_A_ROW;
+        let why = if f >= n as usize { "; the objects were frozen: the profile probably lacks derive" } else { "" };
+        eprintln!("core: rights refused on {n} objects since the last success{why}; stopping");
         stop.store(true, Ordering::Relaxed);
     }
 }
 
+/// A success on `object`: the counts of refusals in a row start again.
+fn success(object: &str) {
+    DENIALS.ok();
+    FROZEN_DENIED.store(0, Ordering::Relaxed);
+    TICKETS.ok(object);
+}
+
 impl CoreSink {
     pub fn new(client: Arc<Client>, held: Held, metrics: Metrics, stop: Arc<AtomicBool>) -> Self {
-        CoreSink { client, held, metrics, stop, cooling: None }
+        CoreSink { client, held, metrics, stop, cooling: None, skip: Arc::new(SkipList::in_memory()) }
+    }
+
+    /// The source's skip list: the sink adds to it.
+    pub fn with_skip(mut self, skip: Arc<SkipList>) -> Self {
+        self.skip = skip;
+        self
+    }
+
+    /// The object's version now, as `GET /v1/objects/{id}` gives it.
+    fn version_now(&self, object: &str) -> Result<String, Error> {
+        let o = self.client.get(&format!("/v1/objects/{object}"))?.body;
+        Ok(o.get("_version").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default())
     }
 
     /// Objects reported `failed` go into this set (the source's).
@@ -566,8 +627,11 @@ impl Sink for CoreSink {
         let call = format!("{nanos}-{}", CALLS.fetch_add(1, Ordering::Relaxed));
         let mut body;
         let texts = r.outcome == RenditionOutcome::Ok || (r.outcome == RenditionOutcome::Poor && poor_is_final(&rec.worker, &ext) && !r.md.trim().is_empty() && !r.mdplain.trim().is_empty());
+        let frozen = rec.tags.get("frozen").and_then(Value::as_bool).unwrap_or(false);
+        let no_images = rec.tags.get("noImages").and_then(Value::as_bool).unwrap_or(false);
         if texts {
-            let (md, named) = images::rename(&images::strip_unsafe_links(&r.md), &r.image_data);
+            let data: &[(String, Vec<u8>)] = if no_images { &[] } else { &r.image_data };
+            let (md, named) = images::rename(&images::strip_unsafe_links(&r.md), data);
             body = render_body(object, &rec.worker, r, Some(&md), self.metrics);
             let mut list = Vec::new();
             for img in named {
@@ -595,7 +659,7 @@ impl Sink for CoreSink {
                             i3cm_tickets::interrupted("core", m, img.bytes.len() as u64);
                         }
                         if i3cm_core_client::is_denied(&e) {
-                            denied_one(object, &self.stop);
+                            denied_one(object, &self.stop, false);
                         }
                         free(&format!("image upload: {e}"));
                         drop_uploads("another image not uploaded", &mut uploaded);
@@ -611,8 +675,67 @@ impl Sink for CoreSink {
         }
         // Same try (network break) → same key → replay; a new try starts from a
         // new object version → new key (no 24-h replay of an old answer).
-        let key = idempotency_key(&["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version]);
+        let parts = ["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version];
+        let key = idempotency_key(&parts);
         let mut res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
+        // Frozen between the read and the render (known by its id, whatever
+        // the status): once more without images; their tickets are forgotten.
+        if body.get("images").is_some() && matches!(&res, Err(e) if e.error_id() == "object.frozen") {
+            eprintln!("core: {object}: frozen meanwhile; sent again without images");
+            drop_uploads("object.frozen", &mut uploaded);
+            body.as_object_mut().map(|o| o.remove("images"));
+            let key = idempotency_key(&[&parts[..], &["no-images"]].concat());
+            res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
+        }
+        // Another body under the key, done or still running (an earlier
+        // render cut off by a restart of the core): nothing is taken as done
+        // without a look at the object.
+        if matches!(&res, Err(e) if e.error_id() == "idempotency.conflict") {
+            match self.version_now(object) {
+                Ok(now) if now != version => {
+                    // Rendered meanwhile: nothing more to do here.
+                    drop_uploads("object rendered meanwhile", &mut uploaded);
+                    free(&format!("idempotency.conflict; version {now} is past {version}, rendered meanwhile"));
+                    return Ok(());
+                }
+                Ok(_) => {
+                    // The same body once more under a second key with this
+                    // drone's lock; the tickets were not taken by the refusal.
+                    let second = idempotency_key(&[&parts[..], &[lock.as_deref().unwrap_or("no-lock")]].concat());
+                    res = self.client.module_op("dms", "render", &body, &second, lock.as_deref().map(|l| (l, true)));
+                    if matches!(&res, Err(e) if e.error_id() == "idempotency.conflict") {
+                        drop_uploads("render key taken", &mut uploaded);
+                        self.skip.add(object, Reason::KeyTaken);
+                        free("idempotency.conflict under the second key too");
+                        return Ok(());
+                    }
+                }
+                Err(e) => {
+                    drop_uploads("dms:render refused", &mut uploaded);
+                    if i3cm_core_client::stops_all(&e) {
+                        self.stop.store(true, Ordering::Relaxed);
+                    }
+                    free(&format!("idempotency.conflict; object not read ({e})"));
+                    return Ok(());
+                }
+            }
+        }
+        // A ticket the core does not know (expired, used, foreign): the try
+        // ends as infrastructure; twice in a row on the object lists it, on
+        // many objects in a row the drone stops.
+        if matches!(&res, Err(e) if i3cm_core_client::is_ticket_invalid(e)) {
+            drop_uploads("ticket.invalid", &mut uploaded);
+            let t = TICKETS.invalid(object);
+            if t.twice {
+                self.skip.add(object, Reason::TicketInvalid);
+            }
+            if t.stop {
+                eprintln!("core: ticket.invalid on {} objects in a row; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            free("dms:render: ticket.invalid");
+            return Ok(());
+        }
         // The images were surely not assigned when the request with them was
         // refused. After a network error or idempotency.in_progress the render
         // may still be running or have committed: then the uploads are left to
@@ -639,7 +762,7 @@ impl Sink for CoreSink {
         }
         let out = match res {
             Ok(rep) => {
-                DENIALS.ok();
+                success(object);
                 if r.outcome == RenditionOutcome::Failed {
                     if let Some(c) = &self.cooling {
                         c.lock().unwrap().insert(object.to_string(), Instant::now());
@@ -661,7 +784,11 @@ impl Sink for CoreSink {
             }
             Err(e) => {
                 if i3cm_core_client::is_denied(&e) {
-                    denied_one(object, &self.stop);
+                    if frozen && texts {
+                        eprintln!("core: {object}: frozen object, texts refused: the profile probably lacks derive");
+                        self.skip.add(object, Reason::NoDerive);
+                    }
+                    denied_one(object, &self.stop, frozen);
                 }
                 // dms.md_present, dms.render_mail, lock.expired …: the object is
                 // not ours to write; log and go on.
@@ -856,6 +983,202 @@ mod tests {
         let ups: Vec<String> = m.log().into_iter().filter(|l| l.starts_with("POST /upload/t1?single=1")).collect();
         assert_eq!(ups.len(), 2);
         assert!(ups.iter().all(|l| l.contains("idem= ") && l.contains("filename=img-001.png")), "{ups:?}");
+    }
+
+    fn with_image() -> Rendition {
+        let mut r = rendition(RenditionOutcome::Ok, "# T\n\n![p](in_artifacts/image_0.png)\n");
+        r.image_data = vec![("in_artifacts/image_0.png".into(), b"\x89PNG\r\n\x1a\nzz".to_vec())];
+        r
+    }
+
+    fn render_keys(m: &Mock) -> Vec<String> {
+        m.log().iter().filter(|l| l.contains("/ops/render")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect()
+    }
+
+    const RENDER: &str = "POST /v1/modules/dms/ops/render";
+
+    #[test]
+    fn a_conflict_with_the_same_version_goes_once_under_the_second_key() {
+        for (second, listed) in [((200, r#"{"id":"c1","tries":1}"#), false), ((409, r#"{"error_id":"idempotency.conflict"}"#), true)] {
+            let m = Mock::start();
+            m.queue(RENDER, 409, r#"{"error_id":"idempotency.conflict"}"#);
+            m.queue(RENDER, second.0, second.1);
+            let skip = Arc::new(SkipList::in_memory());
+            let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false))).with_skip(skip.clone());
+            let mut rec = record("c1", "lck_c");
+            rec.tags.insert("version".into(), json!("1")); // the mock's GET says 1 too
+            let (_, said) = i3cm_tickets::capture(|| sink.write(&rec, &with_image()).unwrap());
+            let b = m.bodies(RENDER);
+            assert_eq!(b.len(), 2);
+            assert_eq!(b[0], b[1], "the same body, the same tickets");
+            assert_eq!(m.log().iter().filter(|l| l.starts_with("POST /upload/t1")).count(), 1, "no new upload");
+            let k = render_keys(&m);
+            let parts = ["i3cm-drone", "c1", "abc", "docling", "1", "docling", "2.1"];
+            assert_eq!(k[0], idempotency_key(&parts));
+            assert_eq!(k[1], idempotency_key(&[&parts[..], &["lck_c"]].concat()), "the second key adds the lock");
+            assert_eq!(skip.reason("c1").is_some(), listed);
+            if listed {
+                assert_eq!(said, ["core: ticket forgotten: render key taken; 10 bytes"]);
+                assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lck_c")));
+            } else {
+                assert!(said.is_empty(), "{said:?}");
+            }
+            assert!(!b.iter().any(|x| String::from_utf8_lossy(x).contains("\"failed\"")), "no failed");
+        }
+    }
+
+    #[test]
+    fn a_conflict_with_a_higher_version_frees_the_lock() {
+        let m = Mock::start();
+        m.answer(RENDER, 409, r#"{"error_id":"idempotency.conflict"}"#, false);
+        m.answer("GET /v1/objects/c2", 200, r#"{"id":"c2","_version":2}"#, false);
+        let skip = Arc::new(SkipList::in_memory());
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false))).with_skip(skip.clone());
+        let mut rec = record("c2", "lck_d");
+        rec.tags.insert("version".into(), json!("1"));
+        sink.write(&rec, &with_image()).unwrap();
+        assert_eq!(m.bodies(RENDER).len(), 1, "no second call");
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lck_d")));
+        assert!(skip.reason("c2").is_none());
+    }
+
+    #[test]
+    fn a_frozen_object_gets_texts_without_images() {
+        let m = Mock::start();
+        m.freeze("f1");
+        m.answer("GET /v1/objects/f1/content", 200, "%PDF-1.4 x", false);
+        m.answer("POST /v1/locks", 200, r#"{"lock":"lck_f","mode":"write","objects":["f1"],"expires":"t"}"#, false);
+        let work = std::env::temp_dir().join(format!("drone-frozen-{}", std::process::id()));
+        let src = CoreSource::new(client(&m), "@dms:needsMdDocling", "docling", 600, 1, work, Instant::now() + Duration::from_secs(5), Arc::new(AtomicBool::new(false))).unwrap();
+        let item = src.next().unwrap();
+        assert_eq!((item.tags["frozen"].as_bool(), item.tags["noImages"].as_bool()), (Some(true), Some(true)));
+        let mut rec = record("f1", "lck_f");
+        rec.tags = item.tags.clone();
+        m.answer(RENDER, 200, r#"{"id":"f1","tries":1}"#, false);
+        let sink = CoreSink::new(client(&m), src.held(), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        sink.write(&rec, &with_image()).unwrap();
+        assert!(!m.log().iter().any(|l| l.starts_with("POST /upload")), "no image uploaded");
+        let b: Value = serde_json::from_slice(&m.bodies(RENDER)[0]).unwrap();
+        assert!(b.get("images").is_none() && b["md"].as_str().is_some() && b["mdplain"] == "plain", "{b}");
+        // with the switch on, images go as for any other object
+        let src = CoreSource::new(client(&m), "@dms:needsMdDocling", "docling", 600, 1, std::env::temp_dir().join(format!("drone-frozen2-{}", std::process::id())), Instant::now() + Duration::from_secs(5), Arc::new(AtomicBool::new(false))).unwrap();
+        src.use_skip(Arc::new(SkipList::in_memory()), true);
+        assert_eq!(src.next().unwrap().tags["noImages"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn frozen_between_read_and_render_goes_once_more_without_images() {
+        let m = Mock::start();
+        m.queue(RENDER, 400, r#"{"error_id":"object.frozen","params":{"id":"f2"}}"#);
+        m.answer(RENDER, 200, r#"{"id":"f2","tries":1}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        let (_, said) = i3cm_tickets::capture(|| sink.write(&record("f2", "lck_g"), &with_image()).unwrap());
+        let b = m.bodies(RENDER);
+        assert_eq!(b.len(), 2, "exactly one second call");
+        let b1: Value = serde_json::from_slice(&b[1]).unwrap();
+        assert!(b1.get("images").is_none() && b1["md"].as_str().is_some());
+        let k = render_keys(&m);
+        assert_ne!(k[0], k[1]);
+        assert_eq!(said, ["core: ticket forgotten: object.frozen; 10 bytes"]);
+    }
+
+    #[test]
+    fn texts_refused_on_a_frozen_object_name_derive() {
+        let m = Mock::start();
+        m.answer(RENDER, 404, r#"{"error_id":"rights.denied"}"#, false);
+        let skip = Arc::new(SkipList::in_memory());
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false))).with_skip(skip.clone());
+        let mut rec = record("f3", "lck_h");
+        rec.tags.insert("frozen".into(), json!(true));
+        rec.tags.insert("noImages".into(), json!(true));
+        sink.write(&rec, &with_image()).unwrap();
+        assert_eq!(skip.reason("f3"), Some(Reason::NoDerive));
+    }
+
+    #[test]
+    fn ticket_invalid_twice_on_an_object_lists_it() {
+        let m = Mock::start();
+        m.answer(RENDER, 409, r#"{"error_id":"ticket.invalid"}"#, false);
+        let skip = Arc::new(SkipList::in_memory());
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, stop.clone()).with_skip(skip.clone());
+        sink.write(&record("ti1", "lck_t"), &with_image()).unwrap();
+        assert!(skip.reason("ti1").is_none());
+        sink.write(&record("ti1", "lck_t"), &with_image()).unwrap();
+        assert_eq!(skip.reason("ti1"), Some(Reason::TicketInvalid));
+        assert!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/lck_t")).count() == 2, "lock freed each time");
+        assert!(!m.bodies(RENDER).iter().any(|x| String::from_utf8_lossy(x).contains("\"failed\"")));
+    }
+
+    #[test]
+    fn an_old_kernel_stops_the_drone() {
+        let m = Mock::start();
+        m.answer("POST /v1/upload-tokens", 404, r#"{"error_id":"route.not_found"}"#, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, stop.clone());
+        let e = sink.write(&record("k1", "lck_k"), &with_image()).unwrap_err();
+        assert!(e.to_string().contains("upload.kernel_too_old"), "{e}");
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(m.bodies(RENDER).is_empty());
+    }
+
+    /// One lock per object, as the core grants them to `lock_by_filter`;
+    /// then nothing is free.
+    fn grants(m: &Mock, ids: &[String]) {
+        for (i, id) in ids.iter().enumerate() {
+            m.queue("POST /v1/locks", 200, &json!({"lock": format!("lck_{i}_{id}"), "mode": "write", "objects": [id], "expires": "t"}).to_string());
+        }
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+    }
+
+    #[test]
+    fn listed_objects_are_passed_over_and_a_full_window_halts() {
+        let src_with = |m: &Mock, skip: Arc<SkipList>, stop: Arc<AtomicBool>, n: &str| {
+            let src = CoreSource::new(client(m), "@dms:needsMdOcr", "ocrmypdf", 600, 1, std::env::temp_dir().join(format!("drone-skip-{n}-{}", std::process::id())), Instant::now() + Duration::from_secs(5), stop).unwrap();
+            src.use_skip(skip, false);
+            src
+        };
+        // 22a: three listed objects only: no halt, no download, no op
+        let m = Mock::start();
+        let ids: Vec<String> = ["s1", "s2", "s3"].iter().map(|s| s.to_string()).collect();
+        let skip = Arc::new(SkipList::in_memory());
+        ids.iter().for_each(|id| skip.add(id, Reason::Frozen));
+        let stop = Arc::new(AtomicBool::new(false));
+        let src = src_with(&m, skip.clone(), stop.clone(), "a");
+        for _ in 0..4 {
+            grants(&m, &ids);
+            assert_eq!(src.take_more().unwrap(), (0, 3));
+        }
+        assert!(!stop.load(Ordering::Relaxed));
+        assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/objects") || l.contains("/ops/") || l.contains("/upload")));
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/")).count(), 12, "each listed lock freed");
+        // 22d: ten listed, a new one behind them: it is taken
+        let m = Mock::start();
+        let ids: Vec<String> = (0..10).map(|i| format!("l{i}")).chain(["new1".to_string()]).collect();
+        grants(&m, &ids);
+        m.answer("GET /v1/objects/new1", 200, r#"{"id":"new1","content":{"sha256":"s","mediaType":"application/pdf","size":9,"filename":"a.pdf"}}"#, false);
+        m.answer("GET /v1/objects/new1/content", 200, "%PDF-1.4 x", false);
+        let skip = Arc::new(SkipList::in_memory());
+        ids[..10].iter().for_each(|id| skip.add(id, Reason::Frozen));
+        let src = src_with(&m, skip, Arc::new(AtomicBool::new(false)), "d");
+        assert_eq!(src.take_more().unwrap(), (1, 10));
+        assert_eq!(m.bodies("POST /v1/locks").len(), 11, "the batch plus the ten listed");
+        assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/objects/l")), "listed ones not read");
+        // 22b: a full window of listed objects, three rounds: halt
+        let m = Mock::start();
+        let ids: Vec<String> = (0..50).map(|i| format!("w{i}")).collect();
+        let skip = Arc::new(SkipList::in_memory());
+        (0..60).for_each(|i| skip.add(&format!("w{i}"), Reason::Frozen));
+        let stop = Arc::new(AtomicBool::new(false));
+        let src = src_with(&m, skip, stop.clone(), "b");
+        for round in 0..3 {
+            assert!(!stop.load(Ordering::Relaxed), "round {round}");
+            grants(&m, &ids);
+            src.take_more().unwrap();
+        }
+        assert!(stop.load(Ordering::Relaxed) && crate::skip::HALT.load(Ordering::Relaxed));
+        assert_eq!(m.bodies("POST /v1/locks").len(), 150, "50 locks a round");
+        crate::skip::HALT.store(false, Ordering::Relaxed);
     }
 
     #[test]
