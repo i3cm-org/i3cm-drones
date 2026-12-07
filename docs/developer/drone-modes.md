@@ -17,10 +17,12 @@ here are described in [core-client.md](core-client.md).
 
 With `--core`, the drone reads its own entry (`GET /v1/drones/me`, the attached
 `base:DroneConfig`) when something is missing: `--filter` or `--worker`, or, in job mode,
-`--input-op` or `--done-op`; then a refusal ends it. With all of these given but no `--mode`, it
-reads the entry once more for the mode and goes on with its flags if the core refuses. With
-`--mode` and all of the others given, it does not read its configuration. When it reads the entry,
-it fills only what its flags left open:
+`--input-op` or `--done-op`; then a refusal ends it. Otherwise it still reads the entry once at
+start (in the core, unpack and job modes), and goes on with its flags if the core refuses: the
+entry gives the mode when `--mode` is missing, and the account's `profiles` for the fingerprint of
+the [skip list](#skip-list). A failed read counts as an empty list of profiles; when that differs
+from the fingerprint in the file, the entries for frozen objects are dropped and those objects are
+worked on once more. When it reads the entry, it fills only what its flags left open:
 
 * `config.filters`: the first filter is used (with a note when there are more); `@` is added.
 * `config.worker`: `ocrmypdf`, `docling`, `text`, `textlayer` and `convert` are the built-in

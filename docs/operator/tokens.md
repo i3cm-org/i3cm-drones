@@ -39,8 +39,10 @@ gives depends on that request:
 * **Exit code 2** when a start-up request is refused. The drone makes such a request only when it
   needs the core before work starts: `GET /v1/drones/me` when `--filter` or `--worker` is missing
   (or, in job mode, `--input-op` or `--done-op`), and the package fetch for `--worker worker:NAME`.
-* **Exit code 3** otherwise. With all flags given, the first request is the lock request
-  (`POST /v1/locks`), and its refusal stops the drone like any refusal while running.
+* **Exit code 3** otherwise. With all flags given, the drone still reads `GET /v1/drones/me` once
+  (for its mode and the skip list's fingerprint) but does not stop on its refusal; the lock request
+  (`POST /v1/locks`) that follows is refused too and stops the drone like any refusal while
+  running.
 
 The drone is built to be killed at any point (see
 [decision 0010](../decisions/0010-built-to-be-killed.md)), so the stop loses no work: locks expire or

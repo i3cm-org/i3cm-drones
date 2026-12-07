@@ -20,9 +20,12 @@ restart it would upload for them again.
    When it differs at start, the entries for frozen objects are dropped. At start the drone also
    reads one listed frozen object and drops all frozen entries if it is no longer frozen; the other
    reasons are passing and end after 4 hours. Deleting the file by hand clears the list.
-4. Per round the drone asks for its batch plus the list's length in locks, at most 50, and frees
-   the locks on listed objects at the end of the round, so the filter yields the objects behind
-   them. This holds for the text ladder, the unpacker and the job mode (not the SMTP lanes).
+4. Per round the drone asks for its batch plus the list's length in locks, at most 50, so the
+   filter yields the objects behind the listed ones. When the locks on listed objects are freed
+   depends on the mode: the text ladder frees them once the round's locks are taken and the
+   objects to work on are read; the unpacker and the job mode free them right after picking the
+   one object they work on. None is held while the work runs. The SMTP lanes do not use the
+   list.
 5. Less than a full window is not a halt: with fewer than 50 locks, all listed, there is simply no
    work. Only when a full window of 50 locks is all skipped for 3 rounds in a row does the drone
    end with exit code 5, naming counts and reasons.

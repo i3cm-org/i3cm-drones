@@ -31,8 +31,15 @@ Both share these rules:
   uploaded anew and sent under the same key, once per round; a second `ticket.invalid` leaves it
   `pending` for the next round. `idempotency.conflict` books nothing: the entry keeps its
   tickets, waits 15 minutes and is then sent under a second key (`second_key`); another conflict
-  waits a day. An item is uploaded anew at most `--max-uploads` times (default 3) in 24 hours
-  (`uploads` keeps the start times); beyond that it waits.
+  waits a day. `idempotency.in_progress` (the call under the key still runs once the client's own
+  repeats are used up) ends the round like a network break: the tickets stay and the stored body
+  goes again later. An item is uploaded anew at most `--max-uploads` times (default 3) in 24 hours
+  (`uploads` keeps the start times); beyond that it waits. Every new upload counts, also one whose
+  answer was lost, and the count is saved before the upload starts; resuming an interrupted
+  session adds none.
+* **State files and 0.1.x.** A state file written by 0.2 cannot be read by 0.1.x once an entry is
+  `pending`: 0.1.x does not know that status. To be able to go back, keep a copy of the state
+  files from before the switch to 0.2.
 * **Log lines.** Every ticket given up is logged as `<importer>: ticket forgotten: <cause>; <n>
   bytes`, every interrupted upload as `<importer>: upload interrupted: <cause>; <n> bytes`. The
   ticket itself never appears in a log line, a note or the state file's notes.

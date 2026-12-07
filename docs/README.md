@@ -18,7 +18,9 @@ Pin exact versions.
 The 0.2 drones and importers speak only pickup tickets, with no mode that serves both. On a
 kernel without upload tokens they stop with `upload.kernel_too_old`; see
 [decision 0013](decisions/0013-pickup-tickets-without-dual-mode.md). Kernel 0.11 is served by the
-0.1.x releases only; these pages describe 0.2.
+0.1.x releases only; these pages describe 0.2. Going back from 0.2 to 0.1.x needs the importers'
+state files from before the switch: 0.1.x cannot read a 0.2 state file that has a `pending` entry
+(see [operator/importers.md](operator/importers.md)).
 
 | You want to | Read |
 |---|---|
