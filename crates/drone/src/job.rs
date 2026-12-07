@@ -1335,6 +1335,36 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_on_the_report_after_a_send_never_sends_again() {
+        use base64::Engine;
+        let c = crate::smtp::tests::catcher(None);
+        let dir = std::env::temp_dir().join(format!("job-smtp-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = dir.join("secrets.json");
+        i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
+        let m = Mock::start();
+        let eml = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <c1@example.org>\r\n\r\nHallo\r\n";
+        m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(eml), "rcpt": ["a@example.org"], "mailbox": "mb1", "messageId": "<c1@example.org>"}).to_string(), false);
+        m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
+        m.answer("POST /v1/modules/mail/ops/sent", 409, r#"{"error_id": "idempotency.conflict"}"#, false);
+        m.answer("DELETE /v1/locks/Lc1", 200, "{}", false);
+        let client = Client::new(&m.base(), "t");
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let j = Granted { object: "jc1".into(), lock: "Lc1".into(), expires_at: String::new() };
+        assert!(matches!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("work"), &j), Outcome::Infra(_)));
+        assert_eq!(c.mails.lock().unwrap().len(), 1, "sent once");
+        assert_eq!(m.bodies("POST /v1/modules/mail/ops/sent").len(), 1, "no fail op: the job is not failed");
+        // the next attempt (a new lock) finds the journal: reported, not sent again
+        m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
+        let j = Granted { object: "jc1".into(), lock: "Lc2".into(), expires_at: String::new() };
+        assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("work"), &j), Outcome::Done);
+        assert_eq!(c.mails.lock().unwrap().len(), 1, "never sent again");
+        let b = body(&m, "POST /v1/modules/mail/ops/sent");
+        assert_eq!(b["status"], "done");
+    }
+
+    #[test]
     fn a_slow_mailbox_does_not_hold_up_another() {
         use base64::Engine;
         let slow_c = crate::smtp::tests::catcher(None);
