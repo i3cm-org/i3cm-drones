@@ -154,7 +154,7 @@ step has an idempotency key from the job, its lock and the step.
 | done | the done operation succeeded, or the fail operation answered 409 with the module's own id (closed before, after a lost answer) | next job |
 | failed | the worker, the executor or a module refusal (4xx) of the input or done operation failed the job | fail operation with `status: "failed"` |
 | retry | `send.transient`, an id in `--retry-ids`, a TNEF extraction that crashed | fail operation with `status: "retry"`; the job stays in the filter; 10 s pause |
-| infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`; a rights refusal on this job | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
+| infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`, `idempotency.conflict`, `ticket.invalid`; a rights refusal on this job | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
 | stop | a refusal for every job (token, module, `mail.kernel_too_old`, any refusal of the filter itself), or rights refused on 20 distinct jobs without a success between | lock released, nothing written, exit code 3 |
 
 The drone's own error ids: `drone.worker_mismatch`, `drone.bad_input` (an input without name or
@@ -162,9 +162,9 @@ object), `drone.input_changed`, `drone.inputs_too_large`, `drone.too_many_output
 blob), `drone.refused` (a refusal without id), `worker.failed` (verdict `failed`), and the worker
 host's ids (see [workers.md](workers.md#limits-in-a-drone)).
 
-The upload of a done operation that was refused is deleted again; after a network error or
-`idempotency.in_progress` it is left to the core. Parts a module did not take after a successful
-done operation are deleted as well.
+The tickets of a done operation that was refused are forgotten with a log line; after a network
+error or `idempotency.in_progress` nothing is said about them. Parts a module did not take after a
+successful done operation expire unused; the answer does not say which, so no line is written.
 
 ### Executor: worker component
 
