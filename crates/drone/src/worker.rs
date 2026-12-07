@@ -297,9 +297,23 @@ impl Worker for OcrMyPdf {
         let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "pdf".into());
         if IMAGE_EXTS.contains(&ext.as_str()) {
             // Images (multi-page TIFF too) become a PDF first; img2pdf ships
-            // with OCRmyPDF and keeps the pixels as they are.
-            let name = format!("in.{ext}");
-            stage_as(runner, input, job, &name)?;
+            // with OCRmyPDF and keeps the pixels as they are. An image with
+            // transparent pixels is laid onto white first (as viewers show
+            // it): OCR would see black there.
+            let tmp = std::env::temp_dir().join(format!("i3cm-flat-{}-{}", std::process::id(), job.replace('/', "_")));
+            let name = match crate::flatten::onto_white(input, &ext, &tmp) {
+                Some(flat) => {
+                    let staged = stage_as(runner, &flat, job, "in.png");
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    staged?;
+                    "in.png".to_string()
+                }
+                None => {
+                    let name = format!("in.{ext}");
+                    stage_as(runner, input, job, &name)?;
+                    name
+                }
+            };
             let c = runner.run(&Task::new("img2pdf", &[name.as_str(), "-o", "in.pdf"], job, timeout_for(size)))?;
             if c.exit_code != Some(0) {
                 let r = Rendition::failed("img2pdf", version, short(&c), c.duration_ms);

@@ -54,6 +54,7 @@
 
 mod container;
 mod core;
+mod flatten;
 mod job;
 mod images;
 mod queue;
