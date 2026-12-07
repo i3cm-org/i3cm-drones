@@ -14,7 +14,8 @@
 //! a break sends the same body under the same key, and a ticket the kernel
 //! still holds is not uploaded again. `idempotency.conflict` books nothing:
 //! the file waits 15 minutes and then goes under a second key; a file is
-//! uploaded at most `--max-uploads` times (default 3) in 24 hours.
+//! uploaded at most `--max-uploads` times (default 3) in 24 hours, a failed
+//! file as well.
 //!
 //! Exit 0 when a run ended normally, 1 when it stopped on a refusal that holds
 //! for every file (token, rights, five equal failures in a row), 2 on bad
@@ -104,8 +105,8 @@ impl Entry {
         }
     }
 
-    /// Settled (imported, duplicate, skipped, failed): what was held for the
-    /// call goes.
+    /// Settled (imported, duplicate, skipped): what was held for the call
+    /// goes.
     fn settle(mut self, status: Status, note: impl Into<String>) -> Entry {
         self.status = status;
         self.note = note.into();
@@ -115,6 +116,19 @@ impl Entry {
         self.second_key = false;
         self.uploads.clear();
         self
+    }
+
+    /// Failed: the ticket and the session go, the uploads of the last 24
+    /// hours stay. A file that used up its uploads waits until the oldest is
+    /// a day old, so a refusal that lasts cannot upload it every round.
+    fn fail(self, note: impl Into<String>, max_uploads: usize) -> Entry {
+        let uploads = self.uploads.clone();
+        let mut e = self.settle(Status::Failed, note);
+        e.uploads = uploads;
+        if e.uploads.len() >= max_uploads {
+            e.retry_at = e.uploads.first().map(|t| t + DAY);
+        }
+        e
     }
 }
 
@@ -305,7 +319,7 @@ fn due(prev: Option<&Entry>, size: u64, mtime: i64, now: i64, settle: u64) -> bo
     match prev {
         None => true,
         Some(e) if e.size != size || e.mtime != mtime => true,
-        Some(e) => e.status == Status::Failed || (e.status == Status::Pending && e.retry_at.is_none_or(|t| now >= t)),
+        Some(e) => matches!(e.status, Status::Failed | Status::Pending) && e.retry_at.is_none_or(|t| now >= t),
     }
 }
 
@@ -395,14 +409,15 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
                 }
                 Err(err @ Error::Auth { .. }) => return Outcome::Stop(redact(&err.to_string()), e),
                 Err(err) if FINAL_IDS.contains(&err.error_id()) => return Outcome::Done(e.settle(Status::Skipped, redact(&err.to_string()))),
-                Err(err) => return Outcome::Done(e.settle(Status::Failed, redact(&err.to_string()))),
+                Err(err) => return Outcome::Done(e.fail(redact(&err.to_string()), a.max_uploads)),
             }
         }
         let ticket = e.ticket.clone().unwrap_or_default();
         let body = json!({"ticket": ticket.as_str(), "mediaType": mt, "filename": name, "source": a.source});
         let refused = |e: Entry, status, err: &Error| {
             i3cm_tickets::forgotten("i3cm-scan", &format!("dms:import refused ({})", err.error_id()), size);
-            Outcome::Done(e.settle(status, redact(&err.to_string()).chars().take(400).collect::<String>()))
+            let note = redact(&err.to_string()).chars().take(400).collect::<String>();
+            Outcome::Done(if status == Status::Failed { e.fail(note, a.max_uploads) } else { e.settle(status, note) })
         };
         return match c.module_op("dms", "import", &body, &key(e.second_key), None) {
             Ok(r) => {
@@ -671,6 +686,8 @@ mod tests {
         assert!(due(None, 10, 100, 200, 30));
         assert!(!due(Some(&e(Status::Imported)), 10, 100, 200, 30));
         assert!(due(Some(&e(Status::Failed)), 10, 100, 200, 30));
+        let failed_waiting = Entry { retry_at: Some(500), ..e(Status::Failed) };
+        assert!(!due(Some(&failed_waiting), 10, 100, 499, 30) && due(Some(&failed_waiting), 10, 100, 500, 30), "failed waits at its limit");
         assert!(due(Some(&e(Status::Imported)), 11, 100, 200, 30), "changed file");
         let waiting = Entry { retry_at: Some(500), ..e(Status::Pending) };
         assert!(!due(Some(&waiting), 10, 100, 499, 30) && due(Some(&waiting), 10, 100, 500, 30), "pending waits for its time");
@@ -956,6 +973,35 @@ mod tests {
         assert!(e.retry_at.is_some_and(|t| t > now()), "deferred: {e:?}");
         round(Some(&c), &a, &mut state);
         assert_eq!(uploads(&m), 3, "no fourth upload");
+    }
+
+    #[test]
+    fn a_lasting_refusal_uploads_a_file_at_most_three_times_a_day() {
+        let (m, dir, st, c) = one_file("failcap");
+        let a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/modules/dms/ops/import", 422, r#"{"error_id":"dms.bad_file"}"#, false);
+        let mut state = State::default();
+        for _ in 0..6 {
+            round(Some(&c), &a, &mut state);
+        }
+        assert_eq!(uploads(&m), 3, "the limit holds for a failed file");
+        let e = &state.files["a.pdf"];
+        assert_eq!((e.status, e.uploads.len()), (Status::Failed, 3));
+        assert!(e.retry_at.is_some_and(|t| t > now()), "waits for a day: {e:?}");
+        assert!(!due(Some(e), e.size, e.mtime, now(), 0));
+        // a day later it goes again
+        let later = e.retry_at.unwrap();
+        assert!(due(Some(e), e.size, e.mtime, later, 0));
+        // an upload refused as such counts as well
+        let (m, dir, st, c) = one_file("failcap2");
+        m.answer("POST /upload/t1", 422, r#"{"error_id":"upload.bad_request"}"#, false);
+        let mut state = State::default();
+        for _ in 0..5 {
+            round(Some(&c), &args(&dir, &st, &m.base()), &mut state);
+        }
+        assert_eq!(uploads(&m), 3);
+        // a settled file starts its count anew
+        assert!(Entry { uploads: vec![1, 2], ..Entry::new(1, 1, Status::Pending) }.settle(Status::Imported, "").uploads.is_empty());
     }
 
     #[test]

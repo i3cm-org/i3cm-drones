@@ -24,7 +24,8 @@ code, not guaranteed, and await the kernel's confirmation.
    15 minutes, then sends once under a second key (the factual key extended by a marker), with its
    stored tickets or after one new upload. A duplicate answer books a duplicate; another conflict
    defers the item to the next day.
-5. An importer uploads an item anew at most 3 times in 24 hours.
+5. An importer uploads an item anew at most 3 times in 24 hours, a failed item as well: a failure
+   keeps the count, and only a settled item (imported, duplicate, skipped) clears it.
 6. The text ladder, on a conflict, reads the object's version again and sends once under a second
    key that adds the lock id; if that conflicts too, the object goes on the skip list
    ([0017](0017-skip-list-and-exit-code-5.md)). The unpacker and the job drone treat a conflict as

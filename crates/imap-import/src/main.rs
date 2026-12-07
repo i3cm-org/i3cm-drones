@@ -33,7 +33,8 @@
 //! repeat after a break sends the same body under the same key and uploads
 //! only what is missing. `idempotency.conflict` books nothing: the message
 //! waits 15 minutes and then goes under a second key. A message is uploaded
-//! anew at most `--max-uploads` times (default 3) in 24 hours.
+//! anew at most `--max-uploads` times (default 3) in 24 hours, a failed one
+//! as well.
 
 mod big;
 
@@ -370,7 +371,7 @@ fn keep_new(all: &mut Vec<u32>, fs: &mut FolderState) {
     all.retain(|u| *u > after);
 }
 
-/// UIDs not yet handled (failed and deferred ones are tried again, pending
+/// UIDs not yet handled (deferred ones are tried again, failed and pending
 /// ones once their time has come), ascending.
 fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, now: i64) -> Vec<u32> {
     all.iter()
@@ -378,8 +379,8 @@ fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, now: i64) -> Vec<u32> {
         .filter(|u| {
             done.get(u)
                 .map(|e| match e.status {
-                    Status::Failed | Status::Deferred => true,
-                    Status::Pending => e.held.as_ref().and_then(|h| h.retry_at).is_none_or(|t| now >= t),
+                    Status::Deferred => true,
+                    Status::Failed | Status::Pending => e.held.as_ref().and_then(|h| h.retry_at).is_none_or(|t| now >= t),
                     _ => false,
                 })
                 .unwrap_or(true)
@@ -550,7 +551,8 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
             Err(e @ Error::Auth { .. }) => return Import::Stop(redact(&e.to_string()), Some(pend(&h, "stopped"))),
             Err(e) => {
                 h.forget("an upload of the same mail was refused", bytes);
-                return Import::Done(Entry { status: Status::Failed, mail: None, attachments: 0, bytes, ms: 0, note: format!("upload: {}", redact(&e.to_string()).chars().take(380).collect::<String>()), held: None });
+                let note = format!("upload: {}", redact(&e.to_string()).chars().take(380).collect::<String>());
+                return Import::Done(Entry { status: Status::Failed, mail: None, attachments: 0, bytes, ms: 0, note, held: failed_held(h, max_uploads) });
             }
         }
         let mut body = import_body(msg.target, msg.raw, h.received_at.clone(), &h.folder, &h.flags);
@@ -568,7 +570,7 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
                     Status::Duplicate => h.forget("duplicate", bytes),
                     _ => h.forget("mail:import refused", bytes),
                 }
-                e.held = None;
+                e.held = if e.status == Status::Failed { failed_held(h, max_uploads) } else { None };
                 Import::Done(e)
             }
             Import::Infra(m, _) => Import::Infra(m, Some(pend(&h, "sent; answer lost"))),
@@ -599,6 +601,15 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
             }
         };
     }
+}
+
+/// What a failed message keeps (its tickets are gone): the uploads of the
+/// last 24 hours and the body's changing parts. A message that used up its
+/// uploads waits until the oldest is a day old, so a refusal that lasts
+/// cannot upload it every round.
+fn failed_held(h: Held, max_uploads: usize) -> Option<Held> {
+    let retry_at = (h.uploads.len() >= max_uploads).then(|| h.uploads.first().map(|t| t + DAY)).flatten();
+    Some(Held { ticket: None, stripped: None, stripped_size: 0, parts: Vec::new(), retry_at, second_key: false, ..h })
 }
 
 /// Groups UIDs (ascending) so that one fetch holds at most [`FETCH_BYTES`]
@@ -962,8 +973,11 @@ mod tests {
         waiting.held = Some(Held { retry_at: Some(100), ..Held::default() });
         done.insert(7, waiting);
         done.insert(8, e(Status::Pending));
-        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7, 8], &done, 99), vec![2, 5, 6, 8]);
-        assert_eq!(pending(&[7], &done, 100), vec![7]);
+        let mut failed_waiting = e(Status::Failed);
+        failed_waiting.held = Some(Held { retry_at: Some(100), ..Held::default() });
+        done.insert(9, failed_waiting);
+        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &done, 99), vec![2, 5, 6, 8]);
+        assert_eq!(pending(&[7, 9], &done, 100), vec![7, 9]);
     }
 
     #[test]
@@ -1217,6 +1231,42 @@ mod tests {
         assert_eq!(b.first(), b.last(), "the same body");
         let k = keys(&m);
         assert!(k.iter().all(|x| *x == k[0]), "the same key");
+    }
+
+    #[test]
+    fn a_lasting_refusal_uploads_a_message_at_most_three_times_a_day() {
+        let (m, c, tmp) = setup("failcap");
+        m.answer(IMPORT, 422, r#"{"error_id":"mail.bad_message"}"#, false);
+        let flags = ["\\Seen".to_string()];
+        let mut done = BTreeMap::new();
+        let t = 1_000_000;
+        for round in 0..6 {
+            if pending(&[1], &done, t + round).is_empty() {
+                continue;
+            }
+            let prev = done.get(&1).cloned();
+            let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), prev.as_ref(), t + round, &mut |_| {});
+            let Import::Done(e) = r else { panic!("done") };
+            assert_eq!(e.status, Status::Failed);
+            done.insert(1, e);
+        }
+        assert_eq!(uploads(&m), 3, "the limit holds for a failed message");
+        let h = done[&1].held.clone().unwrap();
+        assert!(h.ticket.is_none() && h.uploads.len() == 3 && h.retry_at == Some(t + DAY));
+        assert_eq!((h.folder.as_str(), h.flags.as_slice()), ("INBOX", flags.as_slice()), "the body's parts stay");
+        assert_eq!(pending(&[1], &done, t + DAY), vec![1], "a day later it goes again");
+        // an upload refused as such counts as well
+        let (m, c, tmp) = setup("failcap2");
+        m.answer("POST /upload/t1", 422, r#"{"error_id":"upload.bad_request"}"#, false);
+        let mut prev: Option<Entry> = None;
+        for round in 0..5 {
+            if prev.as_ref().is_some_and(|e| pending(&[1], &BTreeMap::from([(1, e.clone())]), t + round).is_empty()) {
+                continue;
+            }
+            let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), prev.as_ref(), t + round, &mut |_| {});
+            prev = Some(held_of(&r));
+        }
+        assert_eq!(uploads(&m), 3);
     }
 
     #[test]

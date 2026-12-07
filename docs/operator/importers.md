@@ -34,7 +34,9 @@ Both share these rules:
   waits a day. `idempotency.in_progress` (the call under the key still runs once the client's own
   repeats are used up) ends the round like a network break: the tickets stay and the stored body
   goes again later. An item is uploaded anew at most `--max-uploads` times (default 3) in 24 hours
-  (`uploads` keeps the start times); beyond that it waits. Every new upload counts, also one whose
+  (`uploads` keeps the start times); beyond that it waits. The limit holds for a `failed` item as
+  well: it keeps its count, and once the count is used up it waits (`retry_at`) until the oldest
+  upload is a day old; only `imported`, `duplicate` and `skipped` clear the count. Every new upload counts, also one whose
   answer was lost, and the count is saved before the upload starts; resuming an interrupted
   session adds none.
 * **State files and 0.1.x.** A state file written by 0.2 cannot be read by 0.1.x once an entry is
@@ -58,7 +60,7 @@ i3cm-scan --dir /srv/scans --source <scan source id> --server https://i3cm.examp
 
 Per round the importer walks `--dir` (sorted, symlinks not followed; names starting with `.` or
 `~`, ending in `.tmp`, `.part`, `.crdownload`, and `Thumbs.db` left out) and handles each file
-that is new, changed (size or modification time) or failed before, once it has not changed for
+that is new, changed (size or modification time) or failed before (within the upload limit), once it has not changed for
 `--settle` seconds (default 30).
 
 | Step | What |
@@ -72,7 +74,7 @@ that is new, changed (size or modification time) or failed before, once it has n
 | `imported` | `dms:import` answered; `document` names the document, `duplicateOf` if dms linked a duplicate |
 | `duplicate` | `dms.duplicate`; `document` names the existing one |
 | `skipped` | empty file, larger than 16 GiB, unknown media type, or a final refusal (`upload.too_large`, `dms.bad_params`, `dms.unsupported_media_type`, `content.bad_media_type`) |
-| `failed` | any other refusal; tried again in the next round |
+| `failed` | any other refusal; tried again in the next round, at most `--max-uploads` uploads in 24 hours, then it waits for `retry_at` |
 | `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at` |
 
 The state file names its scan source; a state file of another source is refused. With
@@ -123,7 +125,8 @@ Only IMAPS with certificate check is supported; an entry with `"tls": false` is 
   Elemente are left out unless `--include-trash`. Folder names are decoded from IMAP's modified
   UTF-7, the separator becomes `/`.
 * **Per folder** the state keeps UIDVALIDITY and every UID handled. When UIDVALIDITY changes, the
-  folder starts again. Failed and deferred messages are tried again on every run.
+  folder starts again. Deferred messages are tried again on every run, failed ones within the
+  upload limit.
 * **Fetching:** groups of at most `--batch` (20) messages and 64 MiB.
 * **Key** per message: `i3cm-imap`, `v3`, target, mailbox, folder, UIDVALIDITY, UID.
 * **`--new-only`:** the first such run records the highest UID of each folder and takes only
@@ -155,7 +158,7 @@ to 25 MiB; larger messages are `deferred`.
 | `duplicate` | `mail.duplicate`, or the core's uniqueness check on the mail's content hash |
 | `skipped` | `mail.too_many_parts`, `mail.too_large`, or a dry run |
 | `deferred` | larger than the target takes |
-| `failed` | any other refusal; tried again on every run |
+| `failed` | any other refusal; tried again on every run, at most `--max-uploads` uploads in 24 hours, then it waits for `retry_at`; `held` keeps the count and the body's parts, no tickets |
 | `pending` | holds tickets, or waits for its `retry_at` (conflict, upload limit) |
 
 The account's staging limits (`upload.staging_full`, `ticket.too_many`) are infrastructure:
