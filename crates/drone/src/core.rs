@@ -549,7 +549,7 @@ impl Sink for CoreSink {
         let sha = rec.tags.get("sha256").and_then(|s| s.as_str()).unwrap_or("");
         let version = rec.tags.get("version").and_then(|s| s.as_str()).unwrap_or("");
         let free = |why: &str| {
-            eprintln!("core: {object}: {why}; lock released, nothing written");
+            eprintln!("core: {object}: {}; lock released, nothing written", i3cm_tickets::redact(why));
             if let Some(l) = &lock {
                 let _ = self.client.release_lock(l);
             }
@@ -559,7 +559,7 @@ impl Sink for CoreSink {
         // ticket back; it expires).
         let mut uploaded: Vec<Uploaded> = Vec::new();
         let drop_uploads = |why: &str, tickets: &mut Vec<Uploaded>| {
-            crate::job::drop_uploads(why, tickets.drain(..).map(|u| u.size));
+            crate::job::drop_uploads("core", why, tickets.drain(..).map(|u| u.size));
         };
         static CALLS: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -582,15 +582,18 @@ impl Sink for CoreSink {
                 let _ = std::fs::remove_file(&tmp);
                 match up {
                     Ok(u) => {
-                        list.push(json!({"upload": u.ticket, "mediaType": img.media_type, "name": img.name}));
+                        list.push(json!({"ticket": u.ticket, "mediaType": img.media_type, "name": img.name}));
                         uploaded.push(u);
                     }
                     Err(e) if i3cm_core_client::stops_all(&e) => {
                         self.stop.store(true, Ordering::Relaxed);
                         drop_uploads("drone stops", &mut uploaded);
-                        return Err(std::io::Error::other(e.to_string()));
+                        return Err(std::io::Error::other(i3cm_tickets::redact(&e.to_string())));
                     }
                     Err(e) => {
+                        if let Error::Infra(m) = &e {
+                            i3cm_tickets::interrupted("core", m, img.bytes.len() as u64);
+                        }
                         if i3cm_core_client::is_denied(&e) {
                             denied_one(object, &self.stop);
                         }
@@ -648,7 +651,7 @@ impl Sink for CoreSink {
             }
             Err(e) if i3cm_core_client::stops_all(&e) => {
                 self.stop.store(true, Ordering::Relaxed);
-                Err(std::io::Error::other(e.to_string()))
+                Err(std::io::Error::other(i3cm_tickets::redact(&e.to_string())))
             }
             // rights.denied / 403 on this object falls through to the refusals
             // below: the object is left, the drone goes on.
@@ -808,6 +811,9 @@ mod tests {
         assert!(last.contains("lock=lck_1") && last.contains("release=true"), "{last}");
         let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/render")[0]).unwrap();
         assert_eq!(b["images"][0]["name"], "img-001.png");
+        let t = b["images"][0]["ticket"].as_str().unwrap();
+        assert!(t.starts_with("tk_") && b["images"][0].get("upload").is_none(), "{b}");
+        assert_eq!(m.assembled(t), b"\x89PNG\r\n\x1a\nzz");
         assert_eq!(b["images"][0]["mediaType"], "image/png");
         assert!(b["md"].as_str().unwrap().contains("](images/img-001.png/img-001.png)"));
         assert_eq!(b["mdplain"], "plain");
@@ -823,11 +829,15 @@ mod tests {
         };
         let back = |m: &Mock| m.log().iter().filter(|l| l.contains("/v1/uploads")).count();
         let sink = |m: &Mock| CoreSink::new(client(m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
-        for (st, id) in [(200, ""), (409, "dms.md_present"), (422, "dms.poor_not_final"), (503, "server.busy"), (409, "idempotency.in_progress")] {
+        // forgotten with a line when surely not taken (a refusal, also of the
+        // second request of poor without text); nothing said when it may run
+        for (st, id, lines) in [(200, "", 0), (409, "dms.md_present", 1), (422, "dms.poor_not_final", 1), (503, "server.busy", 0), (409, "idempotency.in_progress", 0)] {
             let m = Mock::start();
             m.answer("POST /v1/modules/dms/ops/render", st, &format!(r#"{{"error_id":"{id}","id":"o1","tries":1}}"#), false);
-            sink(&m).write(&record("o1", "l1"), &with_image()).unwrap();
+            let (_, said) = i3cm_tickets::capture(|| sink(&m).write(&record("o1", "l1"), &with_image()).unwrap());
             assert_eq!(back(&m), 0, "{id}: no way back for a ticket");
+            assert_eq!(said.len(), lines, "{id}: {said:?}");
+            assert!(said.iter().all(|l| l == "core: ticket forgotten: dms:render refused; 10 bytes"), "{said:?}");
             if st != 200 {
                 assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/l1")), "{id}: lock freed");
             }

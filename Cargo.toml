@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/runner", "crates/drone", "crates/imap-import", "crates/scan-import", "crates/worker-host", "crates/mailpage", "crates/unpack", "crates/egress"]
+members = ["crates/runner", "crates/drone", "crates/imap-import", "crates/scan-import", "crates/worker-host", "crates/mailpage", "crates/unpack", "crates/egress", "crates/tickets"]
 exclude = ["workers"]
 
 [workspace.package]

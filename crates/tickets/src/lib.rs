@@ -1,0 +1,144 @@
+//! Pickup tickets in drones and importers.
+//!
+//! A finished upload gives a pickup ticket (`tk_…`) that one operation
+//! consumes. Whoever holds a ticket may attach its content, so a ticket is a
+//! capability:
+//!
+//! * it never goes into a log line, a note of a state entry or a report to a
+//!   module: error texts pass [`redact`] first, which also hides upload tokens;
+//! * [`Ticket`] keeps one in a state file (mode 600) and shows nothing of it in
+//!   `Debug` output;
+//! * the core has no way to take a ticket back: one that no operation took
+//!   expires by itself and uses the account's staging space until then. Each
+//!   such ticket gets one log line with the cause and the size in bytes
+//!   ([`forgotten`]), and so does an upload whose answer was lost
+//!   ([`interrupted`]), since its ticket may exist without the drone knowing
+//!   it. The lines let an operator account for the staging space a drone uses.
+
+use std::cell::RefCell;
+use std::fmt;
+
+/// A pickup ticket as a state file keeps it: serialised as the plain string,
+/// shown as `Ticket(…)` by `Debug`.
+#[derive(Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Ticket(pub String);
+
+impl Ticket {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ticket(…)")
+    }
+}
+
+impl From<String> for Ticket {
+    fn from(s: String) -> Self {
+        Ticket(s)
+    }
+}
+
+/// Prefixes of secrets that may come back in an error text: pickup tickets
+/// and upload tokens.
+const SECRET_PREFIXES: &[&str] = &["tk_", "utok_"];
+
+/// The text with every pickup ticket and upload token replaced by its prefix
+/// and `[redacted]`. A match starts at a word boundary and runs over ASCII
+/// letters, digits, `_` and `-`.
+pub fn redact(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut copied = 0;
+    while i < b.len() {
+        let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'-');
+        let prefix = if boundary { SECRET_PREFIXES.iter().find(|p| b[i..].starts_with(p.as_bytes())) } else { None };
+        if let Some(p) = prefix {
+            let start = i + p.len();
+            let end = start + b[start..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'-').count();
+            if end > start {
+                out.push_str(&text[copied..i]);
+                out.push_str(p);
+                out.push_str("[redacted]");
+                i = end;
+                copied = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+fn say(line: String) {
+    eprintln!("{line}");
+    CAPTURE.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            v.push(line);
+        }
+    });
+}
+
+/// One ticket that no operation took and that the drone lets go: `who`
+/// names the program part, `why` the cause. The ticket is not named.
+pub fn forgotten(who: &str, why: &str, size: u64) {
+    say(format!("{who}: ticket forgotten: {}; {size} bytes", redact(why)));
+}
+
+/// An upload whose answer did not come: the core may hold a ticket for it
+/// that the drone never learnt; it expires by itself.
+pub fn interrupted(who: &str, why: &str, size: u64) {
+    say(format!("{who}: upload interrupted: {}; {size} bytes", redact(why)));
+}
+
+/// Runs `f` and gives back the lines [`forgotten`] and [`interrupted`] wrote
+/// on this thread meanwhile (for tests).
+pub fn capture<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let before = CAPTURE.with(|c| c.borrow_mut().replace(Vec::new()));
+    let r = f();
+    let lines = CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), before)).unwrap_or_default();
+    (r, lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tickets_and_upload_tokens_are_redacted() {
+        assert_eq!(redact("HTTP 409 ticket.invalid: ticket tk_abc is unknown"), "HTTP 409 ticket.invalid: ticket tk_[redacted] is unknown");
+        assert_eq!(redact("tk_1,tk_2-x (utok_9)"), "tk_[redacted],tk_[redacted] (utok_[redacted])");
+        assert_eq!(redact("ticket.invalid; network_tk_1; tk_; ok"), "ticket.invalid; network_tk_1; tk_; ok");
+        assert_eq!(redact("Größe tk_ä"), "Größe tk_ä");
+        assert_eq!(redact(""), "");
+    }
+
+    #[test]
+    fn debug_hides_the_ticket_and_serde_keeps_it() {
+        let t = Ticket("tk_secret".into());
+        assert!(!format!("{t:?}").contains("secret"));
+        assert_eq!(serde_json::to_string(&t).unwrap(), r#""tk_secret""#);
+        let back: Ticket = serde_json::from_str(r#""tk_secret""#).unwrap();
+        assert_eq!(back.as_str(), "tk_secret");
+    }
+
+    #[test]
+    fn lines_name_cause_and_size_but_no_ticket() {
+        let ((), lines) = capture(|| {
+            forgotten("scan", "dms.duplicate", 10);
+            interrupted("scan", "infrastructure: reset by tk_9", 20);
+        });
+        assert_eq!(lines, ["scan: ticket forgotten: dms.duplicate; 10 bytes", "scan: upload interrupted: infrastructure: reset by tk_[redacted]; 20 bytes"]);
+        let ((), outside) = capture(|| {});
+        assert!(outside.is_empty());
+    }
+}

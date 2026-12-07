@@ -202,12 +202,12 @@ enum Batch {
 /// Sends one group of parts; fills `ids` with the parts made or found.
 #[allow(clippy::too_many_arguments)]
 fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&str>, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Batch, Step> {
-    let mut ups = crate::job::upload_entries(client, r, out, which)?;
+    let mut ups = crate::job::upload_entries(client, "unpack", r, out, which)?;
     for round in 0..3 {
         if ups.is_empty() {
             return Ok(Batch::Done);
         }
-        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"upload": u.ticket, "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
+        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"ticket": u.ticket, "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
         let k = idempotency_key(&["unpack", &job.object, &job.lock, "parts", &n.to_string(), &round.to_string()]);
         let mut body = json!({"id": job.object, "parts": parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION});
         if let Some(h) = hash {
@@ -235,17 +235,17 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
                 let (dup, rest): (Vec<_>, Vec<_>) = ups.into_iter().partition(|(i, _)| known.contains(&r.entries[*i].name));
                 if dup.is_empty() {
                     // Nothing named that this group holds: not a state to repeat.
-                    drop_uploads("dms.duplicate_part outside the group", rest.iter().map(|(_, u)| u.size));
+                    drop_uploads("unpack", "dms.duplicate_part outside the group", rest.iter().map(|(_, u)| u.size));
                     return Err(Step::Fail(fail("dms.duplicate_part", "the parts op names duplicates outside this group")));
                 }
-                drop_uploads("dms.duplicate_part", dup.iter().map(|(_, u)| u.size));
+                drop_uploads("unpack", "dms.duplicate_part", dup.iter().map(|(_, u)| u.size));
                 ups = rest;
             }
             Err(e) => {
                 // Refused, or busy (nothing done): the uploads are still ours.
                 let refused = (matches!(&e, Error::Refused { .. } | Error::Auth { .. }) && e.error_id() != "idempotency.in_progress") || not_run(&e);
                 if refused {
-                    drop_uploads(&format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
+                    drop_uploads("unpack", &format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
                 }
                 if matches!(e.error_id(), "dms.outermost_in_progress" | "dms.archive_waiting" | "dms.container_in_progress") {
                     return Err(Step::Infra(format!("{}: an archive above is still being unpacked ({})", cfg.parts_op, e.error_id())));
@@ -264,7 +264,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
             }
         }
     }
-    drop_uploads("repeated duplicates", ups.iter().map(|(_, u)| u.size));
+    drop_uploads("unpack", "repeated duplicates", ups.iter().map(|(_, u)| u.size));
     Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))))
 }
 
@@ -703,11 +703,15 @@ mod tests {
         let (m, c, cfg, work) = setup(&z);
         m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"a.txt","id":"old"}]}}"#);
         m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"b.txt","id":"p2"}]}"#);
-        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let (out, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &job()));
+        assert_eq!(out, Outcome::Done);
+        assert_eq!(said, ["unpack: ticket forgotten: dms.duplicate_part; 1 bytes"]);
         let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
         assert_eq!(adds.len(), 2);
         assert_eq!(adds[1]["parts"].as_array().unwrap().len(), 1);
         assert_eq!(adds[1]["parts"][0]["path"], "b.txt");
+        assert!(adds.iter().flat_map(|a| a["parts"].as_array().unwrap()).all(|p| p["ticket"].as_str().unwrap().starts_with("tk_") && p.get("upload").is_none()));
+        assert_eq!(adds[1]["parts"][0]["ticket"], adds[0]["parts"][1]["ticket"], "the rest goes with its tickets");
         assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
         assert!(fin[0]["md"].as_str().unwrap().contains("`old`"));

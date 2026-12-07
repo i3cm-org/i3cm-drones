@@ -960,6 +960,7 @@ dependencies = [
  "flate2",
  "i3cm-core-client",
  "i3cm-text",
+ "i3cm-tickets",
  "i3cm-unpack",
  "i3cm-worker-host",
  "lettre",
@@ -986,6 +987,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "i3cm-core-client",
+ "i3cm-tickets",
  "imap",
  "imap-proto",
  "serde",
@@ -1015,6 +1017,7 @@ name = "i3cm-scan"
 version = "0.2.0"
 dependencies = [
  "i3cm-core-client",
+ "i3cm-tickets",
  "serde",
  "serde_json",
 ]
@@ -1029,6 +1032,14 @@ dependencies = [
  "html5ever 0.35.0",
  "pulldown-cmark",
  "serde",
+]
+
+[[package]]
+name = "i3cm-tickets"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

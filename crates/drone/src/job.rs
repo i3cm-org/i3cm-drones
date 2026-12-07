@@ -7,7 +7,7 @@
 //! Contract (per job, all with the job's lock):
 //! * input op `{id}` → `{worker, task, inputs: [{name, object, text?, sha256?}]}`
 //!   (`sha256`: the content must still have it, else `drone.input_changed`)
-//! * done op `{id, status, upload?, mediaType?, filename?, texts?, metrics?, toolVersion?}` (release)
+//! * done op `{id, status, ticket?, mediaType?, filename?, texts?, metrics?, toolVersion?}` (release)
 //! * fail op `{id, status: "failed" | "retry", errorId, description, error, hint?}` (release;
 //!   `error` is `errorId: description` in one line)
 //!
@@ -118,6 +118,13 @@ pub(crate) fn is_stop(e: &Error) -> bool {
 }
 
 pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
+    // An error text may quote a ticket: never into a log line or a report.
+    let what = &i3cm_tickets::redact(what);
+    let e = match e {
+        Error::Infra(m) => Error::Infra(i3cm_tickets::redact(&m)),
+        Error::Auth { status, error_id, description } => Error::Auth { status, error_id, description: i3cm_tickets::redact(&description) },
+        Error::Refused { status, error_id, description, params, hint } => Error::Refused { status, error_id, description: i3cm_tickets::redact(&description), params, hint: i3cm_tickets::redact(&hint) },
+    };
     match e {
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
@@ -244,9 +251,14 @@ fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
         let p = dir.join("out.bin");
         std::fs::write(&p, &b.bytes).map_err(|e| Step::Infra(format!("work file: {e}")))?;
         let sha = i3cm_core_client::sha256_file(&p).map_err(|e| Step::Infra(e.to_string()))?;
-        let up = client.upload(&p, &sha, Some(&b.media_type), Some(&b.name), None, &mut |_| {}).map_err(|e| infra_or_fail(e, "upload"))?;
+        let up = client.upload(&p, &sha, Some(&b.media_type), Some(&b.name), None, &mut |_| {}).map_err(|e| {
+            if let Error::Infra(m) = &e {
+                i3cm_tickets::interrupted("job", m, b.bytes.len() as u64);
+            }
+            infra_or_fail(e, "upload")
+        })?;
         tickets.push(up.size);
-        body.insert("upload".into(), json!(up.ticket));
+        body.insert("ticket".into(), json!(up.ticket));
         body.insert("mediaType".into(), json!(b.media_type));
         body.insert("filename".into(), json!(b.name));
     }
@@ -302,7 +314,7 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
 
 /// Uploads the files of a container's entries; forgets the tickets it got
 /// when one fails. Gives `(entry index, ticket)` for each.
-pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Path, which: &[usize]) -> Result<Vec<(usize, Uploaded)>, Step> {
+pub(crate) fn upload_entries(client: &Client, who: &str, r: &i3cm_unpack::Report, dir: &Path, which: &[usize]) -> Result<Vec<(usize, Uploaded)>, Step> {
     let mut done: Vec<(usize, Uploaded)> = Vec::new();
     for &i in which {
         let e = &r.entries[i];
@@ -310,7 +322,10 @@ pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Pat
         match client.upload(&dir.join(f), sha, Some(&e.media_type), Some(&e.name), None, &mut |_| {}) {
             Ok(u) => done.push((i, u)),
             Err(err) => {
-                drop_uploads("another upload of the same call failed", done.iter().map(|(_, u)| u.size));
+                if let Error::Infra(m) = &err {
+                    i3cm_tickets::interrupted(who, m, e.size);
+                }
+                drop_uploads(who, "another upload of the same call failed", done.iter().map(|(_, u)| u.size));
                 return Err(infra_or_fail(err, "upload"));
             }
         }
@@ -322,9 +337,9 @@ pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Pat
 /// ticket back: it expires by itself and counts against the account's
 /// staging space until then. One line per ticket with the cause and the
 /// size in bytes, never the ticket itself.
-pub(crate) fn drop_uploads(why: &str, sizes: impl Iterator<Item = u64>) {
+pub(crate) fn drop_uploads(who: &str, why: &str, sizes: impl Iterator<Item = u64>) {
     for size in sizes {
-        eprintln!("ticket forgotten: {why}; {size} bytes");
+        i3cm_tickets::forgotten(who, why, size);
     }
 }
 
@@ -352,13 +367,13 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, input: &Value,
         return Err(Step::Fail(Fail { retry: id == "unpack.crashed", ..fail(&id, note) }));
     }
     let which: Vec<usize> = (0..r.entries.len()).collect();
-    let ups = upload_entries(client, &r, &out, &which)?;
+    let ups = upload_entries(client, "job", &r, &out, &which)?;
     tickets.extend(ups.iter().map(|(_, u)| u.size));
     let parts: Vec<Value> = ups
         .iter()
         .map(|(i, u)| {
             let e = &r.entries[*i];
-            json!({"upload": u.ticket, "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
+            json!({"ticket": u.ticket, "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
         })
         .collect();
     let outcome = match r.outcome {
@@ -456,7 +471,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
             // idempotency.in_progress the op may still run or have
             // committed: nothing is said about them.
             if matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") || matches!(&res, Err(e) if crate::unpack::not_run(e)) {
-                drop_uploads(&format!("{} refused", cfg.done_op), tickets.iter().copied());
+                drop_uploads("job", &format!("{} refused", cfg.done_op), tickets.iter().copied());
             }
             match res {
                 Ok(()) => {
@@ -467,7 +482,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
                     return Outcome::Done;
                 }
                 Err(e @ (Error::Refused { .. } | Error::Auth { .. })) => Err(infra_or_fail(e, &cfg.done_op)),
-                Err(e) => Err(Step::Infra(format!("{}: {e:?}", cfg.done_op))),
+                Err(e) => Err(Step::Infra(i3cm_tickets::redact(&format!("{}: {e:?}", cfg.done_op)))),
             }
         }
         Err(s) => Err(s),
@@ -494,7 +509,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
                 }
             }
             let status = if f.retry { "retry" } else { "failed" };
-            let description: String = f.description.chars().take(2000).collect();
+            let description: String = i3cm_tickets::redact(&f.description).chars().take(2000).collect();
             // `error` for modules that keep one line (mail:sent's sendError).
             let mut body = json!({"id": job.object, "status": status, "errorId": f.error_id, "description": description, "error": format!("{}: {description}", f.error_id)});
             if let Some(h) = f.hint {
@@ -515,12 +530,12 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
                 }
                 Err(e) if is_stop(&e) => {
                     let _ = client.release_lock(&job.lock);
-                    Outcome::Stop(format!("{}: {e}", cfg.fail_op))
+                    Outcome::Stop(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
                 }
                 Err(e) => {
                     let _ = client.release_lock(&job.lock);
                     let denied = if i3cm_core_client::is_denied(&e) { DENIED } else { "" };
-                    Outcome::Infra(format!("{denied}{}: {e:?}", cfg.fail_op))
+                    Outcome::Infra(i3cm_tickets::redact(&format!("{denied}{}: {e:?}", cfg.fail_op)))
                 }
             }
         }
@@ -872,7 +887,10 @@ mod tests {
         assert_eq!(b["id"], "j1");
         assert_eq!(b["status"], "done");
         assert_eq!(b["sha256"], json!(i3cm_worker_host::package::sha256_hex(b"Hallo Vorlage")), "echoed");
-        assert!(b["upload"].as_str().is_some_and(|u| !u.is_empty()), "{b}");
+        assert!(b["ticket"].as_str().is_some_and(|u| u.starts_with("tk_")), "{b}");
+        assert!(b.get("upload").is_none(), "{b}");
+        assert!(!m.assembled(b["ticket"].as_str().unwrap()).is_empty());
+        assert!(m.log().iter().any(|l| l.starts_with("POST /upload/t1?single=1") && l.contains("filename=")), "{:?}", m.log());
         let log = m.log();
         let store = log.iter().find(|l| l.contains("/ops/store")).unwrap();
         assert!(store.contains("lock=L1") && store.contains("release=true"), "{store}");
@@ -973,11 +991,28 @@ mod tests {
             m.answer("DELETE /v1/locks/L1", 200, "{}", false);
             m
         };
-        for (st, id) in [(409, "tpl.template_changed"), (400, "mail.kernel_too_old"), (503, "server.busy"), (409, "idempotency.in_progress")] {
+        // refused: the ticket is forgotten with a line; may still run: nothing said
+        for (st, id, lines) in [(409, "tpl.template_changed", 1), (400, "mail.kernel_too_old", 1), (503, "server.busy", 0), (409, "idempotency.in_progress", 0)] {
             let m = setup(st, id);
-            run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
+            let (_, said) = i3cm_tickets::capture(|| run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()));
             assert_eq!(back(&m), 0, "{id}");
+            assert_eq!(said.len(), lines, "{id}: {said:?}");
+            assert!(said.iter().all(|l| l.starts_with("job: ticket forgotten: tpl:store refused; ") && l.ends_with(" bytes") && !l.contains("tk_")), "{said:?}");
         }
+    }
+
+    #[test]
+    fn a_ticket_in_an_error_text_never_reaches_the_fail_op() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let m = Mock::start();
+        let work = std::env::temp_dir().join(format!("job-test-redact-{}", std::process::id()));
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+        m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "tpl.bad_file", "description": "file of tk_abc unreadable", "hint": "see tk_abc"}"#, false);
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.bad_file".into()));
+        let f = String::from_utf8(m.bodies("POST /v1/modules/tpl/ops/fail")[0].clone()).unwrap();
+        assert!(!f.contains("tk_abc") && f.contains("tk_[redacted]"), "{f}");
     }
 
     #[test]
@@ -1007,7 +1042,7 @@ mod tests {
         let parts = b["parts"].as_array().unwrap();
         assert_eq!(parts.iter().map(|p| p["filename"].as_str().unwrap()).collect::<Vec<_>>(), ["Report März.pdf", "evil.txt", "Weitergeleitet.tnef"]);
         assert_eq!(parts[2]["mediaType"], "application/vnd.ms-tnef");
-        assert!(parts.iter().all(|p| p["upload"].as_str().unwrap().starts_with("tk_") && p["sha256"].as_str().unwrap().len() == 64));
+        assert!(parts.iter().all(|p| p["ticket"].as_str().unwrap().starts_with("tk_") && p.get("upload").is_none() && p["size"].as_u64().is_some() && p["sha256"].as_str().unwrap().len() == 64));
         assert_eq!(b["body"]["md"], "Hallo ä\nWelt");
         assert!(b["toolVersion"].as_str().unwrap().starts_with("i3cm-unpack "));
         assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")), "{:?}", m.log());
