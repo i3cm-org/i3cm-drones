@@ -42,5 +42,5 @@ code, not guaranteed, and await the kernel's confirmation.
 
 A repeat after a break no longer always replays; beyond the stored body, safety rests on the
 modules' duplicate checks. That those checks are atomic, also for concurrent calls, is an
-assumption still to be confirmed by the modules. Orphan tickets use staging space until they
+assumption the modules still have to confirm. Orphan tickets use staging space until they
 expire.
