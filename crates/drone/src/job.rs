@@ -13,7 +13,7 @@
 //!
 //! An infrastructure failure releases the lock and writes nothing; so do the
 //! passing refusals of the core ([`PASSING`]: `lock.held`, `order.retry`,
-//! `version.changed`). Any other refusal (4xx) of the input or the done op is
+//! `version.changed`, `idempotency.conflict`, `ticket.invalid`, …). Any other refusal (4xx) of the input or the done op is
 //! the job's failure and goes to the fail op; a 409 of the fail op (not a
 //! passing one) means the job is closed already: it counts as done.
 
@@ -107,7 +107,10 @@ pub(crate) enum Step {
 /// Refusals of the core that pass: a lock someone holds (a reference locks
 /// both ends), an order to repeat, a version that moved on. They never fail
 /// a job; the lease goes back and the job comes again.
-pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress"];
+/// `idempotency.conflict` and `ticket.invalid` belong here too: a conflict is
+/// no proof that the op ran, and an invalid ticket is fixed by a new attempt
+/// with new uploads (under a new lock, so a new key).
+pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress", "idempotency.conflict", "ticket.invalid"];
 
 /// Prefix of an infrastructure outcome that is a refusal of rights on one job.
 pub(crate) const DENIED: &str = "rights refused: ";
@@ -998,6 +1001,24 @@ mod tests {
             assert_eq!(back(&m), 0, "{id}");
             assert_eq!(said.len(), lines, "{id}: {said:?}");
             assert!(said.iter().all(|l| l.starts_with("job: ticket forgotten: tpl:store refused; ") && l.ends_with(" bytes") && !l.contains("tk_")), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_conflict_or_an_invalid_ticket_on_the_done_op_is_no_failure() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-conflict-{}", std::process::id()));
+        for id in ["idempotency.conflict", "ticket.invalid"] {
+            let m = Mock::start();
+            m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+            m.answer("POST /v1/modules/tpl/ops/store", 409, &json!({"error_id": id}).to_string(), false);
+            m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+            m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+            let (o, said) = i3cm_tickets::capture(|| run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()));
+            assert!(matches!(o, Outcome::Infra(_)), "{id}: {o:?}");
+            assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty(), "{id}: no fail op");
+            assert_eq!(said.len(), 1, "{id}: {said:?}");
         }
     }
 
