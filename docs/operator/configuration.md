@@ -165,7 +165,8 @@ Details: [egress.md](egress.md).
 
 ```
 i3cm-scan --dir D --source ID --server URL --token-file F --state S
-          [--receipt DIR] [--watch SECONDS] [--settle SECONDS] [--max N] [--dry-run]
+          [--receipt DIR] [--watch SECONDS] [--settle SECONDS] [--max N]
+          [--max-uploads 3] [--dry-run]
 ```
 
 | Flag | Default | Meaning |
@@ -179,6 +180,7 @@ i3cm-scan --dir D --source ID --server URL --token-file F --state S
 | `--watch SECONDS` | — (one round) | repeat rounds with this pause, at least 5 |
 | `--settle SECONDS` | 30 | a file changed more recently waits for a later round |
 | `--max N` | unlimited | files handled per round |
+| `--max-uploads N` | 3 | new uploads of one file in 24 hours, at least 1 |
 | `--dry-run` | off | read and classify, write nothing to the core or the state |
 
 | Code | Meaning |
@@ -193,7 +195,8 @@ i3cm-scan --dir D --source ID --server URL --token-file F --state S
 i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
           (--target-mailbox ID | --room ID | --mailboxes FILE --mailbox NAME)
           [--folder F]... | [--folders all [--include-trash]]
-          [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run] [--new-only]
+          [--max N] [--batch 20] [--max-bytes BYTES] [--max-uploads 3]
+          [--dry-run] [--new-only]
 ```
 
 | Flag | Default | Meaning |
@@ -210,6 +213,7 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 | `--max N` | unlimited | messages handled per run |
 | `--batch N` | 20 | messages per IMAP fetch (and at most 64 MiB) |
 | `--max-bytes BYTES` | unlimited | stop the run once this many message bytes were handled |
+| `--max-uploads N` | 3 | new uploads of one message in 24 hours, at least 1 |
 | `--dry-run` | off | connect and read, import nothing |
 | `--new-only` | off | leave what a folder held at the first such run, take only later messages |
 

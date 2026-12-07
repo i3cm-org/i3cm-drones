@@ -214,6 +214,9 @@ See [operator/README.md](operator/README.md) and [operator/manifest.md](operator
 Version 0.2 needs kernel 0.12 and speaks only pickup tickets; on an older kernel it stops
 (`upload.kernel_too_old`; [decision 0013](decisions/0013-pickup-tickets-without-dual-mode.md)).
 The core client comes from the kernel repository (`i3cm-core-client`, pinned to a commit).
+The importers keep each pickup ticket in their state file until an answer settles it, so a
+repeat after a lost answer sends the same body under the same key; see
+[operator/importers.md](operator/importers.md).
 
 ## Planned
 

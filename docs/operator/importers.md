@@ -23,6 +23,19 @@ Both share these rules:
   item; a retry after a break sends the same body under the same key
   ([decision 0015](../decisions/0015-idempotency-with-pickup-tickets.md)). Beyond the core's replay window, the
   modules' own duplicate checks (`dms.duplicate`, `mail.duplicate`) catch a repeat.
+* **Tickets in the state file.** Every pickup ticket is written to the item's entry as soon as its
+  upload returns it, before the call that names it. After a lost answer the next try sends the
+  same body (same ticket, same key) and uploads nothing new. The entry has the status `pending`
+  while it holds tickets; `retry_at` (seconds since 1970) holds it back until then.
+* **Answers that need another try.** `ticket.invalid`: the tickets are forgotten, the item is
+  uploaded anew and sent under the same key, once per round; a second `ticket.invalid` leaves it
+  `pending` for the next round. `idempotency.conflict` books nothing: the entry keeps its
+  tickets, waits 15 minutes and is then sent under a second key (`second_key`); another conflict
+  waits a day. An item is uploaded anew at most `--max-uploads` times (default 3) in 24 hours
+  (`uploads` keeps the start times); beyond that it waits.
+* **Log lines.** Every ticket given up is logged as `<importer>: ticket forgotten: <cause>; <n>
+  bytes`, every interrupted upload as `<importer>: upload interrupted: <cause>; <n> bytes`. The
+  ticket itself never appears in a log line, a note or the state file's notes.
 * **Stops.** A refusal that holds for every item (401, 403, `rights.denied`, an inactive module)
   stops the run with exit code 1, and so do five equal failures in a row. Network and server
   trouble end the round with nothing booked as done; the next run continues.
@@ -53,6 +66,7 @@ that is new, changed (size or modification time) or failed before, once it has n
 | `duplicate` | `dms.duplicate`; `document` names the existing one |
 | `skipped` | empty file, larger than 16 GiB, unknown media type, or a final refusal (`upload.too_large`, `dms.bad_params`, `dms.unsupported_media_type`, `content.bad_media_type`) |
 | `failed` | any other refusal; tried again in the next round |
+| `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at` |
 
 The state file names its scan source; a state file of another source is refused. With
 `--receipt DIR` an imported or duplicate file is moved there, keeping its relative path and never
@@ -120,6 +134,10 @@ Only IMAPS with certificate check is supported; an entry with `"tls": false` is 
   space until it expires. Whether the mail module should consume it is under discussion with that
   module.
 * A message above 512 MiB is kept as `deferred` and tried again on every run.
+* Until an answer settles it, the message's entry holds `held`: the tickets (`ticket`,
+  `stripped`, `parts`), and `folder`, `flags` and `received_at` as first sent, so a repeat sends the
+  same body even when the flags changed in between. An interrupted run uploads only the tickets
+  still missing.
 
 With `--room` (older mail contract) the original goes as base64 (`{room, base64, receivedAt}`) up
 to 25 MiB; larger messages are `deferred`.
@@ -131,6 +149,7 @@ to 25 MiB; larger messages are `deferred`.
 | `skipped` | `mail.too_many_parts`, `mail.too_large`, or a dry run |
 | `deferred` | larger than the target takes |
 | `failed` | any other refusal; tried again on every run |
+| `pending` | holds tickets, or waits for its `retry_at` (conflict, upload limit) |
 
 The account's staging limits (`upload.staging_full`, `ticket.too_many`) are infrastructure:
 the run ends and continues later. Each run prints one JSON line with counts, bytes and messages
