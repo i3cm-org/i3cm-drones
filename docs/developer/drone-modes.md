@@ -65,7 +65,7 @@ downloaded; dms gets `skipped`.
 | `pages`, `chars`, `tables` | `--metrics fields` | the verdict's figures |
 | `note` | when not empty | at most 500 characters; with `--metrics note` (default) it starts with `pages=…; chars=…; tables=…` |
 | `md`, `mdplain` | `ok`, and `poor` on the last rung | the texts; links and images to `data:`, `javascript:`, `vbscript:` removed |
-| `images` | with `md`, when the tool extracted images | `[{upload, mediaType, name}]`; PNG, JPEG, GIF, WebP only |
+| `images` | with `md`, when the tool extracted images | `[{ticket, mediaType, name}]`; PNG, JPEG, GIF, WebP only |
 
 Images are uploaded first, each as a pickup ticket with its media type and name, at most 50 per rendition, named `img-001.<ext>` in the order `md` first refers to them, and every
 reference becomes `images/<name>/<name>`. Images beyond the 50th are not uploaded, and their
@@ -135,7 +135,7 @@ step has an idempotency key from the job, its lock and the step.
 | Operation | Request | Answer |
 |---|---|---|
 | input | `{"id": "<job>"}` | `{"worker": "<name>", "task": <JSON or string>, "inputs": [{"name", "object", "text"?, "sha256"?}]}` |
-| done | `{"id", "status": "<done-status>", "upload"?, "mediaType"?, "filename"?, "texts"?, "metrics"?, "toolVersion", "note"?, "warnings"?, "sha256"?}` | any 2xx |
+| done | `{"id", "status": "<done-status>", "ticket"?, "mediaType"?, "filename"?, "texts"?, "metrics"?, "toolVersion", "note"?, "warnings"?, "sha256"?}` | any 2xx |
 | fail | `{"id", "status": "failed" \| "retry", "errorId", "description", "error", "hint"?}` | any 2xx |
 
 * `worker` must be the worker this drone runs (`drone.worker_mismatch` otherwise); a send job may
@@ -227,7 +227,7 @@ mail once, when the send is released, and stores it.
 in an [extract child](#extract-child) with at most 50 parts, 64 MiB each, 256 MiB together.
 
 The done operation carries `sha256` (of the TNEF input), `outcome` (`ok`, `partial`, `skipped`),
-`parts` (`[{upload, filename, mediaType, size, sha256}]`; an embedded message is one part of type
+`parts` (`[{ticket, filename, mediaType, size, sha256}]`; an embedded message is one part of type
 `application/vnd.ms-tnef`), `body` (`{"md": …}`: the compressed RTF, encapsulated HTML or text
 body as Markdown), `note` and `toolVersion` (`i3cm-unpack <version>`). A broken file is `failed`
 with its reason (for example `tnef.broken`); a crash of the child is reported as `retry`.
@@ -247,9 +247,10 @@ Per archive, under its lock:
    the lock goes back without a report.
 2. **Extract** in a child process (below).
 3. **Parts** go in groups of at most `--batch` (default and maximum 50) through `--parts-op`
-   (default `dms:addParts`): `{id, parts: [{upload, mediaType, path, size}], tool, toolVersion,
+   (default `dms:addParts`): `{id, parts: [{ticket, mediaType, path, size}], tool, toolVersion,
    contentHash}`. Parts that exist already (`409 dms.duplicate_part`, `params.existing`) are left
-   out and the rest sent again. `version.changed`, `order.retry` and `tenant.busy` are repeated
+   out and the rest sent again with their tickets; the tickets of the left-out parts are forgotten
+   with a log line each. `version.changed`, `order.retry` and `tenant.busy` are repeated
    under the same lock. New content (`dms.content_changed`) gives the lock back without a report.
 4. **Finish** with `--done-op` (default `dms:finishUnpack`): `{id, outcome, tool, toolVersion,
    total, note?, md?, mdplain?, contentHash?}`. `ok`, and `skipped` once entries were read, carry

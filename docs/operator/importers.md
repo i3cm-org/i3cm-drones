@@ -44,8 +44,8 @@ that is new, changed (size or modification time) or failed before, once it has n
 | Step | What |
 |---|---|
 | media type | from the first bytes (PDF, TIFF, JPEG, PNG, WebP, GIF; BMP only with the extension `.bmp`), else from the extension checked against the content (DOCX, XLSX, PPTX, ODT, ODS, ODP, DOC, XLS, PPT, RTF), else from the extension (TXT, MD, CSV, HTML); otherwise `skipped` |
-| upload | key from `i3cm-scan`, `upload`, source, SHA-256; an interrupted upload is resumed with the missing parts only (same content only) |
-| import | `dms:import {upload, mediaType, filename, source}`, key from `i3cm-scan`, `v1`, source, SHA-256 |
+| upload | with media type and file name, no key; an interrupted session is resumed with the missing parts only (same content only) |
+| import | `dms:import {ticket, mediaType, filename, source}`, key from `i3cm-scan`, `v1`, source, SHA-256; on `dms.duplicate` the ticket is forgotten with a log line |
 
 | Status in the state file | When |
 |---|---|
@@ -110,14 +110,15 @@ Only IMAPS with certificate check is supported; an entry with `"tls": false` is 
 
 ### Target mailbox
 
-`mail:import {mailbox, upload, receivedAt, folder, flags}`: every original goes as an upload.
+`mail:import {mailbox, ticket, receivedAt, folder, flags}`: every original goes as a pickup ticket.
 
 * A message above 16 MiB also goes as a `stripped` copy (the bodies of leaf parts above 4 MiB left
   empty, every header kept) and those parts decoded, by their MIME path in IMAP style (`1`, `1.2`,
-  `2.1.3`): `parts: [{part, upload, size, sha256}]`. A large part inside an attached mail cuts the
-  whole attached mail. The importer does not delete the `stripped` upload; it counts against the
-  account's open uploads until it expires. Whether the mail module should consume it is under
-  discussion with that module.
+  `2.1.3`): `parts: [{part, ticket, size, sha256}]`; `stripped` names the copy's ticket. A large
+  part inside an attached mail cuts the whole attached mail. Mail reads the `stripped` copy without
+  consuming its ticket: the importer forgets it with a log line, and it uses the account's staging
+  space until it expires. Whether the mail module should consume it is under discussion with that
+  module.
 * A message above 512 MiB is kept as `deferred` and tried again on every run.
 
 With `--room` (older mail contract) the original goes as base64 (`{room, base64, receivedAt}`) up

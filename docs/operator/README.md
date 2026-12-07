@@ -84,6 +84,24 @@ start: then use one runner per drone and tenant.
 | no Docker socket in any drone or tool container | drones never start containers |
 | a container user namespace with fewer than 65,536 UIDs | keep the task UIDs inside it (`I3CM_RUNNER_UID_BASE`) |
 
+## Pickup tickets in the log
+
+Drones and importers hand over files as pickup tickets (kernel 0.12). The kernel has no way to take
+a ticket back, so a ticket no operation took uses the account's staging space until it expires.
+Each such ticket gets one log line on standard error, with the cause and the size, never the
+ticket itself:
+
+```
+core: ticket forgotten: dms:render refused; 20480 bytes
+i3cm-imap: ticket forgotten: stripped copy, read by mail without consuming; 812 bytes
+i3cm-scan: upload interrupted: infrastructure: …; 1048576 bytes
+```
+
+`upload interrupted` marks an upload whose answer was lost: the kernel may hold a ticket the drone
+never learnt. Summing the sizes of these lines accounts for the staging space a drone leaves
+behind. Error texts are cleaned before they reach a log line, a note or a module: any `tk_…` or
+upload token in them becomes `tk_[redacted]`.
+
 ## The image
 
 `ghcr.io/i3cm-org/i3cm-drone` is built from `deploy/Containerfile` by
