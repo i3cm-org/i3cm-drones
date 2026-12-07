@@ -22,7 +22,7 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 
 Helpers for i3cm: a static runner that drives unmodified official tool images, a generic drone frame, and workers for tools such as OCRmyPDF and docling.
 
-Status: 0.1.5. Licensed under Apache-2.0. Works with kernel 0.11 (0.11.1 for deleting unassigned uploads).
+Status: 0.2.0. Licensed under Apache-2.0. Works with kernel 0.12 or later and hands over files as pickup tickets only; kernel 0.11 is served by the 0.1.x releases.
 
 **Documentation:** [docs/](docs/README.md) holds the reference: architecture, operator and tenant administrator guides, developer references and the design decisions. Where this README and `docs/` differ, `docs/` is the more precise.
 
@@ -52,12 +52,11 @@ Workers: `ocrmypdf` (scans and images via `img2pdf`, with the text layer of digi
 | `i3cm-drone --mode unpack` | archives of `@dms:needsUnpack` become parts of the archive: ZIP (with ZIP64, deflate64), tar, tar.gz, and gzip as one packed file; 7z and RAR are `skipped` (`archive.unsupported`), as are ZIPs that are documents (OOXML, ODF, EPUB: `archive.office`) or programs (JAR: `archive.program`). Parts go in groups of 50 through `dms:addParts` with the lock held (existing ones, `dms.duplicate_part`, are left out); `dms:finishUnpack` closes with the table of contents as `md`. Per archive at most 1000 files (less what the archives above made), 1 GiB read, 512 MiB per entry, and never more than the whole tree of the outermost archive has left of dms's 10,000 parts and 4 GiB; an archive with two archives above it is not unpacked (`archive.too_deep`); while the outermost archive is still `partial`, the lock goes back without a report; `version.changed` is repeated under the same lock. A finish refused for good goes once more without the table of contents, then as `failed` (`skipped` once the archive has parts). Once the archive has parts, it always gets its finish: a failure after that ends as `skipped` (`drone.interrupted`; `failed` is for a broken archive), and a finish that does not get through is repeated for some minutes, then kept in the work directory (from the first part on, as `skipped` should the drone be killed) and sent under a new lock at the start of every round until it does; `contentHash` goes with every call (dms 0.4.3), and new content (`dms.content_changed`) gives the lock back without a report |
 | `crates/unpack` | reads TNEF, ZIP, tar and gzip entry by entry within limits counted while reading; entries are written under running numbers, never under a path from the container; paths become cleaned labels (`/` only, no leading `/`, drive or UNC prefix, `..` as `_`, no control characters, at most 1024 bytes, unique within the container) |
 | `workers/mdplain` | worker component `mdplain` (wasm32-wasip2), built on `i3cm-text`; `workers/testkit` is a test component for the host |
-| `crates/core-client` | client for the i3cm core as drones use it: uploads with resume, idempotent calls, error classes, locks by filter, events |
 | `crates/scan-import` | `i3cm-scan`: scan folder → upload → `dms:import`; read-only with a state file, or with a receipt folder |
 | `crates/egress` | `i3cm-egress`: the way out of a drone network and the relay to the core, static; see *Egress* |
 | `crates/imap-import` | `i3cm-imap`: mailbox folders, read-only (EXAMINE, BODY.PEEK) → `mail:import`; resumes after an abort |
 
-From the core repository [`i3cm-org/i3cm-base`](https://github.com/i3cm-org/i3cm-base) (over HTTPS, pinned to a commit): `i3cm-text`, the `md` → `mdplain` cutter, the verdict on a rendition (characters per page, replacement characters, empty) and HTML → Markdown, within limits for untrusted HTML. Apart from the core repository, drones depend on no other repository.
+From the core repository [`i3cm-org/i3cm-base`](https://github.com/i3cm-org/i3cm-base) (over HTTPS, pinned to a commit): `i3cm-core-client`, the client for the core as drones use it (uploads with upload tokens, pickup tickets and resume, idempotent calls, error classes, locks by filter, events; see [docs/developer/core-client.md](docs/developer/core-client.md)), and `i3cm-text`, the `md` → `mdplain` cutter, the verdict on a rendition (characters per page, replacement characters, empty) and HTML → Markdown, within limits for untrusted HTML. Apart from the core repository, drones depend on no other repository.
 
 ## Drone against the core
 

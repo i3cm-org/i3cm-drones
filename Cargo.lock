@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-drone"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "csv",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-egress"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-imap"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "i3cm-core-client",
@@ -994,14 +994,14 @@ dependencies = [
 
 [[package]]
 name = "i3cm-mailpage"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "mail-parser",
 ]
 
 [[package]]
 name = "i3cm-runner"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-scan"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "i3cm-core-client",
  "serde",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-unpack"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "i3cm-worker-host"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "flate2",

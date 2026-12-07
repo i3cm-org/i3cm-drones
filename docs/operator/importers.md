@@ -20,8 +20,8 @@ Both share these rules:
 * `i3cm-imap` writes each upload through a private temporary file next to the state file, again
   with the extension replaced (`imap.json` → `imap.upload.tmp`), and removes it afterwards.
 * **Idempotency from business facts.** Every write carries a key derived from what identifies the
-  item, so on kernel 0.11 a retry after a break never imports twice (for kernel 0.12 see
-  [decision 0015](../decisions/0015-idempotency-with-pickup-tickets.md)). Beyond the core's replay window, the
+  item; a retry after a break sends the same body under the same key
+  ([decision 0015](../decisions/0015-idempotency-with-pickup-tickets.md)). Beyond the core's replay window, the
   modules' own duplicate checks (`dms.duplicate`, `mail.duplicate`) catch a repeat.
 * **Stops.** A refusal that holds for every item (401, 403, `rights.denied`, an inactive module)
   stops the run with exit code 1, and so do five equal failures in a row. Network and server
@@ -131,7 +131,7 @@ to 25 MiB; larger messages are `deferred`.
 | `deferred` | larger than the target takes |
 | `failed` | any other refusal; tried again on every run |
 
-The account's upload limits (`upload.too_many_open`, `upload.staging_full`) are infrastructure:
+The account's staging limits (`upload.staging_full`, `ticket.too_many`) are infrastructure:
 the run ends and continues later. Each run prints one JSON line with counts, bytes and messages
 per minute.
 

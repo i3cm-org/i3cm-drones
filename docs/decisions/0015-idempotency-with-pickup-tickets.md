@@ -1,6 +1,6 @@
 # 0015 — Idempotency with pickup tickets: same body, factual key, bounded re-uploads
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-06
 
 ## Context

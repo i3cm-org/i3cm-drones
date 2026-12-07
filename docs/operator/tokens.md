@@ -61,8 +61,8 @@ rotated). Rotate before the expiry; `GET /v1/drones` shows the number of valid t
 
 ## Planned: token bridge
 
-**Planned for kernel 0.12, not on `main`.** `main` works with kernel 0.11. It is proposed, not
-yet confirmed, that the 0.12 drones stop on an older kernel (`upload.kernel_too_old`).
+**Planned, not built yet.** Version 0.2 already needs kernel 0.12 (pickup tickets) and stops on an
+older kernel (`upload.kernel_too_old`); the bridge handling below is not part of it yet.
 
 Rotation by an administrator (`POST /v1/drones/{id}/rotate-token`) stays as it is, also with
 kernel 0.12: it revokes every other token of the drone at once. The bridge is a second way, used

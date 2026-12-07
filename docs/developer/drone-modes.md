@@ -67,8 +67,7 @@ downloaded; dms gets `skipped`.
 | `md`, `mdplain` | `ok`, and `poor` on the last rung | the texts; links and images to `data:`, `javascript:`, `vbscript:` removed |
 | `images` | with `md`, when the tool extracted images | `[{upload, mediaType, name}]`; PNG, JPEG, GIF, WebP only |
 
-Images are uploaded first (as upload ids; valid for kernel 0.11, see
-[../README.md](../README.md#compatibility-with-the-kernel)), at most 50 per rendition, named `img-001.<ext>` in the order `md` first refers to them, and every
+Images are uploaded first, each as a pickup ticket with its media type and name, at most 50 per rendition, named `img-001.<ext>` in the order `md` first refers to them, and every
 reference becomes `images/<name>/<name>`. Images beyond the 50th are not uploaded, and their
 image constructs (`![alt](…)`) are removed from `md`. The render's idempotency key is built from object,
 content SHA-256, stage, the object's version when it was taken, tool and tool version: a repeat of
@@ -80,9 +79,11 @@ to docling). If dms refuses that (`dms.poor_not_final`, `dms.render_payload_with
 `dms.bad_param`), the drone sends the same result again without texts and images.
 
 **Afterwards.** An object reported `failed` is left alone for 10 minutes: if the filter offers it
-again, its lock is freed at the end of the round so the drone takes the objects behind it. Images
-the render surely did not assign (a refusal) are deleted again (`DELETE /v1/uploads/{id}`); after
-a network error or `idempotency.in_progress` they are left to the core.
+again, its lock is freed at the end of the round so the drone takes the objects behind it. The
+kernel cannot take a ticket back: the tickets of images the render surely did not take (a
+refusal) are forgotten, with one log line each naming the cause and the size
+(`core: ticket forgotten: dms:render refused; 2048 bytes`), and expire. After a network error or
+`idempotency.in_progress` nothing is said about them: the render may still run or have committed.
 
 **Relative floor.** For `textlayer` and `ocrmypdf` an `ok` result with fewer words per page than
 `--relative-floor` (default 0.333) × the median becomes `poor`. The median is `--median-wpp`, or
@@ -330,7 +331,7 @@ The class is decided by `error_id` first, then by status. See
 
 | Class | Examples | Effect |
 |---|---|---|
-| infrastructure | network, 5xx, 408, 429, `server.busy`, `order.retry`, `tenant.busy`, `tenant.syncing`, `upload.too_many_open`, `upload.staging_full` | free the lock, write nothing; the attempt does not count |
+| infrastructure | network, 5xx, 408, 429, `server.busy`, `order.retry`, `tenant.busy`, `tenant.syncing`, `upload.too_many`, `upload.staging_full`, `ticket.too_many` | free the lock, write nothing; the attempt does not count |
 | stop for every object | 401, `auth.*`, `module.inactive`, `module.unknown_operation`, `mail.kernel_too_old`, any refusal of the filter itself | free the lock, stop with exit code 3 |
 | rights on one object | 403, `rights.denied` (sent as 404) | leave the object; 20 distinct objects without a success between stop the drone |
 | refusal of this request | other 4xx | core mode: free the lock and go on; job mode: the job fails |
