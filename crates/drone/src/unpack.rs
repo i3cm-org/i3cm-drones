@@ -202,13 +202,12 @@ enum Batch {
 /// Sends one group of parts; fills `ids` with the parts made or found.
 #[allow(clippy::too_many_arguments)]
 fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&str>, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Batch, Step> {
-    let key = |i: usize, sha: &str| idempotency_key(&["unpack", &job.object, &job.lock, "part", &i.to_string(), sha]);
-    let mut ups = crate::job::upload_entries(client, r, out, &key, which)?;
+    let mut ups = crate::job::upload_entries(client, r, out, which)?;
     for round in 0..3 {
         if ups.is_empty() {
             return Ok(Batch::Done);
         }
-        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"upload": u, "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
+        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"upload": u.ticket, "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
         let k = idempotency_key(&["unpack", &job.object, &job.lock, "parts", &n.to_string(), &round.to_string()]);
         let mut body = json!({"id": job.object, "parts": parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION});
         if let Some(h) = hash {
@@ -236,17 +235,17 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
                 let (dup, rest): (Vec<_>, Vec<_>) = ups.into_iter().partition(|(i, _)| known.contains(&r.entries[*i].name));
                 if dup.is_empty() {
                     // Nothing named that this group holds: not a state to repeat.
-                    drop_uploads(client, "dms.duplicate_part", rest.iter().map(|(_, u)| u.as_str()));
+                    drop_uploads("dms.duplicate_part outside the group", rest.iter().map(|(_, u)| u.size));
                     return Err(Step::Fail(fail("dms.duplicate_part", "the parts op names duplicates outside this group")));
                 }
-                drop_uploads(client, "dms.duplicate_part", dup.iter().map(|(_, u)| u.as_str()));
+                drop_uploads("dms.duplicate_part", dup.iter().map(|(_, u)| u.size));
                 ups = rest;
             }
             Err(e) => {
                 // Refused, or busy (nothing done): the uploads are still ours.
                 let refused = (matches!(&e, Error::Refused { .. } | Error::Auth { .. }) && e.error_id() != "idempotency.in_progress") || not_run(&e);
                 if refused {
-                    drop_uploads(client, &format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.as_str()));
+                    drop_uploads(&format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
                 }
                 if matches!(e.error_id(), "dms.outermost_in_progress" | "dms.archive_waiting" | "dms.container_in_progress") {
                     return Err(Step::Infra(format!("{}: an archive above is still being unpacked ({})", cfg.parts_op, e.error_id())));
@@ -265,7 +264,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
             }
         }
     }
-    drop_uploads(client, "repeated duplicates", ups.iter().map(|(_, u)| u.as_str()));
+    drop_uploads("repeated duplicates", ups.iter().map(|(_, u)| u.size));
     Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))))
 }
 
@@ -656,7 +655,6 @@ mod tests {
         m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, archive.len(), "cd".repeat(32)), false);
         m.answer_bytes("GET /v1/objects/arc/content", 200, archive);
         m.answer("POST /v1/modules/dms/ops/finishUnpack", 200, r#"{"id":"arc","tries":1}"#, false);
-        m.answer("DELETE /v1/uploads/upl_1", 204, "", false);
         let work = std::env::temp_dir().join(format!("i3cm-unpack-mode-{}-{}", std::process::id(), m.base().rsplit(':').next().unwrap()));
         std::fs::create_dir_all(&work).unwrap();
         (m, c, cfg, work)
@@ -692,15 +690,15 @@ mod tests {
         assert!(fin[0]["mdplain"].as_str().is_some());
         // Parts op holds the lock, the finish releases it.
         let log = m.log();
-        assert!(log.iter().filter(|l| l.contains("/ops/addParts")).all(|l| l.contains("lock=lk") && l.ends_with("release=")), "{log:?}");
+        assert!(log.iter().filter(|l| l.contains("/ops/addParts")).all(|l| l.contains("lock=lk") && l.contains("release= ")), "{log:?}");
         assert!(log.iter().any(|l| l.contains("/ops/finishUnpack") && l.contains("release=true")), "{log:?}");
-        assert!(!log.iter().any(|l| l.starts_with("DELETE /v1/uploads/")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("/v1/uploads")), "{log:?}");
         assert!(!work.join("unpack-arc").exists());
         let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn duplicates_are_left_out_and_their_uploads_deleted() {
+    fn duplicates_are_left_out() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
         let (m, c, cfg, work) = setup(&z);
         m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"a.txt","id":"old"}]}}"#);
@@ -710,17 +708,16 @@ mod tests {
         assert_eq!(adds.len(), 2);
         assert_eq!(adds[1]["parts"].as_array().unwrap().len(), 1);
         assert_eq!(adds[1]["parts"][0]["path"], "b.txt");
-        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/upl_1")));
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
         assert!(fin[0]["md"].as_str().unwrap().contains("`old`"));
         let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn too_many_parts_ends_as_limit_and_refusals_delete() {
+    fn too_many_parts_ends_as_limit() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
         let (m, c, cfg, work) = setup(&z);
-        m.answer("DELETE /v1/uploads/upl_2", 204, "", false);
         m.queue("POST /v1/modules/dms/ops/addParts", 422, r#"{"error_id":"dms.too_many_parts","description":"10000 parts"}"#);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
@@ -728,18 +725,18 @@ mod tests {
         assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.limit"));
         // What was read is listed, though no part was made.
         assert!(fin[0]["md"].as_str().unwrap().contains("| a\\.txt | 1 B |"));
-        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count(), 2);
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn infra_on_parts_releases_and_keeps_uploads() {
+    fn infra_on_parts_releases_the_lock() {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         m.answer("POST /v1/modules/dms/ops/addParts", 503, r#"{"error_id":"server.busy"}"#, false);
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Infra(_)));
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
-        assert!(!m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/")));
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lk")));
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -781,12 +778,12 @@ mod tests {
         assert!(m.bodies("GET /v1/objects/arc/content").is_empty());
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lk")));
         let _ = std::fs::remove_dir_all(&work);
-        // Told by the parts op: uploads deleted, lock back, no report.
+        // Told by the parts op: lock back, no report.
         let (m, c, cfg, work) = setup(&z);
         m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.outermost_in_progress"}"#);
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Infra(_)));
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
-        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/upl_1")));
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         let _ = std::fs::remove_dir_all(&work);
     }
 

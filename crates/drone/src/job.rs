@@ -18,7 +18,7 @@
 //! passing one) means the job is closed already: it counts as done.
 
 use crate::wasm::WasmWorker;
-use i3cm_core_client::{idempotency_key, Client, Error, Granted};
+use i3cm_core_client::{idempotency_key, Client, Error, Granted, Uploaded};
 use i3cm_worker_host::{Input, RunError, Tools, Verdict};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -221,7 +221,7 @@ impl Executor<'_> {
 
 /// The result of a worker component for the done op.
 #[allow(clippy::too_many_arguments)]
-fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Tools>, input: &Value, dir: &Path, base: Map<String, Value>, upload_key: &str) -> Result<Value, Step> {
+fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Tools>, input: &Value, dir: &Path, base: Map<String, Value>, tickets: &mut Vec<u64>) -> Result<Value, Step> {
     let inputs = fetch_inputs(client, input["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]), dir)?;
     let task = match &input["task"] {
         Value::Null => "{}".to_string(),
@@ -244,8 +244,9 @@ fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
         let p = dir.join("out.bin");
         std::fs::write(&p, &b.bytes).map_err(|e| Step::Infra(format!("work file: {e}")))?;
         let sha = i3cm_core_client::sha256_file(&p).map_err(|e| Step::Infra(e.to_string()))?;
-        let up = client.upload(&p, &sha, upload_key, None, &mut |_| {}).map_err(|e| infra_or_fail(e, "upload"))?;
-        body.insert("upload".into(), json!(up.id));
+        let up = client.upload(&p, &sha, Some(&b.media_type), Some(&b.name), None, &mut |_| {}).map_err(|e| infra_or_fail(e, "upload"))?;
+        tickets.push(up.size);
+        body.insert("upload".into(), json!(up.ticket));
         body.insert("mediaType".into(), json!(b.media_type));
         body.insert("filename".into(), json!(b.name));
     }
@@ -299,17 +300,17 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
     }
 }
 
-/// Uploads the files of a container's entries; deletes what it uploaded
-/// when one fails. Gives `(entry index, upload id)` for each.
-pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Path, key: &dyn Fn(usize, &str) -> String, which: &[usize]) -> Result<Vec<(usize, String)>, Step> {
-    let mut done: Vec<(usize, String)> = Vec::new();
+/// Uploads the files of a container's entries; forgets the tickets it got
+/// when one fails. Gives `(entry index, ticket)` for each.
+pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Path, which: &[usize]) -> Result<Vec<(usize, Uploaded)>, Step> {
+    let mut done: Vec<(usize, Uploaded)> = Vec::new();
     for &i in which {
         let e = &r.entries[i];
         let (Some(f), Some(sha)) = (e.file.as_deref(), e.sha256.as_deref()) else { continue };
-        match client.upload(&dir.join(f), sha, &key(i, sha), None, &mut |_| {}) {
-            Ok(u) => done.push((i, u.id)),
+        match client.upload(&dir.join(f), sha, Some(&e.media_type), Some(&e.name), None, &mut |_| {}) {
+            Ok(u) => done.push((i, u)),
             Err(err) => {
-                drop_uploads(client, "upload failed", done.iter().map(|(_, u)| u.as_str()));
+                drop_uploads("another upload of the same call failed", done.iter().map(|(_, u)| u.size));
                 return Err(infra_or_fail(err, "upload"));
             }
         }
@@ -317,20 +318,18 @@ pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Pat
     Ok(done)
 }
 
-/// Deletes uploads that no operation took (core 0.11.1); one that was
-/// taken after all (`upload.consumed`) stays.
-pub(crate) fn drop_uploads<'u>(client: &Client, why: &str, ids: impl Iterator<Item = &'u str>) {
-    for u in ids {
-        match client.delete_upload(u) {
-            Ok(()) => {}
-            Err(e) if e.error_id() == "upload.consumed" => {}
-            Err(e) => eprintln!("job: upload {u} not deleted after {why} ({e})"),
-        }
+/// Forgets tickets that no operation took. The core has no way to take a
+/// ticket back: it expires by itself and counts against the account's
+/// staging space until then. One line per ticket with the cause and the
+/// size in bytes, never the ticket itself.
+pub(crate) fn drop_uploads(why: &str, sizes: impl Iterator<Item = u64>) {
+    for size in sizes {
+        eprintln!("ticket forgotten: {why}; {size} bytes");
     }
 }
 
 /// The result of the TNEF reader for `addTnefParts`.
-fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted, input: &Value, dir: &Path, mut body: Map<String, Value>) -> Result<Value, Step> {
+fn tnef_result(client: &Client, ex: &crate::container::Extractor, input: &Value, dir: &Path, mut body: Map<String, Value>, tickets: &mut Vec<u64>) -> Result<Value, Step> {
     use i3cm_unpack::{Kind, Limits, Outcome as O};
     let inputs = fetch_inputs(client, input["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]), dir)?;
     let Some(tnef) = inputs.first() else { return Err(Step::Fail(fail("drone.bad_input", "the job names no input"))) };
@@ -353,13 +352,13 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted,
         return Err(Step::Fail(Fail { retry: id == "unpack.crashed", ..fail(&id, note) }));
     }
     let which: Vec<usize> = (0..r.entries.len()).collect();
-    let key = |i: usize, sha: &str| idempotency_key(&["job", &job.object, &job.lock, "part", &i.to_string(), sha]);
-    let ups = upload_entries(client, &r, &out, &key, &which)?;
+    let ups = upload_entries(client, &r, &out, &which)?;
+    tickets.extend(ups.iter().map(|(_, u)| u.size));
     let parts: Vec<Value> = ups
         .iter()
         .map(|(i, u)| {
             let e = &r.entries[*i];
-            json!({"upload": u, "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
+            json!({"upload": u.ticket, "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
         })
         .collect();
     let outcome = match r.outcome {
@@ -401,15 +400,16 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
     }
     let _keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
-    let r = fetch_input(client, cfg, job).and_then(|input| execute(client, cfg, exec, work, job, &input));
-    finish(client, cfg, exec, job, r)
+    // Sizes of the tickets the body for the done op carries.
+    let mut tickets = Vec::new();
+    let r = fetch_input(client, cfg, job).and_then(|input| execute(client, cfg, exec, work, job, &input, &mut tickets));
+    finish(client, cfg, exec, job, r, &tickets)
 }
 
 /// Runs the executor on a job's input; the body for the done op.
-fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted, input: &Value) -> Result<Value, Step> {
+fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted, input: &Value, tickets: &mut Vec<u64>) -> Result<Value, Step> {
     let dir = work.join(format!("job-{}", job.object));
     let _ = std::fs::create_dir_all(&dir);
-    let key = |op: &str| job_key(job, op);
     let r = (|| -> Result<Value, Step> {
         let own = exec.name();
         let named = input["worker"].as_str();
@@ -426,9 +426,9 @@ fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: 
             }
         }
         match exec {
-            Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), input, &dir, base, &key("upload")),
+            Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), input, &dir, base, tickets),
             Executor::Smtp(sender) => smtp_result(client, sender, &job.object, input, base),
-            Executor::Tnef(ex) => tnef_result(client, ex, job, input, &dir, base),
+            Executor::Tnef(ex) => tnef_result(client, ex, input, &dir, base, tickets),
         }
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -436,7 +436,7 @@ fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: 
 }
 
 /// Reports a job's result (done op or fail op) and releases what is left.
-fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: Result<Value, Step>) -> Outcome {
+fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: Result<Value, Step>, tickets: &[u64]) -> Outcome {
     let key = |op: &str| job_key(job, op);
     let report = |op_name: &str, body: &Value| {
         let (m, op) = split_op(op_name);
@@ -450,24 +450,19 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
     let r = match r {
         Ok(body) => {
             let res = report(&cfg.done_op, &body);
-            // The done op assigns the upload (it is consumed then). When it was
-            // refused, the upload is still ours: delete it, so it does not
-            // count against the open uploads (core 0.11.1; an older core lets
-            // it expire). After a network error or idempotency.in_progress the
-            // op may still run or have committed: leave the upload alone.
-            // The keeper holds the lease meanwhile.
-            // Busy answers come before anything is done: the same.
+            // The done op consumes the tickets. When it was refused, or a
+            // busy answer came before anything was done, they were not
+            // taken: forgotten (they expire). After a network error or
+            // idempotency.in_progress the op may still run or have
+            // committed: nothing is said about them.
             if matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") || matches!(&res, Err(e) if crate::unpack::not_run(e)) {
-                let parts = body["parts"].as_array().into_iter().flatten().filter_map(|p| p["upload"].as_str());
-                drop_uploads(client, &format!("{} refused for {}", cfg.done_op, job.object), body["upload"].as_str().into_iter().chain(parts));
+                drop_uploads(&format!("{} refused", cfg.done_op), tickets.iter().copied());
             }
             match res {
                 Ok(()) => {
-                    // A module may take only some parts (mail leaves parts it
-                    // has already, after a partial run): what it did not take
-                    // is still ours. Taken ones answer upload.consumed.
-                    let parts: Vec<&str> = body["parts"].as_array().into_iter().flatten().filter_map(|p| p["upload"].as_str()).collect();
-                    drop_uploads(client, &format!("{} for {}", cfg.done_op, job.object), parts.into_iter());
+                    // A module may leave parts it has already (after a
+                    // partial run); their tickets expire unused. The answer
+                    // does not say which, so nothing is logged for them.
                     forget();
                     return Outcome::Done;
                 }
@@ -731,7 +726,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                 let input = match fetch_input(client, cfg, &job) {
                     Ok(i) => i,
                     Err(s) => {
-                        let o = finish(client, cfg, &exec, &job, Err(s));
+                        let o = finish(client, cfg, &exec, &job, Err(s), &[]);
                         leases.remove(&job.lock);
                         tally.note(&job, o, t, deadline, stop);
                         continue;
@@ -762,8 +757,9 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                                 eprintln!("job: {} lease lost while queued; not sent", q.job.object);
                                 None
                             } else {
-                                let r = execute(client, cfg, &exec, work, &q.job, &q.input);
-                                let o = finish(client, cfg, &exec, &q.job, r);
+                                let mut tickets = Vec::new();
+                                let r = execute(client, cfg, &exec, work, &q.job, &q.input, &mut tickets);
+                                let o = finish(client, cfg, &exec, &q.job, r, &tickets);
                                 leases.remove(&q.job.lock);
                                 Some(o)
                             };
@@ -964,11 +960,11 @@ mod tests {
     }
 
     #[test]
-    fn the_upload_of_a_refused_result_is_deleted() {
+    fn the_ticket_of_a_refused_result_is_not_sent_back() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
         let work = std::env::temp_dir().join(format!("job-test-upl-{}", std::process::id()));
-        let deletes = |m: &Mock| m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count();
+        let back = |m: &Mock| m.log().iter().filter(|l| l.contains("/v1/uploads")).count();
         let setup = |st: u16, id: &str| {
             let m = Mock::start();
             m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
@@ -977,19 +973,10 @@ mod tests {
             m.answer("DELETE /v1/locks/L1", 200, "{}", false);
             m
         };
-        // refused: the upload is still ours and goes
-        let m = setup(409, "tpl.template_changed");
-        run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
-        assert_eq!(deletes(&m), 1, "{:?}", m.log());
-        // a core too old to assign it: deleted as well, the drone stops
-        let m = setup(400, "mail.kernel_too_old");
-        assert!(matches!(run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Stop(_)));
-        assert_eq!(deletes(&m), 1);
-        // the store may still run or have committed: left alone
-        for (st, id) in [(503, "server.busy"), (409, "idempotency.in_progress")] {
+        for (st, id) in [(409, "tpl.template_changed"), (400, "mail.kernel_too_old"), (503, "server.busy"), (409, "idempotency.in_progress")] {
             let m = setup(st, id);
             run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
-            assert_eq!(deletes(&m), 0, "{id}");
+            assert_eq!(back(&m), 0, "{id}");
         }
     }
 
@@ -1020,16 +1007,14 @@ mod tests {
         let parts = b["parts"].as_array().unwrap();
         assert_eq!(parts.iter().map(|p| p["filename"].as_str().unwrap()).collect::<Vec<_>>(), ["Report März.pdf", "evil.txt", "Weitergeleitet.tnef"]);
         assert_eq!(parts[2]["mediaType"], "application/vnd.ms-tnef");
-        assert!(parts.iter().all(|p| p["upload"].as_str().unwrap().starts_with("upl_") && p["sha256"].as_str().unwrap().len() == 64));
+        assert!(parts.iter().all(|p| p["upload"].as_str().unwrap().starts_with("tk_") && p["sha256"].as_str().unwrap().len() == 64));
         assert_eq!(b["body"]["md"], "Hallo ä\nWelt");
         assert!(b["toolVersion"].as_str().unwrap().starts_with("i3cm-unpack "));
-        // Taken: each upload once more to delete (the core answers
-        // upload.consumed for those the module took; the rest go).
-        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count(), 3, "{:?}", m.log());
-        // Refused (a second TNEF changed the mail meanwhile): all three uploads go.
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")), "{:?}", m.log());
+        // Refused (a second TNEF changed the mail meanwhile): nothing goes back.
         let m = setup(409, r#"{"error_id": "mail.content_changed"}"#);
         run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job());
-        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count(), 3, "{:?}", m.log());
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")), "{:?}", m.log());
         // Not a TNEF after all: skipped, no parts.
         let m = setup(200, "{}");
         m.answer_bytes("GET /v1/objects/o1/content", 200, b"no tnef here, just text");

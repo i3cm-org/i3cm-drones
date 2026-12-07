@@ -275,14 +275,14 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
     // Resume an upload only for the same content.
     let resume = prev.filter(|e| e.sha256 == sha).and_then(|e| e.upload.clone());
     let mut opened: Option<String> = None;
-    let up = match c.upload(path, &sha, &idempotency_key(&["i3cm-scan", "upload", &a.source, &sha]), resume.as_deref(), &mut |id| opened = Some(id.to_string())) {
+    let up = match c.upload(path, &sha, Some(mt), Some(&name), resume.as_deref(), &mut |id| opened = Some(id.to_string())) {
         Ok(u) => u,
         Err(Error::Infra(m)) => return Outcome::Infra(m, opened.or(resume)),
         Err(e @ Error::Auth { .. }) => return Outcome::Stop(e.to_string()),
         Err(e) if FINAL_IDS.contains(&e.error_id()) => return Outcome::Done(Entry { status: Status::Skipped, note: e.to_string(), ..base }),
         Err(e) => return Outcome::Done(Entry { status: Status::Failed, note: e.to_string(), ..base }),
     };
-    let body = json!({"upload": up.id, "mediaType": mt, "filename": name, "source": a.source});
+    let body = json!({"upload": up.ticket, "mediaType": mt, "filename": name, "source": a.source});
     let key = idempotency_key(&["i3cm-scan", "v1", &a.source, &sha]);
     let entry = match c.module_op("dms", "import", &body, &key, None) {
         Ok(r) => Entry {
@@ -572,7 +572,7 @@ mod tests {
         let dir = tmp("auth");
         let st = tmp("auth-state").join("state.json");
         std::fs::write(dir.join("a.pdf"), b"%PDF-1.4 a").unwrap();
-        m.answer("POST /v1/uploads", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
+        m.answer("POST /v1/upload-tokens", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
         let mut state = State::default();
         let r = round(Some(&client(&m)), &args(&dir, &st, &m.base()), &mut state);
         assert!(r.stopped.is_some());
@@ -610,13 +610,18 @@ mod tests {
         let mut state = State::default();
         let r = round(Some(&c), &a, &mut state);
         assert!(r.infra.is_some());
-        let up = state.files["big.pdf"].upload.clone().expect("open upload kept");
+        assert!(state.files["big.pdf"].upload.is_some(), "open session kept");
         m.fail_put_after(u32::MAX);
+        let before = m.log().len();
         let mut state = State::load(&st);
         let r = round(Some(&c), &a, &mut state);
         assert_eq!(r.counts.get("imported"), Some(&1));
-        assert_eq!(m.log().iter().filter(|l| l.starts_with("POST /v1/uploads ")).count(), 1, "opened once");
-        assert_eq!(m.assembled(&up), data);
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("POST /upload/t1/sessions ")).count(), 1, "opened once");
+        let puts: Vec<String> = m.log()[before..].iter().filter(|l| l.starts_with("PUT /upload/t1/sessions/")).cloned().collect();
+        assert_eq!(puts.len(), 3, "only the missing parts again: {puts:?}");
+        assert!(!puts.iter().any(|l| l.contains("/parts/1 ")), "{puts:?}");
+        let b: serde_json::Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/import")[0]).unwrap();
+        assert_eq!(m.assembled(b["upload"].as_str().unwrap()), data);
     }
 
     #[test]

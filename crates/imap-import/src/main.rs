@@ -347,9 +347,9 @@ fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &s
 
 /// Uploads one file of a message from memory through a private temporary
 /// file next to the state; returns the completed handle.
-fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], key: &str) -> Result<(String, String), Error> {
+fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], media_type: Option<&str>) -> Result<(String, String), Error> {
     write_private(tmp, bytes).map_err(|e| Error::Infra(format!("{}: {e}", tmp.display())))?;
-    let r = sha256_file(tmp).map_err(|e| Error::Infra(e.to_string())).and_then(|sha| c.upload(tmp, &sha, key, None, &mut |_| {}).map(|u| (u.id, sha)));
+    let r = sha256_file(tmp).map_err(|e| Error::Infra(e.to_string())).and_then(|sha| c.upload(tmp, &sha, media_type, None, None, &mut |_| {}).map(|u| (u.ticket, sha)));
     let _ = std::fs::remove_file(tmp);
     r
 }
@@ -359,8 +359,8 @@ fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], key: &str) -> Result<(Stri
 /// message key, so a repeat after a break gets the same handles back.
 /// Returns the handle of `stripped`, which mail reads but does not consume:
 /// it counts against the account's open uploads until it expires.
-fn upload_message(c: &Client, tmp: &Path, mkey: &str, raw: &[u8], body: &mut serde_json::Value) -> Result<Option<String>, Error> {
-    let (id, _) = upload_bytes(c, tmp, raw, &idempotency_key(&[mkey, "original"]))?;
+fn upload_message(c: &Client, tmp: &Path, raw: &[u8], body: &mut serde_json::Value) -> Result<Option<String>, Error> {
+    let (id, _) = upload_bytes(c, tmp, raw, Some("message/rfc822"))?;
     body["upload"] = json!(id);
     if raw.len() <= big::ORIGINAL_LIMIT {
         return Ok(None);
@@ -369,11 +369,11 @@ fn upload_message(c: &Client, tmp: &Path, mkey: &str, raw: &[u8], body: &mut ser
     if cut.parts.is_empty() {
         return Ok(None); // nothing to cut: mail answers mail.too_large
     }
-    let (sid, _) = upload_bytes(c, tmp, &cut.stripped, &idempotency_key(&[mkey, "stripped"]))?;
+    let (sid, _) = upload_bytes(c, tmp, &cut.stripped, Some("message/rfc822"))?;
     body["stripped"] = json!(sid);
     let mut parts = Vec::new();
     for p in &cut.parts {
-        let (pid, sha) = upload_bytes(c, tmp, &p.decoded, &idempotency_key(&[mkey, "part", &p.path]))?;
+        let (pid, sha) = upload_bytes(c, tmp, &p.decoded, None)?;
         parts.push(json!({"part": p.path, "upload": pid, "size": p.decoded.len(), "sha256": sha}));
     }
     body["parts"] = json!(parts);
@@ -552,7 +552,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                         let mkey = message_key(&tkey, &def.name, folder, uv, uid);
                         let mut body = import_body(&target, &raw, received, folder, &flags);
                         let up = match target {
-                            Target::Mailbox(_) => upload_message(c, &a.state.with_extension("upload.tmp"), &mkey, &raw, &mut body),
+                            Target::Mailbox(_) => upload_message(c, &a.state.with_extension("upload.tmp"), &raw, &mut body),
                             Target::Room(_) => Ok(None),
                         };
                         let done = match up {
@@ -864,8 +864,8 @@ mod tests {
         c.backoff = Duration::ZERO;
         let tmp = std::env::temp_dir().join(format!("imap-up-{}.tmp", std::process::id()));
         let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
-        assert_eq!(upload_message(&c, &tmp, "k", b"Subject: x\r\n\r\nhi", &mut body).unwrap(), None);
-        assert!(body["upload"].as_str().unwrap().starts_with("upl_"));
+        assert_eq!(upload_message(&c, &tmp, b"Subject: x\r\n\r\nhi", &mut body).unwrap(), None);
+        assert!(body["upload"].as_str().unwrap().starts_with("tk_"));
         assert!(body.get("stripped").is_none() && body.get("parts").is_none());
         assert!(!tmp.exists(), "temporary file removed");
     }
@@ -881,7 +881,7 @@ mod tests {
         let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
         assert!(raw.len() > big::ORIGINAL_LIMIT);
         let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
-        let sid = upload_message(&c, &tmp, "k", raw.as_bytes(), &mut body).unwrap();
+        let sid = upload_message(&c, &tmp, raw.as_bytes(), &mut body).unwrap();
         assert_eq!(sid.as_deref(), body["stripped"].as_str());
         let parts = body["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
