@@ -27,7 +27,7 @@ it fills only what its flags left open:
   workers (outside the job mode); any other name is fetched as `worker:<name>`.
 
 * `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`, `eventsFilter`, `attemptsAttr`,
-  `maxAttempts`, `echoSha256` and `retryIds`: from `config.settings` (the account's free settings,
+  `maxAttempts`, `echoSha256`, `retryIds` and `workOnFrozen`: from `config.settings` (the account's free settings,
   the text `base:settings`, which the kernel delivers there as an object), else from the top of
   `config`. A flag always wins. With `mode` `unpack` and no worker or filter in the entry, the
   drone takes `unpack` and `@dms:needsUnpack`.

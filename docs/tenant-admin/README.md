@@ -62,7 +62,7 @@ at start (`GET /v1/drones/me`) when its flags leave `--filter` or `--worker` ope
 Free settings go into the text `base:settings` of the account (a JSON object). The core refuses
 values that look like credentials (`droneconfig.secret`): credentials stay in files next to the
 drone. The drone reads from it `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`,
-`eventsFilter`, `attemptsAttr`, `maxAttempts`, `echoSha256` and `retryIds`, for example
+`eventsFilter`, `attemptsAttr`, `maxAttempts`, `echoSha256`, `retryIds` and `workOnFrozen`, for example
 `{"mode": "job", "inputOp": "mail:sendInput", "doneOp": "mail:sent"}`. A flag given to the drone
 wins over the setting.
 
