@@ -218,6 +218,19 @@ The importers keep each pickup ticket in their state file until an answer settle
 repeat after a lost answer sends the same body under the same key; see
 [operator/importers.md](operator/importers.md).
 
+**Frozen objects.** Before a drone creates or uploads images or parts it reads `frozen` from the
+object. The text ladder sends only the texts to a frozen object; the unpacker and the TNEF
+executor leave it alone. `--work-on-frozen` (off by default) turns this off for a kind of drone
+whose module makes objects of their own for such results
+([decision 0016](decisions/0016-frozen-objects.md)).
+
+**Skip list.** Objects a drone cannot work on for a while (frozen, texts refused for lack of
+`derive`, `ticket.invalid` twice, a render key that stays taken) go on a skip list kept on disk per
+filter. Listed objects get no upload and no operation; their locks only make the filter hand out
+the objects behind them. A filter that offers a full window of 50 listed objects three rounds in a
+row ends the drone with exit code 5
+([decision 0017](decisions/0017-skip-list-and-exit-code-5.md)).
+
 ## Planned
 
 The following is **planned and not built yet**:
@@ -233,10 +246,6 @@ The following is **planned and not built yet**:
   Rotation by an administrator is unchanged: it revokes the other tokens at once. See
   [decision 0014](decisions/0014-token-bridge-handling.md) and
   [operator/tokens.md](operator/tokens.md#planned-token-bridge).
-* **Frozen objects and a skip list (proposed).** How drones treat objects the kernel has frozen,
-  and a skip list on disk with exit code 5 when a filter offers only skipped objects, are proposed
-  in [decision 0016](decisions/0016-frozen-objects.md) and
-  [decision 0017](decisions/0017-skip-list-and-exit-code-5.md).
 
-The kernel-side parts of these (the client's token swap and the bridge) live in the kernel
+The kernel-side parts of this (the client's token swap and the bridge) live in the kernel
 repository.

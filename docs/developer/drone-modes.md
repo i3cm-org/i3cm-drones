@@ -47,13 +47,15 @@ gets one thread. The drone asks for locks with `POST /v1/locks {"filter", "limit
 (default 600 s, clamped to 10–3600 s) is refreshed at half its time while the work runs. With
 nothing to lock, the drone long-polls the filter's events for at most 55 s; an expired cursor
 (`events.gone`) starts again at the end. `--objects ID,…` works on the named objects only
-(locked by id) and then ends.
+(locked by id, the skip list not used) and then ends. Objects on the
+[skip list](#skip-list) are passed over: the drone asks for its batch plus the length of the list
+in locks (at most 50) and frees the locks on listed objects at the end of the round.
 
 **Preparing the input.** The drone reads the object, downloads its content into
 `<out>/work/<id>.<ext>` and picks the extension from the media type (parameters ignored, case
 ignored). Without a usable type (`application/octet-stream`, or an extension no worker takes),
 the first bytes decide for PDF, PNG, JPEG, GIF, TIFF and WebP. A content above 2 GiB is not
-downloaded; dms gets `skipped`.
+downloaded; dms gets `skipped`. It notes whether the object is `frozen`.
 
 **Writing the result.** `POST /v1/modules/dms/ops/render` with `I3cm-Lock` and
 `I3cm-Lock-Release: true`:
@@ -74,6 +76,27 @@ reference becomes `images/<name>/<name>`. Images beyond the 50th are not uploade
 image constructs (`![alt](…)`) are removed from `md`. The render's idempotency key is built from object,
 content SHA-256, stage, the object's version when it was taken, tool and tool version: a repeat of
 the same attempt replays, a new attempt gets a new key.
+
+**Frozen objects.** A frozen object gets its texts without `images`, and no image is uploaded
+(unless `--work-on-frozen`). Should it freeze between the read and the render, the render is
+refused with `object.frozen` (known by its id, whatever the status): the drone sends once more
+without `images` under a new key and forgets the image tickets with a log line. A refusal of
+rights on a frozen object is logged as `frozen object, texts refused: the profile probably lacks
+derive` and lists the object; when 20 such refusals in a row stop the drone, the line names that
+cause.
+
+**`idempotency.conflict` on the render.** Another body is under the key, done or still running
+(for example a render cut off by a restart of the core). The drone reads the object again:
+
+* a newer version: the object was rendered meanwhile; the lock is freed, nothing is reported;
+* the same version: the same body (the same tickets) once more under a second key, the first one
+  extended by the drone's lock id;
+* a conflict under the second key too: the object goes on the skip list, its tickets are forgotten,
+  the lock is freed. Nothing is ever reported as `failed` for a conflict.
+
+**`ticket.invalid` on the render.** The attempt ends as infrastructure (lock freed, tickets
+forgotten). Twice in a row on one object lists it; on 20 objects in a row without a success in
+between the drone stops (exit code 3).
 
 **Poor on the last rung.** `poor` carries `md` and `mdplain` only where it is the last word for
 the content: `docling`, `convert`, `text`, and `ocrmypdf` for images (not for PDFs, which climb on
@@ -155,11 +178,13 @@ step has an idempotency key from the job, its lock and the step.
 |---|---|---|
 | done | the done operation succeeded, or the fail operation answered 409 with the module's own id (closed before, after a lost answer) | next job |
 | failed | the worker, the executor or a module refusal (4xx) of the input or done operation failed the job | fail operation with `status: "failed"` |
-| retry | `send.transient`, an id in `--retry-ids`, a TNEF extraction that crashed | fail operation with `status: "retry"`; the job stays in the filter; 10 s pause |
+| retry | `send.transient`, an id in `--retry-ids`, a TNEF extraction that crashed, `ticket.invalid` on the done operation for the second time in a row (`drone.ticket_invalid`; the job is also listed) | fail operation with `status: "retry"`; the job stays in the filter; 10 s pause |
+| left alone | TNEF: the job's object is frozen (read before the input, or `object.frozen` on the done operation) | lock released, no extraction, no upload, no operation; the object is listed |
 | infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`, `idempotency.conflict`, `ticket.invalid`; a rights refusal on this job | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
-| stop | a refusal for every job (token, module, `mail.kernel_too_old`, any refusal of the filter itself), or rights refused on 20 distinct jobs without a success between | lock released, nothing written, exit code 3 |
+| stop | a refusal for every job (token, module, `mail.kernel_too_old`, any refusal of the filter itself), rights refused on 20 distinct jobs without a success between, or `ticket.invalid` on 20 jobs in a row | lock released, nothing written, exit code 3 |
 
-The drone's own error ids: `drone.worker_mismatch`, `drone.bad_input` (an input without name or
+The job mode (component and TNEF executors) passes over listed jobs as the core mode does; the
+SMTP lanes do not use the skip list. The drone's own error ids: `drone.ticket_invalid`, `drone.worker_mismatch`, `drone.bad_input` (an input without name or
 object), `drone.input_changed`, `drone.inputs_too_large`, `drone.too_many_outputs` (more than one
 blob), `drone.refused` (a refusal without id), `worker.failed` (verdict `failed`), and the worker
 host's ids (see [workers.md](workers.md#limits-in-a-drone)).
@@ -244,6 +269,11 @@ archive of encrypted entries only is `skipped` (`archive.encrypted`).
 
 Per archive, under its lock:
 
+0. **Frozen.** A frozen archive (read with the object, or `object.frozen` on the parts operation)
+   is left alone unless `--work-on-frozen`: no extraction, no upload, no operation; the lock is
+   freed and the archive listed. On its next offer only its lock is freed. `ticket.invalid` on the
+   parts operation ends the attempt as infrastructure; twice in a row lists the archive, on 20
+   archives in a row the drone stops.
 1. **Place.** The drone follows the `container` references upwards. An archive with two archives
    above it is not unpacked (`archive.too_deep`). While the outermost archive is still `partial`,
    the lock goes back without a report.
@@ -278,6 +308,34 @@ under a new lock at the start of every round until it does. From the first part 
 finish refused for good goes once more without the table of contents, then as a minimal finish
 with the note `drone.finish_refused: <reason>` and the outcome `failed` (`skipped` once the
 archive has parts).
+
+## Skip list
+
+Objects a drone does not work on again for a while, per filter, in
+`<out>/work/skip-<filter>.json` (the filter's `@` dropped, other signs as `_`: `skip-dms_needsUnpack.json`):
+
+| Reason | Kept |
+|---|---|
+| frozen (unpacker, TNEF) | 24 h |
+| texts refused on a frozen object (`derive` missing) | 24 h, in memory only |
+| `ticket.invalid` twice in a row | 4 h |
+| the render key stays taken | 4 h |
+
+At most 10,000 entries; the oldest go first. The file holds ids, reasons and times, never a
+ticket, and is read at start, so a restart neither works on nor uploads for a listed object again.
+It carries a fingerprint over filter, worker, `--work-on-frozen` and the drone account's profiles
+(from `GET /v1/drones/me`; none when the entry cannot be read): when it differs at start, the
+frozen entries are dropped. At start the drone also reads one listed frozen object again; when it
+is no longer frozen, all frozen entries go. Delete the file to empty the list.
+
+Per round the drone asks for the locks it wants plus the length of the list, at most 50. Locks on
+listed objects are freed at the end of the round, so the filter hands out the objects behind them.
+Fewer than 50 locks, all listed, is no work: the drone waits 30 s and asks again. Only a full window
+of 50 locks, all listed, in three rounds in a row ends it with exit code 5 and a line that names
+counts and reasons (for example that the module's filter lacks `_frozen`). Work that lies only
+behind more than 50 listed objects also halts the drone; that is a setup error made visible. A
+supervisor should not restart a drone after exit code 5: a restart without a fix ends the same
+way after three rounds.
 
 ## Extract child
 
@@ -350,7 +408,8 @@ infrastructure three times is given up for this run without being recorded.
 |---|---|
 | 0 | normal end: the queue is done, `--objects` are done, or `--max-minutes` has passed |
 | 2 | bad arguments; token file, trusted keys, worker package or work directory not usable; a start-up request refused, or still failing at the deadline |
-| 3 | stopped on a refusal that holds for every object or job, on rights refused for 20 distinct objects, or because results could not be written |
+| 3 | stopped on a refusal that holds for every object or job, on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
+| 5 | the filter offers only listed objects: a full window of 50, three rounds in a row ([skip list](#skip-list)) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
 
 An extract child exits with 2 on bad arguments or limits it could not set, and with 3 when its

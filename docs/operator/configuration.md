@@ -35,6 +35,7 @@ status, attempts) from the account's free settings (see
 | `--objects ID,ID` | — | core mode: work on these objects only (locked by id), then end; `--filter` is then only shown |
 | `--mode job\|unpack` | core or files | any other value silently means core (or files) mode; see [../developer/drone-modes.md](../developer/drone-modes.md) |
 | `--events-filter @ns:name` | `--filter` | job and unpack mode: the filter whose events wake the drone |
+| `--work-on-frozen` | off (or `workOnFrozen` in the drone's settings) | images, archive parts and TNEF parts go to frozen objects as to any other; only for a module that makes objects of their own for them |
 
 ### Workers of the ladder
 
@@ -110,7 +111,8 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 |---|---|
 | 0 | normal end (queue done, `--objects` done, `--max-minutes` passed) |
 | 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline |
-| 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects, or because results could not be written |
+| 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
+| 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
 
 ## i3cm-runner
