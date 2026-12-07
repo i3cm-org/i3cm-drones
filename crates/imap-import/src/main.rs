@@ -535,7 +535,10 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
                 h.retry_at = Some(h.uploads[0] + DAY);
                 return Import::Done(pend(&h, &format!("{} uploads in 24 hours; deferred", h.uploads.len())));
             }
+            // Counted and saved before the upload starts: a crash loop
+            // cannot leave an upload per start behind.
             h.uploads.push(now);
+            keep(&pend(&h, "uploading"));
         }
         let up = {
             let mut k = |h: &Held| keep(&pend(h, "uploading"));
@@ -652,6 +655,9 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
         }
         Err(Error::Infra(m)) => Import::Infra(redact(&m), None),
         Err(e @ Error::Auth { .. }) => Import::Stop(redact(&e.to_string()), None),
+        // The call under the key still runs after the client's own repeats:
+        // maybe done, maybe not; the same body goes again later.
+        Err(e) if e.error_id() == "idempotency.in_progress" => Import::Infra(redact(&e.to_string()), None),
         Err(e) if i3cm_core_client::is_ticket_invalid(&e) || e.error_id() == "idempotency.conflict" => Import::Again(e),
         // Two imports of the same mail at once: the core's uniqueness check
         // answers the later one (mail 0.4.1); the mail is stored once.
@@ -1199,7 +1205,8 @@ mod tests {
         let Import::Infra(m1, Some(e)) = r else { panic!("infra") };
         assert!(!m1.contains("tk_"));
         assert_eq!(e.status, Status::Pending);
-        assert!(saved.iter().all(|s| s.held.as_ref().unwrap().ticket.is_some()), "the ticket is saved before the call");
+        assert!(saved[0].held.as_ref().unwrap().ticket.is_none(), "first the count of the upload");
+        assert!(saved[1..].iter().all(|s| s.held.as_ref().unwrap().ticket.is_some()), "the ticket is saved before the call");
         // flags changed in the meantime: the body stays as first sent
         m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, true);
         let now_flags = ["\\Seen".to_string(), "\\Answered".to_string()];
@@ -1224,7 +1231,8 @@ mod tests {
         let (r, said) = i3cm_tickets::capture(|| {
             import_message(&c, &tmp, 3, &msg, None, 0, &mut |e| {
                 saved.push(e.clone());
-                if saved.len() == 2 {
+                // the count, the original, the stripped copy: then the third upload breaks
+                if saved.len() == 3 {
                     m.queue("POST /upload/t1", 502, "");
                 }
             })
@@ -1319,6 +1327,35 @@ mod tests {
         // a day after the first two uploads, two more (the third is younger)
         held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), DAY, &mut |_| {}));
         assert_eq!(uploads(&m), 5);
+    }
+
+    #[test]
+    fn in_progress_after_the_clients_repeats_keeps_the_tickets() {
+        let (m, c, tmp) = setup("inprog");
+        m.answer(IMPORT, 409, r#"{"error_id":"idempotency.in_progress"}"#, false);
+        let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {});
+        let Import::Infra(_, Some(e)) = r else { panic!("infrastructure") };
+        assert!(e.status == Status::Pending && e.held.as_ref().unwrap().ticket.is_some());
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, true);
+        let r = import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 10, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        assert_eq!(uploads(&m), 1, "the stored body again");
+        let b = bodies(&m);
+        assert_eq!(b.first(), b.last());
+    }
+
+    #[test]
+    fn the_upload_count_is_saved_before_the_upload() {
+        let (m, c, tmp) = setup("count");
+        m.queue("POST /upload/t1", 502, "");
+        let mut seen = Vec::new();
+        let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |e| {
+            let h = e.held.as_ref().unwrap();
+            seen.push((h.uploads.len(), h.ticket.is_some()));
+        });
+        assert_eq!(seen.first(), Some(&(1, false)), "counted and saved before the upload");
+        let Import::Infra(_, Some(e)) = r else { panic!("infrastructure") };
+        assert_eq!(e.held.unwrap().uploads.len(), 1, "a lost upload counts");
     }
 
     #[test]

@@ -372,11 +372,16 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
             }
             let mut opened: Option<String> = None;
             let resume = e.upload.clone();
+            // Every new upload counts, also one whose answer is lost, and the
+            // count is saved before it starts: a crash loop cannot leave an
+            // upload per start behind. Resuming a session adds no upload.
+            if resume.is_none() {
+                e.uploads.push(now);
+                e.note = "uploading".into();
+                keep(&e);
+            }
             match c.upload(path, &sha, Some(mt), Some(&name), resume.as_deref(), &mut |id| opened = Some(id.to_string())) {
                 Ok(u) => {
-                    if opened.is_some() || resume.is_none() {
-                        e.uploads.push(now);
-                    }
                     e.ticket = Some(u.ticket.into());
                     e.upload = None;
                     e.note.clear();
@@ -384,9 +389,6 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
                 }
                 Err(Error::Infra(m)) => {
                     i3cm_tickets::interrupted("i3cm-scan", &m, size);
-                    if opened.is_some() {
-                        e.uploads.push(now);
-                    }
                     e.upload = opened.or(resume);
                     e.note = "upload interrupted".into();
                     return Outcome::Infra(redact(&m), e);
@@ -409,8 +411,11 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
                 done.duplicate_of = r.body.get("duplicateOf").and_then(|x| x.as_str()).map(String::from);
                 Outcome::Done(done)
             }
-            // Maybe running, maybe done: the same body comes again.
+            // Maybe running, maybe done: the same body comes again. So after
+            // idempotency.in_progress, which the client gives back once its
+            // own repeats are used up.
             Err(Error::Infra(m)) => Outcome::Infra(redact(&m), e),
+            Err(err) if err.error_id() == "idempotency.in_progress" => Outcome::Infra(redact(&err.to_string()), e),
             Err(err @ Error::Auth { .. }) => Outcome::Stop(redact(&err.to_string()), e),
             Err(Error::Refused { error_id, params, .. }) if error_id == "dms.duplicate" => {
                 i3cm_tickets::forgotten("i3cm-scan", "dms.duplicate", size);
@@ -421,6 +426,7 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
             // The call failed and left its key free: a new upload, the same
             // key, once per round.
             Err(err) if i3cm_core_client::is_ticket_invalid(&err) => {
+                i3cm_tickets::forgotten("i3cm-scan", "ticket.invalid", size);
                 e.ticket = None;
                 if renewed {
                     e.note = "ticket.invalid twice; next round".into();
@@ -524,7 +530,7 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
             Outcome::Done(e) => e,
             Outcome::Infra(m, e) => {
                 eprintln!("i3cm-scan: {rel}: server unreachable or the account's staging space full ({m}); round ends, state is saved");
-                if e.ticket.is_some() || e.upload.is_some() {
+                if e.ticket.is_some() || e.upload.is_some() || !e.uploads.is_empty() {
                     save(state, e);
                 }
                 res.infra = Some(m);
@@ -532,7 +538,7 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
             }
             Outcome::Stop(m, e) => {
                 eprintln!("i3cm-scan: {rel}: refused ({m}); stopping, state is saved");
-                if e.ticket.is_some() || e.upload.is_some() {
+                if e.ticket.is_some() || e.upload.is_some() || !e.uploads.is_empty() {
                     save(state, e);
                 }
                 res.stopped = Some(m);
@@ -739,7 +745,8 @@ mod tests {
         let mut state = State::default();
         let r = round(Some(&client(&m)), &args(&dir, &st, &m.base()), &mut state);
         assert!(r.stopped.is_some());
-        assert!(state.files.is_empty());
+        // only the started upload is counted; nothing is booked
+        assert!(state.files.values().all(|e| e.status == Status::Pending && e.uploads.len() == 1 && e.ticket.is_none()));
     }
 
     #[test]
@@ -978,13 +985,64 @@ mod tests {
     }
 
     #[test]
+    fn in_progress_after_the_clients_repeats_keeps_the_ticket() {
+        let (m, dir, st, c) = one_file("inprog");
+        let a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"idempotency.in_progress"}"#, false);
+        let mut state = State::default();
+        let r = round(Some(&c), &a, &mut state);
+        assert!(r.infra.is_some(), "infrastructure, not a refusal");
+        let e = State::load(&st).files["a.pdf"].clone();
+        assert!(e.status == Status::Pending && e.ticket.is_some());
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, true);
+        let mut state = State::load(&st);
+        round(Some(&c), &a, &mut state);
+        assert_eq!(state.files["a.pdf"].status, Status::Imported);
+        assert_eq!(uploads(&m), 1, "the stored body again");
+        let b = import_bodies(&m);
+        assert_eq!(b.first(), b.last());
+    }
+
+    #[test]
+    fn the_upload_count_is_saved_before_the_upload() {
+        let (m, dir, st, c) = one_file("count");
+        let a = args(&dir, &st, &m.base());
+        // a single upload whose answer is lost counts as well
+        m.queue("POST /upload/t1", 502, "");
+        let mut state = State::default();
+        let mut seen = Vec::new();
+        let r = {
+            let p = dir.join("a.pdf");
+            let meta = std::fs::metadata(&p).unwrap();
+            import_one(&c, &a, &p, meta.len(), mtime_of(&meta), None, now(), &mut |e| seen.push((e.uploads.len(), e.ticket.is_some())))
+        };
+        assert_eq!(seen.first(), Some(&(1, false)), "counted and saved before the upload");
+        let Outcome::Infra(_, e) = r else { panic!("infra") };
+        assert_eq!(e.uploads.len(), 1);
+        state.files.insert("a.pdf".into(), e);
+        m.queue("POST /upload/t1", 502, "");
+        round(Some(&c), &a, &mut state);
+        assert!(state.files.values().all(|e| e.uploads.len() == 2), "the next try counts too");
+    }
+
+    #[test]
+    fn an_invalid_ticket_is_logged_as_forgotten() {
+        let (m, dir, st, c) = one_file("tinv-log");
+        m.queue("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"ticket.invalid"}"#);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let mut state = State::default();
+        let (_, said) = i3cm_tickets::capture(|| round(Some(&c), &args(&dir, &st, &m.base()), &mut state));
+        assert_eq!(said, ["i3cm-scan: ticket forgotten: ticket.invalid; 10 bytes"]);
+    }
+
+    #[test]
     fn an_old_kernel_stops_the_importer() {
         let (m, dir, st, c) = one_file("old");
         m.answer("POST /v1/upload-tokens", 404, r#"{"error_id":"route.not_found"}"#, false);
         let mut state = State::default();
         let r = round(Some(&c), &args(&dir, &st, &m.base()), &mut state);
         assert!(r.stopped.as_deref().is_some_and(|s| s.contains("upload.kernel_too_old")), "{:?}", r.stopped);
-        assert!(state.files.is_empty());
+        assert!(state.files.values().all(|e| e.status == Status::Pending && e.ticket.is_none()), "nothing booked");
     }
 
     #[test]
