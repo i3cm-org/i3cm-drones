@@ -26,12 +26,20 @@
 //! `--new-only` leaves alone what a folder held when the first such run saw
 //! it and takes only messages that arrived later (for a standing run next to
 //! a mailbox that was imported only in part).
+//!
+//! Into a mailbox, every file goes as a pickup ticket. Each ticket is kept in
+//! the message's entry of the state file (mode 600) from the moment its
+//! upload gave it, with `folder`, `flags` and `receivedAt` as first sent: a
+//! repeat after a break sends the same body under the same key and uploads
+//! only what is missing. `idempotency.conflict` books nothing: the message
+//! waits 15 minutes and then goes under a second key. A message is uploaded
+//! anew at most `--max-uploads` times (default 3) in 24 hours.
 
 mod big;
 
 use base64::Engine;
 use i3cm_core_client::{idempotency_key, sha256_file, write_private, Client, Error, StateLock};
-use i3cm_tickets::redact;
+use i3cm_tickets::{redact, Ticket};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -48,6 +56,12 @@ const LIMIT_V03: u64 = 512 << 20;
 const FETCH_BYTES: u64 = 64 << 20;
 /// Five failures in a row with the same error: the cause is not the message.
 const SAME_FAILURE_STOP: u32 = 5;
+/// New uploads of one message in a day, by default.
+const MAX_UPLOADS: usize = 3;
+const DAY: i64 = 24 * 3600;
+/// After `idempotency.conflict` the call under the key may still run; the
+/// message waits this long before it goes under its second key.
+const CONFLICT_WAIT: i64 = 15 * 60;
 
 #[derive(Deserialize)]
 struct MailboxDef {
@@ -93,7 +107,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Status {
     Imported,
@@ -102,6 +116,77 @@ enum Status {
     /// Too large for the target today; tried again on every run.
     Deferred,
     Failed,
+    /// Neither imported nor failed: tickets wait for their call, or the
+    /// message waits until its `retry_at`.
+    Pending,
+}
+
+/// What an entry holds for a call of `mail:import` that is not settled: the
+/// tickets and the parts of the body that may change between rounds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Held {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ticket: Option<Ticket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stripped: Option<Ticket>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    stripped_size: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<HeldPart>,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    received_at: Option<String>,
+    /// When the uploads of the last 24 hours started (seconds since 1970).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uploads: Vec<i64>,
+    /// Not before this time (seconds since 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_at: Option<i64>,
+    /// The next call goes under the second key (after `idempotency.conflict`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    second_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct HeldPart {
+    part: String,
+    ticket: Ticket,
+    size: u64,
+    sha256: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl Held {
+    /// Sizes of the tickets held: the original (`raw` bytes), the stripped
+    /// copy, the parts.
+    fn sizes(&self, raw: u64) -> Vec<u64> {
+        let mut v = Vec::new();
+        if self.ticket.is_some() {
+            v.push(raw);
+        }
+        if self.stripped.is_some() {
+            v.push(self.stripped_size);
+        }
+        v.extend(self.parts.iter().map(|p| p.size));
+        v
+    }
+
+    /// Forgets every ticket held, with a line each.
+    fn forget(&mut self, why: &str, raw: u64) {
+        for size in self.sizes(raw) {
+            i3cm_tickets::forgotten("i3cm-imap", why, size);
+        }
+        self.ticket = None;
+        self.stripped = None;
+        self.stripped_size = 0;
+        self.parts.clear();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +200,8 @@ struct Entry {
     ms: u64,
     #[serde(default)]
     note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<Held>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -187,6 +274,7 @@ struct Args {
     max: usize,
     batch: usize,
     max_bytes: u64,
+    max_uploads: usize,
     dry_run: bool,
     new_only: bool,
 }
@@ -211,6 +299,7 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         max: usize::MAX,
         batch: 20,
         max_bytes: u64::MAX,
+        max_uploads: MAX_UPLOADS,
         dry_run: false,
         new_only: false,
     };
@@ -237,6 +326,7 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
             "--max" => a.max = num(&val)? as usize,
             "--batch" => a.batch = num(&val)?.max(1) as usize,
             "--max-bytes" => a.max_bytes = num(&val)?,
+            "--max-uploads" => a.max_uploads = num(&val)?.max(1) as usize,
             "--dry-run" => {
                 a.dry_run = true;
                 step = 1;
@@ -280,12 +370,25 @@ fn keep_new(all: &mut Vec<u32>, fs: &mut FolderState) {
     all.retain(|u| *u > after);
 }
 
-/// UIDs not yet handled (failed and deferred ones are tried again), ascending.
-fn pending(all: &[u32], done: &BTreeMap<u32, Entry>) -> Vec<u32> {
+/// UIDs not yet handled (failed and deferred ones are tried again, pending
+/// ones once their time has come), ascending.
+fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, now: i64) -> Vec<u32> {
     all.iter()
         .copied()
-        .filter(|u| done.get(u).map(|e| matches!(e.status, Status::Failed | Status::Deferred)).unwrap_or(true))
+        .filter(|u| {
+            done.get(u)
+                .map(|e| match e.status {
+                    Status::Failed | Status::Deferred => true,
+                    Status::Pending => e.held.as_ref().and_then(|h| h.retry_at).is_none_or(|t| now >= t),
+                    _ => false,
+                })
+                .unwrap_or(true)
+        })
         .collect()
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// IMAP modified UTF-7 (RFC 3501 §5.1.3) to UTF-8; the hierarchy delimiter
@@ -358,72 +461,140 @@ fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], media_type: Option<&str>) 
     r
 }
 
-/// Sizes of the tickets a body of `mail:import` names: the original, and
-/// for a large mail the stripped copy and the parts.
-#[derive(Debug, Default, PartialEq)]
-struct Sizes {
-    original: u64,
-    stripped: Option<u64>,
-    parts: Vec<u64>,
+/// Uploads what `held` lacks of a message: the original, and for a mail above
+/// 16 MiB the stripped copy and its large parts. `keep` hears every new
+/// ticket at once, so the state file names it before the next upload.
+fn upload_message(c: &Client, tmp: &Path, raw: &[u8], held: &mut Held, keep: &mut dyn FnMut(&Held)) -> Result<(), Error> {
+    if held.ticket.is_none() {
+        let (t, _) = upload_bytes(c, tmp, raw, Some("message/rfc822"))?;
+        held.ticket = Some(t.into());
+        keep(held);
+    }
+    if raw.len() <= big::ORIGINAL_LIMIT {
+        return Ok(());
+    }
+    let cut = big::cut(raw, big::PART_LIMIT);
+    if cut.parts.is_empty() {
+        return Ok(()); // nothing to cut: mail answers mail.too_large
+    }
+    if held.stripped.is_none() {
+        let (t, _) = upload_bytes(c, tmp, &cut.stripped, Some("message/rfc822"))?;
+        held.stripped = Some(t.into());
+        held.stripped_size = cut.stripped.len() as u64;
+        keep(held);
+    }
+    for p in &cut.parts {
+        if held.parts.iter().any(|h| h.part == p.path) {
+            continue;
+        }
+        let (t, sha) = upload_bytes(c, tmp, &p.decoded, None)?;
+        held.parts.push(HeldPart { part: p.path.clone(), ticket: t.into(), size: p.decoded.len() as u64, sha256: sha });
+        keep(held);
+    }
+    Ok(())
 }
 
-impl Sizes {
-    fn all(&self) -> impl Iterator<Item = u64> + '_ {
-        std::iter::once(self.original).chain(self.stripped).chain(self.parts.iter().copied())
+/// The tickets of `held` in a body of `mail:import`.
+fn put_tickets(body: &mut serde_json::Value, held: &Held) {
+    if let Some(t) = &held.ticket {
+        body["ticket"] = json!(t.as_str());
+    }
+    if let Some(t) = &held.stripped {
+        body["stripped"] = json!(t.as_str());
+    }
+    if !held.parts.is_empty() {
+        body["parts"] = held.parts.iter().map(|p| json!({"part": p.part, "ticket": p.ticket.as_str(), "size": p.size, "sha256": p.sha256})).collect();
     }
 }
 
-/// Uploads the original (and for a mail above 16 MiB the stripped copy and
-/// its large parts) and puts the tickets into `body`. When one upload fails,
-/// the tickets got so far are forgotten.
-fn upload_message(c: &Client, tmp: &Path, raw: &[u8], body: &mut serde_json::Value) -> Result<Sizes, Error> {
-    let mut sizes = Sizes::default();
-    let r = (|| {
-        let (ticket, _) = upload_bytes(c, tmp, raw, Some("message/rfc822"))?;
-        body["ticket"] = json!(ticket);
-        sizes.original = raw.len() as u64;
-        if raw.len() <= big::ORIGINAL_LIMIT {
-            return Ok(());
-        }
-        let cut = big::cut(raw, big::PART_LIMIT);
-        if cut.parts.is_empty() {
-            return Ok(()); // nothing to cut: mail answers mail.too_large
-        }
-        let (st, _) = upload_bytes(c, tmp, &cut.stripped, Some("message/rfc822"))?;
-        body["stripped"] = json!(st);
-        sizes.stripped = Some(cut.stripped.len() as u64);
-        let mut parts = Vec::new();
-        for p in &cut.parts {
-            let (pt, sha) = upload_bytes(c, tmp, &p.decoded, None)?;
-            parts.push(json!({"part": p.path, "ticket": pt, "size": p.decoded.len(), "sha256": sha}));
-            sizes.parts.push(p.decoded.len() as u64);
-        }
-        body["parts"] = json!(parts);
-        Ok(())
-    })();
-    match r {
-        Ok(()) => Ok(sizes),
-        Err(e) => {
-            for size in sizes.all().filter(|s| *s > 0) {
-                i3cm_tickets::forgotten("i3cm-imap", "another upload of the same mail failed", size);
-            }
-            Err(e)
-        }
-    }
+/// One message into a mailbox: its tickets, the call, and what an answer
+/// means for the tickets. `prev` is its entry from an earlier round; `keep`
+/// saves an entry before a call that may not come back.
+struct Message<'a> {
+    target: &'a Target,
+    key: &'a str,
+    raw: &'a [u8],
+    received: Option<String>,
+    folder: &'a str,
+    flags: &'a [String],
 }
 
-/// Forgets the tickets of a body after `mail:import` answered: all of them
-/// when the mail was not taken (duplicate, refusal), else only the stripped
-/// copy, which mail reads without consuming it.
-fn forget_after(entry: &Entry, sizes: &Sizes) {
-    match entry.status {
-        Status::Imported => {
-            if let Some(s) = sizes.stripped {
-                i3cm_tickets::forgotten("i3cm-imap", "stripped copy, read by mail without consuming", s);
+#[allow(clippy::too_many_arguments)]
+fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, prev: Option<&Entry>, now: i64, keep: &mut dyn FnMut(&Entry)) -> Import {
+    let bytes = msg.raw.len() as u64;
+    // A first try takes the body's changing parts from now; later tries the
+    // ones first sent, so the body stays the same.
+    let mut h = prev.and_then(|e| e.held.clone()).unwrap_or_else(|| Held { folder: msg.folder.to_string(), flags: msg.flags.to_vec(), received_at: msg.received.clone(), ..Held::default() });
+    h.retry_at = None;
+    h.uploads.retain(|t| now - t < DAY);
+    let pend = |h: &Held, note: &str| Entry { status: Status::Pending, mail: None, attachments: 0, bytes, ms: 0, note: note.into(), held: Some(h.clone()) };
+    let mut renewed = false;
+    loop {
+        if h.ticket.is_none() {
+            if h.uploads.len() >= max_uploads {
+                h.retry_at = Some(h.uploads[0] + DAY);
+                return Import::Done(pend(&h, &format!("{} uploads in 24 hours; deferred", h.uploads.len())));
+            }
+            h.uploads.push(now);
+        }
+        let up = {
+            let mut k = |h: &Held| keep(&pend(h, "uploading"));
+            upload_message(c, tmp, msg.raw, &mut h, &mut k)
+        };
+        match up {
+            Ok(()) => {}
+            Err(Error::Infra(m)) => return Import::Infra(redact(&m), Some(pend(&h, "upload interrupted"))),
+            Err(e @ Error::Auth { .. }) => return Import::Stop(redact(&e.to_string()), Some(pend(&h, "stopped"))),
+            Err(e) => {
+                h.forget("an upload of the same mail was refused", bytes);
+                return Import::Done(Entry { status: Status::Failed, mail: None, attachments: 0, bytes, ms: 0, note: format!("upload: {}", redact(&e.to_string()).chars().take(380).collect::<String>()), held: None });
             }
         }
-        Status::Duplicate => sizes.all().for_each(|s| i3cm_tickets::forgotten("i3cm-imap", "duplicate", s)),
-        _ => sizes.all().for_each(|s| i3cm_tickets::forgotten("i3cm-imap", "mail:import refused", s)),
+        let mut body = import_body(msg.target, msg.raw, h.received_at.clone(), &h.folder, &h.flags);
+        put_tickets(&mut body, &h);
+        keep(&pend(&h, "sent"));
+        let key = if h.second_key { idempotency_key(&[msg.key, "conflict"]) } else { msg.key.to_string() };
+        return match import(c, &body, &key, bytes) {
+            Import::Done(mut e) => {
+                match e.status {
+                    Status::Imported => {
+                        if h.stripped.is_some() {
+                            i3cm_tickets::forgotten("i3cm-imap", "stripped copy, read by mail without consuming", h.stripped_size);
+                        }
+                    }
+                    Status::Duplicate => h.forget("duplicate", bytes),
+                    _ => h.forget("mail:import refused", bytes),
+                }
+                e.held = None;
+                Import::Done(e)
+            }
+            Import::Infra(m, _) => Import::Infra(m, Some(pend(&h, "sent; answer lost"))),
+            Import::Stop(m, _) => Import::Stop(m, Some(pend(&h, "stopped"))),
+            // The call failed and left its key free: the tickets go (the
+            // kernel does not say which one failed), a new upload, the same
+            // key, once per round.
+            Import::Again(e) if i3cm_core_client::is_ticket_invalid(&e) => {
+                h.forget("ticket.invalid on the same mail", bytes);
+                if renewed {
+                    return Import::Done(pend(&h, "ticket.invalid twice; next round"));
+                }
+                renewed = true;
+                continue;
+            }
+            // Another body under the key, finished or still running: nothing
+            // is booked; the tickets stay. After a while the second key; a
+            // second conflict waits a day.
+            Import::Again(_) => {
+                if h.second_key {
+                    h.retry_at = Some(now + DAY);
+                    Import::Done(pend(&h, "idempotency.conflict under the second key; deferred for a day"))
+                } else {
+                    h.second_key = true;
+                    h.retry_at = Some(now + CONFLICT_WAIT);
+                    Import::Done(pend(&h, "idempotency.conflict; second key after a wait"))
+                }
+            }
+        };
     }
 }
 
@@ -450,10 +621,12 @@ fn fetch_groups(uids: &[u32], sizes: &BTreeMap<u32, u64>, batch: usize) -> Vec<V
 
 enum Import {
     Done(Entry),
-    /// Network or server trouble: stop the run, nothing recorded.
-    Infra(String),
+    /// Network or server trouble: stop the run; the entry keeps what it holds.
+    Infra(String, Option<Entry>),
     /// Refused for reasons that hold for every message (token, rights).
-    Stop(String),
+    Stop(String, Option<Entry>),
+    /// `ticket.invalid` or `idempotency.conflict`: the caller decides.
+    Again(Error),
 }
 
 /// Refusals that are final for this message: booked as skipped.
@@ -465,7 +638,7 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
     let t0 = Instant::now();
     let r = c.module_op("mail", "import", body, key, None);
     let ms = t0.elapsed().as_millis() as u64;
-    let entry = |status, mail: Option<String>, attachments, note: String| Import::Done(Entry { status, mail, attachments, bytes, ms, note });
+    let entry = |status, mail: Option<String>, attachments, note: String| Import::Done(Entry { status, mail, attachments, bytes, ms, note, held: None });
     match r {
         Ok(rep) => {
             let v = rep.body.get("result").unwrap_or(&rep.body);
@@ -477,8 +650,9 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
                 if rep.replay { "replay".into() } else { String::new() },
             )
         }
-        Err(Error::Infra(m)) => Import::Infra(redact(&m)),
-        Err(e @ Error::Auth { .. }) => Import::Stop(redact(&e.to_string())),
+        Err(Error::Infra(m)) => Import::Infra(redact(&m), None),
+        Err(e @ Error::Auth { .. }) => Import::Stop(redact(&e.to_string()), None),
+        Err(e) if i3cm_core_client::is_ticket_invalid(&e) || e.error_id() == "idempotency.conflict" => Import::Again(e),
         // Two imports of the same mail at once: the core's uniqueness check
         // answers the later one (mail 0.4.1); the mail is stored once.
         Err(Error::Refused { error_id, params, .. })
@@ -544,7 +718,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
     if a.new_only {
         keep_new(&mut all, fs);
     }
-    let todo: Vec<u32> = pending(&all, &fs.done).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
+    let todo: Vec<u32> = pending(&all, &fs.done, now()).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
     eprintln!("i3cm-imap: {} / {folder}: {} messages, {} handled before, {} to do now{}", def.name, all.len(), fs.done.len(), todo.len(), if a.dry_run { " (dry run)" } else { "" });
     let target = a.target.clone().unwrap_or(Target::Mailbox(String::new()));
     let limit = target.limit();
@@ -563,7 +737,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
         let (fit, big): (Vec<u32>, Vec<u32>) = chunk.iter().partition(|u| sizes.get(u).copied().unwrap_or(0) <= limit);
         for uid in big {
             let size = sizes.get(&uid).copied().unwrap_or(0);
-            book(state, folder, uid, Entry { status: Status::Deferred, mail: None, attachments: 0, bytes: size, ms: 0, note: format!("larger than {} MiB; more than the importer holds", limit >> 20) }, a, t);
+            book(state, folder, uid, Entry { status: Status::Deferred, mail: None, attachments: 0, bytes: size, ms: 0, note: format!("larger than {} MiB; more than the importer holds", limit >> 20), held: None }, a, t);
         }
         for group in fetch_groups(&fit, &sizes, a.batch) {
             let set: Vec<String> = group.iter().map(|u| u.to_string()).collect();
@@ -594,38 +768,38 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                     return;
                 }
                 let entry = match c {
-                    None => Entry { status: Status::Skipped, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "dry run".into() },
+                    None => Entry { status: Status::Skipped, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "dry run".into(), held: None },
                     Some(c) => {
                         let mkey = message_key(&tkey, &def.name, folder, uv, uid);
-                        let mut body = import_body(&target, &raw, received, folder, &flags);
-                        let up = match target {
-                            Target::Mailbox(_) => upload_message(c, &a.state.with_extension("upload.tmp"), &raw, &mut body).map(Some),
-                            Target::Room(_) => Ok(None),
-                        };
-                        let done = match up {
-                            Ok(sizes) => {
-                                let done = import(c, &body, &mkey, raw.len() as u64);
-                                if let (Import::Done(e), Some(sizes)) = (&done, &sizes) {
-                                    forget_after(e, sizes);
-                                }
-                                done
+                        let done = match target {
+                            Target::Mailbox(_) => {
+                                let prev = state.folders.get(folder).and_then(|f| f.done.get(&uid)).cloned();
+                                let msg = Message { target: &target, key: &mkey, raw: &raw, received, folder, flags: &flags };
+                                let mut keep = |e: &Entry| {
+                                    state.folders.entry(folder.to_string()).or_default().done.insert(uid, e.clone());
+                                    if let Err(err) = state.save(&a.state) {
+                                        die(&format!("cannot save state: {err}"));
+                                    }
+                                };
+                                import_message(c, &a.state.with_extension("upload.tmp"), a.max_uploads, &msg, prev.as_ref(), now(), &mut keep)
                             }
-                            Err(Error::Infra(m)) => Import::Infra(redact(&m)),
-                            Err(e @ Error::Auth { .. }) => Import::Stop(redact(&e.to_string())),
-                            Err(e) => Import::Done(Entry { status: Status::Failed, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: format!("upload: {}", redact(&e.to_string()).chars().take(380).collect::<String>()) }),
+                            Target::Room(_) => import(c, &import_body(&target, &raw, received, folder, &flags), &mkey, raw.len() as u64),
                         };
                         match done {
                             Import::Done(e) => e,
-                            Import::Infra(m) => {
+                            Import::Infra(m, held) => {
                                 eprintln!("i3cm-imap: {folder} uid {uid}: server unreachable or account's upload limit reached ({m}); stopping, state is saved");
+                                keep_held(state, folder, uid, held, a);
                                 t.infra = true;
                                 return;
                             }
-                            Import::Stop(m) => {
+                            Import::Stop(m, held) => {
                                 eprintln!("i3cm-imap: {folder} uid {uid}: refused ({m}); stopping, state is saved");
+                                keep_held(state, folder, uid, held, a);
                                 t.stopped = true;
                                 return;
                             }
+                            Import::Again(e) => Entry { status: Status::Failed, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: format!("mail:import: {}", redact(&e.to_string()).chars().take(380).collect::<String>()), held: None },
                         }
                     }
                 };
@@ -636,6 +810,15 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                 }
             }
         }
+    }
+}
+
+/// Saves the entry of a message that stopped the run, if it holds tickets.
+fn keep_held(state: &mut State, folder: &str, uid: u32, entry: Option<Entry>, a: &Args) {
+    let Some(e) = entry else { return };
+    state.folders.entry(folder.to_string()).or_default().done.insert(uid, e);
+    if let Err(err) = state.save(&a.state) {
+        die(&format!("cannot save state: {err}"));
     }
 }
 
@@ -758,7 +941,7 @@ mod tests {
     use std::time::Duration;
 
     fn e(s: Status) -> Entry {
-        Entry { status: s, mail: None, attachments: 0, bytes: 0, ms: 0, note: String::new() }
+        Entry { status: s, mail: None, attachments: 0, bytes: 0, ms: 0, note: String::new(), held: None }
     }
 
     #[test]
@@ -769,7 +952,12 @@ mod tests {
         done.insert(3, e(Status::Duplicate));
         done.insert(4, e(Status::Skipped));
         done.insert(5, e(Status::Deferred));
-        assert_eq!(pending(&[1, 2, 3, 4, 5, 6], &done), vec![2, 5, 6]);
+        let mut waiting = e(Status::Pending);
+        waiting.held = Some(Held { retry_at: Some(100), ..Held::default() });
+        done.insert(7, waiting);
+        done.insert(8, e(Status::Pending));
+        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7, 8], &done, 99), vec![2, 5, 6, 8]);
+        assert_eq!(pending(&[7], &done, 100), vec![7]);
     }
 
     #[test]
@@ -838,9 +1026,13 @@ mod tests {
         m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.bad_message"}"#, false);
         assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Failed, .. })));
         m.answer("POST /v1/modules/mail/ops/import", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
-        assert!(matches!(import(&c, &body, "k", 1), Import::Stop(_)));
+        assert!(matches!(import(&c, &body, "k", 1), Import::Stop(_, None)));
         m.answer("POST /v1/modules/mail/ops/import", 503, "", false);
-        assert!(matches!(import(&c, &body, "k", 1), Import::Infra(_)));
+        assert!(matches!(import(&c, &body, "k", 1), Import::Infra(_, None)));
+        m.answer("POST /v1/modules/mail/ops/import", 409, r#"{"error_id":"idempotency.conflict"}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Again(_)));
+        m.answer("POST /v1/modules/mail/ops/import", 409, r#"{"error_id":"ticket.invalid"}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Again(_)));
     }
 
     #[test]
@@ -910,8 +1102,11 @@ mod tests {
         c.backoff = Duration::ZERO;
         let tmp = std::env::temp_dir().join(format!("imap-up-{}.tmp", std::process::id()));
         let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
-        let sizes = upload_message(&c, &tmp, b"Subject: x\r\n\r\nhi", &mut body).unwrap();
-        assert_eq!(sizes, Sizes { original: 16, stripped: None, parts: vec![] });
+        let mut held = Held::default();
+        let mut kept = 0;
+        upload_message(&c, &tmp, b"Subject: x\r\n\r\nhi", &mut held, &mut |_| kept += 1).unwrap();
+        assert_eq!((kept, held.sizes(16)), (1, vec![16]));
+        put_tickets(&mut body, &held);
         assert!(body["ticket"].as_str().unwrap().starts_with("tk_"));
         assert!(body.get("upload").is_none() && body.get("base64").is_none());
         assert!(body.get("stripped").is_none() && body.get("parts").is_none());
@@ -929,8 +1124,10 @@ mod tests {
         let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
         assert!(raw.len() > big::ORIGINAL_LIMIT);
         let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
-        let sizes = upload_message(&c, &tmp, raw.as_bytes(), &mut body).unwrap();
-        assert_eq!((sizes.stripped.is_some(), sizes.parts.len()), (true, 1));
+        let mut held = Held::default();
+        upload_message(&c, &tmp, raw.as_bytes(), &mut held, &mut |_| {}).unwrap();
+        assert_eq!((held.stripped.is_some(), held.parts.len()), (true, 1));
+        put_tickets(&mut body, &held);
         assert!(body["ticket"].as_str().unwrap().starts_with("tk_") && body["stripped"].as_str().unwrap().starts_with("tk_"));
         let parts = body["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
@@ -943,12 +1140,206 @@ mod tests {
         assert!(parts[0].get("upload").is_none() && parts[0]["sha256"].as_str().unwrap().len() == 64);
         assert_eq!(m.assembled(body["ticket"].as_str().unwrap()).len(), raw.len());
         // after the import: the stripped copy is forgotten; a duplicate forgets all three
-        let e = |status| Entry { status, mail: None, attachments: 0, bytes: 0, ms: 0, note: String::new() };
-        let ((), said) = i3cm_tickets::capture(|| forget_after(&e(Status::Imported), &sizes));
-        assert_eq!(said, [format!("i3cm-imap: ticket forgotten: stripped copy, read by mail without consuming; {} bytes", sizes.stripped.unwrap())]);
-        let ((), said) = i3cm_tickets::capture(|| forget_after(&e(Status::Duplicate), &sizes));
+        let msg = Message { target: &Target::Mailbox("mb".into()), key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[] };
+        let prev = Entry { status: Status::Pending, mail: None, attachments: 0, bytes: 0, ms: 0, note: String::new(), held: Some(held.clone()) };
+        m.answer("POST /v1/modules/mail/ops/import", 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &msg, Some(&prev), 0, &mut |_| {}));
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, held: None, .. })));
+        assert_eq!(said, [format!("i3cm-imap: ticket forgotten: stripped copy, read by mail without consuming; {} bytes", held.stripped_size)]);
+        m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, false);
+        let (_, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &msg, Some(&prev), 0, &mut |_| {}));
         assert_eq!(said.len(), 3);
         assert!(said.iter().all(|l| l.contains("duplicate") && !l.contains("tk_")));
+    }
+
+    const IMPORT: &str = "POST /v1/modules/mail/ops/import";
+    const RAW: &[u8] = b"Subject: x\r\n\r\nhi";
+
+    fn setup(name: &str) -> (Mock, Client, PathBuf) {
+        let m = Mock::start();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        let tmp = std::env::temp_dir().join(format!("imap-{name}-{}.tmp", std::process::id()));
+        (m, c, tmp)
+    }
+
+    fn uploads(m: &Mock) -> usize {
+        m.log().iter().filter(|l| l.starts_with("POST /upload/t1")).count()
+    }
+
+    fn bodies(m: &Mock) -> Vec<serde_json::Value> {
+        m.bodies(IMPORT).iter().map(|b| serde_json::from_slice(b).unwrap()).collect()
+    }
+
+    fn keys(m: &Mock) -> Vec<String> {
+        m.log().iter().filter(|l| l.contains("/ops/import")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect()
+    }
+
+    fn small<'a>(flags: &'a [String], received: &str) -> Message<'a> {
+        static T: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
+        Message { target: T.get_or_init(|| Target::Mailbox("mb".into())), key: "key-1", raw: RAW, received: Some(received.into()), folder: "INBOX", flags }
+    }
+
+    fn held_of(r: &Import) -> Entry {
+        match r {
+            Import::Done(e) | Import::Infra(_, Some(e)) | Import::Stop(_, Some(e)) => e.clone(),
+            _ => panic!("no entry"),
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_resends_the_same_body_without_a_new_upload() {
+        let (m, c, tmp) = setup("lost");
+        for _ in 0..3 {
+            m.queue(IMPORT, 503, r#"{"error_id":"server.busy"}"#);
+        }
+        let first = ["\\Seen".to_string()];
+        let mut saved = Vec::new();
+        let r = import_message(&c, &tmp, 3, &small(&first, "2026-01-01T00:00:00+00:00"), None, 0, &mut |e| saved.push(e.clone()));
+        let Import::Infra(m1, Some(e)) = r else { panic!("infra") };
+        assert!(!m1.contains("tk_"));
+        assert_eq!(e.status, Status::Pending);
+        assert!(saved.iter().all(|s| s.held.as_ref().unwrap().ticket.is_some()), "the ticket is saved before the call");
+        // flags changed in the meantime: the body stays as first sent
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, true);
+        let now_flags = ["\\Seen".to_string(), "\\Answered".to_string()];
+        let r = import_message(&c, &tmp, 3, &small(&now_flags, "2026-02-02T00:00:00+00:00"), Some(&e), 10, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, held: None, .. })));
+        assert_eq!(uploads(&m), 1, "no new upload");
+        let b = bodies(&m);
+        assert_eq!(b.first(), b.last(), "the same body");
+        let k = keys(&m);
+        assert!(k.iter().all(|x| *x == k[0]), "the same key");
+    }
+
+    #[test]
+    fn an_interrupted_upload_keeps_the_tickets_it_got() {
+        let (m, c, tmp) = setup("abort");
+        let data: Vec<u8> = (0..(13usize << 20)).map(|i| (i % 253) as u8).collect();
+        let enc = base64::engine::general_purpose::STANDARD.encode(&data);
+        let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
+        let target = Target::Mailbox("mb".into());
+        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[] };
+        let mut saved: Vec<Entry> = Vec::new();
+        let (r, said) = i3cm_tickets::capture(|| {
+            import_message(&c, &tmp, 3, &msg, None, 0, &mut |e| {
+                saved.push(e.clone());
+                if saved.len() == 2 {
+                    m.queue("POST /upload/t1", 502, "");
+                }
+            })
+        });
+        let Import::Infra(_, Some(e)) = r else { panic!("infra") };
+        let h = e.held.clone().unwrap();
+        assert!(h.ticket.is_some() && h.stripped.is_some() && h.parts.is_empty(), "two tickets of three");
+        assert_eq!(said.len(), 1, "one interrupted upload: {said:?}");
+        assert!(said[0].contains("interrupted") && !said[0].contains("tk_"));
+        let before = uploads(&m);
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let r = import_message(&c, &tmp, 3, &msg, Some(&e), 10, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        assert_eq!(uploads(&m) - before, 1, "only the third");
+        let b = &bodies(&m)[0];
+        assert_eq!(b["ticket"], h.ticket.unwrap().as_str());
+        assert_eq!(b["stripped"], h.stripped.unwrap().as_str());
+    }
+
+    #[test]
+    fn an_invalid_ticket_is_replaced_and_sent_under_the_same_key() {
+        let (m, c, tmp) = setup("invalid");
+        m.queue(IMPORT, 409, r#"{"error_id":"ticket.invalid"}"#);
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        assert_eq!(uploads(&m), 2);
+        let b = bodies(&m);
+        assert_ne!(b[0]["ticket"], b[1]["ticket"]);
+        let k = keys(&m);
+        assert_eq!(k[0], k[1]);
+        assert_eq!(said, ["i3cm-imap: ticket forgotten: ticket.invalid on the same mail; 16 bytes"]);
+        // twice in one call: pending, for the next round
+        m.answer(IMPORT, 409, r#"{"error_id":"ticket.invalid"}"#, false);
+        let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {});
+        let e = held_of(&r);
+        assert_eq!((e.status, e.held.unwrap().retry_at), (Status::Pending, None));
+        assert_eq!(bodies(&m).len(), 4);
+    }
+
+    #[test]
+    fn a_conflict_books_nothing_and_waits_for_the_second_key() {
+        let outcomes = [
+            (200, r#"{"mail":"m1","attachments":[]}"#, Status::Imported),
+            (400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, Status::Duplicate),
+            (409, r#"{"error_id":"idempotency.conflict"}"#, Status::Pending),
+        ];
+        for (code, answer, want) in outcomes {
+            let (m, c, tmp) = setup("conflict");
+            m.answer(IMPORT, 409, r#"{"error_id":"idempotency.conflict"}"#, false);
+            let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 1000, &mut |_| {}));
+            let h = e.held.clone().unwrap();
+            assert_eq!(e.status, Status::Pending);
+            assert!(h.second_key && h.retry_at == Some(1000 + CONFLICT_WAIT) && h.ticket.is_some());
+            m.answer(IMPORT, code, answer, false);
+            let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 1000 + CONFLICT_WAIT, &mut |_| {}));
+            assert_eq!(uploads(&m), 1, "the kept ticket");
+            let k = keys(&m);
+            assert_eq!(k[1], idempotency_key(&[&k[0], "conflict"]), "second key");
+            let b = bodies(&m);
+            assert_eq!(b[0], b[1]);
+            assert_eq!(e.status, want, "{answer}");
+            if want == Status::Duplicate {
+                assert_eq!(e.mail.as_deref(), Some("m0"));
+            }
+            if want == Status::Pending {
+                assert_eq!(e.held.unwrap().retry_at, Some(1000 + CONFLICT_WAIT + DAY), "a day");
+            }
+        }
+    }
+
+    #[test]
+    fn a_duplicate_under_another_key_forgets_the_tickets() {
+        let (m, c, tmp) = setup("dup");
+        m.answer(IMPORT, 409, r#"{"error_id":"integrity.not_unique","params":{"type":"mail:Mail","attribute":"contentHash","existing":"m9"}}"#, false);
+        let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
+        let e = held_of(&r);
+        assert_eq!((e.status, e.mail.as_deref(), e.held.is_none()), (Status::Duplicate, Some("m9"), true));
+        assert_eq!(said, ["i3cm-imap: ticket forgotten: duplicate; 16 bytes"]);
+    }
+
+    #[test]
+    fn new_uploads_are_limited_per_day() {
+        let (m, c, tmp) = setup("limit");
+        m.answer(IMPORT, 409, r#"{"error_id":"ticket.invalid"}"#, false);
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 10, &mut |_| {}));
+        assert_eq!(uploads(&m), 3);
+        assert_eq!((e.status, e.held.as_ref().unwrap().retry_at), (Status::Pending, Some(DAY)), "deferred: {e:?}");
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 20, &mut |_| {}));
+        assert_eq!(uploads(&m), 3, "no fourth upload");
+        // a day after the first two uploads, two more (the third is younger)
+        held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), DAY, &mut |_| {}));
+        assert_eq!(uploads(&m), 5);
+    }
+
+    #[test]
+    fn an_old_kernel_stops_the_run() {
+        let (m, c, tmp) = setup("old");
+        m.answer("POST /v1/upload-tokens", 404, r#"{"error_id":"route.not_found"}"#, false);
+        let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {});
+        let Import::Stop(msg, _) = r else { panic!("stop") };
+        assert!(msg.contains("upload.kernel_too_old"), "{msg}");
+        assert!(bodies(&m).is_empty());
+    }
+
+    #[test]
+    fn held_tickets_survive_the_state_file_and_hide_in_debug() {
+        let h = Held { ticket: Some("tk_secret1".to_string().into()), folder: "INBOX".into(), uploads: vec![5], ..Held::default() };
+        let e = Entry { status: Status::Pending, mail: None, attachments: 0, bytes: 1, ms: 0, note: String::new(), held: Some(h.clone()) };
+        let back: Entry = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back.held, Some(h));
+        assert!(!format!("{e:?}").contains("tk_secret1"));
+        let old: Entry = serde_json::from_str(r#"{"status":"imported","mail":null,"attachments":0,"bytes":1,"ms":0,"note":""}"#).unwrap();
+        assert!(old.held.is_none());
     }
 
     #[test]
