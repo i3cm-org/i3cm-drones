@@ -14,6 +14,8 @@ The 0.1 line works with kernel 0.11; 0.2 and later need kernel 0.12.
   that stage instead of the worker's own, the `skipped` of an oversized content included; `tool`
   stays the worker's. Any other value stops the drone at start (exit code 2). With
   `--worker docling --stage ocr` docling takes the OCR filters in place of OCRmyPDF.
+  Use it only with the OCR filters (`@dms:needsMdOcrFirst`, `@dms:needsMdOcr`); tested with
+  dms 0.4.3.
 - `docling` takes images (`tif`, `tiff`, `jpg`, `jpeg`, `png`, `webp`, `bmp`, `gif`) with
   `--from image`, staged under their own extension; before, they were `skipped`.
 
