@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/) (before 1.0, a minor version may break).
 
-## [0.2.0] - unreleased
+## [0.2.0] - 2026-12-08
 
 ### Changed (breaking)
 
