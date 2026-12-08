@@ -1287,6 +1287,33 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_between_the_save_and_the_call_uploads_only_the_missing_parts() {
+        let (m, c, tmp) = setup("partial");
+        let data: Vec<u8> = (0..(13usize << 20)).map(|i| (i % 251) as u8).collect();
+        let enc = base64::engine::general_purpose::STANDARD.encode(&data);
+        let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
+        // the state as a crash left it: original and stripped copy saved, the part not yet
+        let mut held = Held { folder: "INBOX".into(), uploads: vec![5], ..Held::default() };
+        upload_message(&c, &tmp, raw.as_bytes(), &mut held, &mut |_| {}).unwrap();
+        held.parts.clear();
+        let prev = Entry { status: Status::Pending, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "uploading".into(), held: Some(held.clone()) };
+        let target = Target::Mailbox("mb".into());
+        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[] };
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let mut saved = Vec::new();
+        let r = import_message(&c, &tmp, 3, &msg, Some(&prev), 10, &mut |e| saved.push(e.clone()));
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        let b = bodies(&m);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0]["ticket"].as_str(), held.ticket.as_ref().map(|t| t.as_str()), "the saved original");
+        assert_eq!(b[0]["stripped"].as_str(), held.stripped.as_ref().map(|t| t.as_str()), "the saved stripped copy");
+        assert_eq!(b[0]["parts"].as_array().unwrap().len(), 1, "the missing part, uploaded now");
+        assert_eq!(m.assembled(b[0]["parts"][0]["ticket"].as_str().unwrap()), data);
+        assert!(saved.iter().all(|e| e.held.as_ref().unwrap().uploads == vec![5]), "no new count: the original was there");
+        assert!(saved.iter().any(|e| e.held.as_ref().unwrap().parts.len() == 1), "the part's ticket saved before the call");
+    }
+
+    #[test]
     fn an_outage_does_not_use_up_the_uploads() {
         let flags = ["\\Seen".to_string()];
         let msg = small(&flags, "2026-01-01T00:00:00+00:00");

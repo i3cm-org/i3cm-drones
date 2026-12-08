@@ -797,6 +797,52 @@ mod tests {
     }
 
     #[test]
+    fn ticket_invalid_after_parts_were_taken_closes_the_attempt() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        let (m, c, cfg, work) = setup(&z);
+        let j = Granted { object: "tsent".into(), lock: "lk".into(), expires_at: String::new() };
+        m.answer("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"tsent","references":{}}],"missing":[]}"#, false);
+        m.answer("GET /v1/objects/tsent", 200, &format!(r#"{{"id":"tsent","content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, z.len(), "cd".repeat(32)), false);
+        m.answer_bytes("GET /v1/objects/tsent/content", 200, &z);
+        // the first group is taken, the second refused for its ticket
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"},{"path":"b.txt","id":"p2"}]}"#);
+        m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"ticket.invalid"}"#, false);
+        let (o, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &j));
+        assert!(matches!(o, Outcome::Failed(ref n) if n == "drone.interrupted"), "{o:?}");
+        assert_eq!(said, ["unpack: ticket forgotten: dms:addParts refused; 1 bytes"]);
+        // parts exist: the attempt is closed as skipped, never left open
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin.len(), 1);
+        assert_eq!(fin[0]["outcome"], "skipped");
+        assert!(fin[0]["note"].as_str().unwrap().starts_with("drone.interrupted") && !fin[0]["note"].as_str().unwrap().contains("tk_"));
+        assert!(!pending_dir(&work).join("tsent.json").exists(), "the finish got through: nothing kept");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_full_window_of_listed_archives_halts_the_unpacker() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        let ids: Vec<String> = (0..50).map(|i| format!("u{i}")).collect();
+        ids.iter().for_each(|id| cfg.skip.add(id, Reason::Frozen));
+        for _ in 0..3 {
+            for id in &ids {
+                m.queue("POST /v1/locks", 200, &json!({"lock": format!("L_{id}"), "objects": [id]}).to_string());
+            }
+        }
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        let stop = AtomicBool::new(false);
+        crate::skip::HALT.store(false, Ordering::Relaxed);
+        run(&c, &cfg, &work, Instant::now() + Duration::from_secs(20), &stop);
+        assert!(stop.load(Ordering::Relaxed) && crate::skip::HALT.load(Ordering::Relaxed), "halted");
+        assert_eq!(m.bodies("POST /v1/locks").len(), 150, "50 locks a round, three rounds");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/L_")).count(), 150, "every listed lock freed");
+        assert!(!m.log().iter().any(|l| l.contains("/ops/") || l.contains("/content")));
+        crate::skip::HALT.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn duplicates_are_left_out() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
         let (m, c, cfg, work) = setup(&z);
