@@ -748,7 +748,8 @@ impl Sink for CoreSink {
         // still holds: the core releases it only when the order commits.
         if r.outcome == RenditionOutcome::Poor && texts {
             if let Err(e @ Error::Refused { .. }) = &res {
-                if matches!(e.error_id(), "dms.bad_param" | "dms.poor_not_final" | "dms.render_payload_without_ok") {
+                // dms names it `dms.bad_params`; the singular is kept for older ones.
+                if matches!(e.error_id(), "dms.bad_params" | "dms.bad_param" | "dms.poor_not_final" | "dms.render_payload_without_ok") {
                     eprintln!("core: {object}: poor with text refused ({}); sent without text", e.error_id());
                     for k in ["md", "mdplain", "images"] {
                         body.as_object_mut().map(|o| o.remove(k));
@@ -1206,7 +1207,7 @@ mod tests {
     #[test]
     fn poor_text_refused_by_an_older_dms_goes_without_text() {
         let m = Mock::start();
-        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_param"}"#, false);
+        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_params"}"#, false);
         let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
         sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Poor, "weak text")).unwrap();
         let b = m.bodies("POST /v1/modules/dms/ops/render");
@@ -1215,6 +1216,12 @@ mod tests {
         assert!(b1.get("md").is_none() && b1.get("mdplain").is_none() && b1["outcome"] == "poor");
         let keys: Vec<String> = m.log().iter().filter(|l| l.contains("/ops/render")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
         assert_ne!(keys[0], keys[1], "a new key for the request without text");
+        // the singular of an older dms as well
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_param"}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
+        sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Poor, "weak text")).unwrap();
+        assert_eq!(m.bodies("POST /v1/modules/dms/ops/render").len(), 2);
         // the same with the id of a later dms
         let m = Mock::start();
         m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.render_payload_without_ok"}"#, false);
@@ -1228,7 +1235,7 @@ mod tests {
         assert_ne!(keys[0], keys[1]);
         // ok is never resent
         let m = Mock::start();
-        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_param"}"#, false);
+        m.answer("POST /v1/modules/dms/ops/render", 400, r#"{"error_id":"dms.bad_params"}"#, false);
         let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false)));
         sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Ok, "text")).unwrap();
         assert_eq!(m.bodies("POST /v1/modules/dms/ops/render").len(), 1);

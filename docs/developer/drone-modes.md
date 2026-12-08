@@ -103,7 +103,7 @@ between the drone stops (exit code 3).
 **Poor on the last rung.** `poor` carries `md` and `mdplain` only where it is the last word for
 the content: `docling`, `convert`, `text`, and `ocrmypdf` for images (not for PDFs, which climb on
 to docling). If dms refuses that (`dms.poor_not_final`, `dms.render_payload_without_ok`,
-`dms.bad_param`), the drone sends the same result again without texts and images.
+`dms.bad_params`, or `dms.bad_param` from an older dms), the drone sends the same result again without texts and images.
 
 **Afterwards.** An object reported `failed` is left alone for 10 minutes: if the filter offers it
 again, its lock is freed at the end of the round so the drone takes the objects behind it. The

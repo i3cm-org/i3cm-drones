@@ -943,7 +943,7 @@ mod tests {
         std::fs::write(&kept, body.to_string()).unwrap();
         let (m3, c3, _, _) = setup(&z);
         m3.answer("POST /v1/locks", 200, r#"{"lock":"lk3","objects":["arc"]}"#, false);
-        m3.queue("POST /v1/modules/dms/ops/finishUnpack", 422, r#"{"error_id":"dms.bad_param"}"#);
+        m3.queue("POST /v1/modules/dms/ops/finishUnpack", 422, r#"{"error_id":"dms.bad_params"}"#);
         replay_pending(&c3, &cfg, &work);
         let fin = json_bodies(&m3, "POST /v1/modules/dms/ops/finishUnpack");
         assert_eq!((fin.len(), fin[1]["outcome"].as_str()), (2, Some("skipped")));
