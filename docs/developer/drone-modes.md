@@ -320,7 +320,8 @@ Objects a drone does not work on again for a while, per filter and worker, in
 `<out>/work/skip-<filter>-<hash>.json` (the filter's `@` dropped, other signs as `_`, and 12 hex
 digits of a hash over filter and worker: `skip-dms_needsUnpack-<hash>.json`, so `@a:b` and `@a_b`,
 or two workers on one filter, never share a file; a file under the earlier name `skip-<filter>.json`
-is taken over once, without its frozen entries):
+is taken over, without its frozen entries, by each worker of the filter that has no file under the
+new name yet; it stays in place and may be deleted once every drone of the filter has run):
 
 | Reason | Kept |
 |---|---|

@@ -27,7 +27,9 @@ All notable changes to this project are documented here. The format follows
   text.
 - A skip list on disk (`skip-<filter>-<hash>.json`, per filter and worker) for objects a drone
   cannot work on for a while (frozen, texts refused for lack of `derive`, `ticket.invalid` twice, a
-  render key that stays taken).
+  render key that stays taken). A list under the name of earlier builds (`skip-<filter>.json`) is
+  taken over by each worker of the filter, without its frozen entries, and left in place; delete
+  it once every drone of the filter has run.
 - Exit code 5: the filter offers only listed objects, a full window three rounds in a row.
 - Transparent images are laid onto white before `img2pdf`, in a child process with limits,
   keeping their resolution; animations go as they are.

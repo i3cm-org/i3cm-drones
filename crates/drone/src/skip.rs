@@ -141,7 +141,9 @@ fn file_name(filter: &str, worker: &str) -> String {
     format!("skip-{}-{}.json", readable(filter), &h[..12])
 }
 
-/// The earlier name (filter only); read once and replaced.
+/// The earlier name (filter only): read while there is no file under the
+/// new name, then ignored; it stays, since another worker on the same
+/// filter may still take it over.
 fn old_file_name(filter: &str) -> String {
     format!("skip-{}.json", readable(filter))
 }
@@ -169,7 +171,8 @@ impl SkipList {
     /// fingerprint (the drone's entry was not read) nothing is compared and
     /// the stored one stays. A file under the older name (filter only) is
     /// read when there is none under the new one; its entries for frozen
-    /// objects go, since it may have been another worker's.
+    /// objects go, since it may have been another worker's. It is left in
+    /// place for the other workers of the filter.
     pub fn open(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>) -> SkipList {
         let path = work.join(file_name(filter, worker));
         let old = work.join(old_file_name(filter));
@@ -204,9 +207,6 @@ impl SkipList {
             eprintln!("skip list: {} entries ({})", s.len(), s.summary());
         }
         s.save();
-        if migrated && s.path.as_ref().is_some_and(|p| p.exists()) {
-            let _ = std::fs::remove_file(&old);
-        }
         s
     }
 
@@ -406,7 +406,13 @@ mod tests {
         std::fs::write(&old, format!(r#"{{"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"f":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
         let s = SkipList::open(&d, "@dms:x", "w", Some("fp"));
         assert_eq!((s.reason("k"), s.reason("f")), (Some(Reason::KeyTaken), None));
-        assert!(!old.exists() && d.join(file_name("@dms:x", "w")).exists());
+        assert!(old.exists() && d.join(file_name("@dms:x", "w")).exists(), "the old file stays");
+        // a second worker on the same filter takes it over as well
+        assert_eq!(SkipList::open(&d, "@dms:x", "w2", Some("fp")).reason("k"), Some(Reason::KeyTaken));
+        // once the new file is there, the old one is ignored
+        s.add("n", Reason::KeyTaken);
+        std::fs::write(&old, "{}").unwrap();
+        assert_eq!(SkipList::open(&d, "@dms:x", "w", Some("fp")).reason("n"), Some(Reason::KeyTaken));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
