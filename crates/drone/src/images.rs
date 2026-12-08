@@ -68,6 +68,37 @@ fn targets(md: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// Whether an image target lies outside the document (`http:` or `https:`):
+/// nothing is uploaded for it, and it stays.
+pub fn is_remote(target: &str) -> bool {
+    let t = target.trim_start().to_ascii_lowercase();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+/// Whether a target is one [`rename`] wrote (an image that goes along).
+pub fn is_sent(target: &str) -> bool {
+    target.starts_with("images/img-")
+}
+
+/// Removes every image whose target `keep` refuses: the whole `![alt](…)`
+/// or `<img …>`, so `md` names no file that does not go along.
+pub fn drop_images(md: &str, keep: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut last = 0;
+    for (s, e) in targets(md) {
+        if s < last || keep(&md[s..e]) {
+            continue;
+        }
+        let markdown = md[..s].ends_with("](");
+        let (open, close) = if markdown { ("![", ')') } else { ("<img", '>') };
+        let (Some(start), Some(end)) = (md[last..s].rfind(open).map(|b| last + b), md[e..].find(close).map(|c| e + c + 1)) else { continue };
+        out.push_str(&md[last..start]);
+        last = end;
+    }
+    out.push_str(&md[last..]);
+    out
+}
+
 /// At most this many images per document (the core allows 100 open uploads
 /// per account); further references are removed from `md`.
 pub const MAX_IMAGES: usize = 50;
@@ -120,8 +151,9 @@ pub fn strip_unsafe_links(md: &str) -> String {
 }
 
 /// Renames the images and rewrites `md`. `images` holds (path as `md` refers
-/// to it, bytes). References to unknown paths stay as they are; `data:` URIs
-/// are never produced (the workers export images as files).
+/// to it, bytes). References to unknown paths stay as they are here (the
+/// caller drops them with [`drop_images`]); `data:` URIs are never produced
+/// (the workers export images as files).
 pub fn rename(md: &str, images: &[(String, Vec<u8>)]) -> (String, Vec<NamedImage>) {
     let mut named: Vec<(String, NamedImage)> = Vec::new();
     let mut out = String::with_capacity(md.len());
@@ -221,5 +253,13 @@ mod tests {
         let (out, named) = rename(md, &[("a.bin".into(), b"\0\0".to_vec()), ("b.png".into(), PNG.to_vec())]);
         assert_eq!(out, md);
         assert!(named.is_empty());
+    }
+
+    #[test]
+    fn images_not_sent_are_dropped_whole() {
+        let md = "a ![x](in_artifacts/image_0.png \"t\") b <img src=\"pic.png\" alt=\"y\"> c ![r](https://example.org/r.png) d ![k](images/img-001.png/img-001.png)";
+        let out = drop_images(md, |t| is_sent(t) || is_remote(t));
+        assert_eq!(out, "a  b  c ![r](https://example.org/r.png) d ![k](images/img-001.png/img-001.png)");
+        assert_eq!(drop_images("plain [link](x.png)", |_| false), "plain [link](x.png)");
     }
 }

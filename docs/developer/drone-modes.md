@@ -75,7 +75,10 @@ downloaded; dms gets `skipped`. It notes whether the object is `frozen`.
 
 Images are uploaded first, each as a pickup ticket with its media type and name, at most 50 per rendition, named `img-001.<ext>` in the order `md` first refers to them, and every
 reference becomes `images/<name>/<name>`. Images beyond the 50th are not uploaded, and their
-image constructs (`![alt](…)`) are removed from `md`. The render's idempotency key is built from object,
+image constructs (`![alt](…)`) are removed from `md`; so is every other image `md` names that does
+not go along (a path the worker did not export, every local image of a frozen object, and all of
+them when a frozen object is sent again without images), so the text never links a missing file.
+Remote images (`http:`, `https:`) stay as they are. The render's idempotency key is built from object,
 content SHA-256, stage, the object's version when it was taken, tool and tool version: a repeat of
 the same attempt replays, a new attempt gets a new key.
 

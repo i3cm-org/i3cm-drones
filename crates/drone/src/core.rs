@@ -632,6 +632,8 @@ impl Sink for CoreSink {
         if texts {
             let data: &[(String, Vec<u8>)] = if no_images { &[] } else { &r.image_data };
             let (md, named) = images::rename(&images::strip_unsafe_links(&r.md), data);
+            // What does not go along is not named: no dead links in the text.
+            let md = images::drop_images(&md, |t| images::is_sent(t) || images::is_remote(t));
             body = render_body(object, &rec.worker, r, Some(&md), self.metrics);
             let mut list = Vec::new();
             for img in named {
@@ -684,6 +686,9 @@ impl Sink for CoreSink {
             eprintln!("core: {object}: frozen meanwhile; sent again without images");
             drop_uploads("object.frozen", &mut uploaded);
             body.as_object_mut().map(|o| o.remove("images"));
+            if let Some(md) = body.get("md").and_then(Value::as_str) {
+                body["md"] = json!(images::drop_images(md, images::is_remote));
+            }
             let key = idempotency_key(&[&parts[..], &["no-images"]].concat());
             res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
         }
@@ -1076,8 +1081,11 @@ mod tests {
         let (_, said) = i3cm_tickets::capture(|| sink.write(&record("f2", "lck_g"), &with_image()).unwrap());
         let b = m.bodies(RENDER);
         assert_eq!(b.len(), 2, "exactly one second call");
+        let b0: Value = serde_json::from_slice(&b[0]).unwrap();
+        assert!(b0["md"].as_str().unwrap().contains("images/img-001.png"));
         let b1: Value = serde_json::from_slice(&b[1]).unwrap();
-        assert!(b1.get("images").is_none() && b1["md"].as_str().is_some());
+        assert!(b1.get("images").is_none());
+        assert_eq!(b1["md"].as_str(), Some("# T\n\n\n"), "the text names no image that did not go");
         let k = render_keys(&m);
         assert_ne!(k[0], k[1]);
         assert_eq!(said, ["core: ticket forgotten: object.frozen; 10 bytes"]);
@@ -1094,6 +1102,9 @@ mod tests {
         rec.tags.insert("noImages".into(), json!(true));
         sink.write(&rec, &with_image()).unwrap();
         assert_eq!(skip.reason("f3"), Some(Reason::NoDerive));
+        let b: Value = serde_json::from_slice(&m.bodies(RENDER)[0]).unwrap();
+        assert!(b.get("images").is_none());
+        assert_eq!(b["md"].as_str(), Some("# T\n\n\n"), "no link to an image that was not sent");
     }
 
     #[test]
