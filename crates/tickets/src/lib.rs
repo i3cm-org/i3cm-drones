@@ -49,7 +49,8 @@ const SECRET_PREFIXES: &[&str] = &["tk_", "utok_"];
 /// The text with every pickup ticket and upload token replaced by its prefix
 /// and `[redacted]`. A match starts at a word boundary and runs to the next
 /// white space, quote, bracket, comma, semicolon or the end, so a token with
-/// `.`, `+`, `/` or `=` in it is hidden whole.
+/// `.`, `+`, `/` or `=` in it is hidden whole; a `:` or `.` right before white
+/// space or the end stays, as the sentence's.
 pub fn redact(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -60,7 +61,14 @@ pub fn redact(text: &str) -> String {
         let prefix = if boundary { SECRET_PREFIXES.iter().find(|p| b[i..].starts_with(p.as_bytes())) } else { None };
         if let Some(p) = prefix {
             let start = i + p.len();
-            let end = start + b[start..].iter().take_while(|c| !c.is_ascii_whitespace() && !b"\"'`()[]{}<>,;".contains(c)).count();
+            let mut end = start + b[start..].iter().take_while(|c| !c.is_ascii_whitespace() && !b"\"'`()[]{}<>,;".contains(c)).count();
+            // A `:` or `.` that ends a token before white space or the end
+            // belongs to the sentence ("tk_1: unknown", "… tk_1.").
+            if end == b.len() || b[end].is_ascii_whitespace() {
+                while end > start && matches!(b[end - 1], b':' | b'.') {
+                    end -= 1;
+                }
+            }
             if end > start {
                 out.push_str(&text[copied..i]);
                 out.push_str(p);
@@ -148,6 +156,10 @@ mod tests {
         assert_eq!(redact("Größe tk_ä"), "Größe tk_[redacted]");
         assert_eq!(redact("token utok_a.b+c/d== expired; tk_x.y"), "token utok_[redacted] expired; tk_[redacted]");
         assert_eq!(redact(r#"{"ticket":"tk_a/b=c","x":1}"#), r#"{"ticket":"tk_[redacted]","x":1}"#);
+        assert_eq!(redact("ticket tk_abc: unknown"), "ticket tk_[redacted]: unknown");
+        assert_eq!(redact("refused utok_a.b."), "refused utok_[redacted].");
+        assert_eq!(redact("tk_x.y. next"), "tk_[redacted]. next");
+        assert_eq!(redact("tk_a:b"), "tk_[redacted]");
         assert_eq!(redact(""), "");
     }
 

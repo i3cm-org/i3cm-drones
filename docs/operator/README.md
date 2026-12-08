@@ -102,7 +102,8 @@ never learnt. An upload that provably left nothing in the kernel (no connection,
 answered busy, syncing or staging space full) writes no such line. Summing the sizes of these lines accounts for the staging space a drone leaves
 behind. Error texts are cleaned before they reach a log line, a note or a module: a pickup ticket
 `tk_…` becomes `tk_[redacted]`, an upload token `utok_…` becomes `utok_[redacted]`, each up to the
-next white space, quote, bracket, comma or semicolon.
+next white space, quote, bracket, comma or semicolon (a `:` or `.` right before white space or the
+end stays in the text).
 
 ## The image
 
