@@ -447,6 +447,9 @@ pub struct CoreSink {
     stop: Arc<AtomicBool>,
     cooling: Option<Cooling>,
     skip: Arc<SkipList>,
+    /// Where image files wait for their upload: the drone's work directory
+    /// (private to it); the system's temporary directory only in tests.
+    work: PathBuf,
 }
 
 /// Objects refused for rights since the last success, for the whole drone
@@ -477,7 +480,13 @@ fn success(object: &str) {
 
 impl CoreSink {
     pub fn new(client: Arc<Client>, held: Held, metrics: Metrics, stop: Arc<AtomicBool>) -> Self {
-        CoreSink { client, held, metrics, stop, cooling: None, skip: Arc::new(SkipList::in_memory()) }
+        CoreSink { client, held, metrics, stop, cooling: None, skip: Arc::new(SkipList::in_memory()), work: std::env::temp_dir() }
+    }
+
+    /// The drone's work directory, for image files before their upload.
+    pub fn with_work(mut self, work: PathBuf) -> Self {
+        self.work = work;
+        self
     }
 
     /// The source's skip list: the sink adds to it.
@@ -638,8 +647,9 @@ impl Sink for CoreSink {
             body = render_body(object, &rec.worker, r, Some(&md), self.metrics);
             let mut list = Vec::new();
             for img in named {
-                let tmp = std::env::temp_dir().join(format!("i3cm-drone-{object}-{}-{call}-{}", std::process::id(), img.name));
+                let tmp = self.work.join(format!("img-{object}-{call}-{}", img.name));
                 if let Err(e) = std::fs::write(&tmp, &img.bytes) {
+                    let _ = std::fs::remove_file(&tmp);
                     free(&format!("image {}: {e}", img.name));
                     drop_uploads("image not written", &mut uploaded);
                     return Ok(());

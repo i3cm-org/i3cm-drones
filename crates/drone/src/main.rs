@@ -762,7 +762,7 @@ fn main() {
             }
             let skip = open_skip(&client, &a.out.join("work"), &a.filter, wk.name(), a.work_on_frozen);
             cs.use_skip(skip.clone(), a.work_on_frozen);
-            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_cooling(cs.cooling()).with_skip(skip));
+            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_cooling(cs.cooling()).with_skip(skip).with_work(a.out.join("work")));
             (cs as Arc<dyn Source>, sink)
         }
     };
