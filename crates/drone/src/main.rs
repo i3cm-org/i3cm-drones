@@ -12,6 +12,10 @@
 //!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
 //!        i3cm-drone --core URL --token-file F --filter @dms:needsMdOcr --out DIR
 //!                   --worker ... --runner ... [--lock-ttl 600] [--metrics note|fields]
+//!                   [--stage docling|ocr|convert|text]
+//!        --stage (with --core) reports the results as this stage of dms instead of the
+//!          worker's own; the tool stays the worker's (--worker docling --stage ocr: docling
+//!          as the OCR stage)
 //!        --worker convert takes [--soffice PATH] (default: collabora/code image)
 //!        --worker docling takes [--docling-lang de,en] [--docling-args "--ocr-engine tesseract …"]
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
@@ -117,6 +121,8 @@ struct Args {
     filter: String,
     lock_ttl: u32,
     metrics: core::Metrics,
+    /// `--stage`: the stage reported to dms instead of the worker's own.
+    stage: Option<&'static str>,
     soffice: String,
     trusted: Vec<String>,
     allow_unsigned: bool,
@@ -162,6 +168,7 @@ fn parse_args() -> Args {
         filter: String::new(),
         lock_ttl: 600,
         metrics: core::Metrics::Note,
+        stage: None,
         soffice: worker::DEFAULT_SOFFICE.into(),
         trusted: vec![],
         allow_unsigned: false,
@@ -223,6 +230,7 @@ fn parse_args() -> Args {
             "--soffice" => a.soffice = val,
             "--token-file" => a.token_file = val.into(),
             "--filter" => a.filter = val,
+            "--stage" => a.stage = Some(core::parse_stage(&val).unwrap_or_else(|e| die(&e))),
             "--lock-ttl" => a.lock_ttl = val.parse().unwrap_or_else(|_| die("--lock-ttl SECONDS")),
             "--metrics" => {
                 a.metrics = match val.as_str() {
@@ -249,6 +257,9 @@ fn parse_args() -> Args {
     }
     if a.packages.is_some() && a.token_file.as_os_str().is_empty() {
         die("--packages needs --token-file");
+    }
+    if a.stage.is_some() && a.core.is_none() {
+        die("--stage needs --core");
     }
     a
 }
@@ -526,6 +537,9 @@ fn main() {
     } else if a.worker.is_empty() {
         a.worker = "ocrmypdf".into();
     }
+    if a.stage.is_some() && matches!(a.mode.as_str(), "job" | "unpack") {
+        die(&format!("--stage is for the drone of a stage, not --mode {}", a.mode));
+    }
     if a.mode == "job" {
         job_mode(&a);
     }
@@ -557,12 +571,12 @@ fn main() {
         Some(url) => {
             std::fs::create_dir_all(&a.out).unwrap_or_else(|e| die(&format!("out: {e}")));
             let client = Arc::new(i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))));
-            let cs = core::CoreSource::new(client.clone(), &a.filter, wk.name(), a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
+            let cs = core::CoreSource::new(client.clone(), &a.filter, wk.name(), a.stage, a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
                 .unwrap_or_else(|e| die(&format!("work dir: {e}")));
             if !a.objects.is_empty() {
                 cs.only_objects(a.objects.clone());
             }
-            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_cooling(cs.cooling()));
+            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_cooling(cs.cooling()).with_stage(a.stage));
             (cs as Arc<dyn Source>, sink)
         }
     };
@@ -570,7 +584,7 @@ fn main() {
     let stats_path = a.out.join("stats.json");
     match &a.core {
         None => eprintln!("i3cm-drone: {} items queued, worker {}, {} runner(s)", src.remaining(), wk.name(), a.runners.len()),
-        Some(_) => eprintln!("i3cm-drone: filter {}, worker {}, {} runner(s)", a.filter, wk.name(), a.runners.len()),
+        Some(_) => eprintln!("i3cm-drone: filter {}, worker {}, stage {}, {} runner(s)", a.filter, wk.name(), a.stage.unwrap_or_else(|| core::stage_of(wk.name())), a.runners.len()),
     }
 
     // Against the core only: there a poor result goes on to the next rung.

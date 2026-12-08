@@ -466,9 +466,25 @@ pub struct Docling {
     pub extra: Vec<String>,
 }
 
+/// docling's input format for a file extension (lower case) and the name the
+/// file is staged under; `None` for what docling does not take. Images (the
+/// ones the OCR family takes) go as `image`, read with docling's own OCR,
+/// under their own extension.
+pub fn docling_input(ext: &str) -> Option<(&'static str, String)> {
+    let format = match ext {
+        "pdf" => "pdf",
+        "docx" => "docx",
+        "pptx" => "pptx",
+        "xlsx" => "xlsx",
+        e if IMAGE_EXTS.contains(&e) => "image",
+        _ => return None,
+    };
+    Some((format, format!("in.{ext}")))
+}
+
 impl Docling {
-    /// `format` is the docling input format and the file extension: `pdf`,
-    /// `docx`, `pptx`, `xlsx`.
+    /// `format` is the docling input format: `pdf`, `docx`, `pptx`, `xlsx`
+    /// or `image`.
     pub fn args<'a>(&'a self, format: &'a str, input: &'a str, threads: &'a str, timeout: &'a str) -> Vec<&'a str> {
         let mut a = vec![
             "--from", format, "--to", "md", "--image-export-mode", "referenced", "--ocr-lang", &self.ocr_lang,
@@ -493,11 +509,9 @@ impl Worker for Docling {
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
         let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "pdf".into());
-        let format = match ext.as_str() {
-            "pdf" | "docx" | "pptx" | "xlsx" => ext.clone(),
-            other => return Ok(Rendition::skipped("docling", version, format!("not a docling format: .{other}"))),
+        let Some((format, name)) = docling_input(&ext) else {
+            return Ok(Rendition::skipped("docling", version, format!("not a docling format: .{ext}")));
         };
-        let name = format!("in.{format}");
         stage_as(runner, input, job, &name)?;
         if format == "pdf" && names_encrypt(input) && locked(runner, job, PROBE_PDFIUM)? {
             runner.remove(job)?;
@@ -506,7 +520,7 @@ impl Worker for Docling {
         let timeout = timeout_for(size);
         let threads = self.threads.to_string();
         let doc_timeout = format!("{}", (timeout - 30.0).max(60.0) as u64);
-        let t = Task::new("docling", &self.args(&format, &name, &threads, &doc_timeout), job, timeout);
+        let t = Task::new("docling", &self.args(format, &name, &threads, &doc_timeout), job, timeout);
         let o = runner.run(&t)?;
         let ms = o.duration_ms;
         let md_file = o.files.iter().find(|f| f.path.starts_with("out/") && f.path.ends_with(".md")).map(|f| f.path.clone());
@@ -523,8 +537,8 @@ impl Worker for Docling {
         let r = match (o.exit_code, md_file) {
             (Some(0), Some(mdp)) => {
                 let md = String::from_utf8_lossy(&runner.fetch(&format!("{job}/{mdp}"))?).into_owned();
-                // Pages: from the PDF; for Office formats from docling's page
-                // markers, else one.
+                // Pages: from the PDF; for Office formats and images from
+                // docling's page markers, else one.
                 let pages = if format == "pdf" { pdf_pages() } else { (md.matches("<!-- page").count() as u32).max(1) };
                 let mut r = Rendition::from_md("docling", version, "docling", md, pages, &self.th, ms);
                 r.images = o.files.iter().filter(|f| f.path.contains("_artifacts/")).map(|f| f.path.clone()).collect();
@@ -892,5 +906,23 @@ mod tests {
         assert!(s.ends_with("--ocr-engine tesseract in.pdf"), "{s}");
         let s = d.args("docx", "in.docx", "4", "600").join(" ");
         assert!(s.contains("--from docx") && s.ends_with("in.docx"));
+    }
+
+    #[test]
+    fn docling_takes_images_with_from_image() {
+        for ext in ["tif", "tiff", "jpg", "jpeg", "png", "webp", "bmp", "gif"] {
+            let (format, name) = docling_input(ext).unwrap();
+            assert_eq!((format, name.as_str()), ("image", format!("in.{ext}").as_str()), "{ext}");
+        }
+        for ext in ["pdf", "docx", "pptx", "xlsx"] {
+            assert_eq!(docling_input(ext), Some((ext, format!("in.{ext}"))));
+        }
+        for ext in ["odt", "txt", "html", "bin", ""] {
+            assert_eq!(docling_input(ext), None, "{ext}");
+        }
+        let d = Docling { ocr_lang: "de,en".into(), threads: 4, th: Thresholds::default(), extra: vec![] };
+        let (format, name) = docling_input("tif").unwrap();
+        let s = d.args(format, &name, "4", "600").join(" ");
+        assert!(s.contains("--from image --to md") && s.ends_with(" in.tif"), "{s}");
     }
 }

@@ -59,7 +59,7 @@ pub struct CoreSource {
     /// Larger contents are not downloaded; dms gets `skipped`.
     pub max_bytes: u64,
     /// Stage and tool for that `skipped` (the worker is not involved).
-    stage: String,
+    stage: &'static str,
     tool: String,
     /// Named objects instead of the filter (`--objects`): taken one by one,
     /// then the source ends.
@@ -70,8 +70,9 @@ pub struct CoreSource {
 pub const MAX_BYTES: u64 = 2 << 30;
 
 impl CoreSource {
+    /// `stage` overrides the worker's own stage (`--stage`).
     #[allow(clippy::too_many_arguments)]
-    pub fn new(client: Arc<Client>, filter: &str, worker: &str, ttl: u32, batch: u32, work: PathBuf, until: Instant, stop: Arc<AtomicBool>) -> std::io::Result<Arc<Self>> {
+    pub fn new(client: Arc<Client>, filter: &str, worker: &str, stage: Option<&'static str>, ttl: u32, batch: u32, work: PathBuf, until: Instant, stop: Arc<AtomicBool>) -> std::io::Result<Arc<Self>> {
         std::fs::create_dir_all(&work)?;
         let s = Arc::new(CoreSource {
             client,
@@ -87,7 +88,7 @@ impl CoreSource {
             cooling: Arc::new(Mutex::new(HashMap::new())),
             pause: FAILED_PAUSE,
             max_bytes: MAX_BYTES,
-            stage: stage_of(worker).to_string(),
+            stage: stage.unwrap_or_else(|| stage_of(worker)),
             tool: worker.to_string(),
             objects: Mutex::new(None),
         });
@@ -152,7 +153,7 @@ impl CoreSource {
         if size > self.max_bytes {
             let body = json!({"id": object, "stage": self.stage, "outcome": "skipped", "tool": self.tool,
                               "note": format!("content of {size} bytes exceeds the drone's limit of {}", self.max_bytes)});
-            let key = idempotency_key(&["i3cm-drone", object, &sha, &self.stage, &version, "skipped-size"]);
+            let key = idempotency_key(&["i3cm-drone", object, &sha, self.stage, &version, "skipped-size"]);
             self.held.lock().unwrap().remove(object);
             match self.client.module_op("dms", "render", &body, &key, Some((lock, true))) {
                 Ok(_) => {
@@ -411,6 +412,8 @@ pub struct CoreSink {
     metrics: Metrics,
     stop: Arc<AtomicBool>,
     cooling: Option<Cooling>,
+    /// `--stage`: the stage reported instead of the worker's own.
+    stage: Option<&'static str>,
 }
 
 /// Objects refused for rights since the last success, for the whole drone
@@ -427,7 +430,14 @@ fn denied_one(object: &str, stop: &AtomicBool) {
 
 impl CoreSink {
     pub fn new(client: Arc<Client>, held: Held, metrics: Metrics, stop: Arc<AtomicBool>) -> Self {
-        CoreSink { client, held, metrics, stop, cooling: None }
+        CoreSink { client, held, metrics, stop, cooling: None, stage: None }
+    }
+
+    /// Reports every result as this stage instead of the worker's own
+    /// (`--stage`).
+    pub fn with_stage(mut self, stage: Option<&'static str>) -> Self {
+        self.stage = stage;
+        self
     }
 
     /// Objects reported `failed` go into this set (the source's).
@@ -484,6 +494,14 @@ pub fn stage_of(worker: &str) -> &'static str {
     known_stage(worker).expect("the core mode checks the worker's stage before it starts")
 }
 
+/// The stage families of dms's ladder, the values `--stage` takes.
+pub const STAGES: &[&str] = &["docling", "ocr", "convert", "text"];
+
+/// Checks a `--stage` value: one of [`STAGES`].
+pub fn parse_stage(value: &str) -> Result<&'static str, String> {
+    STAGES.iter().copied().find(|s| *s == value).ok_or_else(|| format!("--stage {value:?}: not a stage of dms; one of {}", STAGES.join(", ")))
+}
+
 fn outcome_str(o: RenditionOutcome) -> &'static str {
     match o {
         RenditionOutcome::Ok => "ok",
@@ -495,10 +513,10 @@ fn outcome_str(o: RenditionOutcome) -> &'static str {
 }
 
 /// The body of `dms:render` without images (they need uploads first).
-pub fn render_body(object: &str, worker: &str, r: &Rendition, md: Option<&str>, metrics: Metrics) -> Value {
+pub fn render_body(object: &str, stage: &str, r: &Rendition, md: Option<&str>, metrics: Metrics) -> Value {
     let mut note = r.note.chars().take(500).collect::<String>();
     let mut b = json!({
-        "id": object, "stage": stage_of(worker), "outcome": outcome_str(r.outcome),
+        "id": object, "stage": stage, "outcome": outcome_str(r.outcome),
         "tool": r.tool, "toolVersion": r.tool_version,
     });
     if let Some(v) = &r.verdict {
@@ -526,12 +544,14 @@ pub fn render_body(object: &str, worker: &str, r: &Rendition, md: Option<&str>, 
 
 /// Whether `poor` is the last word for this content: then dms (0.3.1) takes
 /// its text, which is better for search than none. On an earlier rung the
-/// text would end the ladder, so it is not sent there. `ext` is the work
-/// file's extension (after the content check).
-pub fn poor_is_final(worker: &str, ext: &str) -> bool {
-    match worker {
-        "docling" | "convert" | "text" => true,
-        "ocrmypdf" => !ext.eq_ignore_ascii_case("pdf"),
+/// text would end the ladder, so it is not sent there. `stage` is the stage
+/// reported to dms, `ext` the work file's extension (after the content
+/// check). A PDF climbs on after `text` (its text layer) and `ocr`; docling
+/// and convert are last.
+pub fn poor_is_final(stage: &str, ext: &str) -> bool {
+    match stage {
+        "docling" | "convert" => true,
+        "ocr" | "text" => !ext.eq_ignore_ascii_case("pdf"),
         _ => false,
     }
 }
@@ -573,10 +593,11 @@ impl Sink for CoreSink {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let call = format!("{nanos}-{}", CALLS.fetch_add(1, Ordering::Relaxed));
         let mut body;
-        let texts = r.outcome == RenditionOutcome::Ok || (r.outcome == RenditionOutcome::Poor && poor_is_final(&rec.worker, &ext) && !r.md.trim().is_empty() && !r.mdplain.trim().is_empty());
+        let stage = self.stage.unwrap_or_else(|| stage_of(&rec.worker));
+        let texts = r.outcome == RenditionOutcome::Ok || (r.outcome == RenditionOutcome::Poor && poor_is_final(stage, &ext) && !r.md.trim().is_empty() && !r.mdplain.trim().is_empty());
         if texts {
             let (md, named) = images::rename(&images::strip_unsafe_links(&r.md), &r.image_data);
-            body = render_body(object, &rec.worker, r, Some(&md), self.metrics);
+            body = render_body(object, stage, r, Some(&md), self.metrics);
             let mut list = Vec::new();
             for img in named {
                 let tmp = std::env::temp_dir().join(format!("i3cm-drone-{object}-{}-{call}-{}", std::process::id(), img.name));
@@ -613,11 +634,11 @@ impl Sink for CoreSink {
                 body["images"] = Value::Array(list);
             }
         } else {
-            body = render_body(object, &rec.worker, r, None, self.metrics);
+            body = render_body(object, stage, r, None, self.metrics);
         }
         // Same try (network break) → same key → replay; a new try starts from a
         // new object version → new key (no 24-h replay of an old answer).
-        let key = idempotency_key(&["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version]);
+        let key = idempotency_key(&["i3cm-drone", object, sha, stage, version, &r.tool, &r.tool_version]);
         let mut res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
         // The images were surely not assigned when the request with them was
         // refused. After a network error or idempotency.in_progress the render
@@ -634,7 +655,7 @@ impl Sink for CoreSink {
                     for k in ["md", "mdplain", "images"] {
                         body.as_object_mut().map(|o| o.remove(k));
                     }
-                    let key = idempotency_key(&["i3cm-drone", object, sha, stage_of(&rec.worker), version, &r.tool, &r.tool_version, "no-text"]);
+                    let key = idempotency_key(&["i3cm-drone", object, sha, stage, version, &r.tool, &r.tool_version, "no-text"]);
                     res = self.client.module_op("dms", "render", &body, &key, lock.as_deref().map(|l| (l, true)));
                     // The request without text carries no images.
                     unassigned = true;
@@ -722,7 +743,7 @@ mod tests {
         assert_eq!(b["stage"], "docling");
         assert_eq!(b["note"], "pages=2; chars=900; tables=3");
         assert!(b.get("tables").is_none());
-        let b = render_body("o1", "ocrmypdf", &r, None, Metrics::Fields);
+        let b = render_body("o1", stage_of("ocrmypdf"), &r, None, Metrics::Fields);
         assert_eq!((b["stage"].as_str(), b["tables"].as_u64()), (Some("ocr"), Some(3)));
         let r = rendition(RenditionOutcome::Poor, "x");
         let b = render_body("o1", "docling", &r, None, Metrics::Fields);
@@ -737,7 +758,7 @@ mod tests {
         m.answer("GET /v1/objects/o1/content", 200, "%PDF-1.4 x", false);
         let work = std::env::temp_dir().join(format!("drone-core-{}", std::process::id()));
         let stop = Arc::new(AtomicBool::new(false));
-        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", 600, 2, work, Instant::now() + Duration::from_secs(5), stop).unwrap();
+        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", None, 600, 2, work, Instant::now() + Duration::from_secs(5), stop).unwrap();
         let item = src.next().unwrap();
         assert_eq!(item.key, "o1");
         assert_eq!(std::fs::read(&item.path).unwrap(), b"%PDF-1.4 x");
@@ -758,7 +779,7 @@ mod tests {
         m.answer("GET /v1/objects/o5", 200, r#"{"id":"o5","_version":3,"content":{"sha256":"s5","mediaType":"application/pdf","size":9,"filename":"a.pdf"}}"#, false);
         m.answer("GET /v1/objects/o5/content", 200, "%PDF-1.4 x", false);
         let work = std::env::temp_dir().join(format!("drone-named-{}", std::process::id()));
-        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", 600, 2, work, Instant::now() + Duration::from_secs(30), Arc::new(AtomicBool::new(false))).unwrap();
+        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", None, 600, 2, work, Instant::now() + Duration::from_secs(30), Arc::new(AtomicBool::new(false))).unwrap();
         src.only_objects(vec!["o5".into()]);
         let t0 = Instant::now();
         let item = src.next().unwrap();
@@ -777,7 +798,7 @@ mod tests {
         m.answer("GET /v1/objects/o9", 200, r#"{"id":"o9","_version":7,"content":{"sha256":"s","mediaType":"application/pdf","size":99999999999,"filename":"x.pdf"}}"#, false);
         m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o9","tries":1}"#, false);
         let work = std::env::temp_dir().join(format!("drone-big-{}", std::process::id()));
-        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", 600, 1, work, Instant::now() + Duration::from_millis(300), Arc::new(AtomicBool::new(false))).unwrap();
+        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "ocrmypdf", None, 600, 1, work, Instant::now() + Duration::from_millis(300), Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(src.take_more().unwrap(), (0, 0));
         assert!(!m.log().iter().any(|l| l.contains("/content")), "not downloaded");
         let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/render")[0]).unwrap();
@@ -893,10 +914,11 @@ mod tests {
 
     #[test]
     fn poor_carries_text_only_on_the_last_rung() {
-        assert!(poor_is_final("docling", "pdf") && poor_is_final("convert", "odt") && poor_is_final("text", "txt"));
-        assert!(poor_is_final("ocrmypdf", "png") && poor_is_final("ocrmypdf", "tif"));
-        assert!(!poor_is_final("ocrmypdf", "pdf") && !poor_is_final("ocrmypdf", "PDF"));
-        assert!(!poor_is_final("textlayer", "pdf"));
+        let at = |worker: &str, ext: &str| poor_is_final(stage_of(worker), ext);
+        assert!(at("docling", "pdf") && at("convert", "odt") && at("text", "txt"));
+        assert!(at("ocrmypdf", "png") && at("ocrmypdf", "tif"));
+        assert!(!at("ocrmypdf", "pdf") && !at("ocrmypdf", "PDF"));
+        assert!(!at("textlayer", "pdf"));
 
         let m = Mock::start();
         m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
@@ -939,7 +961,7 @@ mod tests {
         m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
         m.answer("POST /v1/locks", 200, r#"{"lock":"lck_1","mode":"write","objects":["o1"],"expires":"t"}"#, false);
         let work = std::env::temp_dir().join(format!("drone-cool-{}", std::process::id()));
-        let src = CoreSource::new(client(&m), "@dms:needsMdDocling", "docling", 600, 1, work, Instant::now() + Duration::from_secs(5), Arc::new(AtomicBool::new(false))).unwrap();
+        let src = CoreSource::new(client(&m), "@dms:needsMdDocling", "docling", None, 600, 1, work, Instant::now() + Duration::from_secs(5), Arc::new(AtomicBool::new(false))).unwrap();
         let sink = CoreSink::new(client(&m), src.held(), Metrics::Note, Arc::new(AtomicBool::new(false))).with_cooling(src.cooling());
         sink.write(&record("o1", "l1"), &rendition(RenditionOutcome::Poor, "")).unwrap();
         assert!(src.cooling().lock().unwrap().is_empty(), "only failed cools");
@@ -959,6 +981,74 @@ mod tests {
         m.answer("GET /v1/objects/o1", 200, r#"{"id":"o1","content":{"sha256":"s1","mediaType":"application/pdf","size":9,"filename":"a.pdf"}}"#, false);
         m.answer("GET /v1/objects/o1/content", 200, "%PDF-1.4 x", false);
         assert_eq!(src.take_more().unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn stage_is_checked_and_overrides_the_workers_own() {
+        for s in STAGES {
+            assert_eq!(parse_stage(s), Ok(*s));
+        }
+        for bad in ["ocrmypdf", "OCR", "textlayer", "", "unpack"] {
+            assert!(parse_stage(bad).unwrap_err().contains("not a stage of dms"), "{bad}");
+        }
+        // the render body: the stage given, the tool the worker's
+        let r = rendition(RenditionOutcome::Ok, "# md");
+        let b = render_body("o1", "ocr", &r, Some("# md"), Metrics::Note);
+        assert_eq!((b["stage"].as_str(), b["tool"].as_str()), (Some("ocr"), Some("docling")));
+        // the sink, docling reported as the OCR stage
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false))).with_stage(Some("ocr"));
+        sink.write(&record("o1", "l1"), &r).unwrap();
+        let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/render")[0]).unwrap();
+        assert_eq!((b["stage"].as_str(), b["tool"].as_str(), b["md"].as_str()), (Some("ocr"), Some("docling"), Some("# md")));
+        // the skipped body of an oversized content
+        let m = Mock::start();
+        m.answer("POST /v1/locks", 200, r#"{"lock":"lck_9","mode":"write","objects":["o9"],"expires":"t"}"#, false);
+        m.answer("GET /v1/objects/o9", 200, r#"{"id":"o9","_version":7,"content":{"sha256":"s","mediaType":"image/png","size":99999999999,"filename":"x.png"}}"#, false);
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o9","tries":1}"#, false);
+        let work = std::env::temp_dir().join(format!("drone-stage-{}", std::process::id()));
+        let src = CoreSource::new(client(&m), "@dms:needsMdOcr", "docling", Some("ocr"), 600, 1, work, Instant::now() + Duration::from_millis(300), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(src.take_more().unwrap(), (0, 0));
+        let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/render")[0]).unwrap();
+        assert_eq!((b["outcome"].as_str(), b["stage"].as_str(), b["tool"].as_str()), (Some("skipped"), Some("ocr"), Some("docling")));
+        // without the override the worker's own stage, as before
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false))).with_stage(None);
+        sink.write(&record("o1", "l1"), &r).unwrap();
+        let b: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/render")[0]).unwrap();
+        assert_eq!(b["stage"], "docling");
+    }
+
+    #[test]
+    fn docling_as_ocr_stage_sends_poor_text_only_for_images() {
+        let m = Mock::start();
+        m.answer("POST /v1/modules/dms/ops/render", 200, r#"{"id":"o1","tries":1}"#, false);
+        let sink = CoreSink::new(client(&m), Arc::new(Mutex::new(HashMap::new())), Metrics::Note, Arc::new(AtomicBool::new(false))).with_stage(Some("ocr"));
+        let with_image = || {
+            let mut r = rendition(RenditionOutcome::Poor, "weak text ![p](in_artifacts/image_0.png)");
+            r.image_data = vec![("in_artifacts/image_0.png".into(), b"\x89PNG\r\n\x1a\nzz".to_vec())];
+            r
+        };
+        // a PDF: docling comes after OCR, so poor goes without texts or images
+        let mut rec = record("o1", "l1");
+        rec.path = "/nonexistent/o1.pdf".into();
+        sink.write(&rec, &with_image()).unwrap();
+        // an image: OCR is its last stage, poor keeps its texts
+        let mut rec = record("o2", "l2");
+        rec.path = "/nonexistent/o2.png".into();
+        sink.write(&rec, &with_image()).unwrap();
+        let b = m.bodies("POST /v1/modules/dms/ops/render");
+        assert_eq!(b.len(), 2, "no request refused");
+        let b0: Value = serde_json::from_slice(&b[0]).unwrap();
+        let b1: Value = serde_json::from_slice(&b[1]).unwrap();
+        assert_eq!((b0["stage"].as_str(), b0["outcome"].as_str()), (Some("ocr"), Some("poor")));
+        assert!(b0.get("md").is_none() && b0.get("mdplain").is_none() && b0.get("images").is_none(), "{b0}");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("POST /v1/uploads?single=1")).count(), 1, "images uploaded for the image only");
+        assert_eq!((b1["stage"].as_str(), b1["outcome"].as_str(), b1["mdplain"].as_str()), (Some("ocr"), Some("poor"), Some("plain")));
+        assert!(b1["md"].as_str().unwrap().starts_with("weak text"));
+        assert_eq!(b1["images"][0]["name"], "img-001.png");
     }
 
     #[test]
