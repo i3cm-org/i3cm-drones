@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 The 0.1 line works with kernel 0.11; 0.2 and later need kernel 0.12.
 
+## [0.1.7] - 2026-12-08
+
+### Fixed
+
+- A `poor` result whose texts dms refuses with `dms.render_payload_without_ok` is sent again
+  without texts and images, as already done for `dms.poor_not_final` and `dms.bad_param`.
+  Before, the drone took the same object again and again, and the images it uploaded each time
+  stayed open until the core's limit of open uploads stopped every drone of the account.
+
 ## [0.1.6] - 2026-12-08
 
 ### Added
@@ -53,6 +62,7 @@ The 0.1 line works with kernel 0.11; 0.2 and later need kernel 0.12.
   `docling`, `convert`, `text`, `textlayer`, worker components), TNEF and archive unpacking in a
   limited child process, the scan and IMAP importers.
 
+[0.1.7]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.3...v0.1.4

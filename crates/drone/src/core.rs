@@ -650,7 +650,7 @@ impl Sink for CoreSink {
         // still holds: the core releases it only when the order commits.
         if r.outcome == RenditionOutcome::Poor && texts {
             if let Err(e @ Error::Refused { .. }) = &res {
-                if matches!(e.error_id(), "dms.bad_param" | "dms.poor_not_final") {
+                if matches!(e.error_id(), "dms.bad_param" | "dms.poor_not_final" | "dms.render_payload_without_ok") {
                     eprintln!("core: {object}: poor with text refused ({}); sent without text", e.error_id());
                     for k in ["md", "mdplain", "images"] {
                         body.as_object_mut().map(|o| o.remove(k));
@@ -869,15 +869,17 @@ mod tests {
         assert_eq!(deletes(&m), 1);
         // poor resent without text: the images of the first request are
         // deleted after the second request, also when that one succeeds
-        let m = Mock::start();
-        m.answer("POST /v1/modules/dms/ops/render", 422, r#"{"error_id":"dms.poor_not_final"}"#, false);
-        let mut r = with_image();
-        r.outcome = RenditionOutcome::Poor;
-        sink(&m).write(&record("o1", "l1"), &r).unwrap();
-        let log = m.log();
-        let renders: Vec<usize> = log.iter().enumerate().filter(|(_, l)| l.contains("/ops/render")).map(|(i, _)| i).collect();
-        let del = log.iter().position(|l| l.starts_with("DELETE /v1/uploads/")).expect("deleted");
-        assert!(renders.len() == 2 && del > renders[1], "{log:?}");
+        for (st, id) in [(422, "dms.poor_not_final"), (400, "dms.render_payload_without_ok")] {
+            let m = Mock::start();
+            m.answer("POST /v1/modules/dms/ops/render", st, &format!(r#"{{"error_id":"{id}"}}"#), false);
+            let mut r = with_image();
+            r.outcome = RenditionOutcome::Poor;
+            sink(&m).write(&record("o1", "l1"), &r).unwrap();
+            let log = m.log();
+            let renders: Vec<usize> = log.iter().enumerate().filter(|(_, l)| l.contains("/ops/render")).map(|(i, _)| i).collect();
+            let del = log.iter().position(|l| l.starts_with("DELETE /v1/uploads/")).expect("deleted");
+            assert!(renders.len() == 2 && del > renders[1], "{id}: {log:?}");
+        }
         // the render may still run or have committed: nothing is deleted
         for (st, id) in [(503, "server.busy"), (409, "idempotency.in_progress")] {
             let m = Mock::start();
