@@ -112,7 +112,7 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 | 0 | normal end (queue done, `--objects` done, `--max-minutes` passed) |
 | 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline |
 | 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
-| 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
+| 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>-<hash>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
 
 ## i3cm-runner

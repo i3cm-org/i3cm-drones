@@ -7,13 +7,17 @@
 //! object; its lock is held until the round ends (so the filter hands out the
 //! objects behind it) and then freed, as with cooling objects.
 //!
-//! The list lives in a file of its own per filter in the drone's work
-//! directory (`skip-<filter>.json`: id, reason, time; never a ticket) and is
-//! read at start, so a restart does not upload again. Entries end after 24
-//! hours, the passing reasons (`ticket.invalid` twice, key taken) after 4.
-//! "Derive missing" is kept in memory only. The file carries a fingerprint
-//! of the setup (filter, worker, the frozen switch, the drone account's
-//! profiles); when it differs at start, the entries for frozen objects go.
+//! The list lives in a file of its own per filter and worker in the drone's
+//! work directory (`skip-<filter>-<hash>.json`, the hash over filter and
+//! worker, so two filters whose names read alike never share a file: id,
+//! reason, time; never a ticket) and is read at start, so a restart does not
+//! upload again. Entries end after 24 hours, the passing reasons
+//! (`ticket.invalid` twice, key taken) after 4. "Derive missing" is kept in
+//! memory only. The file carries a fingerprint of the setup (filter, worker,
+//! the frozen switch, the drone account's profiles); when it differs at
+//! start, the entries for frozen objects go. When the drone's entry could not
+//! be read at start, nothing is compared: the entries and the stored
+//! fingerprint stay.
 //! At start one listed frozen object is read again; when it is no longer
 //! frozen, every entry for frozen objects goes. Deleting the file empties
 //! the list.
@@ -106,21 +110,40 @@ fn now() -> u64 {
 
 /// A hash over what decides which objects belong on the list: filter,
 /// worker, the frozen switch and the drone account's profiles (sorted; an
-/// empty list when the entry does not name them).
-pub fn fingerprint(filter: &str, worker: &str, work_on_frozen: bool, me: Option<&Value>) -> String {
-    let mut profiles: Vec<String> = me
-        .and_then(|m| m["profiles"].as_array())
+/// empty list when the entry does not name them). `None` when the entry
+/// could not be read: then the setup is unknown, not changed.
+pub fn fingerprint(filter: &str, worker: &str, work_on_frozen: bool, me: Option<&Value>) -> Option<String> {
+    let me = me?;
+    let mut profiles: Vec<String> = me["profiles"]
+        .as_array()
         .map(|a| a.iter().map(|p| p.as_str().map(String::from).unwrap_or_else(|| p.to_string())).collect())
         .unwrap_or_default();
     profiles.sort();
     let text = serde_json::json!([filter, worker, work_on_frozen, profiles]).to_string();
+    Some(sha256_hex(&text))
+}
+
+fn sha256_hex(text: &str) -> String {
     i3cm_unpack::hex(&<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))
 }
 
-/// The file name for a filter: letters, digits, `-` and `_` only.
-fn file_name(filter: &str) -> String {
-    let f: String = filter.trim_start_matches('@').chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(100).collect();
-    format!("skip-{f}.json")
+/// The readable part of a file name for a filter: letters, digits, `-` and
+/// `_` only.
+fn readable(filter: &str) -> String {
+    filter.trim_start_matches('@').chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(100).collect()
+}
+
+/// The file name for a filter and a worker: the readable part and a hash
+/// over both, so `@a:b` and `@a_b`, or two workers on one filter, never
+/// share a file.
+fn file_name(filter: &str, worker: &str) -> String {
+    let h = sha256_hex(&serde_json::json!([filter, worker]).to_string());
+    format!("skip-{}-{}.json", readable(filter), &h[..12])
+}
+
+/// The earlier name (filter only); read once and replaced.
+fn old_file_name(filter: &str) -> String {
+    format!("skip-{}.json", readable(filter))
 }
 
 impl Default for SkipList {
@@ -141,15 +164,25 @@ impl SkipList {
         SkipList { path: None, fingerprint: String::new(), entries: Mutex::new(HashMap::new()), full: AtomicU32::new(0) }
     }
 
-    /// Reads the list of `filter` from `work`. A file with another
-    /// fingerprint loses its entries for frozen objects.
-    pub fn open(work: &Path, filter: &str, fingerprint: &str) -> SkipList {
-        let path = work.join(file_name(filter));
+    /// Reads the list of `filter` and `worker` from `work`. A file with
+    /// another fingerprint loses its entries for frozen objects; without a
+    /// fingerprint (the drone's entry was not read) nothing is compared and
+    /// the stored one stays. A file under the older name (filter only) is
+    /// read when there is none under the new one; its entries for frozen
+    /// objects go, since it may have been another worker's.
+    pub fn open(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>) -> SkipList {
+        let path = work.join(file_name(filter, worker));
+        let old = work.join(old_file_name(filter));
+        let (read_from, migrated) = if !path.exists() && old.exists() { (old.clone(), true) } else { (path.clone(), false) };
         let mut entries = HashMap::new();
-        match std::fs::read(&path) {
+        let mut kept = fingerprint.map(String::from);
+        match std::fs::read(&read_from) {
             Ok(b) => match serde_json::from_slice::<File>(&b) {
                 Ok(f) => {
-                    let same = f.fingerprint == fingerprint;
+                    let same = !migrated && fingerprint.is_none_or(|fp| f.fingerprint == fp);
+                    if fingerprint.is_none() {
+                        kept = Some(f.fingerprint.clone());
+                    }
                     let t = now();
                     for (id, e) in f.entries {
                         if t.saturating_sub(e.at) >= e.reason.life() || e.reason == Reason::NoDerive || (!same && e.reason == Reason::Frozen) {
@@ -166,11 +199,14 @@ impl SkipList {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("skip list {}: {e}; starting empty", path.display()),
         }
-        let s = SkipList { path: Some(path), fingerprint: fingerprint.to_string(), entries: Mutex::new(entries), full: AtomicU32::new(0) };
+        let s = SkipList { path: Some(path), fingerprint: kept.unwrap_or_default(), entries: Mutex::new(entries), full: AtomicU32::new(0) };
         if s.len() > 0 {
             eprintln!("skip list: {} entries ({})", s.len(), s.summary());
         }
         s.save();
+        if migrated && s.path.as_ref().is_some_and(|p| p.exists()) {
+            let _ = std::fs::remove_file(&old);
+        }
         s
     }
 
@@ -290,6 +326,11 @@ pub struct Invalid {
 impl TicketStreak {
     pub fn invalid(&self, object: &str) -> Invalid {
         let mut g = self.m.lock().unwrap();
+        // Objects seen once and never again would stay for the process's
+        // life: past a bound the counts start again.
+        if g.0.len() >= MAX_ENTRIES {
+            g.0.clear();
+        }
         let n = g.0.entry(object.to_string()).or_insert(0);
         *n += 1;
         let twice = *n >= 2;
@@ -325,19 +366,47 @@ mod tests {
     #[test]
     fn the_list_survives_a_restart_and_a_new_setup_drops_frozen() {
         let d = dir("restart");
-        let s = SkipList::open(&d, "@dms:needsUnpack", "fp1");
+        let (f, w) = ("@dms:needsUnpack", "unpack");
+        let s = SkipList::open(&d, f, w, Some("fp1"));
         s.add("o1", Reason::Frozen);
         s.add("o2", Reason::TicketInvalid);
         s.add("o3", Reason::NoDerive);
-        let text = std::fs::read_to_string(d.join("skip-dms_needsUnpack.json")).unwrap();
+        let file = d.join(file_name(f, w));
+        let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("o1") && text.contains("o2") && !text.contains("o3"), "derive missing stays in memory: {text}");
-        let s = SkipList::open(&d, "@dms:needsUnpack", "fp1");
+        let s = SkipList::open(&d, f, w, Some("fp1"));
         assert_eq!((s.reason("o1"), s.reason("o2"), s.reason("o3")), (Some(Reason::Frozen), Some(Reason::TicketInvalid), None));
-        let s = SkipList::open(&d, "@dms:needsUnpack", "fp2");
+        // the entry not read at start: nothing compared, nothing dropped, the stored fingerprint kept
+        let s = SkipList::open(&d, f, w, None);
+        assert_eq!((s.reason("o1"), s.reason("o2")), (Some(Reason::Frozen), Some(Reason::TicketInvalid)));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("fp1"));
+        let s = SkipList::open(&d, f, w, Some("fp1"));
+        assert_eq!(s.reason("o1"), Some(Reason::Frozen), "no flapping after a failed read");
+        let s = SkipList::open(&d, f, w, Some("fp2"));
         assert_eq!((s.reason("o1"), s.reason("o2")), (None, Some(Reason::TicketInvalid)));
         // the file deleted: an empty list
-        std::fs::remove_file(d.join("skip-dms_needsUnpack.json")).unwrap();
-        assert_eq!(SkipList::open(&d, "@dms:needsUnpack", "fp2").len(), 0);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(SkipList::open(&d, f, w, Some("fp2")).len(), 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn filters_that_read_alike_and_two_workers_do_not_share_a_file() {
+        assert_ne!(file_name("@a:b", "w"), file_name("@a_b", "w"));
+        assert_ne!(file_name("@a:b", "w1"), file_name("@a:b", "w2"));
+        assert!(file_name("@dms:needsUnpack", "unpack").starts_with("skip-dms_needsUnpack-"));
+        let d = dir("names");
+        SkipList::open(&d, "@a:b", "w", Some("fp")).add("x", Reason::KeyTaken);
+        assert_eq!(SkipList::open(&d, "@a_b", "w", Some("fp")).len(), 0);
+        assert_eq!(SkipList::open(&d, "@a:b", "w2", Some("fp")).len(), 0);
+        assert_eq!(SkipList::open(&d, "@a:b", "w", Some("fp")).reason("x"), Some(Reason::KeyTaken));
+        // a file under the older name is taken over once; frozen entries go
+        let old = d.join(old_file_name("@dms:x"));
+        let at = now();
+        std::fs::write(&old, format!(r#"{{"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"f":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
+        let s = SkipList::open(&d, "@dms:x", "w", Some("fp"));
+        assert_eq!((s.reason("k"), s.reason("f")), (Some(Reason::KeyTaken), None));
+        assert!(!old.exists() && d.join(file_name("@dms:x", "w")).exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -360,6 +429,29 @@ mod tests {
         let before = m.log().len();
         s.probe(&c, true);
         assert_eq!((s.reason("p3"), m.log().len()), (None, before));
+    }
+
+    #[test]
+    fn the_probe_keeps_frozen_on_trouble_and_drops_them_for_a_gone_object() {
+        use i3cm_core_client::mock::Mock;
+        // a network error: nothing known, nothing dropped
+        let mut far = Client::new("http://127.0.0.1:9", "t");
+        far.backoff = std::time::Duration::ZERO;
+        let s = SkipList::in_memory();
+        s.add("p1", Reason::Frozen);
+        s.probe(&far, false);
+        assert_eq!(s.reason("p1"), Some(Reason::Frozen));
+        // the object is gone: its entry and every frozen one go
+        let m = Mock::start();
+        m.answer("GET /v1/objects/p1", 404, r#"{"error_id":"object.not_found"}"#, false);
+        s.add("p2", Reason::Frozen);
+        s.add("p3", Reason::TicketInvalid);
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = std::time::Duration::ZERO;
+        // whichever frozen entry is read, a gone one clears them all
+        m.answer("GET /v1/objects/p2", 404, r#"{"error_id":"object.not_found"}"#, false);
+        s.probe(&c, false);
+        assert_eq!((s.reason("p1"), s.reason("p2"), s.reason("p3")), (None, None, Some(Reason::TicketInvalid)));
     }
 
     #[test]
@@ -399,7 +491,8 @@ mod tests {
         let me2 = serde_json::json!({"profiles": ["a", "b"]});
         assert_eq!(fingerprint("f", "w", false, Some(&me)), fingerprint("f", "w", false, Some(&me2)));
         assert_ne!(fingerprint("f", "w", false, Some(&me)), fingerprint("f", "w", true, Some(&me)));
-        assert_eq!(fingerprint("f", "w", false, None), fingerprint("f", "w", false, Some(&serde_json::json!({}))));
+        assert_eq!(fingerprint("f", "w", false, None), None, "an entry not read is no setup");
+        assert!(fingerprint("f", "w", false, Some(&serde_json::json!({}))).is_some());
     }
 
     #[test]

@@ -53,7 +53,7 @@
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: images, archive parts and TNEF parts go to frozen objects as to
 //!                   any other (only for a module that makes objects of their own for them).
-//!        Objects passed over are kept in OUT/work/skip-<filter>.json; a filter that offers
+//!        Objects passed over are kept in OUT/work/skip-<filter>-<hash>.json; a filter that offers
 //!        only those (50 locks, three rounds in a row) ends the drone with exit code 5.
 
 mod container;
@@ -417,7 +417,7 @@ static DRONE_ME: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::Onc
 fn open_skip(client: &i3cm_core_client::Client, work: &std::path::Path, filter: &str, worker: &str, work_on_frozen: bool) -> Arc<skip::SkipList> {
     std::fs::create_dir_all(work).unwrap_or_else(|e| die(&format!("work dir: {e}")));
     let me = DRONE_ME.get().and_then(|m| m.as_ref());
-    let s = skip::SkipList::open(work, filter, &skip::fingerprint(filter, worker, work_on_frozen, me));
+    let s = skip::SkipList::open(work, filter, worker, skip::fingerprint(filter, worker, work_on_frozen, me).as_deref());
     s.probe(client, work_on_frozen);
     Arc::new(s)
 }

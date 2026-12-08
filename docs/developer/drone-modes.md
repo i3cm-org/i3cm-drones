@@ -20,9 +20,9 @@ With `--core`, the drone reads its own entry (`GET /v1/drones/me`, the attached
 `--input-op` or `--done-op`; then a refusal ends it. Otherwise it still reads the entry once at
 start (in the core, unpack and job modes), and goes on with its flags if the core refuses: the
 entry gives the mode when `--mode` is missing, and the account's `profiles` for the fingerprint of
-the [skip list](#skip-list). A failed read counts as an empty list of profiles; when that differs
-from the fingerprint in the file, the entries for frozen objects are dropped and those objects are
-worked on once more. When it reads the entry, it fills only what its flags left open:
+the [skip list](#skip-list). After a failed read nothing is compared: the list keeps its entries
+and its stored fingerprint, so a short outage of the core at start does not drop the entries for
+frozen objects. When it reads the entry, it fills only what its flags left open:
 
 * `config.filters`: the first filter is used (with a note when there are more); `@` is added.
 * `config.worker`: `ocrmypdf`, `docling`, `text`, `textlayer` and `convert` are the built-in
@@ -51,7 +51,7 @@ nothing to lock, the drone long-polls the filter's events for at most 55 s; an e
 (`events.gone`) starts again at the end. `--objects ID,…` works on the named objects only
 (locked by id, the skip list not used) and then ends. Objects on the
 [skip list](#skip-list) are passed over: the drone asks for its batch plus the length of the list
-in locks (at most 50) and frees the locks on listed objects at the end of the round.
+in locks (at most 50) and frees the locks on listed objects once the round's locks are taken.
 
 **Preparing the input.** The drone reads the object, downloads its content into
 `<out>/work/<id>.<ext>` and picks the extension from the media type (parameters ignored, case
@@ -316,8 +316,11 @@ archive has parts).
 
 ## Skip list
 
-Objects a drone does not work on again for a while, per filter, in
-`<out>/work/skip-<filter>.json` (the filter's `@` dropped, other signs as `_`: `skip-dms_needsUnpack.json`):
+Objects a drone does not work on again for a while, per filter and worker, in
+`<out>/work/skip-<filter>-<hash>.json` (the filter's `@` dropped, other signs as `_`, and 12 hex
+digits of a hash over filter and worker: `skip-dms_needsUnpack-<hash>.json`, so `@a:b` and `@a_b`,
+or two workers on one filter, never share a file; a file under the earlier name `skip-<filter>.json`
+is taken over once, without its frozen entries):
 
 | Reason | Kept |
 |---|---|
@@ -329,15 +332,20 @@ Objects a drone does not work on again for a while, per filter, in
 At most 10,000 entries; the oldest go first. The file holds ids, reasons and times, never a
 ticket, and is read at start, so a restart neither works on nor uploads for a listed object again.
 It carries a fingerprint over filter, worker, `--work-on-frozen` and the drone account's profiles
-(from `GET /v1/drones/me`; none when the entry cannot be read): when it differs at start, the
-frozen entries are dropped. At start the drone also reads one listed frozen object again; when it
+(from `GET /v1/drones/me`): when it differs at start, the frozen entries are dropped; when the
+entry could not be read, nothing is compared and the stored fingerprint stays. At start the drone also reads one listed frozen object again; when it
 is no longer frozen, all frozen entries go. Delete the file to empty the list.
 
-Per round the drone asks for the locks it wants plus the length of the list, at most 50. Locks on
-listed objects are freed at the end of the round, so the filter hands out the objects behind them.
+Per round the drone asks for the locks it wants plus the length of the list, at most 50, so the
+filter hands out the objects behind the listed ones. When the locks on listed objects are freed
+depends on the mode: the text ladder frees them once the round's locks are taken and the objects
+to work on are read; the unpacker and the job mode free them at once, right after picking the one
+object they work on. None is held while the work runs. The SMTP lanes do not use the list.
 Fewer than 50 locks, all listed, is no work: the drone waits 30 s and asks again. Only a full window
 of 50 locks, all listed, in three rounds in a row ends it with exit code 5 and a line that names
-counts and reasons (for example that the module's filter lacks `_frozen`). Work that lies only
+counts and reasons (for example that the module's filter lacks `_frozen`). An entry lives until
+its time is up, also when the object is long gone from the filter; the counts of `ticket.invalid`
+per object start again past 10,000 objects. Work that lies only
 behind more than 50 listed objects also halts the drone; that is a setup error made visible. A
 supervisor should not restart a drone after exit code 5: a restart without a fix ends the same
 way after three rounds.
