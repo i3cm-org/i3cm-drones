@@ -41,7 +41,10 @@ Both share these rules:
   session adds none. A try is taken back when the error proves that nothing reached the core: no
   connection (DNS, connection refused), the core's answer that it did not take the request
   (`server.busy`, `tenant.syncing`, `upload.too_many`, `upload.staging_full`, `ticket.too_many`,
-  also on the request for an upload token), or a stop (token, rights, a kernel before 0.12). A
+  also on the request for an upload token), or a stop (token, rights, a kernel before 0.12), and only
+  while no upload session was opened: once a large file's session is open, such an error may come on
+  a later part after the core took earlier ones, and the try counts (`i3cm-scan` keeps the session
+  and resumes it; `i3cm-imap` uploads anew). A
   bare 5xx, a reset or a timeout may come after the core stored the upload and still counts, so an
   outage does not use up an item's uploads, but a flaky link that loses answers cannot upload it
   without end.

@@ -416,9 +416,11 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
                 Err(Error::Infra(m)) => {
                     i3cm_tickets::interrupted("i3cm-scan", &m, size);
                     // Nothing reached the core's store (no connection, or
-                    // the core said it did not take it): the try is taken
-                    // back, so an outage does not use up the day's uploads.
-                    if resume.is_none() && i3cm_tickets::nothing_stored(&m) {
+                    // the core said it did not take it) and no session was
+                    // opened: the try is taken back, so an outage does not
+                    // use up the day's uploads. With a session open, the
+                    // error may have come on a later part: the try counts.
+                    if resume.is_none() && opened.is_none() && i3cm_tickets::nothing_stored(&m) {
                         e.uploads.pop();
                     }
                     e.upload = opened.or(resume);
@@ -1072,6 +1074,16 @@ mod tests {
         assert!(r.infra.as_deref().is_some_and(|m| m.contains("Connection Failed")), "{:?}", r.infra);
         assert_eq!(state.files["a.pdf"].uploads.len(), 0);
         assert!(said.is_empty(), "{said:?}");
+        // busy on a later part, once a session is open: the try counts
+        let (m, dir, st, mut c) = one_file("midsession");
+        c.single_limit = 4;
+        c.part_size = 4;
+        m.fail_put_after(0); // 503 server.busy on every part
+        let mut state = State::default();
+        assert!(round(Some(&c), &args(&dir, &st, &m.base()), &mut state).infra.is_some());
+        let e = &state.files["a.pdf"];
+        assert_eq!(e.uploads.len(), 1, "a session was opened");
+        assert!(e.upload.is_some(), "and is kept to resume");
         // an answer lost after the request went out still counts
         let (m, dir, st, c) = one_file("lostcount");
         m.queue("POST /upload/t1", 502, "");

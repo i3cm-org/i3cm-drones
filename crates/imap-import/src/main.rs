@@ -453,9 +453,11 @@ fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &s
 
 /// Uploads one file of a message from memory through a private temporary
 /// file next to the state; returns the ticket and the SHA-256.
-fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], media_type: Option<&str>) -> Result<(String, String), Error> {
+/// `opened` is set when the upload opened a session (a large file): from
+/// then on an error may come after the core took parts of it.
+fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], media_type: Option<&str>, opened: &mut bool) -> Result<(String, String), Error> {
     write_private(tmp, bytes).map_err(|e| Error::Infra(format!("{}: {e}", tmp.display())))?;
-    let r = sha256_file(tmp).map_err(|e| Error::Infra(e.to_string())).and_then(|sha| c.upload(tmp, &sha, media_type, None, None, &mut |_| {}).map(|u| (u.ticket, sha)));
+    let r = sha256_file(tmp).map_err(|e| Error::Infra(e.to_string())).and_then(|sha| c.upload(tmp, &sha, media_type, None, None, &mut |_| *opened = true).map(|u| (u.ticket, sha)));
     let _ = std::fs::remove_file(tmp);
     if let Err(Error::Infra(m)) = &r {
         i3cm_tickets::interrupted("i3cm-imap", m, bytes.len() as u64);
@@ -466,9 +468,10 @@ fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], media_type: Option<&str>) 
 /// Uploads what `held` lacks of a message: the original, and for a mail above
 /// 16 MiB the stripped copy and its large parts. `keep` hears every new
 /// ticket at once, so the state file names it before the next upload.
-fn upload_message(c: &Client, tmp: &Path, raw: &[u8], held: &mut Held, keep: &mut dyn FnMut(&Held)) -> Result<(), Error> {
+/// `opened` tells whether the upload of the original opened a session.
+fn upload_message(c: &Client, tmp: &Path, raw: &[u8], held: &mut Held, opened: &mut bool, keep: &mut dyn FnMut(&Held)) -> Result<(), Error> {
     if held.ticket.is_none() {
-        let (t, _) = upload_bytes(c, tmp, raw, Some("message/rfc822"))?;
+        let (t, _) = upload_bytes(c, tmp, raw, Some("message/rfc822"), opened)?;
         held.ticket = Some(t.into());
         keep(held);
     }
@@ -480,7 +483,7 @@ fn upload_message(c: &Client, tmp: &Path, raw: &[u8], held: &mut Held, keep: &mu
         return Ok(()); // nothing to cut: mail answers mail.too_large
     }
     if held.stripped.is_none() {
-        let (t, _) = upload_bytes(c, tmp, &cut.stripped, Some("message/rfc822"))?;
+        let (t, _) = upload_bytes(c, tmp, &cut.stripped, Some("message/rfc822"), &mut false)?;
         held.stripped = Some(t.into());
         held.stripped_size = cut.stripped.len() as u64;
         keep(held);
@@ -489,7 +492,7 @@ fn upload_message(c: &Client, tmp: &Path, raw: &[u8], held: &mut Held, keep: &mu
         if held.parts.iter().any(|h| h.part == p.path) {
             continue;
         }
-        let (t, sha) = upload_bytes(c, tmp, &p.decoded, None)?;
+        let (t, sha) = upload_bytes(c, tmp, &p.decoded, None, &mut false)?;
         held.parts.push(HeldPart { part: p.path.clone(), ticket: t.into(), size: p.decoded.len() as u64, sha256: sha });
         keep(held);
     }
@@ -543,15 +546,18 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
             h.uploads.push(now);
             keep(&pend(&h, "uploading"));
         }
+        let mut opened = false;
         let up = {
             let mut k = |h: &Held| keep(&pend(h, "uploading"));
-            upload_message(c, tmp, msg.raw, &mut h, &mut k)
+            upload_message(c, tmp, msg.raw, &mut h, &mut opened, &mut k)
         };
         // The original's upload left nothing in the core (no connection, or
-        // the core said it did not take it, or a stop): the try is taken
-        // back, so an outage does not use up the day's uploads.
+        // the core said it did not take it, or a stop) and opened no
+        // session: the try is taken back, so an outage does not use up the
+        // day's uploads. After a session opened, the error may have come on
+        // a later part: the try counts.
         let take_back = |h: &mut Held| {
-            if counted && h.ticket.is_none() {
+            if counted && h.ticket.is_none() && !opened {
                 h.uploads.pop();
             }
         };
@@ -1142,7 +1148,7 @@ mod tests {
         let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
         let mut held = Held::default();
         let mut kept = 0;
-        upload_message(&c, &tmp, b"Subject: x\r\n\r\nhi", &mut held, &mut |_| kept += 1).unwrap();
+        upload_message(&c, &tmp, b"Subject: x\r\n\r\nhi", &mut held, &mut false, &mut |_| kept += 1).unwrap();
         assert_eq!((kept, held.sizes(16)), (1, vec![16]));
         put_tickets(&mut body, &held);
         assert!(body["ticket"].as_str().unwrap().starts_with("tk_"));
@@ -1163,7 +1169,7 @@ mod tests {
         assert!(raw.len() > big::ORIGINAL_LIMIT);
         let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
         let mut held = Held::default();
-        upload_message(&c, &tmp, raw.as_bytes(), &mut held, &mut |_| {}).unwrap();
+        upload_message(&c, &tmp, raw.as_bytes(), &mut held, &mut false, &mut |_| {}).unwrap();
         assert_eq!((held.stripped.is_some(), held.parts.len()), (true, 1));
         put_tickets(&mut body, &held);
         assert!(body["ticket"].as_str().unwrap().starts_with("tk_") && body["stripped"].as_str().unwrap().starts_with("tk_"));
@@ -1295,7 +1301,7 @@ mod tests {
         let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
         // the state as a crash left it: original and stripped copy saved, the part not yet
         let mut held = Held { folder: "INBOX".into(), uploads: vec![5], ..Held::default() };
-        upload_message(&c, &tmp, raw.as_bytes(), &mut held, &mut |_| {}).unwrap();
+        upload_message(&c, &tmp, raw.as_bytes(), &mut held, &mut false, &mut |_| {}).unwrap();
         held.parts.clear();
         let prev = Entry { status: Status::Pending, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "uploading".into(), held: Some(held.clone()) };
         let target = Target::Mailbox("mb".into());
@@ -1333,6 +1339,14 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("imap-far-{}.tmp", std::process::id()));
         let r = import_message(&far, &tmp, 3, &msg, None, 0, &mut |_| {});
         assert!(held_of(&r).held.unwrap().uploads.is_empty());
+        // busy on a later part, once a session is open: the try counts
+        let (m, mut c, tmp) = setup("outage-session");
+        c.single_limit = 4;
+        c.part_size = 4;
+        m.fail_put_after(0); // 503 server.busy on every part
+        let r = import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {});
+        assert!(matches!(r, Import::Infra(..)));
+        assert_eq!(held_of(&r).held.unwrap().uploads.len(), 1, "a session was opened");
         // an answer lost after the request went out still counts
         let (m, c, tmp) = setup("outage-lost");
         m.queue("POST /upload/t1", 502, "");
