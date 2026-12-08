@@ -1026,6 +1026,7 @@ dependencies = [
  "image",
  "lettre",
  "libc",
+ "png",
  "serde",
  "serde_json",
  "sha2",
