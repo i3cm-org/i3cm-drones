@@ -102,7 +102,7 @@ values. Two refinements:
 | files | `--queue` | a JSONL queue of local files | `md/`, `mdplain/`, `records.jsonl` in `--out` |
 | job | `--mode job` | jobs of a module's filter; the module's input operation names worker, task and inputs | the module's done or fail operation |
 | unpack | `--mode unpack` | archives of `@dms:needsUnpack` | `dms:addParts` in groups of 50, closed by `dms:finishUnpack` |
-| extract child | `--extract` (internal) | one TNEF or archive file | numbered files and a JSON report for its parent drone |
+| extract child | `--extract` (internal) | one TNEF or archive file, or one image to flatten | numbered files and a JSON report for its parent drone; a flattened PNG |
 
 Common rules of every mode:
 

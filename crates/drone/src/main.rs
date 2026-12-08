@@ -50,7 +50,7 @@
 //!        --mode unpack (with --core): archives of --filter (default @dms:needsUnpack) become
 //!                   parts through --parts-op (dms:addParts, --batch N parts per call, at most 50),
 //!                   closed by --done-op (dms:finishUnpack).
-//!        Containers are read in a child process with limits (--extract, internal).
+//!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: images, archive parts and TNEF parts go to frozen objects as to
 //!                   any other (only for a module that makes objects of their own for them).
 //!        Objects passed over are kept in OUT/work/skip-<filter>.json; a filter that offers
@@ -679,7 +679,7 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
         return Arc::new(w);
     }
     match a.worker.as_str() {
-        "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th }),
+        "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th, work: a.out.join("work") }),
         "docling" => Arc::new(worker::Docling { ocr_lang: a.docling_lang.clone(), threads: a.jobs, th, extra: a.docling_args.clone() }),
         "text" => Arc::new(worker::Text { th }),
         "textlayer" => Arc::new(worker::TextLayer { th }),

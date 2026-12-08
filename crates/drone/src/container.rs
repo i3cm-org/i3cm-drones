@@ -211,7 +211,7 @@ pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
 }
 
 /// The drone's process id, for the child to see whether it is still there.
-const PARENT_ENV: &str = "I3CM_DRONE_PID";
+pub(crate) const PARENT_ENV: &str = "I3CM_DRONE_PID";
 
 /// Notes taken from a report; more are counted.
 pub const MAX_NOTES: usize = 200;
@@ -222,6 +222,9 @@ pub const MAX_BODY_MD: usize = 2 << 20;
 /// `i3cm-drone --extract tnef|archive IN OUT LIMITS_JSON CPU_S MEMORY`: the
 /// child. Sets its own limits first, then extracts and prints the report.
 pub fn child_main(args: &[String]) -> ! {
+    if args.first().map(String::as_str) == Some(crate::flatten::KIND) {
+        crate::flatten::child_main(&args[1..]);
+    }
     let fail = |m: &str| -> ! {
         eprintln!("i3cm-drone --extract: {m}");
         std::process::exit(2)
@@ -235,10 +238,7 @@ pub fn child_main(args: &[String]) -> ! {
     let limits: Limits = serde_json::from_str(limits).unwrap_or_else(|e| fail(&format!("limits: {e}")));
     let cpu: u64 = cpu.parse().unwrap_or_else(|_| fail("CPU seconds"));
     let memory: u64 = memory.parse().unwrap_or_else(|_| fail("memory bytes"));
-    // The parent we were started by (the drone may itself be PID 1).
-    // SAFETY: getppid has no arguments and cannot fail.
-    let parent = std::env::var(PARENT_ENV).ok().and_then(|p| p.parse::<i32>().ok()).unwrap_or_else(|| unsafe { libc::getppid() });
-    if let Err(e) = restrict(cpu, memory, limits.max_entry + (1 << 20), parent) {
+    if let Err(e) = restrict_self(cpu, memory, limits.max_entry + (1 << 20)) {
         fail(&format!("limits not set: {e}"));
     }
     let mut r = i3cm_unpack::extract(kind, Path::new(input), Path::new(out), limits);
@@ -265,6 +265,15 @@ pub fn child_main(args: &[String]) -> ! {
         }
     }
     std::process::exit(0)
+}
+
+/// Sets the limits of a child the drone started (CPU seconds, address
+/// space, largest file) and ends it with the drone.
+pub(crate) fn restrict_self(cpu_s: u64, memory: u64, file: u64) -> std::io::Result<()> {
+    // The parent we were started by (the drone may itself be PID 1).
+    // SAFETY: getppid has no arguments and cannot fail.
+    let parent = std::env::var(PARENT_ENV).ok().and_then(|p| p.parse::<i32>().ok()).unwrap_or_else(|| unsafe { libc::getppid() });
+    restrict(cpu_s, memory, file, parent)
 }
 
 #[cfg(target_os = "linux")]

@@ -355,6 +355,13 @@ emptied environment (`env_clear`) that holds only `I3CM_DRONE_PID`, the parent's
 | core dumps | none |
 | parent | SIGKILL when the drone dies; ends at once if the drone is already gone |
 
+The OCR worker flattens a transparent image the same way: `i3cm-drone --extract flatten IN OUT_DIR
+EXT CPU_S MEMORY` (120 s CPU time, 2 GiB address space, 1 GiB file size, the other limits as
+above) writes `OUT_DIR/flat.png` and prints `flat` or `as-is`. A child that dies, runs out of its
+limits or answers otherwise leaves the image as it is: the original goes to `img2pdf`, so an image
+cannot make the drone loop. The directory lies in the drone's work directory and is removed after
+staging, whatever came of it.
+
 A wall clock of twice the CPU time plus 10 s ends a child that sleeps. The child writes each entry
 to `OUT/e-NNNNNN`, never under a path from the container, and prints a JSON report, then, on a line
 of its own, an HTML body converted to Markdown. The drone checks the report before it uses it:

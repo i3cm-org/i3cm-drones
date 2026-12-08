@@ -110,3 +110,35 @@ fn a_cpu_bomb_ends_on_sigxcpu() {
     assert_eq!(o.status.signal(), Some(24), "{:?} {}", o.status, String::from_utf8_lossy(&o.stdout));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn the_flatten_child_lays_a_transparent_image_onto_white() {
+    let d = dir("flat");
+    let mut img = image::RgbaImage::new(2, 1);
+    img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+    img.put_pixel(1, 0, image::Rgba([0, 0, 0, 255]));
+    img.save_with_format(d.join("in.png"), image::ImageFormat::Png).unwrap();
+    let run = |input: &str, ext: &str| {
+        Command::new(env!("CARGO_BIN_EXE_i3cm-drone"))
+            .args(["--extract", "flatten"])
+            .arg(d.join(input))
+            .arg(d.join("out"))
+            .args([ext, "60", &(1u64 << 30).to_string()])
+            .output()
+            .unwrap()
+    };
+    let o = run("in.png", "png");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "flat");
+    let back = image::open(d.join("out/flat.png")).unwrap();
+    assert!(!back.color().has_alpha());
+    // not decoded: as it is
+    std::fs::write(d.join("junk.png"), b"not a png").unwrap();
+    let o = run("junk.png", "png");
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "as-is");
+    // bad arguments: exit code 2
+    let o = Command::new(env!("CARGO_BIN_EXE_i3cm-drone")).args(["--extract", "flatten", "x"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&d);
+}
