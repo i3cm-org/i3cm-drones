@@ -635,13 +635,13 @@ impl Tally {
                 std::thread::sleep(Duration::from_secs(10).min(deadline.saturating_duration_since(Instant::now())));
             }
             Outcome::Stop(m) => {
-                eprintln!("job: {} stopping: {m}; nothing reported, the job stays", job.object);
+                eprintln!("job: {} stopping: {m}; nothing reported, the job stays", job.object, m = i3cm_tickets::redact(&m));
                 stop.store(true, Ordering::Relaxed);
             }
             Outcome::Skipped(why) => eprintln!("job: {} left alone: {why}", job.object),
             Outcome::Infra(m) => {
                 self.infra.fetch_add(1, Ordering::Relaxed);
-                eprintln!("job: {} infra: {m}", job.object);
+                eprintln!("job: {} infra: {m}", job.object, m = i3cm_tickets::redact(&m));
                 if m.starts_with(DENIED) && self.denials.denied(&job.object) {
                     eprintln!("job: rights refused on {} jobs since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
                     stop.store(true, Ordering::Relaxed);
@@ -667,12 +667,12 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
         Ok(g) => g,
         // Any refusal of the filter itself holds for every job.
         Err(e @ Error::Auth { .. }) => {
-            eprintln!("job: lock {}: {e}; stopping", cfg.filter);
+            eprintln!("job: lock {}: {e}; stopping", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
             stop.store(true, Ordering::Relaxed);
             return Vec::new();
         }
         Err(e) => {
-            eprintln!("job: lock {}: {e:?}", cfg.filter);
+            eprintln!("job: lock {}: {e}", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
             tally.infra.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_secs(10));
             return Vec::new();
@@ -686,7 +686,7 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
             Ok(ev) => *cursor = ev.next.or(cursor.take()),
             Err(e) if e.error_id() == "events.gone" => *cursor = None,
             Err(e @ Error::Auth { .. }) => {
-                eprintln!("job: events {ev_filter}: {e}; stopping");
+                eprintln!("job: events {ev_filter}: {e}; stopping", e = i3cm_tickets::redact(&e.to_string()));
                 stop.store(true, Ordering::Relaxed);
             }
             Err(_) => std::thread::sleep(Duration::from_secs(10)),

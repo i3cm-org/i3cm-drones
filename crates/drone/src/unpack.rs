@@ -406,7 +406,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
             return Outcome::Infra(m);
         }
         Err(Step::Infra(m)) | Err(Step::Stop(m)) if sent => {
-            eprintln!("unpack: {}: stopped after parts were sent: {m}", job.object);
+            eprintln!("unpack: {}: stopped after parts were sent: {m}", job.object, m = i3cm_tickets::redact(&m));
             interrupted(&job.object, hash.as_deref(), &m)
         }
         Err(Step::Infra(m)) => {
@@ -519,7 +519,7 @@ fn keep_pending(work: &Path, object: &str, body: &Value) {
     let _ = std::fs::create_dir_all(&d);
     match std::fs::write(d.join(format!("{object}.json")), body.to_string()) {
         Ok(()) => eprintln!("unpack: {object}: finish kept for later"),
-        Err(e) => eprintln!("unpack: {object}: finish NOT kept ({e}); the archive has parts and no outcome"),
+        Err(e) => eprintln!("unpack: {object}: finish NOT kept ({e}); the archive has parts and no outcome", e = i3cm_tickets::redact(&e.to_string())),
     }
 }
 
@@ -540,7 +540,7 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
                 None => continue,
             },
             Err(e) => {
-                eprintln!("unpack: {object}: kept finish, lock: {e}");
+                eprintln!("unpack: {object}: kept finish, lock: {e}", e = i3cm_tickets::redact(&e.to_string()));
                 continue;
             }
         };
@@ -567,7 +567,7 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
             }
             Err(e) => {
                 let _ = client.release_lock(&lock);
-                eprintln!("unpack: {object}: kept finish not through: {e}");
+                eprintln!("unpack: {object}: kept finish not through: {e}", e = i3cm_tickets::redact(&e.to_string()));
             }
         }
     }
@@ -610,12 +610,12 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 None => continue,
             },
             Err(e @ Error::Auth { .. }) => {
-                eprintln!("unpack: lock {}: {e}; stopping", cfg.filter);
+                eprintln!("unpack: lock {}: {e}; stopping", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
             Err(e) => {
-                eprintln!("unpack: lock {}: {e:?}", cfg.filter);
+                eprintln!("unpack: lock {}: {e}", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
                 infra += 1;
                 std::thread::sleep(Duration::from_secs(10).min(deadline.saturating_duration_since(Instant::now())));
                 continue;
@@ -627,7 +627,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 Ok(e) => cursor = e.next.or(cursor),
                 Err(e) if e.error_id() == "events.gone" => cursor = None,
                 Err(e @ Error::Auth { .. }) => {
-                    eprintln!("unpack: events {ev}: {e}; stopping");
+                    eprintln!("unpack: events {ev}: {e}; stopping", e = i3cm_tickets::redact(&e.to_string()));
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -650,12 +650,12 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 eprintln!("unpack: {} failed: {id}", job.object);
             }
             Outcome::Stop(m) => {
-                eprintln!("unpack: {} stopping: {m}", job.object);
+                eprintln!("unpack: {} stopping: {m}", job.object, m = i3cm_tickets::redact(&m));
                 stop.store(true, Ordering::Relaxed);
             }
             Outcome::Infra(m) => {
                 infra += 1;
-                eprintln!("unpack: {} infra: {m}", job.object);
+                eprintln!("unpack: {} infra: {m}", job.object, m = i3cm_tickets::redact(&m));
                 if m.starts_with(DENIED) && denials.denied(&job.object) {
                     eprintln!("unpack: rights refused on {} archives since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
                     stop.store(true, Ordering::Relaxed);

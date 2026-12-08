@@ -144,10 +144,10 @@ impl CoreSource {
         for (obj, lock) in locks {
             match self.client.refresh_lock(&lock, self.ttl) {
                 Ok(()) => {}
-                Err(Error::Infra(m)) => eprintln!("core: refresh {lock} for {obj}: {m} (will retry)"),
+                Err(Error::Infra(m)) => eprintln!("core: refresh {lock} for {obj}: {m} (will retry)", m = i3cm_tickets::redact(&m)),
                 Err(e) => {
                     // Expired or broken: the object is no longer ours.
-                    eprintln!("core: lock {lock} for {obj} lost: {e}");
+                    eprintln!("core: lock {lock} for {obj} lost: {e}", e = i3cm_tickets::redact(&e.to_string()));
                     self.held.lock().unwrap().remove(&obj);
                 }
             }
@@ -176,7 +176,7 @@ impl CoreSource {
                     eprintln!("core: {object}: {size} bytes, skipped");
                 }
                 Err(e) => {
-                    eprintln!("core: {object}: skipped not recorded ({e})");
+                    eprintln!("core: {object}: skipped not recorded ({e})", e = i3cm_tickets::redact(&e.to_string()));
                     let _ = self.client.release_lock(lock);
                     if i3cm_core_client::stops_all(&e) {
                         return Err(e);
@@ -286,7 +286,7 @@ impl CoreSource {
                     match self.client.lock_object(&id, self.ttl) {
                         Ok(x) => g.extend(x),
                         Err(e) if i3cm_core_client::stops_all(&e) => return Err(e),
-                        Err(e) => eprintln!("core: {id}: not locked ({e}); left out"),
+                        Err(e) => eprintln!("core: {id}: not locked ({e}); left out", e = i3cm_tickets::redact(&e.to_string())),
                     }
                 }
                 g
@@ -320,7 +320,7 @@ impl CoreSource {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    eprintln!("core: {}: cannot fetch ({e}); lock released", g.object);
+                    eprintln!("core: {}: cannot fetch ({e}); lock released", g.object, e = i3cm_tickets::redact(&e.to_string()));
                     self.free(&g.object);
                     if i3cm_core_client::stops_all(&e) {
                         self.stop.store(true, Ordering::Relaxed);
@@ -344,7 +344,7 @@ impl CoreSource {
     fn release_all(&self, locks: &[String]) {
         for l in locks {
             if let Err(e) = self.client.release_lock(l) {
-                eprintln!("core: release {l}: {e} (expires by itself)");
+                eprintln!("core: release {l}: {e} (expires by itself)", e = i3cm_tickets::redact(&e.to_string()));
             }
         }
     }
@@ -352,7 +352,7 @@ impl CoreSource {
     fn free(&self, object: &str) {
         let Some(lock) = self.held.lock().unwrap().remove(object) else { return };
         if let Err(e) = self.client.release_lock(&lock) {
-            eprintln!("core: release {lock} for {object}: {e} (expires by itself)");
+            eprintln!("core: release {lock} for {object}: {e} (expires by itself)", e = i3cm_tickets::redact(&e.to_string()));
         }
     }
 }
@@ -417,12 +417,12 @@ impl Source for CoreSource {
                     }
                 }
                 Err(e @ Error::Auth { .. }) => {
-                    eprintln!("core: {e}; stopping");
+                    eprintln!("core: {e}; stopping", e = i3cm_tickets::redact(&e.to_string()));
                     self.stop.store(true, Ordering::Relaxed);
                     return None;
                 }
                 Err(e) => {
-                    eprintln!("core: lock by filter {}: {e}; retry in 30 s", self.filter);
+                    eprintln!("core: lock by filter {}: {e}; retry in 30 s", self.filter, e = i3cm_tickets::redact(&e.to_string()));
                     std::thread::sleep(Duration::from_secs(30));
                 }
             }
