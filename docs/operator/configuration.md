@@ -13,9 +13,10 @@ i3cm-drone --core URL --token-file F --out DIR --mode job|unpack ...
 i3cm-drone --help
 ```
 
-`--out` is always required, and one of `--queue` and `--core`. From `base:DroneConfig` only
-`filters` and `worker` reach the drone today; every other setting comes from flags (a known issue,
-see [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)). `--core` and `--packages` need
+`--out` is always required, and one of `--queue` and `--core`. What the flags leave open comes
+from `base:DroneConfig`: `filters` and `worker`, and the job settings (`mode`, operations, done
+status, attempts) from the account's free settings (see
+[../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)). `--core` and `--packages` need
 `--token-file`. `i3cm-drone --help` prints the usage from the source.
 
 ### Common flags
@@ -34,6 +35,7 @@ see [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from
 | `--objects ID,ID` | — | core mode: work on these objects only (locked by id), then end; `--filter` is then only shown |
 | `--mode job\|unpack` | core or files | any other value silently means core (or files) mode; see [../developer/drone-modes.md](../developer/drone-modes.md) |
 | `--events-filter @ns:name` | `--filter` | job and unpack mode: the filter whose events wake the drone |
+| `--work-on-frozen` | off (or `workOnFrozen` in the drone's settings) | images, archive parts and TNEF parts go to frozen objects as to any other; only for a module that makes objects of their own for them |
 
 ### Workers of the ladder
 
@@ -109,7 +111,8 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 |---|---|
 | 0 | normal end (queue done, `--objects` done, `--max-minutes` passed) |
 | 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline |
-| 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects, or because results could not be written |
+| 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
+| 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>-<hash>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
 
 ## i3cm-runner
@@ -165,7 +168,8 @@ Details: [egress.md](egress.md).
 
 ```
 i3cm-scan --dir D --source ID --server URL --token-file F --state S
-          [--receipt DIR] [--watch SECONDS] [--settle SECONDS] [--max N] [--dry-run]
+          [--receipt DIR] [--watch SECONDS] [--settle SECONDS] [--max N]
+          [--max-uploads 3] [--dry-run]
 ```
 
 | Flag | Default | Meaning |
@@ -179,6 +183,7 @@ i3cm-scan --dir D --source ID --server URL --token-file F --state S
 | `--watch SECONDS` | — (one round) | repeat rounds with this pause, at least 5 |
 | `--settle SECONDS` | 30 | a file changed more recently waits for a later round |
 | `--max N` | unlimited | files handled per round |
+| `--max-uploads N` | 3 | new uploads of one file in 24 hours, at least 1 |
 | `--dry-run` | off | read and classify, write nothing to the core or the state |
 
 | Code | Meaning |
@@ -193,7 +198,8 @@ i3cm-scan --dir D --source ID --server URL --token-file F --state S
 i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
           (--target-mailbox ID | --room ID | --mailboxes FILE --mailbox NAME)
           [--folder F]... | [--folders all [--include-trash]]
-          [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run] [--new-only]
+          [--max N] [--batch 20] [--max-bytes BYTES] [--max-uploads 3]
+          [--dry-run] [--new-only]
 ```
 
 | Flag | Default | Meaning |
@@ -210,6 +216,7 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 | `--max N` | unlimited | messages handled per run |
 | `--batch N` | 20 | messages per IMAP fetch (and at most 64 MiB) |
 | `--max-bytes BYTES` | unlimited | stop the run once this many message bytes were handled |
+| `--max-uploads N` | 3 | new uploads of one message in 24 hours, at least 1 |
 | `--dry-run` | off | connect and read, import nothing |
 | `--new-only` | off | leave what a folder held at the first such run, take only later messages |
 

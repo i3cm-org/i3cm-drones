@@ -7,18 +7,20 @@
 //! Contract (per job, all with the job's lock):
 //! * input op `{id}` → `{worker, task, inputs: [{name, object, text?, sha256?}]}`
 //!   (`sha256`: the content must still have it, else `drone.input_changed`)
-//! * done op `{id, status, upload?, mediaType?, filename?, texts?, metrics?, toolVersion?}` (release)
+//! * done op `{id, status, ticket?, mediaType?, filename?, texts?, metrics?, toolVersion?}` (release)
 //! * fail op `{id, status: "failed" | "retry", errorId, description, error, hint?}` (release;
 //!   `error` is `errorId: description` in one line)
 //!
 //! An infrastructure failure releases the lock and writes nothing; so do the
 //! passing refusals of the core ([`PASSING`]: `lock.held`, `order.retry`,
-//! `version.changed`). Any other refusal (4xx) of the input or the done op is
+//! `version.changed`, `idempotency.conflict`, `ticket.invalid`, …). Any other refusal (4xx) of the input or the done op is
 //! the job's failure and goes to the fail op; a 409 of the fail op (not a
 //! passing one) means the job is closed already: it counts as done.
 
 use crate::wasm::WasmWorker;
-use i3cm_core_client::{idempotency_key, Client, Error, Granted};
+use crate::skip::{Reason, SkipList, TICKETS};
+use i3cm_core_client::{idempotency_key, Client, Error, Granted, Uploaded};
+use i3cm_tickets::Ticket;
 use i3cm_worker_host::{Input, RunError, Tools, Verdict};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -26,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Inputs of one job together at most (A-3).
+/// Inputs of one job together at most.
 pub const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -37,7 +39,7 @@ pub struct JobConfig {
     /// `now()` gives no events, so a module may lock from one and announce
     /// through another (mail: `readyToSend` / `needsSend`).
     pub events_filter: String,
-    /// The only worker this drone runs (A-2).
+    /// The only worker this drone runs.
     pub worker: String,
     pub input_op: String,
     pub done_op: String,
@@ -57,6 +59,11 @@ pub struct JobConfig {
     /// Refusals of the module that pass: reported as `retry`, not `failed`
     /// (mail: `mail.content_changed`, the next job takes the new original).
     pub retry_ids: Vec<String>,
+    /// Jobs passed over (frozen objects of TNEF, `ticket.invalid` twice).
+    pub skip: Arc<SkipList>,
+    /// TNEF parts go to a frozen object as to any other (the module makes
+    /// objects of their own for them).
+    pub work_on_frozen: bool,
 }
 
 /// The job's report count so far, from its attribute.
@@ -77,6 +84,8 @@ pub enum Outcome {
     Infra(String),
     /// Nothing written, the lock released; the drone has to stop.
     Stop(String),
+    /// Left alone and put on the skip list; the lock released.
+    Skipped(String),
 }
 
 fn split_op(op: &str) -> (&str, &str) {
@@ -107,7 +116,10 @@ pub(crate) enum Step {
 /// Refusals of the core that pass: a lock someone holds (a reference locks
 /// both ends), an order to repeat, a version that moved on. They never fail
 /// a job; the lease goes back and the job comes again.
-pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress"];
+/// `idempotency.conflict` and `ticket.invalid` belong here too: a conflict is
+/// no proof that the op ran, and an invalid ticket is fixed by a new attempt
+/// with new uploads (under a new lock, so a new key).
+pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress", "idempotency.conflict", "ticket.invalid"];
 
 /// Prefix of an infrastructure outcome that is a refusal of rights on one job.
 pub(crate) const DENIED: &str = "rights refused: ";
@@ -118,6 +130,13 @@ pub(crate) fn is_stop(e: &Error) -> bool {
 }
 
 pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
+    // An error text may quote a ticket: never into a log line or a report.
+    let what = &i3cm_tickets::redact(what);
+    let e = match e {
+        Error::Infra(m) => Error::Infra(i3cm_tickets::redact(&m)),
+        Error::Auth { status, error_id, description } => Error::Auth { status, error_id, description: i3cm_tickets::redact(&description) },
+        Error::Refused { status, error_id, description, params, hint } => Error::Refused { status, error_id, description: i3cm_tickets::redact(&description), params, hint: i3cm_tickets::redact(&hint) },
+    };
     match e {
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
@@ -221,7 +240,7 @@ impl Executor<'_> {
 
 /// The result of a worker component for the done op.
 #[allow(clippy::too_many_arguments)]
-fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Tools>, input: &Value, dir: &Path, base: Map<String, Value>, upload_key: &str) -> Result<Value, Step> {
+fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn Tools>, input: &Value, dir: &Path, base: Map<String, Value>, tickets: &mut Vec<u64>) -> Result<Value, Step> {
     let inputs = fetch_inputs(client, input["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]), dir)?;
     let task = match &input["task"] {
         Value::Null => "{}".to_string(),
@@ -244,8 +263,14 @@ fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
         let p = dir.join("out.bin");
         std::fs::write(&p, &b.bytes).map_err(|e| Step::Infra(format!("work file: {e}")))?;
         let sha = i3cm_core_client::sha256_file(&p).map_err(|e| Step::Infra(e.to_string()))?;
-        let up = client.upload(&p, &sha, upload_key, None, &mut |_| {}).map_err(|e| infra_or_fail(e, "upload"))?;
-        body.insert("upload".into(), json!(up.id));
+        let up: Up = client.upload(&p, &sha, Some(&b.media_type), Some(&b.name), None, &mut |_| {}).map(Up::from).map_err(|e| {
+            if let Error::Infra(m) = &e {
+                i3cm_tickets::interrupted("job", m, b.bytes.len() as u64);
+            }
+            infra_or_fail(e, "upload")
+        })?;
+        tickets.push(up.size);
+        body.insert("ticket".into(), json!(up.ticket.as_str()));
         body.insert("mediaType".into(), json!(b.media_type));
         body.insert("filename".into(), json!(b.name));
     }
@@ -299,17 +324,20 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
     }
 }
 
-/// Uploads the files of a container's entries; deletes what it uploaded
-/// when one fails. Gives `(entry index, upload id)` for each.
-pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Path, key: &dyn Fn(usize, &str) -> String, which: &[usize]) -> Result<Vec<(usize, String)>, Step> {
-    let mut done: Vec<(usize, String)> = Vec::new();
+/// Uploads the files of a container's entries; forgets the tickets it got
+/// when one fails. Gives `(entry index, ticket)` for each.
+pub(crate) fn upload_entries(client: &Client, who: &str, r: &i3cm_unpack::Report, dir: &Path, which: &[usize]) -> Result<Vec<(usize, Up)>, Step> {
+    let mut done: Vec<(usize, Up)> = Vec::new();
     for &i in which {
         let e = &r.entries[i];
         let (Some(f), Some(sha)) = (e.file.as_deref(), e.sha256.as_deref()) else { continue };
-        match client.upload(&dir.join(f), sha, &key(i, sha), None, &mut |_| {}) {
-            Ok(u) => done.push((i, u.id)),
+        match client.upload(&dir.join(f), sha, Some(&e.media_type), Some(&e.name), None, &mut |_| {}) {
+            Ok(u) => done.push((i, u.into())),
             Err(err) => {
-                drop_uploads(client, "upload failed", done.iter().map(|(_, u)| u.as_str()));
+                if let Error::Infra(m) = &err {
+                    i3cm_tickets::interrupted(who, m, e.size);
+                }
+                drop_uploads(who, "another upload of the same call failed", done.iter().map(|(_, u)| u.size));
                 return Err(infra_or_fail(err, "upload"));
             }
         }
@@ -317,20 +345,32 @@ pub(crate) fn upload_entries(client: &Client, r: &i3cm_unpack::Report, dir: &Pat
     Ok(done)
 }
 
-/// Deletes uploads that no operation took (core 0.11.1); one that was
-/// taken after all (`upload.consumed`) stays.
-pub(crate) fn drop_uploads<'u>(client: &Client, why: &str, ids: impl Iterator<Item = &'u str>) {
-    for u in ids {
-        match client.delete_upload(u) {
-            Ok(()) => {}
-            Err(e) if e.error_id() == "upload.consumed" => {}
-            Err(e) => eprintln!("job: upload {u} not deleted after {why} ({e})"),
-        }
+/// Forgets tickets that no operation took. The core has no way to take a
+/// ticket back: it expires by itself and counts against the account's
+/// staging space until then. One line per ticket with the cause and the
+/// size in bytes, never the ticket itself.
+/// A finished upload as the drone keeps it: the ticket is a [`Ticket`],
+/// which `Debug` output never shows.
+#[derive(Debug, Clone)]
+pub(crate) struct Up {
+    pub ticket: Ticket,
+    pub size: u64,
+}
+
+impl From<Uploaded> for Up {
+    fn from(u: Uploaded) -> Up {
+        Up { ticket: Ticket(u.ticket), size: u.size }
+    }
+}
+
+pub(crate) fn drop_uploads(who: &str, why: &str, sizes: impl Iterator<Item = u64>) {
+    for size in sizes {
+        i3cm_tickets::forgotten(who, why, size);
     }
 }
 
 /// The result of the TNEF reader for `addTnefParts`.
-fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted, input: &Value, dir: &Path, mut body: Map<String, Value>) -> Result<Value, Step> {
+fn tnef_result(client: &Client, ex: &crate::container::Extractor, input: &Value, dir: &Path, mut body: Map<String, Value>, tickets: &mut Vec<u64>) -> Result<Value, Step> {
     use i3cm_unpack::{Kind, Limits, Outcome as O};
     let inputs = fetch_inputs(client, input["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]), dir)?;
     let Some(tnef) = inputs.first() else { return Err(Step::Fail(fail("drone.bad_input", "the job names no input"))) };
@@ -353,13 +393,13 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, job: &Granted,
         return Err(Step::Fail(Fail { retry: id == "unpack.crashed", ..fail(&id, note) }));
     }
     let which: Vec<usize> = (0..r.entries.len()).collect();
-    let key = |i: usize, sha: &str| idempotency_key(&["job", &job.object, &job.lock, "part", &i.to_string(), sha]);
-    let ups = upload_entries(client, &r, &out, &key, &which)?;
+    let ups = upload_entries(client, "job", &r, &out, &which)?;
+    tickets.extend(ups.iter().map(|(_, u)| u.size));
     let parts: Vec<Value> = ups
         .iter()
         .map(|(i, u)| {
             let e = &r.entries[*i];
-            json!({"upload": u, "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
+            json!({"ticket": u.ticket.as_str(), "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
         })
         .collect();
     let outcome = match r.outcome {
@@ -400,16 +440,33 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, j
         let _ = client.release_lock(&job.lock);
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
     }
+    // TNEF parts would hang on the object: a frozen one is left alone.
+    if matches!(exec, Executor::Tnef(_)) && !cfg.work_on_frozen {
+        match client.get(&format!("/v1/objects/{}", job.object)) {
+            Ok(o) if o.body["frozen"].as_bool() == Some(true) => return leave_frozen(client, cfg, job),
+            Ok(_) => {}
+            Err(e) => return finish(client, cfg, exec, job, Err(infra_or_fail(e, "object")), &[]),
+        }
+    }
     let _keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
-    let r = fetch_input(client, cfg, job).and_then(|input| execute(client, cfg, exec, work, job, &input));
-    finish(client, cfg, exec, job, r)
+    // Sizes of the tickets the body for the done op carries.
+    let mut tickets = Vec::new();
+    let r = fetch_input(client, cfg, job).and_then(|input| execute(client, cfg, exec, work, job, &input, &mut tickets));
+    finish(client, cfg, exec, job, r, &tickets)
+}
+
+/// A frozen object: no extraction, no upload, no op; the lock is freed and
+/// the object listed.
+fn leave_frozen(client: &Client, cfg: &JobConfig, job: &Granted) -> Outcome {
+    let _ = client.release_lock(&job.lock);
+    cfg.skip.add(&job.object, Reason::Frozen);
+    Outcome::Skipped("frozen".into())
 }
 
 /// Runs the executor on a job's input; the body for the done op.
-fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted, input: &Value) -> Result<Value, Step> {
+fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted, input: &Value, tickets: &mut Vec<u64>) -> Result<Value, Step> {
     let dir = work.join(format!("job-{}", job.object));
     let _ = std::fs::create_dir_all(&dir);
-    let key = |op: &str| job_key(job, op);
     let r = (|| -> Result<Value, Step> {
         let own = exec.name();
         let named = input["worker"].as_str();
@@ -426,9 +483,9 @@ fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: 
             }
         }
         match exec {
-            Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), input, &dir, base, &key("upload")),
+            Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), input, &dir, base, tickets),
             Executor::Smtp(sender) => smtp_result(client, sender, &job.object, input, base),
-            Executor::Tnef(ex) => tnef_result(client, ex, job, input, &dir, base),
+            Executor::Tnef(ex) => tnef_result(client, ex, input, &dir, base, tickets),
         }
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -436,7 +493,7 @@ fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: 
 }
 
 /// Reports a job's result (done op or fail op) and releases what is left.
-fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: Result<Value, Step>) -> Outcome {
+fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: Result<Value, Step>, tickets: &[u64]) -> Outcome {
     let key = |op: &str| job_key(job, op);
     let report = |op_name: &str, body: &Value| {
         let (m, op) = split_op(op_name);
@@ -450,29 +507,44 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
     let r = match r {
         Ok(body) => {
             let res = report(&cfg.done_op, &body);
-            // The done op assigns the upload (it is consumed then). When it was
-            // refused, the upload is still ours: delete it, so it does not
-            // count against the open uploads (core 0.11.1; an older core lets
-            // it expire). After a network error or idempotency.in_progress the
-            // op may still run or have committed: leave the upload alone.
-            // The keeper holds the lease meanwhile.
-            // Busy answers come before anything is done: the same.
+            // The done op consumes the tickets. When it was refused, or a
+            // busy answer came before anything was done, they were not
+            // taken: forgotten (they expire). After a network error or
+            // idempotency.in_progress the op may still run or have
+            // committed: nothing is said about them.
             if matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") || matches!(&res, Err(e) if crate::unpack::not_run(e)) {
-                let parts = body["parts"].as_array().into_iter().flatten().filter_map(|p| p["upload"].as_str());
-                drop_uploads(client, &format!("{} refused for {}", cfg.done_op, job.object), body["upload"].as_str().into_iter().chain(parts));
+                drop_uploads("job", &format!("{} refused", cfg.done_op), tickets.iter().copied());
             }
             match res {
                 Ok(()) => {
-                    // A module may take only some parts (mail leaves parts it
-                    // has already, after a partial run): what it did not take
-                    // is still ours. Taken ones answer upload.consumed.
-                    let parts: Vec<&str> = body["parts"].as_array().into_iter().flatten().filter_map(|p| p["upload"].as_str()).collect();
-                    drop_uploads(client, &format!("{} for {}", cfg.done_op, job.object), parts.into_iter());
+                    // A module may leave parts it has already (after a
+                    // partial run); their tickets expire unused. The answer
+                    // does not say which, so nothing is logged for them.
                     forget();
+                    TICKETS.ok(&job.object);
                     return Outcome::Done;
                 }
+                // Frozen between the read and the op: left alone as frozen.
+                Err(e) if matches!(exec, Executor::Tnef(_)) && e.error_id() == "object.frozen" => return leave_frozen(client, cfg, job),
+                // A ticket the core does not know: a new attempt uploads
+                // anew; twice in a row on the job, it is reported as retry
+                // and passed over for a while; on many jobs in a row the
+                // drone stops.
+                Err(e) if i3cm_core_client::is_ticket_invalid(&e) => {
+                    let t = TICKETS.invalid(&job.object);
+                    if t.stop {
+                        let _ = client.release_lock(&job.lock);
+                        return Outcome::Stop(format!("ticket.invalid on {} jobs in a row", i3cm_core_client::MAX_DENIED_IN_A_ROW));
+                    }
+                    if t.twice {
+                        cfg.skip.add(&job.object, Reason::TicketInvalid);
+                        Err(Step::Fail(Fail { error_id: "drone.ticket_invalid".into(), description: format!("{}: ticket.invalid twice in a row", cfg.done_op), hint: None, retry: true }))
+                    } else {
+                        Err(infra_or_fail(e, &cfg.done_op))
+                    }
+                }
                 Err(e @ (Error::Refused { .. } | Error::Auth { .. })) => Err(infra_or_fail(e, &cfg.done_op)),
-                Err(e) => Err(Step::Infra(format!("{}: {e:?}", cfg.done_op))),
+                Err(e) => Err(Step::Infra(i3cm_tickets::redact(&format!("{}: {e:?}", cfg.done_op)))),
             }
         }
         Err(s) => Err(s),
@@ -499,7 +571,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
                 }
             }
             let status = if f.retry { "retry" } else { "failed" };
-            let description: String = f.description.chars().take(2000).collect();
+            let description: String = i3cm_tickets::redact(&f.description).chars().take(2000).collect();
             // `error` for modules that keep one line (mail:sent's sendError).
             let mut body = json!({"id": job.object, "status": status, "errorId": f.error_id, "description": description, "error": format!("{}: {description}", f.error_id)});
             if let Some(h) = f.hint {
@@ -520,12 +592,12 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
                 }
                 Err(e) if is_stop(&e) => {
                     let _ = client.release_lock(&job.lock);
-                    Outcome::Stop(format!("{}: {e}", cfg.fail_op))
+                    Outcome::Stop(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
                 }
                 Err(e) => {
                     let _ = client.release_lock(&job.lock);
                     let denied = if i3cm_core_client::is_denied(&e) { DENIED } else { "" };
-                    Outcome::Infra(format!("{denied}{}: {e:?}", cfg.fail_op))
+                    Outcome::Infra(i3cm_tickets::redact(&format!("{denied}{}: {e:?}", cfg.fail_op)))
                 }
             }
         }
@@ -563,12 +635,13 @@ impl Tally {
                 std::thread::sleep(Duration::from_secs(10).min(deadline.saturating_duration_since(Instant::now())));
             }
             Outcome::Stop(m) => {
-                eprintln!("job: {} stopping: {m}; nothing reported, the job stays", job.object);
+                eprintln!("job: {} stopping: {m}; nothing reported, the job stays", job.object, m = i3cm_tickets::redact(&m));
                 stop.store(true, Ordering::Relaxed);
             }
+            Outcome::Skipped(why) => eprintln!("job: {} left alone: {why}", job.object),
             Outcome::Infra(m) => {
                 self.infra.fetch_add(1, Ordering::Relaxed);
-                eprintln!("job: {} infra: {m}", job.object);
+                eprintln!("job: {} infra: {m}", job.object, m = i3cm_tickets::redact(&m));
                 if m.starts_with(DENIED) && self.denials.denied(&job.object) {
                     eprintln!("job: rights refused on {} jobs since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
                     stop.store(true, Ordering::Relaxed);
@@ -594,12 +667,12 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
         Ok(g) => g,
         // Any refusal of the filter itself holds for every job.
         Err(e @ Error::Auth { .. }) => {
-            eprintln!("job: lock {}: {e}; stopping", cfg.filter);
+            eprintln!("job: lock {}: {e}; stopping", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
             stop.store(true, Ordering::Relaxed);
             return Vec::new();
         }
         Err(e) => {
-            eprintln!("job: lock {}: {e:?}", cfg.filter);
+            eprintln!("job: lock {}: {e}", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
             tally.infra.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_secs(10));
             return Vec::new();
@@ -613,7 +686,7 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
             Ok(ev) => *cursor = ev.next.or(cursor.take()),
             Err(e) if e.error_id() == "events.gone" => *cursor = None,
             Err(e @ Error::Auth { .. }) => {
-                eprintln!("job: events {ev_filter}: {e}; stopping");
+                eprintln!("job: events {ev_filter}: {e}; stopping", e = i3cm_tickets::redact(&e.to_string()));
                 stop.store(true, Ordering::Relaxed);
             }
             Err(_) => std::thread::sleep(Duration::from_secs(10)),
@@ -628,13 +701,44 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, deadl
     let tally = Tally::default();
     let mut cursor: Option<String> = None;
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-        for job in take(client, cfg, 1, &mut cursor, &tally, stop) {
-            let t = Instant::now();
-            let o = run_one(client, cfg, exec, work, &job);
-            tally.note(&job, o, t, deadline, stop);
-        }
+        let grants = take(client, cfg, cfg.skip.limit(1, 0), &mut cursor, &tally, stop);
+        let Some(job) = pass_listed("job", client, &cfg.skip, grants, stop, deadline) else { continue };
+        let t = Instant::now();
+        let o = run_one(client, cfg, exec, work, &job);
+        tally.note(&job, o, t, deadline, stop);
     }
     tally.get()
+}
+
+/// The first granted object not on the skip list; the other locks are
+/// freed (the listed ones were asked for so the filter hands out what lies
+/// behind them). A full window of listed objects, rounds in a row, halts the
+/// drone; only listed objects is a pause, not a halt.
+pub(crate) fn pass_listed(who: &str, client: &Client, skip: &SkipList, grants: Vec<Granted>, stop: &AtomicBool, deadline: Instant) -> Option<Granted> {
+    if grants.is_empty() {
+        return None;
+    }
+    let count = grants.len();
+    let mut listed = 0;
+    let mut first = None;
+    for g in grants {
+        if skip.reason(&g.object).is_some() {
+            listed += 1;
+        } else if first.is_none() {
+            first = Some(g);
+            continue;
+        }
+        let _ = client.release_lock(&g.lock);
+    }
+    if skip.after_round(who, count, listed) {
+        stop.store(true, Ordering::Relaxed);
+        return None;
+    }
+    if first.is_none() {
+        // Their own events would wake the drone at once: wait a while.
+        std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 30 }).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    first
 }
 
 /// A send job waiting in its mailbox's lane.
@@ -731,7 +835,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                 let input = match fetch_input(client, cfg, &job) {
                     Ok(i) => i,
                     Err(s) => {
-                        let o = finish(client, cfg, &exec, &job, Err(s));
+                        let o = finish(client, cfg, &exec, &job, Err(s), &[]);
                         leases.remove(&job.lock);
                         tally.note(&job, o, t, deadline, stop);
                         continue;
@@ -762,8 +866,9 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                                 eprintln!("job: {} lease lost while queued; not sent", q.job.object);
                                 None
                             } else {
-                                let r = execute(client, cfg, &exec, work, &q.job, &q.input);
-                                let o = finish(client, cfg, &exec, &q.job, r);
+                                let mut tickets = Vec::new();
+                                let r = execute(client, cfg, &exec, work, &q.job, &q.input, &mut tickets);
+                                let o = finish(client, cfg, &exec, &q.job, r, &tickets);
                                 leases.remove(&q.job.lock);
                                 Some(o)
                             };
@@ -846,6 +951,8 @@ mod tests {
             max_attempts: 0,
             echo_sha256: false,
             retry_ids: vec![],
+            skip: Default::default(),
+            work_on_frozen: false,
         }
     }
 
@@ -876,7 +983,10 @@ mod tests {
         assert_eq!(b["id"], "j1");
         assert_eq!(b["status"], "done");
         assert_eq!(b["sha256"], json!(i3cm_worker_host::package::sha256_hex(b"Hallo Vorlage")), "echoed");
-        assert!(b["upload"].as_str().is_some_and(|u| !u.is_empty()), "{b}");
+        assert!(b["ticket"].as_str().is_some_and(|u| u.starts_with("tk_")), "{b}");
+        assert!(b.get("upload").is_none(), "{b}");
+        assert!(!m.assembled(b["ticket"].as_str().unwrap()).is_empty());
+        assert!(m.log().iter().any(|l| l.starts_with("POST /upload/t1?single=1") && l.contains("filename=")), "{:?}", m.log());
         let log = m.log();
         let store = log.iter().find(|l| l.contains("/ops/store")).unwrap();
         assert!(store.contains("lock=L1") && store.contains("release=true"), "{store}");
@@ -964,11 +1074,11 @@ mod tests {
     }
 
     #[test]
-    fn the_upload_of_a_refused_result_is_deleted() {
+    fn the_ticket_of_a_refused_result_is_not_sent_back() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
         let work = std::env::temp_dir().join(format!("job-test-upl-{}", std::process::id()));
-        let deletes = |m: &Mock| m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count();
+        let back = |m: &Mock| m.log().iter().filter(|l| l.contains("/v1/uploads")).count();
         let setup = |st: u16, id: &str| {
             let m = Mock::start();
             m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
@@ -977,20 +1087,101 @@ mod tests {
             m.answer("DELETE /v1/locks/L1", 200, "{}", false);
             m
         };
-        // refused: the upload is still ours and goes
-        let m = setup(409, "tpl.template_changed");
-        run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
-        assert_eq!(deletes(&m), 1, "{:?}", m.log());
-        // a core too old to assign it: deleted as well, the drone stops
-        let m = setup(400, "mail.kernel_too_old");
-        assert!(matches!(run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Stop(_)));
-        assert_eq!(deletes(&m), 1);
-        // the store may still run or have committed: left alone
-        for (st, id) in [(503, "server.busy"), (409, "idempotency.in_progress")] {
+        // refused: the ticket is forgotten with a line; may still run: nothing said
+        for (st, id, lines) in [(409, "tpl.template_changed", 1), (400, "mail.kernel_too_old", 1), (503, "server.busy", 0), (409, "idempotency.in_progress", 0)] {
             let m = setup(st, id);
-            run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job());
-            assert_eq!(deletes(&m), 0, "{id}");
+            let (_, said) = i3cm_tickets::capture(|| run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()));
+            assert_eq!(back(&m), 0, "{id}");
+            assert_eq!(said.len(), lines, "{id}: {said:?}");
+            assert!(said.iter().all(|l| l.starts_with("job: ticket forgotten: tpl:store refused; ") && l.ends_with(" bytes") && !l.contains("tk_")), "{said:?}");
         }
+    }
+
+    #[test]
+    fn a_conflict_or_an_invalid_ticket_on_the_done_op_is_no_failure() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-conflict-{}", std::process::id()));
+        for id in ["idempotency.conflict", "ticket.invalid"] {
+            let m = Mock::start();
+            m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+            m.answer("POST /v1/modules/tpl/ops/store", 409, &json!({"error_id": id}).to_string(), false);
+            m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+            m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+            let (o, said) = i3cm_tickets::capture(|| run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()));
+            assert!(matches!(o, Outcome::Infra(_)), "{id}: {o:?}");
+            assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty(), "{id}: no fail op");
+            assert_eq!(said.len(), 1, "{id}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn ticket_invalid_twice_on_a_job_is_reported_as_retry_and_listed() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-tinv-{}", std::process::id()));
+        let m = Mock::start();
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+        m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "ticket.invalid"}"#, false);
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+        // an id of its own: the count is per object and shared by the process
+        let j = Granted { object: "jtinv".into(), lock: "L1".into(), expires_at: String::new() };
+        let c = cfg(&name);
+        let client = Client::new(&m.base(), "t");
+        assert!(matches!(run_one(&client, &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &j), Outcome::Infra(_)));
+        assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty());
+        assert_eq!(run_one(&client, &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &j), Outcome::Retry("drone.ticket_invalid".into()));
+        let f: Value = serde_json::from_slice(&m.bodies("POST /v1/modules/tpl/ops/fail")[0]).unwrap();
+        assert_eq!((f["status"].as_str(), f["errorId"].as_str()), (Some("retry"), Some("drone.ticket_invalid")));
+        assert_eq!(c.skip.reason("jtinv"), Some(Reason::TicketInvalid));
+    }
+
+    #[test]
+    fn a_frozen_object_is_left_alone_by_tnef() {
+        let work = std::env::temp_dir().join(format!("job-test-tnef-frozen-{}", std::process::id()));
+        let ex = Executor::Tnef(crate::container::Extractor::InProcess);
+        let m = Mock::start();
+        m.answer("GET /v1/objects/jfz", 200, r#"{"id": "jfz", "_version": 1, "frozen": true}"#, false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        let j = Granted { object: "jfz".into(), lock: "L1".into(), expires_at: String::new() };
+        let c = cfg("tnef");
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &j), Outcome::Skipped("frozen".into()));
+        let log = m.log();
+        assert!(!log.iter().any(|l| l.contains("/ops/") || l.contains("/upload")), "no input, no upload, no op: {log:?}");
+        assert!(log.iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+        assert_eq!(c.skip.reason("jfz"), Some(Reason::Frozen));
+        // the run passes over it: a full window of listed objects, three rounds, halts
+        let ids: Vec<String> = (0..50).map(|i| format!("z{i}")).collect();
+        for id in &ids {
+            c.skip.add(id, Reason::Frozen);
+        }
+        for _ in 0..3 {
+            for id in &ids {
+                m.queue("POST /v1/locks", 200, &json!({"lock": format!("L_{id}"), "objects": [id]}).to_string());
+            }
+        }
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        let stop = AtomicBool::new(false);
+        crate::skip::HALT.store(false, Ordering::Relaxed);
+        run(&Client::new(&m.base(), "t"), &c, &ex, &work, Instant::now() + Duration::from_secs(20), &stop);
+        assert!(stop.load(Ordering::Relaxed) && crate::skip::HALT.load(Ordering::Relaxed), "halted");
+        assert_eq!(m.bodies("POST /v1/locks").len(), 150, "50 locks a round, three rounds");
+        assert!(!m.log().iter().any(|l| l.contains("/ops/")));
+        crate::skip::HALT.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_ticket_in_an_error_text_never_reaches_the_fail_op() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let m = Mock::start();
+        let work = std::env::temp_dir().join(format!("job-test-redact-{}", std::process::id()));
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+        m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "tpl.bad_file", "description": "file of tk_abc unreadable", "hint": "see tk_abc"}"#, false);
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.bad_file".into()));
+        let f = String::from_utf8(m.bodies("POST /v1/modules/tpl/ops/fail")[0].clone()).unwrap();
+        assert!(!f.contains("tk_abc") && f.contains("tk_[redacted]"), "{f}");
     }
 
     #[test]
@@ -1020,16 +1211,14 @@ mod tests {
         let parts = b["parts"].as_array().unwrap();
         assert_eq!(parts.iter().map(|p| p["filename"].as_str().unwrap()).collect::<Vec<_>>(), ["Report März.pdf", "evil.txt", "Weitergeleitet.tnef"]);
         assert_eq!(parts[2]["mediaType"], "application/vnd.ms-tnef");
-        assert!(parts.iter().all(|p| p["upload"].as_str().unwrap().starts_with("upl_") && p["sha256"].as_str().unwrap().len() == 64));
+        assert!(parts.iter().all(|p| p["ticket"].as_str().unwrap().starts_with("tk_") && p.get("upload").is_none() && p["size"].as_u64().is_some() && p["sha256"].as_str().unwrap().len() == 64));
         assert_eq!(b["body"]["md"], "Hallo ä\nWelt");
         assert!(b["toolVersion"].as_str().unwrap().starts_with("i3cm-unpack "));
-        // Taken: each upload once more to delete (the core answers
-        // upload.consumed for those the module took; the rest go).
-        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count(), 3, "{:?}", m.log());
-        // Refused (a second TNEF changed the mail meanwhile): all three uploads go.
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")), "{:?}", m.log());
+        // Refused (a second TNEF changed the mail meanwhile): nothing goes back.
         let m = setup(409, r#"{"error_id": "mail.content_changed"}"#);
         run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job());
-        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count(), 3, "{:?}", m.log());
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")), "{:?}", m.log());
         // Not a TNEF after all: skipped, no parts.
         let m = setup(200, "{}");
         m.answer_bytes("GET /v1/objects/o1/content", 200, b"no tnef here, just text");
@@ -1110,7 +1299,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![] };
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
         m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
         assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
@@ -1138,7 +1327,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![] };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");
@@ -1158,6 +1347,36 @@ mod tests {
         m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(bcc), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
         let j3 = Granted { object: "j3".into(), lock: "L3".into(), expires_at: String::new() };
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &j3), Outcome::Failed("send.bcc_header".into()));
+    }
+
+    #[test]
+    fn a_conflict_on_the_report_after_a_send_never_sends_again() {
+        use base64::Engine;
+        let c = crate::smtp::tests::catcher(None);
+        let dir = std::env::temp_dir().join(format!("job-smtp-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = dir.join("secrets.json");
+        i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
+        let m = Mock::start();
+        let eml = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <c1@example.org>\r\n\r\nHallo\r\n";
+        m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(eml), "rcpt": ["a@example.org"], "mailbox": "mb1", "messageId": "<c1@example.org>"}).to_string(), false);
+        m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
+        m.answer("POST /v1/modules/mail/ops/sent", 409, r#"{"error_id": "idempotency.conflict"}"#, false);
+        m.answer("DELETE /v1/locks/Lc1", 200, "{}", false);
+        let client = Client::new(&m.base(), "t");
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let j = Granted { object: "jc1".into(), lock: "Lc1".into(), expires_at: String::new() };
+        assert!(matches!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("work"), &j), Outcome::Infra(_)));
+        assert_eq!(c.mails.lock().unwrap().len(), 1, "sent once");
+        assert_eq!(m.bodies("POST /v1/modules/mail/ops/sent").len(), 1, "no fail op: the job is not failed");
+        // the next attempt (a new lock) finds the journal: reported, not sent again
+        m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
+        let j = Granted { object: "jc1".into(), lock: "Lc2".into(), expires_at: String::new() };
+        assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("work"), &j), Outcome::Done);
+        assert_eq!(c.mails.lock().unwrap().len(), 1, "never sent again");
+        let b = body(&m, "POST /v1/modules/mail/ops/sent");
+        assert_eq!(b["status"], "done");
     }
 
     #[test]
@@ -1186,7 +1405,7 @@ mod tests {
         }
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![] };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
         let stop = AtomicBool::new(false);
         let t = Instant::now();
         let deadline = t + Duration::from_secs(3);

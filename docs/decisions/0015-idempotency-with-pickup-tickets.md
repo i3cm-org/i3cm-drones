@@ -1,6 +1,6 @@
 # 0015 — Idempotency with pickup tickets: same body, factual key, bounded re-uploads
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-06
 
 ## Context
@@ -24,7 +24,8 @@ code, not guaranteed, and await the kernel's confirmation.
    15 minutes, then sends once under a second key (the factual key extended by a marker), with its
    stored tickets or after one new upload. A duplicate answer books a duplicate; another conflict
    defers the item to the next day.
-5. An importer uploads an item anew at most 3 times in 24 hours.
+5. An importer uploads an item anew at most 3 times in 24 hours, a failed item as well: a failure
+   keeps the count, and only a settled item (imported, duplicate, skipped) clears it.
 6. The text ladder, on a conflict, reads the object's version again and sends once under a second
    key that adds the lock id; if that conflicts too, the object goes on the skip list
    ([0017](0017-skip-list-and-exit-code-5.md)). The unpacker and the job drone treat a conflict as
@@ -42,5 +43,5 @@ code, not guaranteed, and await the kernel's confirmation.
 
 A repeat after a break no longer always replays; beyond the stored body, safety rests on the
 modules' duplicate checks. That those checks are atomic, also for concurrent calls, is an
-assumption still to be confirmed by the modules. Orphan tickets use staging space until they
+assumption the modules still have to confirm. Orphan tickets use staging space until they
 expire.

@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/runner", "crates/drone", "crates/imap-import", "crates/core-client", "crates/scan-import", "crates/worker-host", "crates/mailpage", "crates/unpack", "crates/egress"]
+members = ["crates/runner", "crates/drone", "crates/imap-import", "crates/scan-import", "crates/worker-host", "crates/mailpage", "crates/unpack", "crates/egress", "crates/tickets"]
 exclude = ["workers"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/i3cm-org/i3cm-drones"

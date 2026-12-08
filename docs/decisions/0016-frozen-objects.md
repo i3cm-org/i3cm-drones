@@ -1,6 +1,6 @@
 # 0016 — Drones read `frozen` first and send no new parts to a frozen object
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-06
 
 ## Context
@@ -17,8 +17,9 @@ refusal falls into the general branch: the lock is freed and the object comes ba
 2. The text ladder sends only the texts to a frozen object, without images, and uploads no images.
 3. The unpacker and the TNEF executor leave a frozen object alone: no extraction, no upload, no
    operation. The object goes on the skip list ([0017](0017-skip-list-and-exit-code-5.md)).
-4. A switch per kind of drone, off by default, turns rules 2 and 3 off once a module creates objects of their own
-   for such results; the drone then sends as for any object.
+4. A switch per kind of drone, off by default (`--work-on-frozen`, or `workOnFrozen` in the drone's
+   settings), turns rules 2 and 3 off once a module creates objects of their own for such results;
+   the drone then sends as for any object.
 5. If the object freezes between the read and the operation (`object.frozen`), the ladder sends
    once more without images; the unpacker and TNEF follow rule 3.
 6. A refusal of texts on a frozen object for lack of rights is logged as a probable missing
@@ -35,5 +36,5 @@ refusal falls into the general branch: the lock is freed and the object comes ba
 
 Attachments of frozen mails get no page images until the modules offer separate objects. The drone
 relies on the filters for part-creating work to exclude frozen objects; the rules above are a net
-below that. Open: whether a lock by filter skips frozen objects by itself or only when the filter
-says so; this decides how often the net is needed.
+below that. A lock by filter does not skip frozen objects by itself; a filter excludes them by
+naming `_frozen`.

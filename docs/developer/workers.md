@@ -146,7 +146,7 @@ The task is `{"job": "<job directory>"}`. The drone reads from the output:
 
 **Job mode.** The module names worker, task and inputs; the drone runs only the worker it was
 started with (`drone.worker_mismatch` otherwise). The output goes to the module's done operation:
-at most one blob (as an upload, with `mediaType` and `filename`), `texts`, `metrics`,
+at most one blob (as a pickup ticket, `ticket`, with `mediaType` and `filename`), `texts`, `metrics`,
 `toolVersion` (default `name@version`), and the `note`, also split at `; ` into `warnings`. A
 verdict `failed` goes to the fail operation as `worker.failed`. See
 [drone-modes.md](drone-modes.md#job-mode).

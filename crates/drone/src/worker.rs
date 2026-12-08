@@ -8,7 +8,7 @@
 use crate::runner::{InfraError, Outcome, Runner, Task};
 use i3cm_text::{html_to_md, to_mdplain, verdict, Grade, Thresholds, Verdict};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Outcome of one attempt, as the rendition record keeps it.
 /// `poor`: the tool produced text,
@@ -184,6 +184,8 @@ pub struct OcrMyPdf {
     pub langs: String,
     pub jobs: u32,
     pub th: Thresholds,
+    /// The drone's work directory: flattened images are written there.
+    pub work: PathBuf,
 }
 
 /// Image files the OCR family takes; they are turned into a PDF first.
@@ -297,9 +299,26 @@ impl Worker for OcrMyPdf {
         let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "pdf".into());
         if IMAGE_EXTS.contains(&ext.as_str()) {
             // Images (multi-page TIFF too) become a PDF first; img2pdf ships
-            // with OCRmyPDF and keeps the pixels as they are.
-            let name = format!("in.{ext}");
-            stage_as(runner, input, job, &name)?;
+            // with OCRmyPDF and keeps the pixels as they are. An image with
+            // transparent pixels is laid onto white first (as viewers show
+            // it): OCR would see black there.
+            // In the drone's own work directory (private to it), removed
+            // whatever comes of it.
+            let tmp = self.work.join(format!("flat-{}", job.trim_start_matches('/').replace('/', "_")));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let flat = crate::flatten::in_child(input, &ext, &tmp);
+            let staged = match &flat {
+                crate::flatten::Flat::Done(p) => stage_as(runner, p, job, "in.png").map(|_| "in.png".to_string()),
+                other => {
+                    if let crate::flatten::Flat::Failed(why) = other {
+                        eprintln!("ocrmypdf: flattening {} failed ({why}); the image goes as it is", input.display());
+                    }
+                    let name = format!("in.{ext}");
+                    stage_as(runner, input, job, &name).map(|_| name)
+                }
+            };
+            let _ = std::fs::remove_dir_all(&tmp);
+            let name = staged?;
             let c = runner.run(&Task::new("img2pdf", &[name.as_str(), "-o", "in.pdf"], job, timeout_for(size)))?;
             if c.exit_code != Some(0) {
                 let r = Rendition::failed("img2pdf", version, short(&c), c.duration_ms);

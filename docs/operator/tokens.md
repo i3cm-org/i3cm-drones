@@ -39,8 +39,10 @@ gives depends on that request:
 * **Exit code 2** when a start-up request is refused. The drone makes such a request only when it
   needs the core before work starts: `GET /v1/drones/me` when `--filter` or `--worker` is missing
   (or, in job mode, `--input-op` or `--done-op`), and the package fetch for `--worker worker:NAME`.
-* **Exit code 3** otherwise. With all flags given, the first request is the lock request
-  (`POST /v1/locks`), and its refusal stops the drone like any refusal while running.
+* **Exit code 3** otherwise. With all flags given, the drone still reads `GET /v1/drones/me` once
+  (for its mode and the skip list's fingerprint) but does not stop on its refusal; the lock request
+  (`POST /v1/locks`) that follows is refused too and stops the drone like any refusal while
+  running.
 
 The drone is built to be killed at any point (see
 [decision 0010](../decisions/0010-built-to-be-killed.md)), so the stop loses no work: locks expire or
@@ -61,8 +63,8 @@ rotated). Rotate before the expiry; `GET /v1/drones` shows the number of valid t
 
 ## Planned: token bridge
 
-**Planned for kernel 0.12, not on `main`.** `main` works with kernel 0.11. It is proposed, not
-yet confirmed, that the 0.12 drones stop on an older kernel (`upload.kernel_too_old`).
+**Planned, not built yet.** Version 0.2 already needs kernel 0.12 (pickup tickets) and stops on an
+older kernel (`upload.kernel_too_old`); the bridge handling below is not part of it yet.
 
 Rotation by an administrator (`POST /v1/drones/{id}/rotate-token`) stays as it is, also with
 kernel 0.12: it revokes every other token of the drone at once. The bridge is a second way, used

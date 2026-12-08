@@ -26,7 +26,9 @@
 
 use crate::container::Extractor;
 use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Keeper, Outcome, Step, DENIED, PASSING};
+use crate::skip::{Reason, SkipList, TICKETS};
 use i3cm_core_client::{idempotency_key, Client, Error, Granted};
+use i3cm_tickets::redact;
 use i3cm_unpack::{Kind, Limits, Outcome as O, Report};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -52,6 +54,11 @@ pub struct UnpackConfig {
     /// The module's limits for the whole tree of an outermost archive.
     pub tree_parts: u64,
     pub tree_bytes: u64,
+    /// Archives passed over (frozen, `ticket.invalid` twice).
+    pub skip: std::sync::Arc<SkipList>,
+    /// Parts go to a frozen archive as to any other (the module makes
+    /// objects of their own for them).
+    pub work_on_frozen: bool,
 }
 
 impl UnpackConfig {
@@ -69,6 +76,8 @@ impl UnpackConfig {
             extractor: Extractor::child(Kind::Archive),
             tree_parts: 10_000,
             tree_bytes: 4 << 30,
+            skip: Default::default(),
+            work_on_frozen: false,
         }
     }
 }
@@ -202,13 +211,12 @@ enum Batch {
 /// Sends one group of parts; fills `ids` with the parts made or found.
 #[allow(clippy::too_many_arguments)]
 fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&str>, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Batch, Step> {
-    let key = |i: usize, sha: &str| idempotency_key(&["unpack", &job.object, &job.lock, "part", &i.to_string(), sha]);
-    let mut ups = crate::job::upload_entries(client, r, out, &key, which)?;
+    let mut ups = crate::job::upload_entries(client, "unpack", r, out, which)?;
     for round in 0..3 {
         if ups.is_empty() {
             return Ok(Batch::Done);
         }
-        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"upload": u, "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
+        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"ticket": u.ticket.as_str(), "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
         let k = idempotency_key(&["unpack", &job.object, &job.lock, "parts", &n.to_string(), &round.to_string()]);
         let mut body = json!({"id": job.object, "parts": parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION});
         if let Some(h) = hash {
@@ -236,17 +244,29 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
                 let (dup, rest): (Vec<_>, Vec<_>) = ups.into_iter().partition(|(i, _)| known.contains(&r.entries[*i].name));
                 if dup.is_empty() {
                     // Nothing named that this group holds: not a state to repeat.
-                    drop_uploads(client, "dms.duplicate_part", rest.iter().map(|(_, u)| u.as_str()));
+                    drop_uploads("unpack", "dms.duplicate_part outside the group", rest.iter().map(|(_, u)| u.size));
                     return Err(Step::Fail(fail("dms.duplicate_part", "the parts op names duplicates outside this group")));
                 }
-                drop_uploads(client, "dms.duplicate_part", dup.iter().map(|(_, u)| u.as_str()));
+                drop_uploads("unpack", "dms.duplicate_part", dup.iter().map(|(_, u)| u.size));
                 ups = rest;
             }
             Err(e) => {
                 // Refused, or busy (nothing done): the uploads are still ours.
                 let refused = (matches!(&e, Error::Refused { .. } | Error::Auth { .. }) && e.error_id() != "idempotency.in_progress") || not_run(&e);
                 if refused {
-                    drop_uploads(client, &format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.as_str()));
+                    drop_uploads("unpack", &format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
+                }
+                if e.error_id() == "object.frozen" {
+                    return Err(Step::Infra(FROZEN.into()));
+                }
+                if i3cm_core_client::is_ticket_invalid(&e) {
+                    let t = TICKETS.invalid(&job.object);
+                    if t.twice {
+                        cfg.skip.add(&job.object, Reason::TicketInvalid);
+                    }
+                    if t.stop {
+                        return Err(Step::Stop(format!("ticket.invalid on {} archives in a row", i3cm_core_client::MAX_DENIED_IN_A_ROW)));
+                    }
                 }
                 if matches!(e.error_id(), "dms.outermost_in_progress" | "dms.archive_waiting" | "dms.container_in_progress") {
                     return Err(Step::Infra(format!("{}: an archive above is still being unpacked ({})", cfg.parts_op, e.error_id())));
@@ -257,7 +277,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
                 }
                 if e.error_id() == "dms.too_many_parts" {
                     return Ok(Batch::Full(match &e {
-                        Error::Refused { description, .. } => description.clone(),
+                        Error::Refused { description, .. } => redact(description),
                         _ => String::new(),
                     }));
                 }
@@ -265,7 +285,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
             }
         }
     }
-    drop_uploads(client, "repeated duplicates", ups.iter().map(|(_, u)| u.as_str()));
+    drop_uploads("unpack", "repeated duplicates", ups.iter().map(|(_, u)| u.size));
     Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))))
 }
 
@@ -287,6 +307,10 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     let _keeper = Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
     let r = (|| -> Result<Value, Step> {
         let meta = client.get(&format!("/v1/objects/{}", job.object)).map_err(|e| infra_or_fail(e, "object"))?;
+        // Parts would hang on it: a frozen archive is left alone.
+        if meta.body["frozen"].as_bool() == Some(true) && !cfg.work_on_frozen {
+            return Err(Step::Infra(FROZEN.into()));
+        }
         hash = meta.body["content"]["sha256"].as_str().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).map(|h| format!("sha256:{h}"));
         if hash.is_none() {
             eprintln!("unpack: {}: no content hash; a finish after parts is not kept should it fail", job.object);
@@ -370,13 +394,19 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     let closing = if sent { "skipped" } else { "failed" };
     let mut body = match r {
         Ok(b) => b,
+        Err(Step::Infra(m)) if m == FROZEN => {
+            drop_pending(work, &job.object);
+            let _ = client.release_lock(&job.lock);
+            cfg.skip.add(&job.object, Reason::Frozen);
+            return Outcome::Skipped("frozen".into());
+        }
         Err(Step::Infra(m)) if m.starts_with(CONTENT_CHANGED) => {
             drop_pending(work, &job.object);
             let _ = client.release_lock(&job.lock);
             return Outcome::Infra(m);
         }
         Err(Step::Infra(m)) | Err(Step::Stop(m)) if sent => {
-            eprintln!("unpack: {}: stopped after parts were sent: {m}", job.object);
+            eprintln!("unpack: {}: stopped after parts were sent: {m}", job.object, m = i3cm_tickets::redact(&m));
             interrupted(&job.object, hash.as_deref(), &m)
         }
         Err(Step::Infra(m)) => {
@@ -398,7 +428,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     // round again and again.
     let permanent = |r: &Result<i3cm_core_client::Reply, Error>| matches!(r, Err(Error::Refused { status, error_id, .. }) if *status != 409 && !PASSING.contains(&error_id.as_str()));
     if permanent(&res) && body.get("md").is_some() {
-        eprintln!("unpack: {}: {} refused with the table of contents: {:?}", job.object, cfg.done_op, res.as_ref().err());
+        eprintln!("unpack: {}: {} refused with the table of contents: {}", job.object, cfg.done_op, res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default());
         if let Some(o) = body.as_object_mut() {
             o.remove("md");
             o.remove("mdplain");
@@ -408,7 +438,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     // Unless the body is that last one already (its note says `drone.`).
     let minimal = |b: &Value| b["note"].as_str().is_some_and(|n| n.starts_with("drone."));
     if permanent(&res) && !minimal(&body) {
-        let why = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        let why = res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default();
         body = json!({"id": job.object, "outcome": closing, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.finish_refused: {why}").chars().take(2000).collect::<String>()});
         if let Some(h) = &hash {
             body["contentHash"] = json!(h);
@@ -421,7 +451,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     let mut extra = 0u64;
     while sent && res.is_err() && !permanent(&res) && !closed(&res) && extra < FINISH_REPEATS {
         extra += 1;
-        eprintln!("unpack: {}: {} not through ({:?}); again", job.object, cfg.done_op, res.as_ref().err());
+        eprintln!("unpack: {}: {} not through ({}); again", job.object, cfg.done_op, res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default());
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 10_000 } * extra.min(6)));
         res = finish(&body, &format!("x{extra}"));
     }
@@ -440,18 +470,21 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         }
         Err(e) if is_stop(&e) => {
             let _ = client.release_lock(&job.lock);
-            Outcome::Stop(format!("{}: {e}", cfg.done_op))
+            Outcome::Stop(format!("{}: {}", cfg.done_op, redact(&e.to_string())))
         }
         Err(e) => {
             let _ = client.release_lock(&job.lock);
             let denied = if i3cm_core_client::is_denied(&e) { DENIED } else { "" };
-            Outcome::Infra(format!("{denied}{}: {e:?}", cfg.done_op))
+            Outcome::Infra(format!("{denied}{}: {}", cfg.done_op, redact(&e.to_string())))
         }
     }
 }
 
 /// dms.content_changed on a parts op: the lock goes back, nothing reported.
 const CONTENT_CHANGED: &str = "dms.content_changed";
+
+/// The archive is frozen (read so, or `object.frozen` on an op): left alone.
+const FROZEN: &str = "object frozen";
 
 /// Extra tries of a finish after parts (about 7 minutes in all).
 const FINISH_REPEATS: u64 = 10;
@@ -486,7 +519,7 @@ fn keep_pending(work: &Path, object: &str, body: &Value) {
     let _ = std::fs::create_dir_all(&d);
     match std::fs::write(d.join(format!("{object}.json")), body.to_string()) {
         Ok(()) => eprintln!("unpack: {object}: finish kept for later"),
-        Err(e) => eprintln!("unpack: {object}: finish NOT kept ({e}); the archive has parts and no outcome"),
+        Err(e) => eprintln!("unpack: {object}: finish NOT kept ({e}); the archive has parts and no outcome", e = i3cm_tickets::redact(&e.to_string())),
     }
 }
 
@@ -507,7 +540,7 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
                 None => continue,
             },
             Err(e) => {
-                eprintln!("unpack: {object}: kept finish, lock: {e}");
+                eprintln!("unpack: {object}: kept finish, lock: {e}", e = i3cm_tickets::redact(&e.to_string()));
                 continue;
             }
         };
@@ -534,7 +567,7 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
             }
             Err(e) => {
                 let _ = client.release_lock(&lock);
-                eprintln!("unpack: {object}: kept finish not through: {e}");
+                eprintln!("unpack: {object}: kept finish not through: {e}", e = i3cm_tickets::redact(&e.to_string()));
             }
         }
     }
@@ -570,15 +603,19 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
     let mut cursor: Option<String> = None;
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         replay_pending(client, cfg, work);
-        let job = match client.lock_by_filter(&cfg.filter, 1, cfg.ttl) {
-            Ok(g) => g.into_iter().next(),
+        let job = match client.lock_by_filter(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
+            Ok(g) if g.is_empty() => None,
+            Ok(g) => match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
+                Some(j) => Some(j),
+                None => continue,
+            },
             Err(e @ Error::Auth { .. }) => {
-                eprintln!("unpack: lock {}: {e}; stopping", cfg.filter);
+                eprintln!("unpack: lock {}: {e}; stopping", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
             Err(e) => {
-                eprintln!("unpack: lock {}: {e:?}", cfg.filter);
+                eprintln!("unpack: lock {}: {e}", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
                 infra += 1;
                 std::thread::sleep(Duration::from_secs(10).min(deadline.saturating_duration_since(Instant::now())));
                 continue;
@@ -590,7 +627,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 Ok(e) => cursor = e.next.or(cursor),
                 Err(e) if e.error_id() == "events.gone" => cursor = None,
                 Err(e @ Error::Auth { .. }) => {
-                    eprintln!("unpack: events {ev}: {e}; stopping");
+                    eprintln!("unpack: events {ev}: {e}; stopping", e = i3cm_tickets::redact(&e.to_string()));
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -603,20 +640,22 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
             Outcome::Done => {
                 done += 1;
                 denials.ok();
+                TICKETS.ok(&job.object);
                 eprintln!("unpack: {} done {:.1}s", job.object, t.elapsed().as_secs_f64());
             }
+            Outcome::Skipped(why) => eprintln!("unpack: {} left alone: {why}", job.object),
             Outcome::Failed(id) | Outcome::Retry(id) => {
                 failed += 1;
                 denials.ok();
                 eprintln!("unpack: {} failed: {id}", job.object);
             }
             Outcome::Stop(m) => {
-                eprintln!("unpack: {} stopping: {m}", job.object);
+                eprintln!("unpack: {} stopping: {m}", job.object, m = i3cm_tickets::redact(&m));
                 stop.store(true, Ordering::Relaxed);
             }
             Outcome::Infra(m) => {
                 infra += 1;
-                eprintln!("unpack: {} infra: {m}", job.object);
+                eprintln!("unpack: {} infra: {m}", job.object, m = i3cm_tickets::redact(&m));
                 if m.starts_with(DENIED) && denials.denied(&job.object) {
                     eprintln!("unpack: rights refused on {} archives since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
                     stop.store(true, Ordering::Relaxed);
@@ -656,7 +695,6 @@ mod tests {
         m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, archive.len(), "cd".repeat(32)), false);
         m.answer_bytes("GET /v1/objects/arc/content", 200, archive);
         m.answer("POST /v1/modules/dms/ops/finishUnpack", 200, r#"{"id":"arc","tries":1}"#, false);
-        m.answer("DELETE /v1/uploads/upl_1", 204, "", false);
         let work = std::env::temp_dir().join(format!("i3cm-unpack-mode-{}-{}", std::process::id(), m.base().rsplit(':').next().unwrap()));
         std::fs::create_dir_all(&work).unwrap();
         (m, c, cfg, work)
@@ -692,35 +730,143 @@ mod tests {
         assert!(fin[0]["mdplain"].as_str().is_some());
         // Parts op holds the lock, the finish releases it.
         let log = m.log();
-        assert!(log.iter().filter(|l| l.contains("/ops/addParts")).all(|l| l.contains("lock=lk") && l.ends_with("release=")), "{log:?}");
+        assert!(log.iter().filter(|l| l.contains("/ops/addParts")).all(|l| l.contains("lock=lk") && l.contains("release= ")), "{log:?}");
         assert!(log.iter().any(|l| l.contains("/ops/finishUnpack") && l.contains("release=true")), "{log:?}");
-        assert!(!log.iter().any(|l| l.starts_with("DELETE /v1/uploads/")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("/v1/uploads")), "{log:?}");
         assert!(!work.join("unpack-arc").exists());
         let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn duplicates_are_left_out_and_their_uploads_deleted() {
+    fn a_frozen_archive_is_left_alone_and_listed() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, mut cfg, work) = setup(&z);
+        m.answer("GET /v1/objects/arc", 200, r#"{"id":"arc","frozen":true,"content":{"size":9,"mediaType":"application/zip"}}"#, false);
+        m.answer("DELETE /v1/locks/lk", 200, "{}", false);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped("frozen".into()));
+        let log = m.log();
+        assert!(!log.iter().any(|l| l.contains("/content") || l.contains("/upload") || l.contains("/ops/")), "no content, no upload, no op: {log:?}");
+        assert!(log.iter().any(|l| l.starts_with("DELETE /v1/locks/lk")));
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Frozen));
+        // the second time it comes, only its lock is freed
+        m.answer("POST /v1/locks", 200, r#"{"lock":"lk2","objects":["arc"]}"#, false);
+        let stop = AtomicBool::new(false);
+        let before = m.log().len();
+        run(&c, &cfg, &work, Instant::now() + Duration::from_millis(300), &stop);
+        let after: Vec<String> = m.log()[before..].to_vec();
+        assert!(after.iter().all(|l| l.starts_with("POST /v1/locks") || l.starts_with("DELETE /v1/locks/lk2") || l.starts_with("GET /v1/events") || l.starts_with("GET /v1/filters")), "{after:?}");
+        assert!(after.iter().any(|l| l.starts_with("DELETE /v1/locks/lk2")));
+        // with the switch on, a frozen archive is unpacked as any other
+        cfg.work_on_frozen = true;
+        cfg.skip = Default::default();
+        m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","frozen":true,"content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, z.len(), "cd".repeat(32)), false);
+        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#, false);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn frozen_between_read_and_parts_op() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"object.frozen","params":{"id":"arc"}}"#, false);
+        let (out, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &job()));
+        assert_eq!(out, Outcome::Skipped("frozen".into()));
+        assert_eq!(said, ["unpack: ticket forgotten: dms:addParts refused; 1 bytes"]);
+        assert!(json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack").is_empty(), "no finish");
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Frozen));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn ticket_invalid_twice_lists_the_archive() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        // an id of its own: the count is per object and shared by the process
+        let j = Granted { object: "tinv".into(), lock: "lk".into(), expires_at: String::new() };
+        m.answer("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"tinv","references":{}}],"missing":[]}"#, false);
+        m.answer("GET /v1/objects/tinv", 200, &format!(r#"{{"id":"tinv","content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, z.len(), "cd".repeat(32)), false);
+        m.answer_bytes("GET /v1/objects/tinv/content", 200, &z);
+        m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"ticket.invalid"}"#, false);
+        assert!(matches!(run_one(&c, &cfg, &work, &j), Outcome::Infra(_)));
+        assert_eq!(cfg.skip.reason("tinv"), None);
+        assert!(matches!(run_one(&c, &cfg, &work, &j), Outcome::Infra(_)));
+        assert_eq!(cfg.skip.reason("tinv"), Some(Reason::TicketInvalid));
+        assert!(json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack").is_empty(), "nothing reported");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn ticket_invalid_after_parts_were_taken_closes_the_attempt() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        let (m, c, cfg, work) = setup(&z);
+        let j = Granted { object: "tsent".into(), lock: "lk".into(), expires_at: String::new() };
+        m.answer("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"tsent","references":{}}],"missing":[]}"#, false);
+        m.answer("GET /v1/objects/tsent", 200, &format!(r#"{{"id":"tsent","content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, z.len(), "cd".repeat(32)), false);
+        m.answer_bytes("GET /v1/objects/tsent/content", 200, &z);
+        // the first group is taken, the second refused for its ticket
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"},{"path":"b.txt","id":"p2"}]}"#);
+        m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"ticket.invalid"}"#, false);
+        let (o, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &j));
+        assert!(matches!(o, Outcome::Failed(ref n) if n == "drone.interrupted"), "{o:?}");
+        assert_eq!(said, ["unpack: ticket forgotten: dms:addParts refused; 1 bytes"]);
+        // parts exist: the attempt is closed as skipped, never left open
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin.len(), 1);
+        assert_eq!(fin[0]["outcome"], "skipped");
+        assert!(fin[0]["note"].as_str().unwrap().starts_with("drone.interrupted") && !fin[0]["note"].as_str().unwrap().contains("tk_"));
+        assert!(!pending_dir(&work).join("tsent.json").exists(), "the finish got through: nothing kept");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_full_window_of_listed_archives_halts_the_unpacker() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        let ids: Vec<String> = (0..50).map(|i| format!("u{i}")).collect();
+        ids.iter().for_each(|id| cfg.skip.add(id, Reason::Frozen));
+        for _ in 0..3 {
+            for id in &ids {
+                m.queue("POST /v1/locks", 200, &json!({"lock": format!("L_{id}"), "objects": [id]}).to_string());
+            }
+        }
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        let stop = AtomicBool::new(false);
+        crate::skip::HALT.store(false, Ordering::Relaxed);
+        run(&c, &cfg, &work, Instant::now() + Duration::from_secs(20), &stop);
+        assert!(stop.load(Ordering::Relaxed) && crate::skip::HALT.load(Ordering::Relaxed), "halted");
+        assert_eq!(m.bodies("POST /v1/locks").len(), 150, "50 locks a round, three rounds");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/L_")).count(), 150, "every listed lock freed");
+        assert!(!m.log().iter().any(|l| l.contains("/ops/") || l.contains("/content")));
+        crate::skip::HALT.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn duplicates_are_left_out() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
         let (m, c, cfg, work) = setup(&z);
         m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"a.txt","id":"old"}]}}"#);
         m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"b.txt","id":"p2"}]}"#);
-        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let (out, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &job()));
+        assert_eq!(out, Outcome::Done);
+        assert_eq!(said, ["unpack: ticket forgotten: dms.duplicate_part; 1 bytes"]);
         let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
         assert_eq!(adds.len(), 2);
         assert_eq!(adds[1]["parts"].as_array().unwrap().len(), 1);
         assert_eq!(adds[1]["parts"][0]["path"], "b.txt");
-        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/upl_1")));
+        assert!(adds.iter().flat_map(|a| a["parts"].as_array().unwrap()).all(|p| p["ticket"].as_str().unwrap().starts_with("tk_") && p.get("upload").is_none()));
+        assert_eq!(adds[1]["parts"][0]["ticket"], adds[0]["parts"][1]["ticket"], "the rest goes with its tickets");
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
         assert!(fin[0]["md"].as_str().unwrap().contains("`old`"));
         let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn too_many_parts_ends_as_limit_and_refusals_delete() {
+    fn too_many_parts_ends_as_limit() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
         let (m, c, cfg, work) = setup(&z);
-        m.answer("DELETE /v1/uploads/upl_2", 204, "", false);
         m.queue("POST /v1/modules/dms/ops/addParts", 422, r#"{"error_id":"dms.too_many_parts","description":"10000 parts"}"#);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
@@ -728,18 +874,18 @@ mod tests {
         assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.limit"));
         // What was read is listed, though no part was made.
         assert!(fin[0]["md"].as_str().unwrap().contains("| a\\.txt | 1 B |"));
-        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/uploads/")).count(), 2);
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn infra_on_parts_releases_and_keeps_uploads() {
+    fn infra_on_parts_releases_the_lock() {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         m.answer("POST /v1/modules/dms/ops/addParts", 503, r#"{"error_id":"server.busy"}"#, false);
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Infra(_)));
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
-        assert!(!m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/")));
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lk")));
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -781,12 +927,12 @@ mod tests {
         assert!(m.bodies("GET /v1/objects/arc/content").is_empty());
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/lk")));
         let _ = std::fs::remove_dir_all(&work);
-        // Told by the parts op: uploads deleted, lock back, no report.
+        // Told by the parts op: lock back, no report.
         let (m, c, cfg, work) = setup(&z);
         m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.outermost_in_progress"}"#);
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Infra(_)));
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
-        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/uploads/upl_1")));
+        assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")));
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -844,7 +990,7 @@ mod tests {
         std::fs::write(&kept, body.to_string()).unwrap();
         let (m3, c3, _, _) = setup(&z);
         m3.answer("POST /v1/locks", 200, r#"{"lock":"lk3","objects":["arc"]}"#, false);
-        m3.queue("POST /v1/modules/dms/ops/finishUnpack", 422, r#"{"error_id":"dms.bad_param"}"#);
+        m3.queue("POST /v1/modules/dms/ops/finishUnpack", 422, r#"{"error_id":"dms.bad_params"}"#);
         replay_pending(&c3, &cfg, &work);
         let fin = json_bodies(&m3, "POST /v1/modules/dms/ops/finishUnpack");
         assert_eq!((fin.len(), fin[1]["outcome"].as_str()), (2, Some("skipped")));

@@ -102,7 +102,7 @@ values. Two refinements:
 | files | `--queue` | a JSONL queue of local files | `md/`, `mdplain/`, `records.jsonl` in `--out` |
 | job | `--mode job` | jobs of a module's filter; the module's input operation names worker, task and inputs | the module's done or fail operation |
 | unpack | `--mode unpack` | archives of `@dms:needsUnpack` | `dms:addParts` in groups of 50, closed by `dms:finishUnpack` |
-| extract child | `--extract` (internal) | one TNEF or archive file | numbered files and a JSON report for its parent drone |
+| extract child | `--extract` (internal) | one TNEF or archive file, or one image to flatten | numbered files and a JSON report for its parent drone; a flattened PNG |
 
 Common rules of every mode:
 
@@ -112,8 +112,13 @@ Common rules of every mode:
 * **Errors are classified by `error_id`**, not by HTTP status alone: infrastructure (retry
   later), refusals for every object (stop, exit code 3), refusals of one object (leave it).
 * **Every write carries an idempotency key** derived from the facts of the attempt, so a repeat
-  after a broken connection replays instead of writing twice (on kernel 0.11; for 0.12 see
-  [decision 0015](decisions/0015-idempotency-with-pickup-tickets.md)).
+  after a broken connection sends the same body under the same key and gets the stored answer
+  ([decision 0015](decisions/0015-idempotency-with-pickup-tickets.md)).
+* **Files go as pickup tickets.** A file is uploaded right before the operation that names its
+  ticket (`"ticket": "tk_…"`); a ticket is a capability and never appears in a log line, note or
+  report. The kernel cannot take a ticket back: one that no operation took is forgotten with a log
+  line naming the cause and the size, and expires
+  ([decision 0013](decisions/0013-pickup-tickets-without-dual-mode.md)).
 * **Locks are kept alive** at half their time while the work runs, and released by the module
   operation that commits the result (`I3cm-Lock-Release: true`).
 * **The drone ends at once on SIGTERM** (exit 128 + signal). It is built to be killed at any
@@ -175,8 +180,8 @@ IMAP folders into mail (`mail:import`). Both are read-only towards their source:
 remembers what it took in a state file (or moves files to a receipt folder), the IMAP importer
 opens folders with `EXAMINE` and fetches with `BODY.PEEK`. Every write carries an idempotency key
 derived from business facts (scan source and SHA-256; mailbox, folder, UIDVALIDITY and UID), so a
-retry after a break never imports twice on kernel 0.11 (for 0.12 see
-[decision 0015](decisions/0015-idempotency-with-pickup-tickets.md)). Passwords stay in a local secrets file and can be bound
+retry after a break resends the same body with the same tickets, kept in the state file
+([decision 0015](decisions/0015-idempotency-with-pickup-tickets.md)). Passwords stay in a local secrets file and can be bound
 to hosts. See [operator/importers.md](operator/importers.md).
 
 ## Image and manifest
@@ -204,17 +209,32 @@ See [operator/README.md](operator/README.md) and [operator/manifest.md](operator
 | Drone network → internet | every outbound connection | `i3cm-egress`: allow list by server name and port, public addresses only |
 | Supply chain | worker packages, the drone image | ed25519 signatures on worker packages, checked by the drone; cosign signature on the image digest ([decision 0011](decisions/0011-signed-images-and-worker-packages.md)) |
 
-## Planned for kernel 0.12
+## Kernel 0.12
 
-The following is **planned and in progress**; it is not on `main` of this repository. `main`
-works with kernel 0.11 (0.11.1 or later for deleting unassigned uploads). It is proposed, not
-yet confirmed, that the 0.12 drones speak only pickup tickets, with no dual operation, and stop on
-an older kernel (`upload.kernel_too_old`; [decision 0013](decisions/0013-pickup-tickets-without-dual-mode.md)).
+Version 0.2 needs kernel 0.12 and speaks only pickup tickets; on an older kernel it stops
+(`upload.kernel_too_old`; [decision 0013](decisions/0013-pickup-tickets-without-dual-mode.md)).
+The core client comes from the kernel repository (`i3cm-core-client`, pinned to a commit).
+The importers keep each pickup ticket in their state file until an answer settles it, so a
+repeat after a lost answer sends the same body under the same key; see
+[operator/importers.md](operator/importers.md).
 
-* **Core client from the kernel.** The client crate moves into the kernel repository; the drones
-  will use it from there instead of `crates/core-client`.
-* **Pickup tickets.** Operations that hand over a file will name a pickup ticket instead of an
-  upload id; uploads will no longer carry idempotency keys of their own.
+**Frozen objects.** Before a drone creates or uploads images or parts it reads `frozen` from the
+object. The text ladder sends only the texts to a frozen object; the unpacker and the TNEF
+executor leave it alone. `--work-on-frozen` (off by default) turns this off for a kind of drone
+whose module makes objects of their own for such results
+([decision 0016](decisions/0016-frozen-objects.md)).
+
+**Skip list.** Objects a drone cannot work on for a while (frozen, texts refused for lack of
+`derive`, `ticket.invalid` twice, a render key that stays taken) go on a skip list kept on disk per
+filter. Listed objects get no upload and no operation; their locks only make the filter hand out
+the objects behind them. A filter that offers a full window of 50 listed objects three rounds in a
+row ends the drone with exit code 5
+([decision 0017](decisions/0017-skip-list-and-exit-code-5.md)).
+
+## Planned
+
+The following is **planned and not built yet**:
+
 * **Token bridge with acknowledgement.** A container starter will fetch a provisional drone token
   through the kernel and write it into the token file while the drone runs. The old token stays
   valid until the new one is acknowledged; a provisional token not acknowledged within 10 minutes
@@ -226,10 +246,6 @@ an older kernel (`upload.kernel_too_old`; [decision 0013](decisions/0013-pickup-
   Rotation by an administrator is unchanged: it revokes the other tokens at once. See
   [decision 0014](decisions/0014-token-bridge-handling.md) and
   [operator/tokens.md](operator/tokens.md#planned-token-bridge).
-* **Frozen objects and a skip list (proposed).** How drones treat objects the kernel has frozen,
-  and a skip list on disk with exit code 5 when a filter offers only skipped objects, are proposed
-  in [decision 0016](decisions/0016-frozen-objects.md) and
-  [decision 0017](decisions/0017-skip-list-and-exit-code-5.md).
 
-The kernel-side parts of these (the next core client and the bridge) live in the kernel
+The kernel-side parts of this (the client's token swap and the bridge) live in the kernel
 repository.

@@ -1,0 +1,515 @@
+//! Objects a drone does not work on again for a while: the skip list.
+//!
+//! An object goes on the list when it is frozen and the drone would create
+//! parts or images for it, when its texts are refused for lack of the right
+//! `derive`, when `ticket.invalid` came twice in a row on it, or when the key
+//! of its render stays taken. No upload and no operation is made for a listed
+//! object; its lock is held until the round ends (so the filter hands out the
+//! objects behind it) and then freed, as with cooling objects.
+//!
+//! The list lives in a file of its own per filter and worker in the drone's
+//! work directory (`skip-<filter>-<hash>.json`, the hash over filter and
+//! worker, so two filters whose names read alike never share a file: id,
+//! reason, time; never a ticket) and is read at start, so a restart does not
+//! upload again. Entries end after 24 hours, the passing reasons
+//! (`ticket.invalid` twice, key taken) after 4. "Derive missing" is kept in
+//! memory only. The file carries a fingerprint of the setup (filter, worker,
+//! the frozen switch, the drone account's profiles); when it differs at
+//! start, the entries for frozen objects go. When the drone's entry could not
+//! be read at start, nothing is compared: the entries and the stored
+//! fingerprint stay.
+//! At start one listed frozen object is read again; when it is no longer
+//! frozen, every entry for frozen objects goes. Deleting the file empties
+//! the list.
+//!
+//! A filter that hands out a full window ([`MAX_LOCKS`] locks) of listed
+//! objects only, three rounds in a row, gives the drone no work at all: it
+//! ends with exit code [`HALTED`]. Fewer listed locks are simply no work.
+
+use i3cm_core_client::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Exit code of a drone whose filter offers only listed objects.
+pub const HALTED: i32 = 5;
+
+/// Most locks asked for in one round, listed and cooling objects included.
+pub const MAX_LOCKS: u32 = 50;
+
+/// Rounds in a row with a full window of listed objects before the halt.
+const FULL_ROUNDS: u32 = 3;
+
+/// Most entries; the oldest go first.
+const MAX_ENTRIES: usize = 10_000;
+
+const DAY: u64 = 24 * 3600;
+const PASSING: u64 = 4 * 3600;
+
+/// Set when a drone halts on its skip list: the process ends with [`HALTED`].
+pub static HALT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// Frozen, and the drone would create parts or images for it.
+    Frozen,
+    /// Texts on a frozen object refused: the profile lacks `derive`.
+    NoDerive,
+    /// `ticket.invalid` twice in a row on this object.
+    TicketInvalid,
+    /// The render's key stays taken (`idempotency.conflict` twice).
+    KeyTaken,
+}
+
+impl Reason {
+    fn life(self) -> u64 {
+        match self {
+            Reason::Frozen | Reason::NoDerive => DAY,
+            Reason::TicketInvalid | Reason::KeyTaken => PASSING,
+        }
+    }
+
+    /// For the log line of a halt.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Reason::Frozen => "frozen (the module's filter probably lacks _frozen)",
+            Reason::NoDerive => "texts refused on frozen objects (the profile probably lacks derive)",
+            Reason::TicketInvalid => "ticket.invalid twice",
+            Reason::KeyTaken => "render key taken",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Entry {
+    reason: Reason,
+    at: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct File {
+    fingerprint: String,
+    entries: BTreeMap<String, Entry>,
+}
+
+pub struct SkipList {
+    path: Option<PathBuf>,
+    fingerprint: String,
+    entries: Mutex<HashMap<String, Entry>>,
+    full: AtomicU32,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A hash over what decides which objects belong on the list: filter,
+/// worker, the frozen switch and the drone account's profiles (sorted; an
+/// empty list when the entry does not name them). `None` when the entry
+/// could not be read: then the setup is unknown, not changed.
+pub fn fingerprint(filter: &str, worker: &str, work_on_frozen: bool, me: Option<&Value>) -> Option<String> {
+    let me = me?;
+    let mut profiles: Vec<String> = me["profiles"]
+        .as_array()
+        .map(|a| a.iter().map(|p| p.as_str().map(String::from).unwrap_or_else(|| p.to_string())).collect())
+        .unwrap_or_default();
+    profiles.sort();
+    let text = serde_json::json!([filter, worker, work_on_frozen, profiles]).to_string();
+    Some(sha256_hex(&text))
+}
+
+fn sha256_hex(text: &str) -> String {
+    i3cm_unpack::hex(&<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))
+}
+
+/// The readable part of a file name for a filter: letters, digits, `-` and
+/// `_` only.
+fn readable(filter: &str) -> String {
+    filter.trim_start_matches('@').chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(100).collect()
+}
+
+/// The file name for a filter and a worker: the readable part and a hash
+/// over both, so `@a:b` and `@a_b`, or two workers on one filter, never
+/// share a file.
+fn file_name(filter: &str, worker: &str) -> String {
+    let h = sha256_hex(&serde_json::json!([filter, worker]).to_string());
+    format!("skip-{}-{}.json", readable(filter), &h[..12])
+}
+
+/// The earlier name (filter only): read while there is no file under the
+/// new name, then ignored; it stays, since another worker on the same
+/// filter may still take it over.
+fn old_file_name(filter: &str) -> String {
+    format!("skip-{}.json", readable(filter))
+}
+
+impl Default for SkipList {
+    fn default() -> SkipList {
+        SkipList::in_memory()
+    }
+}
+
+impl std::fmt::Debug for SkipList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SkipList({} entries)", self.len())
+    }
+}
+
+impl SkipList {
+    /// A list in memory only (tests, a work directory that cannot be written).
+    pub fn in_memory() -> SkipList {
+        SkipList { path: None, fingerprint: String::new(), entries: Mutex::new(HashMap::new()), full: AtomicU32::new(0) }
+    }
+
+    /// Reads the list of `filter` and `worker` from `work`. A file with
+    /// another fingerprint loses its entries for frozen objects; without a
+    /// fingerprint (the drone's entry was not read) nothing is compared and
+    /// the stored one stays. A file under the older name (filter only) is
+    /// read when there is none under the new one; its entries for frozen
+    /// objects go, since it may have been another worker's. It is left in
+    /// place for the other workers of the filter.
+    pub fn open(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>) -> SkipList {
+        let path = work.join(file_name(filter, worker));
+        let old = work.join(old_file_name(filter));
+        let (read_from, migrated) = if !path.exists() && old.exists() { (old.clone(), true) } else { (path.clone(), false) };
+        let mut entries = HashMap::new();
+        let mut kept = fingerprint.map(String::from);
+        match std::fs::read(&read_from) {
+            Ok(b) => match serde_json::from_slice::<File>(&b) {
+                Ok(f) => {
+                    let same = !migrated && fingerprint.is_none_or(|fp| f.fingerprint == fp);
+                    if fingerprint.is_none() {
+                        kept = Some(f.fingerprint.clone());
+                    }
+                    let t = now();
+                    for (id, e) in f.entries {
+                        if t.saturating_sub(e.at) >= e.reason.life() || e.reason == Reason::NoDerive || (!same && e.reason == Reason::Frozen) {
+                            continue;
+                        }
+                        entries.insert(id, e);
+                    }
+                    if !same {
+                        eprintln!("skip list {}: the setup changed; entries for frozen objects dropped", path.display());
+                    }
+                }
+                Err(e) => eprintln!("skip list {}: unreadable ({e}); starting empty", path.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("skip list {}: {e}; starting empty", path.display()),
+        }
+        let s = SkipList { path: Some(path), fingerprint: kept.unwrap_or_default(), entries: Mutex::new(entries), full: AtomicU32::new(0) };
+        if s.len() > 0 {
+            eprintln!("skip list: {} entries ({})", s.len(), s.summary());
+        }
+        s.save();
+        s
+    }
+
+    /// Reads one listed frozen object again: when it is no longer frozen
+    /// (or the switch lets the drone work on frozen objects now), every
+    /// entry for frozen objects goes. One request at most.
+    pub fn probe(&self, client: &Client, work_on_frozen: bool) {
+        let one = self.entries.lock().unwrap().iter().find(|(_, e)| e.reason == Reason::Frozen).map(|(id, _)| id.clone());
+        let Some(id) = one else { return };
+        let gone = work_on_frozen
+            || match client.get(&format!("/v1/objects/{id}")) {
+                Ok(r) => r.body["frozen"].as_bool() == Some(false),
+                Err(e) => e.error_id() == "object.not_found",
+            };
+        if gone {
+            self.entries.lock().unwrap().retain(|_, e| e.reason != Reason::Frozen);
+            eprintln!("skip list: {id} is no longer frozen; entries for frozen objects dropped");
+            self.save();
+        }
+    }
+
+    /// The reason an object is listed for, if it is (and not expired).
+    pub fn reason(&self, id: &str) -> Option<Reason> {
+        let mut m = self.entries.lock().unwrap();
+        let e = *m.get(id)?;
+        if now().saturating_sub(e.at) >= e.reason.life() {
+            m.remove(id);
+            return None;
+        }
+        Some(e.reason)
+    }
+
+    pub fn add(&self, id: &str, reason: Reason) {
+        {
+            let mut m = self.entries.lock().unwrap();
+            m.insert(id.to_string(), Entry { reason, at: now() });
+            if m.len() > MAX_ENTRIES {
+                let mut by_age: Vec<(u64, String)> = m.iter().map(|(k, e)| (e.at, k.clone())).collect();
+                by_age.sort();
+                for (_, k) in by_age.into_iter().take(m.len() - MAX_ENTRIES) {
+                    m.remove(&k);
+                }
+            }
+        }
+        eprintln!("skip list: {id} listed ({})", reason.hint());
+        if reason != Reason::NoDerive {
+            self.save();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+
+    /// Locks to ask for: the work wanted plus the listed objects (which may
+    /// come first in the filter), at most [`MAX_LOCKS`].
+    pub fn limit(&self, want: u32, cooling: u32) -> u32 {
+        (want + cooling + self.len() as u32).min(MAX_LOCKS.max(want))
+    }
+
+    /// After a round of `granted` locks of which `listed` were on the list:
+    /// true when the drone has to halt (a full window of listed objects,
+    /// three rounds in a row). Then [`HALT`] is set and the line says why.
+    pub fn after_round(&self, who: &str, granted: usize, listed: usize) -> bool {
+        if granted < MAX_LOCKS as usize || listed < granted {
+            self.full.store(0, Ordering::Relaxed);
+            return false;
+        }
+        let n = self.full.fetch_add(1, Ordering::Relaxed) + 1;
+        if n < FULL_ROUNDS {
+            return false;
+        }
+        eprintln!("{who}: the filter offers only listed objects ({granted} locks, {n} rounds in a row; {}); stopping with exit code {HALTED}", self.summary());
+        HALT.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Counts per reason, for a log line.
+    pub fn summary(&self) -> String {
+        let mut c: BTreeMap<Reason, usize> = BTreeMap::new();
+        for e in self.entries.lock().unwrap().values() {
+            *c.entry(e.reason).or_default() += 1;
+        }
+        c.iter().map(|(r, n)| format!("{n} {}", r.hint())).collect::<Vec<_>>().join(", ")
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let f = File {
+            fingerprint: self.fingerprint.clone(),
+            entries: self.entries.lock().unwrap().iter().filter(|(_, e)| e.reason != Reason::NoDerive).map(|(k, e)| (k.clone(), *e)).collect(),
+        };
+        let tmp = path.with_extension("json.tmp");
+        let ok = std::fs::write(&tmp, serde_json::to_vec(&f).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, path));
+        if let Err(e) = ok {
+            eprintln!("skip list {}: not written ({e}); kept in memory", path.display());
+        }
+    }
+}
+
+/// `ticket.invalid` per object and in a row, for the whole drone: twice in a
+/// row on one object lists it; on [`i3cm_core_client::MAX_DENIED_IN_A_ROW`]
+/// distinct objects without a success in between the drone stops.
+#[derive(Default)]
+pub struct TicketStreak {
+    m: Mutex<(HashMap<String, u32>, HashSet<String>)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Invalid {
+    /// The second time in a row on this object.
+    pub twice: bool,
+    /// The limit of objects in a row is reached: stop the drone.
+    pub stop: bool,
+}
+
+impl TicketStreak {
+    pub fn invalid(&self, object: &str) -> Invalid {
+        let mut g = self.m.lock().unwrap();
+        // Objects seen once and never again would stay for the process's
+        // life: past a bound the counts start again.
+        if g.0.len() >= MAX_ENTRIES {
+            g.0.clear();
+        }
+        let n = g.0.entry(object.to_string()).or_insert(0);
+        *n += 1;
+        let twice = *n >= 2;
+        if twice {
+            g.0.remove(object);
+        }
+        g.1.insert(object.to_string());
+        Invalid { twice, stop: g.1.len() >= i3cm_core_client::MAX_DENIED_IN_A_ROW as usize }
+    }
+
+    /// A success: the run of objects starts again; this object's count too.
+    pub fn ok(&self, object: &str) {
+        let mut g = self.m.lock().unwrap();
+        g.0.remove(object);
+        g.1.clear();
+    }
+}
+
+/// The process's streak (all threads, all modes).
+pub static TICKETS: std::sync::LazyLock<TicketStreak> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("skip-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_list_survives_a_restart_and_a_new_setup_drops_frozen() {
+        let d = dir("restart");
+        let (f, w) = ("@dms:needsUnpack", "unpack");
+        let s = SkipList::open(&d, f, w, Some("fp1"));
+        s.add("o1", Reason::Frozen);
+        s.add("o2", Reason::TicketInvalid);
+        s.add("o3", Reason::NoDerive);
+        let file = d.join(file_name(f, w));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("o1") && text.contains("o2") && !text.contains("o3"), "derive missing stays in memory: {text}");
+        let s = SkipList::open(&d, f, w, Some("fp1"));
+        assert_eq!((s.reason("o1"), s.reason("o2"), s.reason("o3")), (Some(Reason::Frozen), Some(Reason::TicketInvalid), None));
+        // the entry not read at start: nothing compared, nothing dropped, the stored fingerprint kept
+        let s = SkipList::open(&d, f, w, None);
+        assert_eq!((s.reason("o1"), s.reason("o2")), (Some(Reason::Frozen), Some(Reason::TicketInvalid)));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("fp1"));
+        let s = SkipList::open(&d, f, w, Some("fp1"));
+        assert_eq!(s.reason("o1"), Some(Reason::Frozen), "no flapping after a failed read");
+        let s = SkipList::open(&d, f, w, Some("fp2"));
+        assert_eq!((s.reason("o1"), s.reason("o2")), (None, Some(Reason::TicketInvalid)));
+        // the file deleted: an empty list
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(SkipList::open(&d, f, w, Some("fp2")).len(), 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn filters_that_read_alike_and_two_workers_do_not_share_a_file() {
+        assert_ne!(file_name("@a:b", "w"), file_name("@a_b", "w"));
+        assert_ne!(file_name("@a:b", "w1"), file_name("@a:b", "w2"));
+        assert!(file_name("@dms:needsUnpack", "unpack").starts_with("skip-dms_needsUnpack-"));
+        let d = dir("names");
+        SkipList::open(&d, "@a:b", "w", Some("fp")).add("x", Reason::KeyTaken);
+        assert_eq!(SkipList::open(&d, "@a_b", "w", Some("fp")).len(), 0);
+        assert_eq!(SkipList::open(&d, "@a:b", "w2", Some("fp")).len(), 0);
+        assert_eq!(SkipList::open(&d, "@a:b", "w", Some("fp")).reason("x"), Some(Reason::KeyTaken));
+        // a file under the older name is taken over once; frozen entries go
+        let old = d.join(old_file_name("@dms:x"));
+        let at = now();
+        std::fs::write(&old, format!(r#"{{"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"f":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
+        let s = SkipList::open(&d, "@dms:x", "w", Some("fp"));
+        assert_eq!((s.reason("k"), s.reason("f")), (Some(Reason::KeyTaken), None));
+        assert!(old.exists() && d.join(file_name("@dms:x", "w")).exists(), "the old file stays");
+        // a second worker on the same filter takes it over as well
+        assert_eq!(SkipList::open(&d, "@dms:x", "w2", Some("fp")).reason("k"), Some(Reason::KeyTaken));
+        // once the new file is there, the old one is ignored
+        s.add("n", Reason::KeyTaken);
+        std::fs::write(&old, "{}").unwrap();
+        assert_eq!(SkipList::open(&d, "@dms:x", "w", Some("fp")).reason("n"), Some(Reason::KeyTaken));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_probe_at_start_drops_frozen_when_the_object_thawed() {
+        use i3cm_core_client::mock::Mock;
+        let m = Mock::start();
+        let c = Client::new(&m.base(), "t");
+        m.freeze("p1");
+        let s = SkipList::in_memory();
+        s.add("p1", Reason::Frozen);
+        s.add("p2", Reason::KeyTaken);
+        s.probe(&c, false);
+        assert_eq!(s.reason("p1"), Some(Reason::Frozen), "still frozen: kept");
+        m.unfreeze("p1");
+        s.probe(&c, false);
+        assert_eq!((s.reason("p1"), s.reason("p2")), (None, Some(Reason::KeyTaken)));
+        // the switch on: frozen entries go without a request
+        s.add("p3", Reason::Frozen);
+        let before = m.log().len();
+        s.probe(&c, true);
+        assert_eq!((s.reason("p3"), m.log().len()), (None, before));
+    }
+
+    #[test]
+    fn the_probe_keeps_frozen_on_trouble_and_drops_them_for_a_gone_object() {
+        use i3cm_core_client::mock::Mock;
+        // a network error: nothing known, nothing dropped
+        let mut far = Client::new("http://127.0.0.1:9", "t");
+        far.backoff = std::time::Duration::ZERO;
+        let s = SkipList::in_memory();
+        s.add("p1", Reason::Frozen);
+        s.probe(&far, false);
+        assert_eq!(s.reason("p1"), Some(Reason::Frozen));
+        // the object is gone: its entry and every frozen one go
+        let m = Mock::start();
+        m.answer("GET /v1/objects/p1", 404, r#"{"error_id":"object.not_found"}"#, false);
+        s.add("p2", Reason::Frozen);
+        s.add("p3", Reason::TicketInvalid);
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = std::time::Duration::ZERO;
+        // whichever frozen entry is read, a gone one clears them all
+        m.answer("GET /v1/objects/p2", 404, r#"{"error_id":"object.not_found"}"#, false);
+        s.probe(&c, false);
+        assert_eq!((s.reason("p1"), s.reason("p2"), s.reason("p3")), (None, None, Some(Reason::TicketInvalid)));
+    }
+
+    #[test]
+    fn entries_expire() {
+        let s = SkipList::in_memory();
+        s.entries.lock().unwrap().insert("a".into(), Entry { reason: Reason::KeyTaken, at: now() - PASSING });
+        s.entries.lock().unwrap().insert("b".into(), Entry { reason: Reason::Frozen, at: now() - PASSING });
+        s.entries.lock().unwrap().insert("c".into(), Entry { reason: Reason::Frozen, at: now() - DAY });
+        assert_eq!((s.reason("a"), s.reason("b"), s.reason("c")), (None, Some(Reason::Frozen), None));
+    }
+
+    #[test]
+    fn only_a_full_window_three_times_halts() {
+        HALT.store(false, Ordering::Relaxed);
+        let s = SkipList::in_memory();
+        for _ in 0..5 {
+            assert!(!s.after_round("t", 3, 3), "no work is no halt");
+        }
+        assert!(!s.after_round("t", 50, 50));
+        assert!(!s.after_round("t", 50, 50));
+        assert!(!s.after_round("t", 50, 49), "one object to work on");
+        assert!(!s.after_round("t", 50, 50));
+        assert!(!s.after_round("t", 50, 50));
+        assert!(s.after_round("t", 50, 50));
+        assert!(HALT.load(Ordering::Relaxed));
+        HALT.store(false, Ordering::Relaxed);
+        assert_eq!(s.limit(1, 0), 1);
+        for i in 0..60 {
+            s.add(&format!("x{i}"), Reason::Frozen);
+        }
+        assert_eq!(s.limit(1, 0), MAX_LOCKS);
+    }
+
+    #[test]
+    fn the_fingerprint_follows_the_setup() {
+        let me = serde_json::json!({"profiles": ["b", "a"]});
+        let me2 = serde_json::json!({"profiles": ["a", "b"]});
+        assert_eq!(fingerprint("f", "w", false, Some(&me)), fingerprint("f", "w", false, Some(&me2)));
+        assert_ne!(fingerprint("f", "w", false, Some(&me)), fingerprint("f", "w", true, Some(&me)));
+        assert_eq!(fingerprint("f", "w", false, None), None, "an entry not read is no setup");
+        assert!(fingerprint("f", "w", false, Some(&serde_json::json!({}))).is_some());
+    }
+
+    #[test]
+    fn ticket_invalid_twice_and_in_a_row() {
+        let t = TicketStreak::default();
+        assert_eq!(t.invalid("o1"), Invalid { twice: false, stop: false });
+        assert_eq!(t.invalid("o1"), Invalid { twice: true, stop: false });
+        t.ok("o2");
+        for i in 0..i3cm_core_client::MAX_DENIED_IN_A_ROW - 1 {
+            assert!(!t.invalid(&format!("p{i}")).stop);
+        }
+        assert!(t.invalid("last").stop);
+    }
+}
