@@ -16,7 +16,9 @@ Both share these rules:
   state file: the state file's extension is replaced by `.lock` (`scan.json` → `scan.lock`), and
   the importer holds an exclusive `flock` on it. The operating system drops the lock however the
   process ends, so a lock file left behind does not block. Give state files of different importers
-  different base names in one directory: `a.json` and `a.state` would share `a.lock`.
+  different base names in one directory: `a.json` and `a.state` would share `a.lock`. Without a
+  state file an importer starts fresh; a state file it cannot read or parse ends it with exit
+  code 2, so a damaged file never makes it import everything again.
 * `i3cm-imap` writes each upload through a private temporary file next to the state file, again
   with the extension replaced (`imap.json` → `imap.upload.tmp`), and removes it afterwards.
 * **Idempotency from business facts.** Every write carries a key derived from what identifies the

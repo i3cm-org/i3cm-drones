@@ -228,7 +228,13 @@ struct State {
 
 impl State {
     fn load(path: &Path) -> Result<State, String> {
-        let Ok(b) = std::fs::read(path) else { return Ok(State { version: 2, ..Default::default() }) };
+        // No file: a fresh state. A file that cannot be read is an error
+        // (exit code 2), not a new start that would import everything again.
+        let b = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State { version: 2, ..Default::default() }),
+            Err(e) => return Err(format!("state file {}: {e}", path.display())),
+        };
         let v: serde_json::Value = serde_json::from_slice(&b).map_err(|e| format!("state file: {e}"))?;
         if v.get("done").is_some() {
             return Err("state file has the format of the first version (one folder); use a new state file".into());
@@ -1534,5 +1540,18 @@ mod tests {
         let mut none: Vec<u32> = vec![];
         keep_new(&mut none, &mut empty);
         assert_eq!(empty.new_after, Some(0), "an empty folder takes everything that comes");
+    }
+
+    #[test]
+    fn a_state_file_that_cannot_be_read_is_an_error_not_a_new_start() {
+        let d = std::env::temp_dir().join(format!("imap-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(State::load(&d.join("none.json")).is_ok_and(|s| s.folders.is_empty() && s.version == 2), "no file: fresh");
+        // a directory where the file should be: not readable
+        assert!(State::load(&d).is_err());
+        std::fs::write(d.join("bad.json"), b"{not json").unwrap();
+        assert!(State::load(&d.join("bad.json")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
