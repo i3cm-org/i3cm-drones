@@ -88,6 +88,11 @@ The state file names its scan source; a state file of another source is refused.
 overwriting (a taken name gets a number before its extension: `a.pdf`, `a.1.pdf`, `a.2.pdf`, …). The receipt folder must be outside `--dir` and on
 the same file system. Each round prints one JSON line with the counts.
 
+The key follows the content, not the name: the same content under two names in one source is one
+document. The second file sends another body (its own ticket and name) under the same key, so it
+gets `idempotency.conflict`, waits 15 minutes, goes under its second key and ends as `duplicate`
+(or `imported` with `duplicateOf`, as dms decides); its ticket is forgotten with a log line.
+
 ## i3cm-imap
 
 ```sh

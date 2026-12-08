@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Inputs of one job together at most (A-3).
+/// Inputs of one job together at most.
 pub const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -39,7 +39,7 @@ pub struct JobConfig {
     /// `now()` gives no events, so a module may lock from one and announce
     /// through another (mail: `readyToSend` / `needsSend`).
     pub events_filter: String,
-    /// The only worker this drone runs (A-2).
+    /// The only worker this drone runs.
     pub worker: String,
     pub input_op: String,
     pub done_op: String,

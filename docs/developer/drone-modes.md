@@ -186,7 +186,7 @@ step has an idempotency key from the job, its lock and the step.
 | retry | `send.transient`, an id in `--retry-ids`, a TNEF extraction that crashed, `ticket.invalid` on the done operation for the second time in a row (`drone.ticket_invalid`; the job is also listed) | fail operation with `status: "retry"`; the job stays in the filter; 10 s pause |
 | left alone | TNEF: the job's object is frozen (read before the input, or `object.frozen` on the done operation) | lock released, no extraction, no upload, no operation; the object is listed |
 | infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`, `idempotency.conflict`, `ticket.invalid`; a rights refusal on this job | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
-| stop | a refusal for every job (token, module, `mail.kernel_too_old`, any refusal of the filter itself), rights refused on 20 distinct jobs without a success between, or `ticket.invalid` on 20 jobs in a row | lock released, nothing written, exit code 3 |
+| stop | a refusal for every job (token, module, `mail.kernel_too_old`, `upload.kernel_too_old`, `upload.bad_address`, any refusal of the filter itself), rights refused on 20 distinct jobs without a success between, or `ticket.invalid` on 20 jobs in a row | lock released, nothing written, exit code 3 |
 
 The job mode (component and TNEF executors) passes over listed jobs as the core mode does; the
 SMTP lanes do not use the skip list. The drone's own error ids: `drone.ticket_invalid`, `drone.worker_mismatch`, `drone.bad_input` (an input without name or
@@ -413,7 +413,7 @@ The class is decided by `error_id` first, then by status. See
 | Class | Examples | Effect |
 |---|---|---|
 | infrastructure | network, 5xx, 408, 429, `server.busy`, `order.retry`, `tenant.busy`, `tenant.syncing`, `upload.too_many`, `upload.staging_full`, `ticket.too_many` | free the lock, write nothing; the attempt does not count |
-| stop for every object | 401, `auth.*`, `module.inactive`, `module.unknown_operation`, `mail.kernel_too_old`, any refusal of the filter itself | free the lock, stop with exit code 3 |
+| stop for every object | 401, `auth.*`, `module.inactive`, `module.unknown_operation`, `mail.kernel_too_old`, `upload.kernel_too_old` (a core before 0.12, no upload tokens), `upload.bad_address` (an upload address that is not `/upload/<tenant>`), any refusal of the filter itself | free the lock, stop with exit code 3 |
 | rights on one object | 403, `rights.denied` (sent as 404) | leave the object; 20 distinct objects without a success between stop the drone |
 | refusal of this request | other 4xx | core mode: free the lock and go on; job mode: the job fails |
 

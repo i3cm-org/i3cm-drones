@@ -1,0 +1,78 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/) (before 1.0, a minor version may break).
+
+## [0.2.0] - unreleased
+
+### Changed (breaking)
+
+- **Kernel 0.12 only.** Drones and importers hand over files as pickup tickets (`POST
+  /v1/upload-tokens`, then the upload endpoint); a core before 0.12 stops them with
+  `upload.kernel_too_old`. There is no fallback to the older upload ids.
+- **State files.** The importers' state files hold tickets, upload counts and the new status
+  `pending`; 0.1.x cannot read a state file once an entry is `pending`. Keep a copy of the state
+  files from before the switch to be able to go back.
+
+### Added
+
+- Pickup tickets kept in the importers' state files (mode 600) from the moment the upload gives
+  them; a repeat after a break sends the same body under the same key. `idempotency.conflict`
+  books nothing and waits for a second key; at most `--max-uploads` (default 3) new uploads per
+  item in 24 hours, a failed item included; a try that provably left nothing in the core is taken
+  back.
+- One log line for each ticket no operation took (`ticket forgotten`) and for each upload whose
+  answer was lost (`upload interrupted`); tickets and upload tokens are redacted in every error
+  text.
+- A skip list on disk (`skip-<filter>-<hash>.json`, per filter and worker) for objects a drone
+  cannot work on for a while (frozen, texts refused for lack of `derive`, `ticket.invalid` twice, a
+  render key that stays taken).
+- Exit code 5: the filter offers only listed objects, a full window three rounds in a row.
+- Transparent images are laid onto white before `img2pdf`, in a child process with limits,
+  keeping their resolution; animations go as they are.
+- The drone always reads its entry (`GET /v1/drones/me`) at start, for the mode and the skip
+  list's fingerprint.
+
+### Exit codes
+
+- Drone: 0 normal end, 2 bad arguments or start-up error, 3 stopped on a refusal for every object,
+  5 halted on the skip list.
+- Importers: 0 normal end, 1 stopped on a refusal for every item, 2 bad arguments or an unusable
+  state file.
+
+## [0.1.5]
+
+- SMTP: one lane per mailbox with bounded connections; a lane survives a panic.
+
+## [0.1.4]
+
+- SMTP: each mailbox is paced by its send rate, down to one per minute; `--smtp-rate-max`.
+
+## [0.1.3]
+
+- `convert`: HTML from LibreOffice above 32 MiB is skipped, not fetched.
+
+## [0.1.2]
+
+- HTML beyond the limits of the text library is skipped, not failed; plain Markdown and HTML to
+  Markdown from the shared text library.
+
+## [0.1.1]
+
+- Unpacker: an archive whose parts could not be finished is skipped; the last, minimal finish
+  also after a skipped one.
+
+## [0.1.0]
+
+- First release: the drone frame (core, files and job modes), the workers (`ocrmypdf`,
+  `docling`, `convert`, `text`, `textlayer`, worker components), TNEF and archive unpacking in a
+  limited child process, the scan and IMAP importers.
+
+[0.2.0]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/i3cm-org/i3cm-drones/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/i3cm-org/i3cm-drones/releases/tag/v0.1.0

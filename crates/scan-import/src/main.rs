@@ -140,8 +140,20 @@ struct State {
 }
 
 impl State {
+    /// The state in `p`: empty when there is no file; an error when the file
+    /// cannot be read or is not a state (the importer ends with exit code 2
+    /// rather than start over and upload everything again).
+    fn read(p: &Path) -> Result<State, String> {
+        match std::fs::read(p) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("state file {}: {e}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+            Err(e) => Err(format!("state file {}: {e}", p.display())),
+        }
+    }
+
+    #[cfg(test)]
     fn load(p: &Path) -> State {
-        std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        State::read(p).unwrap()
     }
     fn save(&self, p: &Path) -> std::io::Result<()> {
         write_private(p, &serde_json::to_vec_pretty(self)?)
@@ -616,7 +628,7 @@ fn main() {
         Some(Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))))
     };
     let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
-    let mut state = State::load(&a.state);
+    let mut state = State::read(&a.state).unwrap_or_else(|e| die(&e));
     if !state.source.is_empty() && state.source != a.source {
         die("state file belongs to another scan source; use a new state file");
     }
@@ -1139,5 +1151,16 @@ mod tests {
         assert!(e.note.contains("tk_[redacted]") && !e.note.contains("tk_abc"), "{}", e.note);
         let e = Entry { ticket: Some(Ticket("tk_9".into())), ..Entry::new(1, 1, Status::Pending) };
         assert!(!format!("{e:?}").contains("tk_9"));
+    }
+
+    #[test]
+    fn a_corrupt_state_file_is_an_error_not_a_new_start() {
+        let d = tmp("corrupt");
+        let p = d.join("state.json");
+        assert!(State::read(&p).is_ok_and(|s| s.files.is_empty()), "no file: empty");
+        std::fs::write(&p, b"{not json").unwrap();
+        assert!(State::read(&p).is_err());
+        std::fs::write(&p, br#"{"source":"s","files":{"a":{"size":"x"}}}"#).unwrap();
+        assert!(State::read(&p).is_err());
     }
 }

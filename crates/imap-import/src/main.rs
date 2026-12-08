@@ -21,7 +21,8 @@
 //! usage: i3cm-imap --secrets FILE [--mailboxes FILE --mailbox NAME]
 //!                  [--folder F]... | [--folders all [--include-trash]]
 //!                  --server URL --token-file FILE (--target-mailbox ID | --room ID)
-//!                  --state FILE [--max N] [--batch 20] [--max-bytes BYTES] [--dry-run] [--new-only]
+//!                  --state FILE [--max N] [--batch 20] [--max-bytes BYTES] [--max-uploads 3]
+//!                  [--dry-run] [--new-only]
 //!
 //! `--new-only` leaves alone what a folder held when the first such run saw
 //! it and takes only messages that arrived later (for a standing run next to
