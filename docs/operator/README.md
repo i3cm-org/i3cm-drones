@@ -100,8 +100,9 @@ i3cm-scan: upload interrupted: infrastructure: …; 1048576 bytes
 `upload interrupted` marks an upload whose answer was lost: the kernel may hold a ticket the drone
 never learnt. An upload that provably left nothing in the kernel (no connection, or the kernel
 answered busy, syncing or staging space full) writes no such line. Summing the sizes of these lines accounts for the staging space a drone leaves
-behind. Error texts are cleaned before they reach a log line, a note or a module: any `tk_…` or
-upload token in them becomes `tk_[redacted]`.
+behind. Error texts are cleaned before they reach a log line, a note or a module: a pickup ticket
+`tk_…` becomes `tk_[redacted]`, an upload token `utok_…` becomes `utok_[redacted]`, each up to the
+next white space, quote, bracket, comma or semicolon.
 
 ## The image
 

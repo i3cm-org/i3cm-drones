@@ -28,6 +28,7 @@ use crate::container::Extractor;
 use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Keeper, Outcome, Step, DENIED, PASSING};
 use crate::skip::{Reason, SkipList, TICKETS};
 use i3cm_core_client::{idempotency_key, Client, Error, Granted};
+use i3cm_tickets::redact;
 use i3cm_unpack::{Kind, Limits, Outcome as O, Report};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -215,7 +216,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
         if ups.is_empty() {
             return Ok(Batch::Done);
         }
-        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"ticket": u.ticket, "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
+        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"ticket": u.ticket.as_str(), "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
         let k = idempotency_key(&["unpack", &job.object, &job.lock, "parts", &n.to_string(), &round.to_string()]);
         let mut body = json!({"id": job.object, "parts": parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION});
         if let Some(h) = hash {
@@ -276,7 +277,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Granted, hash: Option<&
                 }
                 if e.error_id() == "dms.too_many_parts" {
                     return Ok(Batch::Full(match &e {
-                        Error::Refused { description, .. } => description.clone(),
+                        Error::Refused { description, .. } => redact(description),
                         _ => String::new(),
                     }));
                 }
@@ -427,7 +428,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     // round again and again.
     let permanent = |r: &Result<i3cm_core_client::Reply, Error>| matches!(r, Err(Error::Refused { status, error_id, .. }) if *status != 409 && !PASSING.contains(&error_id.as_str()));
     if permanent(&res) && body.get("md").is_some() {
-        eprintln!("unpack: {}: {} refused with the table of contents: {:?}", job.object, cfg.done_op, res.as_ref().err());
+        eprintln!("unpack: {}: {} refused with the table of contents: {}", job.object, cfg.done_op, res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default());
         if let Some(o) = body.as_object_mut() {
             o.remove("md");
             o.remove("mdplain");
@@ -437,7 +438,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     // Unless the body is that last one already (its note says `drone.`).
     let minimal = |b: &Value| b["note"].as_str().is_some_and(|n| n.starts_with("drone."));
     if permanent(&res) && !minimal(&body) {
-        let why = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        let why = res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default();
         body = json!({"id": job.object, "outcome": closing, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.finish_refused: {why}").chars().take(2000).collect::<String>()});
         if let Some(h) = &hash {
             body["contentHash"] = json!(h);
@@ -450,7 +451,7 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     let mut extra = 0u64;
     while sent && res.is_err() && !permanent(&res) && !closed(&res) && extra < FINISH_REPEATS {
         extra += 1;
-        eprintln!("unpack: {}: {} not through ({:?}); again", job.object, cfg.done_op, res.as_ref().err());
+        eprintln!("unpack: {}: {} not through ({}); again", job.object, cfg.done_op, res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default());
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 10_000 } * extra.min(6)));
         res = finish(&body, &format!("x{extra}"));
     }
@@ -469,12 +470,12 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         }
         Err(e) if is_stop(&e) => {
             let _ = client.release_lock(&job.lock);
-            Outcome::Stop(format!("{}: {e}", cfg.done_op))
+            Outcome::Stop(format!("{}: {}", cfg.done_op, redact(&e.to_string())))
         }
         Err(e) => {
             let _ = client.release_lock(&job.lock);
             let denied = if i3cm_core_client::is_denied(&e) { DENIED } else { "" };
-            Outcome::Infra(format!("{denied}{}: {e:?}", cfg.done_op))
+            Outcome::Infra(format!("{denied}{}: {}", cfg.done_op, redact(&e.to_string())))
         }
     }
 }

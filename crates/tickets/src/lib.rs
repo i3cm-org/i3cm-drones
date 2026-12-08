@@ -47,8 +47,9 @@ impl From<String> for Ticket {
 const SECRET_PREFIXES: &[&str] = &["tk_", "utok_"];
 
 /// The text with every pickup ticket and upload token replaced by its prefix
-/// and `[redacted]`. A match starts at a word boundary and runs over ASCII
-/// letters, digits, `_` and `-`.
+/// and `[redacted]`. A match starts at a word boundary and runs to the next
+/// white space, quote, bracket, comma, semicolon or the end, so a token with
+/// `.`, `+`, `/` or `=` in it is hidden whole.
 pub fn redact(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -59,7 +60,7 @@ pub fn redact(text: &str) -> String {
         let prefix = if boundary { SECRET_PREFIXES.iter().find(|p| b[i..].starts_with(p.as_bytes())) } else { None };
         if let Some(p) = prefix {
             let start = i + p.len();
-            let end = start + b[start..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'-').count();
+            let end = start + b[start..].iter().take_while(|c| !c.is_ascii_whitespace() && !b"\"'`()[]{}<>,;".contains(c)).count();
             if end > start {
                 out.push_str(&text[copied..i]);
                 out.push_str(p);
@@ -144,7 +145,9 @@ mod tests {
         assert_eq!(redact("HTTP 409 ticket.invalid: ticket tk_abc is unknown"), "HTTP 409 ticket.invalid: ticket tk_[redacted] is unknown");
         assert_eq!(redact("tk_1,tk_2-x (utok_9)"), "tk_[redacted],tk_[redacted] (utok_[redacted])");
         assert_eq!(redact("ticket.invalid; network_tk_1; tk_; ok"), "ticket.invalid; network_tk_1; tk_; ok");
-        assert_eq!(redact("Größe tk_ä"), "Größe tk_ä");
+        assert_eq!(redact("Größe tk_ä"), "Größe tk_[redacted]");
+        assert_eq!(redact("token utok_a.b+c/d== expired; tk_x.y"), "token utok_[redacted] expired; tk_[redacted]");
+        assert_eq!(redact(r#"{"ticket":"tk_a/b=c","x":1}"#), r#"{"ticket":"tk_[redacted]","x":1}"#);
         assert_eq!(redact(""), "");
     }
 

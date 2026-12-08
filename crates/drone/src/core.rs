@@ -16,7 +16,8 @@ use crate::images;
 use crate::skip::{Reason, SkipList, TICKETS};
 use crate::queue::{Item, Record, Sink, Source};
 use crate::worker::{Rendition, RenditionOutcome};
-use i3cm_core_client::{idempotency_key, Client, Error, Uploaded};
+use crate::job::Up;
+use i3cm_core_client::{idempotency_key, Client, Error};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -618,8 +619,8 @@ impl Sink for CoreSink {
         // Tickets of the images uploaded for this call: whatever the render
         // surely did not take is forgotten (the core has no way to give a
         // ticket back; it expires).
-        let mut uploaded: Vec<Uploaded> = Vec::new();
-        let drop_uploads = |why: &str, tickets: &mut Vec<Uploaded>| {
+        let mut uploaded: Vec<Up> = Vec::new();
+        let drop_uploads = |why: &str, tickets: &mut Vec<Up>| {
             crate::job::drop_uploads("core", why, tickets.drain(..).map(|u| u.size));
         };
         static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -648,7 +649,8 @@ impl Sink for CoreSink {
                 let _ = std::fs::remove_file(&tmp);
                 match up {
                     Ok(u) => {
-                        list.push(json!({"ticket": u.ticket, "mediaType": img.media_type, "name": img.name}));
+                        let u = Up::from(u);
+                        list.push(json!({"ticket": u.ticket.as_str(), "mediaType": img.media_type, "name": img.name}));
                         uploaded.push(u);
                     }
                     Err(e) if i3cm_core_client::stops_all(&e) => {

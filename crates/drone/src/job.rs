@@ -20,6 +20,7 @@
 use crate::wasm::WasmWorker;
 use crate::skip::{Reason, SkipList, TICKETS};
 use i3cm_core_client::{idempotency_key, Client, Error, Granted, Uploaded};
+use i3cm_tickets::Ticket;
 use i3cm_worker_host::{Input, RunError, Tools, Verdict};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -262,14 +263,14 @@ fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
         let p = dir.join("out.bin");
         std::fs::write(&p, &b.bytes).map_err(|e| Step::Infra(format!("work file: {e}")))?;
         let sha = i3cm_core_client::sha256_file(&p).map_err(|e| Step::Infra(e.to_string()))?;
-        let up = client.upload(&p, &sha, Some(&b.media_type), Some(&b.name), None, &mut |_| {}).map_err(|e| {
+        let up: Up = client.upload(&p, &sha, Some(&b.media_type), Some(&b.name), None, &mut |_| {}).map(Up::from).map_err(|e| {
             if let Error::Infra(m) = &e {
                 i3cm_tickets::interrupted("job", m, b.bytes.len() as u64);
             }
             infra_or_fail(e, "upload")
         })?;
         tickets.push(up.size);
-        body.insert("ticket".into(), json!(up.ticket));
+        body.insert("ticket".into(), json!(up.ticket.as_str()));
         body.insert("mediaType".into(), json!(b.media_type));
         body.insert("filename".into(), json!(b.name));
     }
@@ -325,13 +326,13 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
 
 /// Uploads the files of a container's entries; forgets the tickets it got
 /// when one fails. Gives `(entry index, ticket)` for each.
-pub(crate) fn upload_entries(client: &Client, who: &str, r: &i3cm_unpack::Report, dir: &Path, which: &[usize]) -> Result<Vec<(usize, Uploaded)>, Step> {
-    let mut done: Vec<(usize, Uploaded)> = Vec::new();
+pub(crate) fn upload_entries(client: &Client, who: &str, r: &i3cm_unpack::Report, dir: &Path, which: &[usize]) -> Result<Vec<(usize, Up)>, Step> {
+    let mut done: Vec<(usize, Up)> = Vec::new();
     for &i in which {
         let e = &r.entries[i];
         let (Some(f), Some(sha)) = (e.file.as_deref(), e.sha256.as_deref()) else { continue };
         match client.upload(&dir.join(f), sha, Some(&e.media_type), Some(&e.name), None, &mut |_| {}) {
-            Ok(u) => done.push((i, u)),
+            Ok(u) => done.push((i, u.into())),
             Err(err) => {
                 if let Error::Infra(m) = &err {
                     i3cm_tickets::interrupted(who, m, e.size);
@@ -348,6 +349,20 @@ pub(crate) fn upload_entries(client: &Client, who: &str, r: &i3cm_unpack::Report
 /// ticket back: it expires by itself and counts against the account's
 /// staging space until then. One line per ticket with the cause and the
 /// size in bytes, never the ticket itself.
+/// A finished upload as the drone keeps it: the ticket is a [`Ticket`],
+/// which `Debug` output never shows.
+#[derive(Debug, Clone)]
+pub(crate) struct Up {
+    pub ticket: Ticket,
+    pub size: u64,
+}
+
+impl From<Uploaded> for Up {
+    fn from(u: Uploaded) -> Up {
+        Up { ticket: Ticket(u.ticket), size: u.size }
+    }
+}
+
 pub(crate) fn drop_uploads(who: &str, why: &str, sizes: impl Iterator<Item = u64>) {
     for size in sizes {
         i3cm_tickets::forgotten(who, why, size);
@@ -384,7 +399,7 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, input: &Value,
         .iter()
         .map(|(i, u)| {
             let e = &r.entries[*i];
-            json!({"ticket": u.ticket, "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
+            json!({"ticket": u.ticket.as_str(), "filename": e.name, "mediaType": e.media_type, "size": e.size, "sha256": e.sha256})
         })
         .collect();
     let outcome = match r.outcome {
