@@ -36,7 +36,7 @@ flowchart LR
 * **Worker:** task in, rendition out. A worker knows its tool's command line and judges the
   result. Workers come in two forms (see [The worker host](#the-worker-host)):
   * built-in native workers of the frame for the ladder of renditions: `ocrmypdf`, `textlayer`,
-    `docling`, `convert`, `text`; and the built-in executors `smtp` and `tnef` of the job mode;
+    `docling`, `convert`, `text`; and the built-in executors `smtp`, `tnef` and `mail-cut` of the job mode;
   * worker components: WebAssembly components of the WIT world `i3cm:worker`, signed packages
     such as `mdplain` and `archive-pdf` in `workers/`.
 * **Drone:** `i3cm-drone`, a frame outside the core that finds work through a named filter, feeds
@@ -103,7 +103,7 @@ values. Two refinements:
 | files | `--queue` | a JSONL queue of local files | `md/`, `mdplain/`, `records.jsonl` in `--out` |
 | job | `--mode job` | jobs of a module's filter; the module's input operation names worker, task and inputs | the module's done or fail operation |
 | unpack | `--mode unpack` | unpacking records of `@dms:needsUnpack`, one lock per record; the ops name the record's archive | `dms:addParts` in groups of 50, closed by `dms:finishUnpack` |
-| extract child | `--extract` (internal) | one TNEF or archive file, or one image to flatten | numbered files and a JSON report for its parent drone; a flattened PNG |
+| extract child | `--extract` (internal) | one TNEF or archive file, one image to flatten, or one mail to cut | numbered files and a JSON report for its parent drone; a flattened PNG |
 
 Common rules of every mode:
 
@@ -159,7 +159,7 @@ drone checks the signature against its own trusted keys. See
 
 The rungs of the ladder are still native workers in the frame. A worker component can serve a
 rung only when its name is one of `textlayer`, `ocrmypdf`, `docling`, `convert`, `text` and it
-reads the content; the job mode runs only components (or the built-in `smtp` and `tnef`).
+reads the content; the job mode runs only components (or the built-in `smtp`, `tnef` and `mail-cut`).
 
 ## Egress and relay
 
@@ -202,7 +202,7 @@ See [operator/README.md](operator/README.md) and [operator/manifest.md](operator
 | Boundary | What is not trusted | Measure |
 |---|---|---|
 | Documents → tools | the content of every document | tools run in their own container, each task under a fresh UID in a directory of mode 700, with a deadline over the whole process group |
-| Containers → drone | TNEF and archive files | parsed in a child process with limits on CPU time, address space, file size, open files and processes, with an emptied environment (only `I3CM_DRONE_PID`); its report is checked before use; paths from a container never reach the file system ([decision 0008](decisions/0008-untrusted-containers-in-a-limited-child.md)) |
+| Containers → drone | TNEF and archive files, mails to cut | parsed in a child process with limits on CPU time, address space, file size, open files and processes, with an emptied environment (only `I3CM_DRONE_PID`); its report is checked before use; paths from a container never reach the file system ([decision 0008](decisions/0008-untrusted-containers-in-a-limited-child.md)) |
 | HTML and Markdown → core | HTML bodies, links in results | HTML → Markdown within limits; links and images to `data:`, `javascript:` and `vbscript:` taken out of `md`; no SVG images; names in tables of contents escaped |
 | Drone → runner | nothing: the runner trusts every caller | the runner lives in an internal network without published ports; only its drone reaches it |
 | Drone → core | the drone's own rights | one drone account per drone with tailored profiles; token in a file of mode 600, never in argv ([decision 0005](decisions/0005-own-account-and-token-file.md)) |

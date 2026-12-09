@@ -1,0 +1,653 @@
+//! The cutting executor of the job mode (`--worker mail-cut`): a mail the
+//! module could not read itself (an original above what a module may read)
+//! is read here, outside the module, and reported in groups.
+//!
+//! Contract (per mail, all with the mail's lock):
+//! * input op `{id}` → `{worker: "mail-cut", task: {id, groups, round, lastKey?,
+//!   receivedAt?}, inputs: [{name: "eml", object, sha256}]}`
+//! * done op, once per group from `groups + 1`: `{id, sha256, idempotencyKey,
+//!   group, more?, totals?, headers?, texts?, parts, nested, warnings?, tool,
+//!   toolVersion}`; `totals`, `headers`, `texts` and `warnings` in group 1
+//!   only; `more: true` on every group but the last, which alone releases
+//!   the lock
+//! * fail op `{id, status: "failed" | "retry" | "restart", errorId,
+//!   description, error}` (release)
+//!
+//! The key of a group, `cut:<id>:<sha256>:<round>:<group>:<toolVersion>`, is
+//! also its idempotency key at the core. A group whose answer was lost is
+//! sent again with the same key and the same body (kept in
+//! `pending.cut/<id>.json`), so no new tickets are made.
+
+pub mod child;
+pub mod groups;
+pub mod reader;
+
+use crate::job::{self, JobConfig, Outcome, Up};
+use crate::skip::{Reason, TICKETS};
+use child::{Desc, FileRef, Kind, Report, TextFiles};
+use i3cm_core_client::{Error, Granted};
+use i3cm_token::Client;
+use reader::MailReader;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The worker's name, as the input op names it.
+pub const WORKER: &str = "mail-cut";
+/// Counts every change to the grouping or the cutting of texts; part of
+/// `toolVersion`, so a changed drone never goes on with another's groups.
+pub const CUT_FORMAT: u32 = 1;
+/// `--max-mail-size` by default: larger originals are not read.
+pub const DEFAULT_MAX_MAIL: u64 = 512 << 20;
+
+/// Module refusals that say the mail is not waiting for a cut any more.
+const CLOSED_IDS: &[&str] = &["mail.not_waiting", "mail.cut_failed"];
+/// Refusals that hold for every mail: the account lacks the profile.
+const STOP_IDS: &[&str] = &["mail.not_cutter", "rights.denied"];
+/// Refusals of a report after which the next run reads the job afresh.
+const RELEASE_IDS: &[&str] = &["mail.cut_stale_round", "mail.cut_out_of_order", "mail.content_changed"];
+/// Passing refusals after which a report is sent once more at once.
+const REPEAT_IDS: &[&str] = &["lock.held", "order.retry", "version.changed"];
+
+/// Where the reading runs.
+pub enum Reading {
+    /// In a child process with limits (the drone's own executable).
+    Child,
+    /// In this process (unit tests: the test binary is no drone).
+    #[cfg(test)]
+    InProcess(std::sync::Arc<dyn MailReader>),
+}
+
+/// The cutting executor's settings.
+pub struct Cutter {
+    pub reading: Reading,
+    /// `<library>@<revision>` of the reader.
+    pub revision: String,
+    pub max_mail_size: u64,
+}
+
+impl Cutter {
+    pub fn child(reader: &dyn MailReader, max_mail_size: u64) -> Cutter {
+        Cutter { reading: Reading::Child, revision: reader.revision(), max_mail_size }
+    }
+
+    #[cfg(test)]
+    pub fn in_process(reader: std::sync::Arc<dyn MailReader>, max_mail_size: u64) -> Cutter {
+        Cutter { revision: reader.revision(), reading: Reading::InProcess(reader), max_mail_size }
+    }
+
+    /// `toolVersion`: the reader's revision and the drone's cutting format.
+    pub fn tool_version(&self) -> String {
+        format!("{}+f{CUT_FORMAT}", self.revision)
+    }
+
+    fn read(&self, input: &Path, out: &Path, received_at: Option<&str>, size: u64) -> child::Outcome {
+        match &self.reading {
+            Reading::Child => child::run(input, out, received_at, size),
+            #[cfg(test)]
+            Reading::InProcess(r) => child::of_report(child::read_into(r.as_ref(), input, out, received_at, &reader::Limits::DRONE), out),
+        }
+    }
+}
+
+/// `tool` of every report.
+pub fn tool() -> String {
+    format!("i3cm-drone {WORKER} {}", env!("CARGO_PKG_VERSION"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Status {
+    Failed,
+    Retry,
+    /// The module drops the groups it has and starts a new round.
+    Restart,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Failed => "failed",
+            Status::Retry => "retry",
+            Status::Restart => "restart",
+        }
+    }
+}
+
+/// How a cut ended short of its last report.
+#[derive(Debug)]
+enum End {
+    /// Reported through the fail op.
+    Fail(Status, String, String),
+    /// Nothing written; the lock is freed; the mail comes again.
+    Infra(String),
+    /// Nothing written; the lock is freed; the next run reads the job afresh.
+    Released(String),
+    /// The module says the mail no longer waits: nothing, the lock freed.
+    Closed(String),
+    /// The drone has to stop (exit code 3).
+    Stop(String),
+}
+
+fn fail(status: Status, id: &str, d: impl Into<String>) -> End {
+    End::Fail(status, id.into(), d.into())
+}
+
+fn of_step(s: job::Step) -> End {
+    match s {
+        job::Step::Fail(f) => End::Fail(Status::Failed, f.error_id, f.description),
+        job::Step::Infra(m) => End::Infra(m),
+        job::Step::Stop(m) => End::Stop(m),
+    }
+}
+
+/// A refusal of the module or the core on one of the ops.
+fn refusal(cfg: &JobConfig, e: Error, what: &str) -> End {
+    let id = e.error_id().to_string();
+    if !matches!(e, Error::Infra(_)) {
+        if CLOSED_IDS.contains(&id.as_str()) || cfg.closed_ids.contains(&id) {
+            return End::Closed(format!("{what}: {id}"));
+        }
+        if STOP_IDS.contains(&id.as_str()) {
+            return End::Stop(i3cm_tickets::redact(&format!("{what}: {e}")));
+        }
+    }
+    of_step(job::infra_or_fail(e, what))
+}
+
+/// What the input op gave for one mail.
+#[derive(Debug)]
+struct Task {
+    groups: u64,
+    round: u64,
+    last_key: Option<String>,
+    received_at: Option<String>,
+    object: String,
+    sha256: String,
+}
+
+fn task_of(input: &Value, job: &str) -> Result<Task, End> {
+    let bad = |d: &str| fail(Status::Failed, "drone.bad_input", d);
+    let named = input["worker"].as_str();
+    if named != Some(WORKER) {
+        return Err(fail(Status::Failed, "drone.worker_mismatch", format!("the job names worker {named:?}, this drone runs {WORKER:?}")));
+    }
+    let t = &input["task"];
+    if t["id"].as_str().is_some_and(|i| i != job) {
+        return Err(bad("the task names another mail"));
+    }
+    let round = t["round"].as_u64().filter(|r| *r >= 1).ok_or_else(|| bad("the task has no round"))?;
+    let groups = t["groups"].as_u64().unwrap_or(0);
+    let i = &input["inputs"][0];
+    let object = i["object"].as_str().filter(|o| crate::unpack::is_id(o)).ok_or_else(|| bad("the job names no original"))?.to_string();
+    let sha256 = i["sha256"].as_str().map(|s| s.trim_start_matches("sha256:").to_ascii_lowercase()).filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(|| bad("the original has no sha256"))?;
+    let text = |k: &str| t[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    Ok(Task { groups, round, last_key: text("lastKey"), received_at: text("receivedAt"), object, sha256 })
+}
+
+/// The `toolVersion` a group key ends with.
+fn key_rev(key: &str) -> Option<&str> {
+    let mut it = key.splitn(6, ':');
+    (it.next()? == "cut").then_some(())?;
+    for _ in 0..4 {
+        it.next()?;
+    }
+    it.next()
+}
+
+/// The key of a group (also its idempotency key at the core).
+fn group_key(id: &str, t: &Task, group: usize, tool_version: &str) -> String {
+    format!("cut:{id}:{}:{}:{group}:{tool_version}", t.sha256, t.round)
+}
+
+/// The mark of a cut in progress; it outlives a crash of the drone.
+fn marker_path(work: &Path) -> PathBuf {
+    work.join("cutting.json")
+}
+
+/// Reports kept for a repeat after a lost answer, one file per mail (a name
+/// no object id can have).
+fn pending_path(work: &Path, id: &str) -> PathBuf {
+    work.join("pending.cut").join(format!("{id}.json"))
+}
+
+/// A report sent but not answered: its key, its body (with tickets) and the
+/// sizes of those tickets (the texts' apart: the module reads them without
+/// taking them).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Pending {
+    key: String,
+    body: Value,
+    sizes: Vec<u64>,
+    text_sizes: Vec<u64>,
+}
+
+impl Pending {
+    fn load(work: &Path, id: &str) -> Option<Pending> {
+        serde_json::from_slice(&std::fs::read(pending_path(work, id)).ok()?).ok()
+    }
+
+    fn save(&self, work: &Path, id: &str) -> Result<(), End> {
+        let p = pending_path(work, id);
+        let _ = std::fs::create_dir_all(p.parent().unwrap_or(work));
+        let b = serde_json::to_vec(self).map_err(|e| End::Infra(format!("pending report: {e}")))?;
+        i3cm_core_client::write_private(&p, &b).map_err(|e| End::Infra(format!("pending report: {e}")))
+    }
+
+    fn all_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.sizes.iter().chain(&self.text_sizes).copied()
+    }
+
+    fn drop_file(work: &Path, id: &str) {
+        let _ = std::fs::remove_file(pending_path(work, id));
+    }
+}
+
+/// Writes through to a file, hashing, and refuses more than `max` bytes.
+struct Capped<'a> {
+    f: &'a mut std::fs::File,
+    h: Sha256,
+    n: u64,
+    max: u64,
+    over: bool,
+}
+
+impl std::io::Write for Capped<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.n + b.len() as u64 > self.max {
+            self.over = true;
+            return Err(std::io::Error::other("larger than --max-mail-size"));
+        }
+        let k = self.f.write(b)?;
+        self.h.update(&b[..k]);
+        self.n += k as u64;
+        Ok(k)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.f.flush()
+    }
+}
+
+/// Works on one locked mail.
+pub fn run_one(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, job: &Granted) -> Outcome {
+    if !crate::unpack::is_id(&job.object) {
+        let _ = client.release_lock(&job.lock);
+        return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
+    }
+    let _keeper = job::Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
+    let _ = std::fs::create_dir_all(work);
+    let marker = marker_path(work);
+    if let Err(e) = i3cm_core_client::write_private(&marker, json!({"id": job.object}).to_string().as_bytes()) {
+        let _ = client.release_lock(&job.lock);
+        return Outcome::Infra(format!("mark of the cut: {e}"));
+    }
+    let dir = work.join(format!("cut-{}", job.object));
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = cut(client, cfg, cutter, work, &dir, job);
+    let _ = std::fs::remove_dir_all(&dir);
+    // The module closed the mail (after a last report whose answer was lost,
+    // or another drone): a kept report goes nowhere.
+    if let Err(End::Closed(_)) = &r {
+        if let Some(p) = Pending::load(work, &job.object) {
+            job::drop_uploads("cut", "the mail was closed before the report was answered", p.text_sizes.iter().copied());
+            Pending::drop_file(work, &job.object);
+        }
+    }
+    let o = settle(client, cfg, job, r);
+    let _ = std::fs::remove_file(&marker);
+    o
+}
+
+/// The cut of one mail up to its last report.
+fn cut(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, dir: &Path, job: &Granted) -> Result<(), End> {
+    let id = job.object.as_str();
+    let (m, op) = job::split_op(&cfg.input_op);
+    let input = client.module_op(m, op, &json!({"id": id}), &job::job_key(job, "input"), Some((&job.lock, false))).map_err(|e| refusal(cfg, e, &cfg.input_op))?.body;
+    let task = task_of(&input, id)?;
+    let tool_version = cutter.tool_version();
+    // Groups of another reading are not continued: the module starts again.
+    if task.groups > 0 && task.last_key.as_deref().and_then(key_rev) != Some(tool_version.as_str()) {
+        return Err(fail(Status::Restart, "cut.parser_changed", format!("the module has {} groups from {:?}, this drone reads with {tool_version}", task.groups, task.last_key.as_deref().and_then(key_rev).unwrap_or("?"))));
+    }
+    let meta = client.get(&format!("/v1/objects/{}", task.object)).map_err(|e| refusal(cfg, e, &format!("original {}", task.object)))?;
+    if let Some(size) = meta.body["content"]["size"].as_u64().filter(|s| *s > cutter.max_mail_size) {
+        return Err(too_large(&size.to_string(), cutter.max_mail_size));
+    }
+    std::fs::create_dir_all(dir.join("out")).map_err(|e| End::Infra(format!("work dir: {e}")))?;
+    let eml = dir.join("eml");
+    let size = download(client, cfg, &task, &eml, cutter.max_mail_size)?;
+    let report = match cutter.read(&eml, &dir.join("out"), task.received_at.as_deref(), size) {
+        child::Outcome::Read(r) => *r,
+        child::Outcome::Mail(w) => return Err(fail(Status::Failed, &w.error_id, w.detail)),
+        child::Outcome::Crashed(d) => return Err(fail(Status::Retry, "cut.crashed", d)),
+        child::Outcome::Infra(m) => return Err(End::Infra(m)),
+    };
+    let _ = std::fs::remove_file(&eml);
+    let mut report = report;
+    groups::sort(&mut report.entries);
+    let plan = groups::plan(&report.entries, report.texts.ticket_bytes());
+    let total = plan.len();
+    if task.groups as usize >= total {
+        return Err(fail(Status::Restart, "cut.parser_changed", format!("the module has {} groups, this reading gives {total}", task.groups)));
+    }
+    // A report kept for another key is of no use now: the module took it
+    // (its answer was lost), or it belongs to an earlier round.
+    if let Some(p) = Pending::load(work, id).filter(|p| p.key != group_key(id, &task, task.groups as usize + 1, &tool_version)) {
+        if task.groups > 0 && p.key == group_key(id, &task, task.groups as usize, &tool_version) {
+            job::drop_uploads("cut", "text ticket, read by mail without consuming", p.text_sizes.iter().copied());
+        } else {
+            job::drop_uploads("cut", "a report of an earlier round, not sent again", p.all_sizes());
+        }
+        Pending::drop_file(work, id);
+    }
+    let out = dir.join("out");
+    let ctx = Ctx { client, cfg, job, work, out: &out, task: &task, report: &report, tool_version: &tool_version, total };
+    for (n, range) in plan.iter().enumerate().skip(task.groups as usize) {
+        ctx.send_group(n + 1, range.clone())?;
+    }
+    Ok(())
+}
+
+fn too_large(size: &str, max: u64) -> End {
+    fail(Status::Failed, "cut.too_large", format!("the original has {size} bytes; this drone reads at most {} MiB (--max-mail-size)", max >> 20))
+}
+
+/// Downloads the original, checks its size and its sha256; its size.
+fn download(client: &Client, cfg: &JobConfig, task: &Task, to: &Path, max: u64) -> Result<u64, End> {
+    let mut f = std::fs::File::create(to).map_err(|e| End::Infra(format!("work file: {e}")))?;
+    let mut w = Capped { f: &mut f, h: Sha256::new(), n: 0, max, over: false };
+    let r = client.download(&task.object, &mut w);
+    if w.over {
+        return Err(too_large(&format!("more than {max}"), max));
+    }
+    r.map_err(|e| refusal(cfg, e, &format!("content of {}", task.object)))?;
+    let got = child::hex(&w.h.finalize());
+    let n = w.n;
+    if got != task.sha256 {
+        return Err(fail(Status::Retry, "drone.input_changed", format!("the original {} read has sha256 {got}, the job names {}", task.object, task.sha256)));
+    }
+    Ok(n)
+}
+
+/// What the reports of one mail share.
+struct Ctx<'a> {
+    client: &'a Client,
+    cfg: &'a JobConfig,
+    job: &'a Granted,
+    work: &'a Path,
+    out: &'a Path,
+    task: &'a Task,
+    report: &'a Report,
+    tool_version: &'a str,
+    total: usize,
+}
+
+/// Tickets uploaded for one report.
+#[derive(Default)]
+struct Uploads {
+    sizes: Vec<u64>,
+    text_sizes: Vec<u64>,
+}
+
+impl Ctx<'_> {
+    /// Uploads one file of the child; forgets the tickets of this report
+    /// when it fails. An upload never fails the mail.
+    fn upload(&self, ups: &mut Uploads, f: &FileRef, media_type: &str, filename: &str, text: bool) -> Result<Up, End> {
+        match self.client.upload(&self.out.join(&f.file), &f.sha256, Some(media_type), Some(&job::upload_name(filename)), None, &mut |_| {}) {
+            Ok(u) => {
+                let u = Up::from(u);
+                let sizes = if text { &mut ups.text_sizes } else { &mut ups.sizes };
+                sizes.push(u.size);
+                Ok(u)
+            }
+            Err(e) => {
+                if let Error::Infra(m) = &e {
+                    i3cm_tickets::interrupted("cut", m, f.size);
+                }
+                job::drop_uploads("cut", "another upload of the same report failed", ups.sizes.iter().chain(&ups.text_sizes).copied());
+                if job::is_stop(&e) {
+                    return Err(End::Stop(i3cm_tickets::redact(&format!("upload: {e}"))));
+                }
+                Err(End::Infra(i3cm_tickets::redact(&format!("upload: {e}"))))
+            }
+        }
+    }
+
+    /// `{txt?, html?}`: inline up to 64 KiB, else a ticket.
+    fn texts(&self, ups: &mut Uploads, t: &TextFiles) -> Result<Value, End> {
+        let mut o = Map::new();
+        for (k, f, mt) in [("txt", &t.txt, "text/plain"), ("html", &t.html, "text/html")] {
+            let Some(f) = f else { continue };
+            if f.size <= child::TEXT_INLINE {
+                let s = std::fs::read(self.out.join(&f.file)).ok().and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| End::Infra(format!("text {} not readable", f.file)))?;
+                o.insert(k.into(), json!(s));
+            } else {
+                let u = self.upload(ups, f, mt, &format!("body.{k}"), true)?;
+                o.insert(k.into(), json!({"ticket": u.ticket.as_str()}));
+            }
+        }
+        Ok(Value::Object(o))
+    }
+
+    /// The body of group `g` with its uploads.
+    fn body(&self, g: usize, range: std::ops::Range<usize>, key: &str, ups: &mut Uploads) -> Result<Value, End> {
+        let r = self.report;
+        let mut b = json!({"id": self.job.object, "sha256": self.task.sha256, "idempotencyKey": key, "group": g, "tool": tool(), "toolVersion": self.tool_version});
+        if g < self.total {
+            b["more"] = json!(true);
+        }
+        if g == 1 {
+            let parts = r.entries.iter().filter(|e| e.kind == Kind::Part).count();
+            b["totals"] = json!({"parts": parts, "nested": r.entries.len() - parts, "groups": self.total});
+            b["headers"] = json!(r.header);
+            b["texts"] = self.texts(ups, &r.texts)?;
+            if !r.warnings.is_empty() {
+                b["warnings"] = json!(r.warnings);
+            }
+        }
+        let (mut parts, mut nested) = (Vec::new(), Vec::new());
+        for e in &r.entries[range] {
+            match e.kind {
+                Kind::Part => parts.push(self.part(ups, e)?),
+                Kind::Nested => nested.push(self.nested(ups, e)?),
+            }
+        }
+        b["parts"] = Value::Array(parts);
+        b["nested"] = Value::Array(nested);
+        Ok(b)
+    }
+
+    fn part(&self, ups: &mut Uploads, e: &Desc) -> Result<Value, End> {
+        let u = self.upload(ups, &e.file, &e.media_type, &e.filename, false)?;
+        let mut p = json!({"path": e.path, "ticket": u.ticket.as_str(), "filename": e.filename, "mediaType": e.media_type, "size": e.file.size, "sha256": e.file.sha256, "inline": e.inline});
+        if let Some(c) = &e.content_id {
+            p["contentId"] = json!(c);
+        }
+        Ok(p)
+    }
+
+    fn nested(&self, ups: &mut Uploads, e: &Desc) -> Result<Value, End> {
+        let u = self.upload(ups, &e.file, "message/rfc822", &e.filename, false)?;
+        let mut n = json!({"path": e.path, "ticket": u.ticket.as_str(), "filename": e.filename, "size": e.file.size, "sha256": e.file.sha256, "headers": e.header});
+        let t = self.texts(ups, &e.texts)?;
+        if t.as_object().is_some_and(|o| !o.is_empty()) {
+            n["texts"] = t;
+        }
+        Ok(n)
+    }
+
+    /// Uploads and reports group `g`; the last one releases the lock.
+    fn send_group(&self, g: usize, range: std::ops::Range<usize>) -> Result<(), End> {
+        let id = self.job.object.as_str();
+        let key = group_key(id, self.task, g, self.tool_version);
+        let last = g == self.total;
+        // The same key after a lost answer: the same body, no new tickets.
+        let pending = match Pending::load(self.work, id).filter(|p| p.key == key) {
+            Some(p) => {
+                job::say(format!("cut: {id} group {g}: sent again as before"));
+                p
+            }
+            None => {
+                let mut ups = Uploads::default();
+                let body = self.body(g, range, &key, &mut ups)?;
+                let p = Pending { key: key.clone(), body, sizes: ups.sizes, text_sizes: ups.text_sizes };
+                if let Err(e) = p.save(self.work, id) {
+                    job::drop_uploads("cut", "the report could not be kept", p.all_sizes());
+                    return Err(e);
+                }
+                p
+            }
+        };
+        let (m, op) = job::split_op(&self.cfg.done_op);
+        let send = || self.client.module_op(m, op, &pending.body, &key, Some((&self.job.lock, last)));
+        let mut r = send();
+        if matches!(&r, Err(e) if REPEAT_IDS.contains(&e.error_id())) {
+            std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 2 }));
+            r = send();
+        }
+        let e = match r {
+            Ok(rep) => {
+                job::log_warnings(id, &self.cfg.done_op, &rep.body);
+                Pending::drop_file(self.work, id);
+                job::drop_uploads("cut", "text ticket, read by mail without consuming", pending.text_sizes.iter().copied());
+                TICKETS.ok(id);
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        let eid = e.error_id().to_string();
+        let what = format!("{} group {g}", self.cfg.done_op);
+        // Maybe run, or not run but the tickets still ours: the same body
+        // goes again under the same key.
+        if matches!(e, Error::Infra(_)) || eid == "idempotency.in_progress" || REPEAT_IDS.contains(&eid.as_str()) || eid == "tenant.busy" {
+            return Err(End::Infra(i3cm_tickets::redact(&format!("{what}: {e}"))));
+        }
+        // Refused: nothing was taken.
+        Pending::drop_file(self.work, id);
+        job::drop_uploads("cut", &format!("{} refused", self.cfg.done_op), pending.all_sizes());
+        if i3cm_core_client::is_ticket_invalid(&e) {
+            let t = TICKETS.invalid(id);
+            if t.stop {
+                return Err(End::Stop(format!("ticket.invalid on {} jobs in a row", i3cm_core_client::MAX_DENIED_IN_A_ROW)));
+            }
+            if t.twice {
+                self.cfg.skip.add(id, Reason::TicketInvalid);
+                return Err(fail(Status::Retry, "drone.ticket_invalid", format!("{what}: ticket.invalid twice in a row")));
+            }
+            return Err(End::Infra(format!("{what}: ticket.invalid")));
+        }
+        if eid == "idempotency.conflict" {
+            // Another body under the key: it stays taken for a while.
+            self.cfg.skip.add(id, Reason::KeyTaken);
+            return Err(End::Infra(format!("{what}: idempotency.conflict")));
+        }
+        if eid == "mail.content_changed" {
+            job::say(format!("cut: {id} warning: {what}: mail.content_changed although the original is fixed"));
+        }
+        match eid.as_str() {
+            i if RELEASE_IDS.contains(&i) => Err(End::Released(format!("{what}: {i}"))),
+            "mail.cut_incomplete" => Err(fail(Status::Retry, &eid, format!("{what}: the module misses entries of earlier groups"))),
+            "mail.cut_too_large" | "mail.bad_params" => Err(fail(Status::Failed, &eid, i3cm_tickets::redact(&format!("{what}: {e}")))),
+            _ => Err(refusal(self.cfg, e, &what)),
+        }
+    }
+}
+
+/// Reports how a cut ended and frees what is left.
+fn settle(client: &Client, cfg: &JobConfig, job: &Granted, r: Result<(), End>) -> Outcome {
+    let release = || {
+        let _ = client.release_lock(&job.lock);
+    };
+    match r {
+        Ok(()) => Outcome::Done,
+        Err(End::Infra(m)) => {
+            release();
+            Outcome::Infra(m)
+        }
+        Err(End::Released(m)) => {
+            release();
+            job::say(format!("cut: {} {m}; the next run reads the job afresh", job.object));
+            Outcome::Infra(m)
+        }
+        Err(End::Closed(m)) => {
+            release();
+            cfg.skip.add(&job.object, Reason::Closed);
+            job::say(format!("job: {} closed already ({m}); nothing reported", job.object));
+            Outcome::Done
+        }
+        Err(End::Stop(m)) => {
+            release();
+            Outcome::Stop(m)
+        }
+        Err(End::Fail(status, id, description)) => report_fail(client, cfg, job, status, &id, &description),
+    }
+}
+
+/// The fail op: `retry` at the limit of attempts goes as `failed`; a 409 of
+/// the module (not a passing one) means the mail is closed already.
+fn report_fail(client: &Client, cfg: &JobConfig, job: &Granted, mut status: Status, id: &str, description: &str) -> Outcome {
+    let mut description = description.to_string();
+    if status == Status::Retry && !cfg.attempts_attr.is_empty() && cfg.max_attempts > 0 {
+        let n = job::attempts_of(client, &job.object, &cfg.attempts_attr).unwrap_or(0);
+        if n + 1 >= cfg.max_attempts {
+            status = Status::Failed;
+            description = format!("gave up after {} attempts; last: {description}", n + 1);
+        }
+    }
+    let description: String = i3cm_tickets::redact(&description).chars().take(2000).collect();
+    let body = json!({"id": job.object, "status": status.as_str(), "errorId": id, "description": description, "error": format!("{id}: {description}")});
+    let (m, op) = job::split_op(&cfg.fail_op);
+    match client.module_op(m, op, &body, &job::job_key(job, "fail"), Some((&job.lock, true))) {
+        Ok(r) => {
+            job::log_warnings(&job.object, &cfg.fail_op, &r.body);
+            match status {
+                Status::Failed => Outcome::Failed(id.into()),
+                Status::Retry | Status::Restart => Outcome::Retry(id.into()),
+            }
+        }
+        Err(Error::Refused { status: 409, ref error_id, .. }) if !job::PASSING.contains(&error_id.as_str()) => {
+            let _ = client.release_lock(&job.lock);
+            Outcome::Done
+        }
+        Err(e) if job::is_stop(&e) || STOP_IDS.contains(&e.error_id()) => {
+            let _ = client.release_lock(&job.lock);
+            Outcome::Stop(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
+        }
+        Err(e) => {
+            let _ = client.release_lock(&job.lock);
+            Outcome::Infra(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
+        }
+    }
+}
+
+/// At start: a mark left by a drone that ended during a cut. The mail is
+/// locked by its id and reported as `retry` with `cut.crashed`; the module
+/// counts the attempt. Kept when the core cannot be reached.
+pub fn recover(client: &Client, cfg: &JobConfig, work: &Path) {
+    let p = marker_path(work);
+    let Ok(b) = std::fs::read(&p) else { return };
+    let id = serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["id"].as_str().map(String::from)).filter(|i| crate::unpack::is_id(i));
+    let Some(id) = id else {
+        let _ = std::fs::remove_file(&p);
+        return;
+    };
+    match client.lock_object(&id, cfg.ttl) {
+        Ok(g) => match g.into_iter().find(|g| g.object == id) {
+            Some(job) => {
+                let o = report_fail(client, cfg, &job, Status::Retry, "cut.crashed", "the drone ended while it cut this mail");
+                job::say(format!("cut: {id} was being cut when the drone ended: {o:?}"));
+            }
+            None => job::say(format!("cut: {id} was being cut when the drone ended; not granted, left alone")),
+        },
+        Err(Error::Infra(m)) => {
+            job::say(format!("cut: {id} was being cut when the drone ended; the core is not reachable ({m}); the mark stays"));
+            return;
+        }
+        Err(e) => job::say(format!("cut: {id} was being cut when the drone ended; not locked ({}), left alone", e.error_id())),
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
+#[cfg(test)]
+mod tests;

@@ -78,7 +78,7 @@ pub struct JobConfig {
 }
 
 /// The job's report count so far, from its attribute.
-fn attempts_of(client: &Client, job: &str, attr: &str) -> Option<u64> {
+pub(crate) fn attempts_of(client: &Client, job: &str, attr: &str) -> Option<u64> {
     let o = client.get(&format!("/v1/objects/{job}")).ok()?;
     o.body["parts"].as_array()?.iter().find_map(|p| p["attributes"][attr].as_u64())
 }
@@ -99,7 +99,7 @@ pub enum Outcome {
     Skipped(String),
 }
 
-fn split_op(op: &str) -> (&str, &str) {
+pub(crate) fn split_op(op: &str) -> (&str, &str) {
     op.split_once(':').unwrap_or(("", op))
 }
 
@@ -185,7 +185,7 @@ thread_local! {
 }
 
 /// One log line of a job (kept for the tests as well).
-fn say(line: String) {
+pub(crate) fn say(line: String) {
     eprintln!("{line}");
     #[cfg(test)]
     SAID.with(|c| {
@@ -200,7 +200,7 @@ const MAX_WARNINGS: usize = 20;
 
 /// Logs the warnings of a module's answer, one line each (control
 /// characters replaced, at most [`MAX_WARNINGS`]); they change nothing.
-fn log_warnings(job: &str, op: &str, answer: &Value) {
+pub(crate) fn log_warnings(job: &str, op: &str, answer: &Value) {
     let all = answer["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     for w in all.iter().take(MAX_WARNINGS) {
         let w = w.as_str().map(String::from).unwrap_or_else(|| w.to_string());
@@ -279,12 +279,15 @@ impl Drop for Keeper {
     }
 }
 
-/// What carries out a job: a worker component, the built-in SMTP sender, or
-/// the built-in TNEF reader (mail's `tnefJob` / `addTnefParts` / `failTnef`).
+/// What carries out a job: a worker component, the built-in SMTP sender, the
+/// built-in TNEF reader (mail's `tnefJob` / `addTnefParts` / `failTnef`), or
+/// the built-in mail cutter (see [`crate::cut`]).
 pub enum Executor<'a> {
     Wasm(&'a WasmWorker, Arc<dyn Tools>),
     Smtp(&'a crate::smtp::SmtpSender),
     Tnef(crate::container::Extractor),
+    /// The built-in mail cutter (mail's `cutJob` / `cutMail` / `failCut`).
+    Cut(crate::cut::Cutter),
 }
 
 impl Executor<'_> {
@@ -294,6 +297,7 @@ impl Executor<'_> {
             Executor::Wasm(w, _) => crate::worker::Worker::name(*w).to_string(),
             Executor::Smtp(_) => "smtp".into(),
             Executor::Tnef(_) => "tnef".into(),
+            Executor::Cut(_) => crate::cut::WORKER.into(),
         }
     }
 }
@@ -496,7 +500,7 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, input: &Value,
 }
 
 /// The idempotency key of one step of a locked job.
-fn job_key(job: &Granted, op: &str) -> String {
+pub(crate) fn job_key(job: &Granted, op: &str) -> String {
     idempotency_key(&["job", &job.object, &job.lock, op])
 }
 
@@ -511,6 +515,10 @@ fn fetch_input(client: &Client, cfg: &JobConfig, job: &Granted) -> Result<Value,
 
 /// Works on one locked job.
 pub fn run_one(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: &Granted) -> Outcome {
+    // The cutter reports in groups, with its own keys and outcomes.
+    if let Executor::Cut(c) = exec {
+        return crate::cut::run_one(client, cfg, c, work, job);
+    }
     if !crate::unpack::is_id(&job.object) {
         let _ = client.release_lock(&job.lock);
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
@@ -561,6 +569,7 @@ fn execute(client: &Client, cfg: &JobConfig, exec: &Executor, work: &Path, job: 
             Executor::Wasm(wk, tools) => wasm_result(client, cfg, wk, tools.clone(), input, &dir, base, tickets),
             Executor::Smtp(sender) => smtp_result(client, sender, &job.object, input, base),
             Executor::Tnef(ex) => tnef_result(client, ex, input, &dir, base, tickets),
+            Executor::Cut(_) => Err(Step::Infra("the cutter runs on its own".into())),
         }
     })();
     let _ = std::fs::remove_dir_all(&dir);

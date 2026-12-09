@@ -1,0 +1,411 @@
+//! The cutter against the mock core, with a reader that hands out what it
+//! was built with.
+
+use super::reader::fake::Fake;
+use super::reader::{Header, Texts, Warning};
+use super::*;
+use i3cm_core_client::mock::Mock;
+use std::sync::Arc;
+
+const EML: &[u8] = b"From: a@example.org\r\nSubject: Hallo\r\n\r\nHallo Welt\r\n";
+const CUT_JOB: &str = "POST /v1/modules/mail/ops/cutJob";
+const CUT_MAIL: &str = "POST /v1/modules/mail/ops/cutMail";
+const FAIL_CUT: &str = "POST /v1/modules/mail/ops/failCut";
+
+fn sha(b: &[u8]) -> String {
+    child::hex(&Sha256::digest(b))
+}
+
+fn cfg() -> JobConfig {
+    JobConfig {
+        filter: "@mail:readyToCut".into(),
+        events_filter: "@mail:needsCut".into(),
+        worker: WORKER.into(),
+        input_op: "mail:cutJob".into(),
+        done_op: "mail:cutMail".into(),
+        fail_op: "mail:failCut".into(),
+        done_status: "done".into(),
+        ttl: 600,
+        budget: Duration::from_secs(30),
+        attempts_attr: "cutTries".into(),
+        max_attempts: 3,
+        echo_sha256: false,
+        retry_ids: vec![],
+        closed_ids: vec![],
+        skip: Default::default(),
+        work_on_frozen: false,
+    }
+}
+
+fn job(id: &str) -> Granted {
+    Granted { object: id.into(), lock: "L1".into(), expires_at: String::new() }
+}
+
+fn work(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("cut-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn input(id: &str, groups: u64, round: u64, last_key: Option<&str>, sha256: &str) -> String {
+    let mut task = json!({"id": id, "groups": groups, "round": round, "receivedAt": "2026-12-01T10:00:09Z"});
+    if let Some(k) = last_key {
+        task["lastKey"] = json!(k);
+    }
+    json!({"worker": "mail-cut", "task": task, "inputs": [{"name": "eml", "object": "o1", "sha256": sha256}]}).to_string()
+}
+
+/// A mock with a mail `id` waiting for its first group.
+fn setup(id: &str) -> Mock {
+    let m = Mock::start();
+    m.answer(CUT_JOB, 200, &input(id, 0, 1, None, &sha(EML)), false);
+    m.answer_bytes("GET /v1/objects/o1/content", 200, EML);
+    m.answer(CUT_MAIL, 200, r#"{"done": false}"#, false);
+    m.answer(FAIL_CUT, 200, "{}", false);
+    m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+    m
+}
+
+fn cutter(f: Fake) -> Cutter {
+    Cutter::in_process(Arc::new(f), DEFAULT_MAX_MAIL)
+}
+
+fn bodies(m: &Mock, route: &str) -> Vec<Value> {
+    m.bodies(route).iter().map(|b| serde_json::from_slice(b).unwrap()).collect()
+}
+
+fn uploads(m: &Mock) -> usize {
+    m.log().iter().filter(|l| l.starts_with("POST /upload/")).count()
+}
+
+fn lines(m: &Mock, route: &str) -> Vec<String> {
+    m.log().into_iter().filter(|l| l.starts_with(route)).collect()
+}
+
+fn key(id: &str, round: u64, group: usize) -> String {
+    format!("cut:{id}:{}:{round}:{group}:mail-logic@0000000+f1", sha(EML))
+}
+
+#[test]
+fn a_mail_without_parts_is_one_report_with_headers_and_texts() {
+    let m = setup("c1");
+    let w = work("one");
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &w, &job("c1"));
+    assert_eq!(out, Outcome::Done, "{:?}", m.log());
+    let b = bodies(&m, CUT_MAIL);
+    assert_eq!(b.len(), 1);
+    let b = &b[0];
+    assert_eq!((b["id"].as_str(), b["group"].as_u64(), b.get("more")), (Some("c1"), Some(1), None));
+    assert_eq!(b["sha256"], sha(EML));
+    assert_eq!(b["idempotencyKey"], key("c1", 1, 1));
+    assert_eq!(b["totals"], json!({"parts": 0, "nested": 0, "groups": 1}));
+    assert_eq!(b["headers"]["subject"], "Hallo");
+    assert_eq!(b["headers"]["messageId"], "m1@example.org");
+    assert_eq!(b["headers"]["sentAt"], "2026-12-01T10:00:00Z");
+    assert_eq!(b["headers"]["receivedAt"], "2026-12-01T10:00:09Z", "from the task");
+    assert!(b["headers"].get("dateAsWritten").is_none());
+    assert_eq!(b["texts"], json!({"txt": "Hallo Welt"}));
+    assert_eq!((b["parts"].as_array().map(Vec::len), b["nested"].as_array().map(Vec::len)), (Some(0), Some(0)));
+    assert!(b["tool"].as_str().unwrap().starts_with("i3cm-drone mail-cut "));
+    assert_eq!(b["toolVersion"], "mail-logic@0000000+f1");
+    assert!(b.get("status").is_none() && b.get("hint").is_none(), "no foreign fields");
+    let sent = lines(&m, CUT_MAIL);
+    assert!(sent[0].contains("lock=L1") && sent[0].contains("release=true") && sent[0].contains(&format!("idem={}", key("c1", 1, 1))), "{sent:?}");
+    assert!(lines(&m, CUT_JOB)[0].contains("lock=L1") && !lines(&m, CUT_JOB)[0].contains("release=true"));
+    assert!(bodies(&m, FAIL_CUT).is_empty());
+    assert!(!w.join("cutting.json").exists() && !w.join("cut-c1").exists(), "mark and work files gone");
+}
+
+/// 30 nested mails with 5 parts each and 100 parts of the mail itself, handed
+/// out in reverse.
+fn many() -> Fake {
+    let mut f = Fake::new();
+    for k in 1..=30 {
+        f = f.nested(&k.to_string(), format!("Subject: {k}\r\n\r\n{k}").as_bytes());
+        for j in 1..=5 {
+            f = f.part(&format!("{k}.{j}"), format!("part {k}.{j}").as_bytes());
+        }
+    }
+    for k in 31..=130 {
+        f = f.part(&k.to_string(), format!("part {k}").as_bytes());
+    }
+    f.entries.reverse();
+    f
+}
+
+#[test]
+fn many_parts_go_in_groups_and_no_nested_mail_after_its_parts() {
+    let m = setup("c2");
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(many()), &work("many"), &job("c2"));
+    assert_eq!(out, Outcome::Done, "{:?}", bodies(&m, FAIL_CUT));
+    let b = bodies(&m, CUT_MAIL);
+    let n = b.len();
+    assert!(n >= 3, "{n}");
+    assert_eq!(b[0]["totals"], json!({"parts": 250, "nested": 30, "groups": n}));
+    let mut group_of = std::collections::HashMap::new();
+    let (mut parts, mut nested) = (0, 0);
+    for (i, g) in b.iter().enumerate() {
+        assert_eq!(g["group"].as_u64(), Some(i as u64 + 1));
+        assert_eq!(g["idempotencyKey"], key("c2", 1, i + 1));
+        assert_eq!(g.get("more").is_some(), i + 1 < n, "more on all but the last");
+        assert_eq!(g.get("headers").is_some(), i == 0, "headers in group 1 only");
+        let (p, ne) = (g["parts"].as_array().unwrap(), g["nested"].as_array().unwrap());
+        assert!(p.len() <= 100 && ne.len() <= 20, "group {}: {} parts, {} nested", i + 1, p.len(), ne.len());
+        parts += p.len();
+        nested += ne.len();
+        for e in ne {
+            group_of.insert(e["path"].as_str().unwrap().to_string(), i);
+            assert!(e["filename"].as_str().unwrap().ends_with(".eml") && e["headers"]["subject"].is_string() && e["texts"]["txt"].is_string());
+        }
+        for e in p {
+            let path = e["path"].as_str().unwrap();
+            if let Some((outer, _)) = path.split_once('.') {
+                assert!(group_of.get(outer).is_some_and(|gi| *gi <= i), "{path} before its nested mail");
+            }
+            assert!(e["ticket"].as_str().unwrap().starts_with("tk_") && e["sha256"].as_str().unwrap().len() == 64);
+        }
+    }
+    assert_eq!((parts, nested), (250, 30));
+    let sent = lines(&m, CUT_MAIL);
+    assert_eq!(sent.iter().filter(|l| l.contains("release=true")).count(), 1);
+    assert!(sent.last().unwrap().contains("release=true"));
+}
+
+#[test]
+fn a_cut_goes_on_after_the_groups_the_module_has() {
+    let m = setup("c3");
+    let all = {
+        let m0 = setup("c3");
+        run_one(&Client::new(&m0.base(), "t"), &cfg(), &cutter(many()), &work("cont0"), &job("c3"));
+        bodies(&m0, CUT_MAIL)
+    };
+    m.answer(CUT_JOB, 200, &input("c3", 2, 1, Some(&key("c3", 1, 2)), &sha(EML)), false);
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(many()), &work("cont"), &job("c3"));
+    assert_eq!(out, Outcome::Done);
+    let b = bodies(&m, CUT_MAIL);
+    assert_eq!(b.len(), all.len() - 2, "two groups skipped");
+    assert_eq!(b[0]["group"], 3);
+    assert_eq!(b[0]["idempotencyKey"], key("c3", 1, 3));
+    assert!(b[0].get("headers").is_none() && b[0].get("totals").is_none());
+    let paths = |v: &Value| v["parts"].as_array().unwrap().iter().chain(v["nested"].as_array().unwrap()).map(|e| e["path"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(paths(&b[0]), paths(&all[2]), "the same groups");
+    // another reading: the module starts again, nothing is reported
+    let m = setup("c3b");
+    m.answer(CUT_JOB, 200, &input("c3b", 2, 1, Some(&format!("cut:c3b:{}:1:2:mail-logic@1111111+f1", sha(EML))), &sha(EML)), false);
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(many()), &work("cont2"), &job("c3b"));
+    assert_eq!(out, Outcome::Retry("cut.parser_changed".into()));
+    let f = &bodies(&m, FAIL_CUT)[0];
+    assert_eq!((f["status"].as_str(), f["errorId"].as_str()), (Some("restart"), Some("cut.parser_changed")));
+    assert!(bodies(&m, CUT_MAIL).is_empty() && uploads(&m) == 0);
+    // more groups at the module than this reading gives
+    let m = setup("c3c");
+    m.answer(CUT_JOB, 200, &input("c3c", 1, 1, Some(&key("c3c", 1, 1)), &sha(EML)), false);
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("cont3"), &job("c3c")), Outcome::Retry("cut.parser_changed".into()));
+}
+
+#[test]
+fn long_texts_go_as_tickets_and_very_long_ones_are_cut() {
+    let m = setup("c4");
+    let mut f = Fake::new();
+    f.top.texts = Texts { txt: Some("x".repeat(1 << 20)), html: Some(format!("<p>{}</p>", "y".repeat(child::TEXT_MAX))) };
+    let client = Client::new(&m.base(), "t");
+    let (out, said) = i3cm_tickets::capture(|| run_one(&client, &cfg(), &cutter(f), &work("texts"), &job("c4")));
+    assert_eq!(out, Outcome::Done);
+    let b = &bodies(&m, CUT_MAIL)[0];
+    let txt = b["texts"]["txt"]["ticket"].as_str().expect("txt as ticket");
+    assert_eq!(m.assembled(txt).len(), 1 << 20);
+    let html = b["texts"]["html"]["ticket"].as_str().expect("html as ticket");
+    assert_eq!(m.assembled(html).len(), child::TEXT_MAX);
+    assert_eq!(b["warnings"][0]["errorId"], "cut.text_truncated");
+    // the module reads text tickets without taking them
+    assert_eq!(said.iter().filter(|l| l.contains("text ticket, read by mail without consuming")).count(), 2, "{said:?}");
+}
+
+#[test]
+fn an_original_that_differs_from_its_hash_is_retried() {
+    let m = setup("c5");
+    m.answer(CUT_JOB, 200, &input("c5", 0, 1, None, &"00".repeat(32)), false);
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("sha"), &job("c5"));
+    assert_eq!(out, Outcome::Retry("drone.input_changed".into()));
+    let f = &bodies(&m, FAIL_CUT)[0];
+    assert_eq!((f["status"].as_str(), f["errorId"].as_str()), (Some("retry"), Some("drone.input_changed")));
+    assert!(f.get("hint").is_none());
+    assert!(lines(&m, FAIL_CUT)[0].contains("release=true"));
+    // the third attempt goes as failed
+    m.answer("GET /v1/objects/c5", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"cutTries": 2}}]}"#, false);
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("sha"), &job("c5"));
+    assert_eq!(out, Outcome::Failed("drone.input_changed".into()));
+}
+
+#[test]
+fn unparsable_too_large_not_waiting_and_out_of_order() {
+    // the reader cannot read it: failed
+    let m = setup("c6");
+    let mut f = Fake::new();
+    f.error = Some(Warning::new("mail.unparsable", "no header block"));
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(f), &work("c6"), &job("c6")), Outcome::Failed("mail.unparsable".into()));
+    assert_eq!(bodies(&m, FAIL_CUT)[0]["status"], "failed");
+    // over --max-mail-size, by the object's size or while downloading
+    for meta in [Some(r#"{"content": {"size": 4096}}"#), None] {
+        let m = setup("c6b");
+        if let Some(b) = meta {
+            m.answer("GET /v1/objects/o1", 200, b, false);
+        }
+        let c = Cutter::in_process(Arc::new(Fake::new()), 10);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &c, &work("c6b"), &job("c6b")), Outcome::Failed("cut.too_large".into()));
+        assert_eq!(bodies(&m, FAIL_CUT)[0]["errorId"], "cut.too_large");
+        assert_eq!(meta.is_some(), !m.log().iter().any(|l| l.starts_with("GET /v1/objects/o1/content")), "no download when the size is known");
+    }
+    // not waiting any more: nothing reported, the lock freed
+    let m = setup("c6c");
+    m.answer(CUT_JOB, 409, r#"{"error_id": "mail.not_waiting"}"#, false);
+    let c = cfg();
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &cutter(Fake::new()), &work("c6c"), &job("c6c")), Outcome::Done);
+    assert!(bodies(&m, FAIL_CUT).is_empty() && bodies(&m, CUT_MAIL).is_empty());
+    assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+    assert_eq!(c.skip.reason("c6c"), Some(Reason::Closed));
+    // out of order: the tickets are forgotten, the lock freed, nothing reported
+    let m = setup("c6d");
+    m.answer(CUT_MAIL, 409, r#"{"error_id": "mail.cut_out_of_order"}"#, false);
+    let client = Client::new(&m.base(), "t");
+    let (out, said) = i3cm_tickets::capture(|| run_one(&client, &cfg(), &cutter(Fake::new().part("2", b"x")), &work("c6d"), &job("c6d")));
+    assert!(matches!(out, Outcome::Infra(ref s) if s.contains("mail.cut_out_of_order")), "{out:?}");
+    assert!(bodies(&m, FAIL_CUT).is_empty());
+    assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!std::env::temp_dir().join(format!("cut-test-c6d-{}", std::process::id())).join("pending.cut").join("c6d.json").exists());
+}
+
+#[test]
+fn a_report_after_a_lost_answer_goes_again_with_the_same_key_and_tickets() {
+    let m = setup("c7");
+    m.answer(CUT_MAIL, 503, r#"{"error_id": "server.busy"}"#, false);
+    let w = work("lost");
+    let f = Fake::new().part("2", b"PDF").nested("3", b"Subject: n\r\n\r\nn");
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(f.clone()), &w, &job("c7"));
+    assert!(matches!(out, Outcome::Infra(_)), "{out:?}");
+    assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+    assert!(w.join("pending.cut").join("c7.json").exists());
+    let first = m.bodies(CUT_MAIL).last().unwrap().clone();
+    let ups = uploads(&m);
+    assert_eq!(ups, 2);
+    m.answer(CUT_MAIL, 200, r#"{"done": true, "warnings": ["mail.cannot_freeze"]}"#, false);
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(f), &w, &job("c7"));
+    assert_eq!(out, Outcome::Done);
+    assert_eq!(m.bodies(CUT_MAIL).last().unwrap(), &first, "the same body");
+    assert_eq!(uploads(&m), ups, "no new tickets");
+    assert!(lines(&m, CUT_MAIL).iter().all(|l| l.contains(&format!("idem={}", key("c7", 1, 1)))));
+    assert!(!w.join("pending.cut").join("c7.json").exists());
+}
+
+#[test]
+fn refusals_of_a_report() {
+    let run = |id: &str, answer: &str| {
+        let m = setup(id);
+        m.answer(CUT_MAIL, 409, answer, false);
+        let o = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new().part("2", b"x")), &work(id), &job(id));
+        (o, bodies(&m, FAIL_CUT).first().cloned(), m)
+    };
+    let (o, f, _) = run("r1", r#"{"error_id": "mail.cut_incomplete"}"#);
+    assert_eq!((o, f.unwrap()["status"].clone()), (Outcome::Retry("mail.cut_incomplete".into()), json!("retry")));
+    let (o, f, _) = run("r2", r#"{"error_id": "mail.cut_too_large"}"#);
+    assert_eq!((o, f.unwrap()["status"].clone()), (Outcome::Failed("mail.cut_too_large".into()), json!("failed")));
+    let (o, f, _) = run("r3", r#"{"error_id": "mail.bad_params"}"#);
+    assert_eq!((o, f.unwrap()["status"].clone()), (Outcome::Failed("mail.bad_params".into()), json!("failed")));
+    let (o, f, _) = run("r4", r#"{"error_id": "mail.cut_stale_round"}"#);
+    assert!(matches!(o, Outcome::Infra(_)) && f.is_none());
+    let (o, f, _) = run("r5", r#"{"error_id": "mail.not_cutter"}"#);
+    assert!(matches!(o, Outcome::Stop(_)) && f.is_none(), "{o:?}");
+    let (o, f, _) = run("r6", r#"{"error_id": "mail.cut_failed"}"#);
+    assert!(o == Outcome::Done && f.is_none());
+    let (o, f, _) = run("r7", r#"{"error_id": "idempotency.conflict"}"#);
+    assert!(matches!(o, Outcome::Infra(_)) && f.is_none());
+    // a passing refusal: sent once more, then the lock is freed
+    let (o, f, m) = run("r8", r#"{"error_id": "lock.held"}"#);
+    assert!(matches!(o, Outcome::Infra(_)) && f.is_none());
+    assert_eq!(m.bodies(CUT_MAIL).len(), 2);
+    assert!(std::env::temp_dir().join(format!("cut-test-r8-{}", std::process::id())).join("pending.cut").join("r8.json").exists(), "kept for the next run");
+    // rights refused on the input: the drone stops
+    let m = setup("r9");
+    m.answer(CUT_JOB, 404, r#"{"error_id": "rights.denied"}"#, false);
+    assert!(matches!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("r9"), &job("r9")), Outcome::Stop(_)));
+    // a foreign worker
+    let m = setup("r10");
+    m.answer(CUT_JOB, 200, &input("r10", 0, 1, None, &sha(EML)).replace("mail-cut", "tnef"), false);
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("r10"), &job("r10")), Outcome::Failed("drone.worker_mismatch".into()));
+}
+
+#[test]
+fn a_mark_left_by_a_crash_reports_the_mail_at_start() {
+    let w = work("mark");
+    std::fs::create_dir_all(&w).unwrap();
+    std::fs::write(w.join("cutting.json"), r#"{"id": "c8"}"#).unwrap();
+    let m = Mock::start();
+    m.answer("POST /v1/locks", 200, r#"{"lock": "L9", "objects": ["c8"]}"#, false);
+    m.answer(FAIL_CUT, 200, "{}", false);
+    recover(&Client::new(&m.base(), "t"), &cfg(), &w);
+    let f = &bodies(&m, FAIL_CUT)[0];
+    assert_eq!((f["id"].as_str(), f["status"].as_str(), f["errorId"].as_str()), (Some("c8"), Some("retry"), Some("cut.crashed")));
+    assert!(lines(&m, FAIL_CUT)[0].contains("lock=L9") && lines(&m, FAIL_CUT)[0].contains("release=true"));
+    assert!(!w.join("cutting.json").exists());
+    // the core not reachable: the mark stays
+    std::fs::write(w.join("cutting.json"), r#"{"id": "c8"}"#).unwrap();
+    recover(&Client::new("http://127.0.0.1:1", "t"), &cfg(), &w);
+    assert!(w.join("cutting.json").exists());
+    // someone else holds it: left alone
+    m.answer("POST /v1/locks", 409, r#"{"error_id": "lock.held"}"#, false);
+    recover(&Client::new(&m.base(), "t"), &cfg(), &w);
+    assert!(!w.join("cutting.json").exists());
+    assert_eq!(bodies(&m, FAIL_CUT).len(), 1);
+}
+
+#[test]
+fn nested_mails_carry_name_size_hash_headers_and_texts() {
+    let m = setup("c9");
+    let mut f = Fake::new().nested("2", b"Subject: inner\r\n\r\ninner");
+    if let reader::fake::Entry::Nested { header, texts, .. } = &mut f.entries[0] {
+        *header = Header { subject: Some("inner".into()), date_as_written: Some("gestern".into()), ..Header::default() };
+        *texts = Texts { txt: None, html: Some("h".repeat(70 << 10)) };
+    }
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(f), &work("c9"), &job("c9")), Outcome::Done);
+    let n = &bodies(&m, CUT_MAIL)[0]["nested"][0];
+    assert_eq!((n["path"].as_str(), n["filename"].as_str()), (Some("2"), Some("attachment-2.eml")));
+    let raw: &[u8] = b"Subject: inner\r\n\r\ninner";
+    assert_eq!((n["size"].as_u64(), n["sha256"].as_str()), (Some(raw.len() as u64), Some(sha(raw).as_str())));
+    assert_eq!(m.assembled(n["ticket"].as_str().unwrap()), b"Subject: inner\r\n\r\ninner");
+    assert_eq!(n["headers"]["dateAsWritten"], "gestern", "kept without sentAt");
+    assert!(n["texts"]["html"]["ticket"].is_string() && n["texts"].get("txt").is_none());
+}
+
+#[test]
+fn keys_and_tasks() {
+    assert_eq!(key_rev("cut:m1:abc:2:3:mail-logic@1+f1"), Some("mail-logic@1+f1"));
+    assert_eq!(key_rev("job:m1"), None);
+    let t = task_of(&serde_json::from_str(&input("m1", 0, 2, None, &format!("sha256:{}", "AB".repeat(32)))).unwrap(), "m1").unwrap();
+    assert_eq!((t.round, t.sha256.as_str()), (2, "ab".repeat(32).as_str()));
+    assert!(task_of(&serde_json::from_str(&input("m2", 0, 1, None, &sha(EML))).unwrap(), "m1").is_err(), "another mail");
+    assert!(task_of(&serde_json::from_str(&input("m1", 0, 0, None, &sha(EML))).unwrap(), "m1").is_err(), "no round");
+}
+
+#[test]
+fn a_kept_report_the_module_took_is_dropped_without_forgetting_its_parts() {
+    // group 1 of two went through, its answer was lost: the module has it
+    let w = work("taken");
+    let mut f = Fake::new();
+    for k in 1..=101 {
+        f = f.part(&k.to_string(), b"x");
+    }
+    let m = setup("c10");
+    m.answer(CUT_MAIL, 503, r#"{"error_id": "server.busy"}"#, false);
+    run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(f.clone()), &w, &job("c10"));
+    assert!(w.join("pending.cut").join("c10.json").exists());
+    let m = setup("c10");
+    m.answer(CUT_JOB, 200, &input("c10", 1, 1, Some(&key("c10", 1, 1)), &sha(EML)), false);
+    let client = Client::new(&m.base(), "t");
+    let (out, said) = i3cm_tickets::capture(|| run_one(&client, &cfg(), &cutter(f), &w, &job("c10")));
+    assert_eq!(out, Outcome::Done);
+    assert!(said.is_empty(), "the parts were taken: {said:?}");
+    let b = bodies(&m, CUT_MAIL);
+    assert_eq!((b.len(), b[0]["group"].as_u64()), (1, Some(2)));
+    assert!(!w.join("pending.cut").join("c10.json").exists());
+}

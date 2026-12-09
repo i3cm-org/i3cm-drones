@@ -240,7 +240,7 @@ step has an idempotency key from the job, its lock and the step.
 | infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`, `idempotency.conflict`, `ticket.invalid`; a rights refusal on this job | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
 | stop | a refusal for every job (token, module, `mail.kernel_too_old`, `upload.kernel_too_old`, `upload.bad_address`, any refusal of the filter itself), rights refused on 20 distinct jobs without a success between, or `ticket.invalid` on 20 jobs in a row | lock released, nothing written, exit code 3 |
 
-The job mode (component and TNEF executors) passes over listed jobs as the core mode does; the
+The job mode (component, TNEF and mail-cut executors) passes over listed jobs as the core mode does; the
 SMTP lanes do not use the skip list. The drone's own error ids: `drone.ticket_invalid`, `drone.worker_mismatch`, `drone.bad_input` (an input without name or
 object), `drone.input_changed`, `drone.inputs_too_large`, `drone.too_many_outputs` (more than one
 blob), `drone.refused` (a refusal without id), `worker.failed` (verdict `failed`), and the worker
@@ -346,6 +346,87 @@ The done operation carries `sha256` (of the TNEF input), `outcome` (`ok`, `parti
 `application/vnd.ms-tnef`), `body` (`{"md": …}`: the compressed RTF, encapsulated HTML or text
 body as Markdown), `note` and `toolVersion` (`i3cm-unpack <version>`). A broken file is `failed`
 with its reason (for example `tnef.broken`); a crash of the child is reported as `retry`.
+
+### Executor: `mail-cut`
+
+`--worker mail-cut` reads a mail the module could not read itself (mail: an original above the
+16 MiB a module may read) and reports it in groups: mail's `mail:cutJob` → `mail:cutMail`,
+failures through `mail:failCut`. **The build needs the mail reader:** the reading follows the
+mail module's own parsing library, which is not built in yet (`crates/drone/src/cut/reader.rs`,
+`built_in`). Without it, a drone started with `--worker mail-cut` ends at once with exit code 2.
+
+```sh
+i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /data \
+  --mode job --worker mail-cut --filter @mail:readyToCut --events-filter @mail:needsCut \
+  --input-op mail:cutJob --done-op mail:cutMail --fail-op mail:failCut \
+  --attempts-attr cutTries --max-attempts 3 [--max-mail-size 512]
+```
+
+| Operation | Request | Answer |
+|---|---|---|
+| input | `{"id": "<mail>"}` | `{"worker": "mail-cut", "task": {"id", "groups", "round", "lastKey"?, "receivedAt"?}, "inputs": [{"name": "eml", "object", "sha256"}]}` |
+| done, once per group | `{"id", "sha256", "idempotencyKey", "group", "more"?, "totals"?, "headers"?, "texts"?, "parts", "nested", "warnings"?, "tool", "toolVersion"}` | `{"id", "group", "done", …, "warnings"}` |
+| fail | `{"id", "status": "failed" \| "retry" \| "restart", "errorId", "description", "error"}` | any 2xx |
+
+**Per mail.** The drone locks the mail, reads the input, downloads the original to its work
+directory (no larger than `--max-mail-size`, checked against the object's size first and while
+downloading) and checks its sha256 against the input's. A child process reads it (see
+[extract child](#extract-child): `--extract mail-cut`, address space twice the original plus
+256 MiB, 10 minutes of CPU and wall clock, every file at most the original plus 1 MiB). The child
+writes every part decoded, every nested mail raw and every text into numbered files and prints one
+report; the drone checks the report and only uploads. The reader is given at most 10,000 parts,
+1,000 nested mails and 3 levels; it makes no Markdown (the module makes `md`).
+
+**Groups.** All parts and nested mails in the order of their MIME paths (numbers compared as
+numbers, `1.10` after `1.9`; a nested mail before its parts), filled in that order: at most 100
+parts, 20 nested mails and 32 MiB of texts sent as tickets per report. Group 1 carries `totals`
+(`{parts, nested, groups}`), `headers`, `texts` and `warnings` of the mail itself; its texts count
+in group 1, which may then stay without entries. A mail without parts is one report. Every group
+but the last carries `more: true`; only the last releases the lock. The limits are fixed: the
+same original and the same `toolVersion` give the same groups.
+
+| Field | Content |
+|---|---|
+| `idempotencyKey` | `cut:<id>:<sha256>:<round>:<group>:<toolVersion>`; also the report's idempotency key at the core |
+| `headers` | `{messageId, subject, from, fromName, to, cc, bcc, replyTo, sentAt, dateAsWritten, receivedAt, inReplyTo, references, contentType}`; `sentAt` in RFC 3339 UTC, `dateAsWritten` only without `sentAt`; `receivedAt` from the task, else the mail |
+| `texts` | `{txt?, html?}`: inline up to 64 KiB, else `{"ticket"}`; a text above 16 MiB is cut at a character boundary (warning `cut.text_truncated`) |
+| `parts` | `[{path, ticket, filename, mediaType, size, sha256, inline, contentId?}]`, size and hash of the decoded bytes |
+| `nested` | `[{path, ticket, filename, size, sha256, headers, texts?}]`, size and hash of the nested mail's raw bytes |
+| `warnings` | `[{errorId, detail}]`: the reader's (except those the module makes itself with `md`) and the drone's |
+| `tool`, `toolVersion` | `i3cm-drone mail-cut <version>`; `<reader>@<revision>+f<format>` (the format counts changes to grouping and cutting) |
+
+**Going on.** The task names the groups the module has (`groups`) and the last key. The drone
+skips those groups. When the last key names another `toolVersion`, it does not go on with another
+reading's groups: it reports `restart` (`cut.parser_changed`), the module drops the groups and
+starts a new round. Run one revision of the cutting drone per tenant at a time.
+
+**Repeats.** Each report is kept with its tickets in `<out>/work/pending.cut/<mail>.json` (mode
+600) until it is answered. After a lost answer (network, 5xx, `idempotency.in_progress`), and after
+`lock.held`, `order.retry` or `version.changed` (each first sent once more at once), the next run
+sends the same body under the same key: no new tickets. A refused report forgets its tickets with
+a log line. Text tickets are read by the module without being taken: each is logged as forgotten
+after a success.
+
+| Situation | The drone sends | Outcome |
+|---|---|---|
+| all groups taken | the last report without `more` | done |
+| `mail.unparsable`, `mail.no_date` from the reader | `failed` with that id | failed |
+| over the reader's limits | `failed`, `mail.too_many_parts` | failed |
+| original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
+| the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
+| the drone died during a cut | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed` | retry |
+| the original's sha256 differs | `retry`, `drone.input_changed` | retry |
+| network, uploads, staging limits | nothing | infrastructure |
+| `mail.not_waiting`, `mail.cut_failed` | nothing | closed already (rests 10 minutes) |
+| `mail.cut_stale_round`, `mail.cut_out_of_order`, `mail.content_changed` | nothing, the lock freed; the next run reads the job afresh | infrastructure |
+| `mail.cut_too_large`, `mail.bad_params` | `failed` with that id | failed |
+| `mail.cut_incomplete` | `retry` with that id | retry |
+| `ticket.invalid`, `idempotency.conflict` | as for every job (twice `ticket.invalid`: `retry`, `drone.ticket_invalid`; a conflict lists the mail for a while) | infrastructure or retry |
+| `rights.denied`, `mail.not_cutter` | nothing | stop, exit code 3 |
+| warning `mail.cannot_freeze` in the answer | nothing (logged) | done |
+
+`retry` at the limit of `--attempts-attr`/`--max-attempts` goes as `failed`; `restart` never
+counts. The module counts the attempts itself as well.
 
 ## Unpack mode
 
@@ -543,6 +624,16 @@ bounded names, notes (at most 200 kept) and body (at most 2 MiB).
 | on another signal (memory, parser fault) | `failed`, `unpack.crashed` |
 | report not usable | `failed`, `unpack.crashed` |
 | did not start | `unpack.start`: infrastructure, nothing reported |
+
+The cutting executor reads a mail the same way: `i3cm-drone --extract mail-cut IN OUT CPU_S
+MEMORY FILE RECEIVED_AT` (600 s CPU time and wall clock, address space twice the original plus
+256 MiB, file size the original plus 1 MiB, the other limits as above). It writes every part,
+nested mail and text to `OUT/e-NNNNNN`, at most as many bytes in all as the original times four
+plus 64 MiB, and prints one JSON report of descriptors (path, file, size, sha256, name, media
+type, headers). The drone checks it as above, and also that each file has the size named, that
+paths are MIME paths, and that texts sent inline are UTF-8. A child that times out or dies is
+`retry` with `cut.crashed`; one that did not start or could not write is infrastructure; the
+reader's own refusals (`mail.unparsable`, `mail.no_date`, `mail.too_many_parts`) are `failed`.
 
 Sizes in a container's directory are not believed: entries, headers and bytes are counted as they
 are read, and the bytes of skipped and broken entries count as well. Paths become cleaned labels:

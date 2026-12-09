@@ -97,7 +97,7 @@ ticket itself:
 
 ```
 core: ticket forgotten: dms:render refused; 20480 bytes
-i3cm-imap: ticket forgotten: stripped copy, read by mail without consuming; 812 bytes
+cut: ticket forgotten: text ticket, read by mail without consuming; 812 bytes
 i3cm-scan: upload interrupted: infrastructure: …; 1048576 bytes
 ```
 

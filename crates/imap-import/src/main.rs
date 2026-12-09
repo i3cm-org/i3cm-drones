@@ -7,9 +7,18 @@
 //! well) skips what is done. One importer per state file (lock file).
 //!
 //! Target: `--target-mailbox ID` (mail 0.3c: `{mailbox, ticket, receivedAt,
-//! folder, flags}`; above 16 MiB also `stripped` and `parts`, see [`big`]) or
-//! `--room ID` (mail 0.2: `{room, base64, receivedAt}`). Messages above the
-//! limit of the target wait as `deferred` and are tried again on every run.
+//! folder, flags, messageId}`) or `--room ID` (mail 0.2: `{room, base64,
+//! receivedAt}`). Messages above the limit of the target wait as `deferred`
+//! and are tried again on every run.
+//!
+//! The original goes alone, whatever its size: mail cuts a large one with the
+//! cutting drone and answers `cut: "pending"`. A mail that does not take
+//! originals above 16 MiB yet answers `mail.too_large`: the message is booked
+//! `deferred`, tried again after a day, and the run goes on. `messageId` is
+//! the message's `Message-ID` without angle brackets, read from the fetched
+//! message; mail uses it only to find a message. Messages an earlier version
+//! booked as skipped with `mail.too_large` or `mail.too_many_parts` are tried
+//! again, at most 20 a run.
 //!
 //! The connection (IMAP server, account, credential reference) comes from the
 //! `mail:Mailbox` named by `--target-mailbox`; `server` is `host` or
@@ -49,8 +58,6 @@
 //! accepted the importer waits up to 120 s for a new token file, saves its
 //! state and ends with exit code 4.
 
-mod big;
-
 use base64::Engine;
 use i3cm_core_client::{idempotency_key, sha256_file, write_private, Error, StateLock};
 use i3cm_token::Client;
@@ -61,9 +68,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// mail 0.2 refuses originals above 25 MiB; mail 0.3c takes uploads, larger
-/// mails cut into `stripped` and `parts`. The importer holds one message in
-/// memory, so it stops somewhere.
+/// mail 0.2 refuses originals above 25 MiB; mail 0.3c takes uploads. The
+/// importer holds one message in memory, so it stops somewhere.
 const LIMIT_V02: u64 = 25 << 20;
 const LIMIT_V03: u64 = 512 << 20;
 /// Messages fetched together hold at most this many bytes (one larger
@@ -77,6 +83,11 @@ const DAY: i64 = 24 * 3600;
 /// After `idempotency.conflict` the call under the key may still run; the
 /// message waits this long before it goes under its second key.
 const CONFLICT_WAIT: i64 = 15 * 60;
+/// Messages an earlier version booked as skipped for their size or parts,
+/// tried again in one run at most.
+const REQUEUE_PER_RUN: usize = 20;
+/// The notes of those entries.
+const REQUEUED_NOTES: &[&str] = &["mail.too_large", "mail.too_many_parts"];
 
 #[derive(Deserialize)]
 struct MailboxDef {
@@ -142,6 +153,8 @@ enum Status {
 struct Held {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ticket: Option<Ticket>,
+    /// A stripped copy and large parts, as earlier versions sent them with
+    /// a large message: read from an old state file only, never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stripped: Option<Ticket>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -190,6 +203,20 @@ impl Held {
         }
         v.extend(self.parts.iter().map(|p| p.size));
         v
+    }
+
+    /// Forgets a stripped copy and parts an earlier version held: the
+    /// original goes alone now.
+    fn drop_cut(&mut self) {
+        if self.stripped.is_some() {
+            i3cm_tickets::forgotten("i3cm-imap", "stripped copy of an earlier version, no longer sent", self.stripped_size);
+        }
+        for p in &self.parts {
+            i3cm_tickets::forgotten("i3cm-imap", "part of an earlier version, no longer sent", p.size);
+        }
+        self.stripped = None;
+        self.stripped_size = 0;
+        self.parts.clear();
     }
 
     /// Forgets every ticket held, with a line each.
@@ -409,21 +436,59 @@ fn keep_new(all: &mut Vec<u32>, fs: &mut FolderState) {
     all.retain(|u| *u > after);
 }
 
-/// UIDs not yet handled (deferred ones are tried again, failed and pending
-/// ones once their time has come), ascending.
-fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, now: i64) -> Vec<u32> {
+/// UIDs not yet handled (deferred, failed and pending ones once their time
+/// has come), ascending. Entries an earlier version skipped for their size
+/// or parts come again while `requeue` lasts (one each).
+fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, now: i64, requeue: &mut usize) -> Vec<u32> {
     all.iter()
         .copied()
         .filter(|u| {
             done.get(u)
                 .map(|e| match e.status {
-                    Status::Deferred => true,
-                    Status::Failed | Status::Pending => e.held.as_ref().and_then(|h| h.retry_at).is_none_or(|t| now >= t),
+                    Status::Deferred | Status::Failed | Status::Pending => e.held.as_ref().and_then(|h| h.retry_at).is_none_or(|t| now >= t),
+                    Status::Skipped if REQUEUED_NOTES.contains(&e.note.as_str()) && *requeue > 0 => {
+                        *requeue -= 1;
+                        true
+                    }
                     _ => false,
                 })
                 .unwrap_or(true)
         })
         .collect()
+}
+
+/// The `Message-ID` of a message without angle brackets, from its header
+/// block (folded lines joined); `None` when there is none or it is not a
+/// plain one (printable ASCII without spaces, at most 995 bytes).
+fn message_id(raw: &[u8]) -> Option<String> {
+    let head = &raw[..raw.len().min(256 << 10)];
+    let mut value: Option<String> = None;
+    for line in head.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if line[0] == b' ' || line[0] == b'\t' {
+            if let Some(v) = value.as_mut() {
+                v.push_str(&String::from_utf8_lossy(line));
+            }
+            continue;
+        }
+        if value.is_some() {
+            break;
+        }
+        if line.len() >= 11 && line[..11].eq_ignore_ascii_case(b"message-id:") {
+            value = Some(String::from_utf8_lossy(&line[11..]).into_owned());
+        }
+    }
+    let v = value?;
+    let v = v.trim();
+    let id = match (v.find('<'), v.find('>')) {
+        (Some(a), Some(b)) if a < b => &v[a + 1..b],
+        _ => v,
+    };
+    let id = id.trim();
+    (!id.is_empty() && id.len() <= 995 && id.bytes().all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')).then(|| id.to_string())
 }
 
 fn now() -> i64 {
@@ -571,13 +636,16 @@ fn plan_named(folders: &[String], listed: &[Listed]) -> Vec<Planned> {
 }
 
 /// The body of `mail:import`. For a mailbox the original goes as pickup
-/// ticket `ticket` (and `stripped`/`parts` for a large one, filled by
-/// [`upload_message`]); for a room of mail 0.2 as base64.
+/// ticket `ticket` (filled by [`upload_message`]) with its `messageId`; for a
+/// room of mail 0.2 as base64.
 fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &str, flags: &[String]) -> serde_json::Value {
     let mut body = match target {
         Target::Mailbox(id) => json!({"mailbox": id, "folder": folder, "flags": flags}),
         Target::Room(id) => json!({"room": id, "base64": base64::engine::general_purpose::STANDARD.encode(raw)}),
     };
+    if let (Target::Mailbox(_), Some(m)) = (target, message_id(raw)) {
+        body["messageId"] = json!(m);
+    }
     if let Some(r) = received {
         body["receivedAt"] = serde_json::Value::String(r);
     }
@@ -598,50 +666,22 @@ fn upload_bytes(c: &Client, tmp: &Path, bytes: &[u8], media_type: Option<&str>, 
     r
 }
 
-/// Uploads what `held` lacks of a message: the original, and for a mail above
-/// 16 MiB the stripped copy and its large parts. `keep` hears every new
-/// ticket at once, so the state file names it before the next upload.
-/// `opened` tells whether the upload of the original opened a session.
+/// Uploads the original when `held` has no ticket for it, whatever its size.
+/// `keep` hears the new ticket at once, so the state file names it before
+/// the call. `opened` tells whether the upload opened a session.
 fn upload_message(c: &Client, tmp: &Path, raw: &[u8], held: &mut Held, opened: &mut bool, keep: &mut dyn FnMut(&Held)) -> Result<(), Error> {
     if held.ticket.is_none() {
         let (t, _) = upload_bytes(c, tmp, raw, Some("message/rfc822"), opened)?;
         held.ticket = Some(t.into());
         keep(held);
     }
-    if raw.len() <= big::ORIGINAL_LIMIT {
-        return Ok(());
-    }
-    let cut = big::cut(raw, big::PART_LIMIT);
-    if cut.parts.is_empty() {
-        return Ok(()); // nothing to cut: mail answers mail.too_large
-    }
-    if held.stripped.is_none() {
-        let (t, _) = upload_bytes(c, tmp, &cut.stripped, Some("message/rfc822"), &mut false)?;
-        held.stripped = Some(t.into());
-        held.stripped_size = cut.stripped.len() as u64;
-        keep(held);
-    }
-    for p in &cut.parts {
-        if held.parts.iter().any(|h| h.part == p.path) {
-            continue;
-        }
-        let (t, sha) = upload_bytes(c, tmp, &p.decoded, None, &mut false)?;
-        held.parts.push(HeldPart { part: p.path.clone(), ticket: t.into(), size: p.decoded.len() as u64, sha256: sha });
-        keep(held);
-    }
     Ok(())
 }
 
-/// The tickets of `held` in a body of `mail:import`.
+/// The ticket of `held` in a body of `mail:import`.
 fn put_tickets(body: &mut serde_json::Value, held: &Held) {
     if let Some(t) = &held.ticket {
         body["ticket"] = json!(t.as_str());
-    }
-    if let Some(t) = &held.stripped {
-        body["stripped"] = json!(t.as_str());
-    }
-    if !held.parts.is_empty() {
-        body["parts"] = held.parts.iter().map(|p| json!({"part": p.part, "ticket": p.ticket.as_str(), "size": p.size, "sha256": p.sha256})).collect();
     }
 }
 
@@ -665,6 +705,7 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
     let mut h = prev.and_then(|e| e.held.clone()).unwrap_or_else(|| Held { folder: msg.folder.to_string(), flags: msg.flags.to_vec(), received_at: msg.received.clone(), ..Held::default() });
     h.retry_at = None;
     h.uploads.retain(|t| now - t < DAY);
+    h.drop_cut();
     let pend = |h: &Held, note: &str| Entry { status: Status::Pending, mail: None, attachments: 0, bytes, ms: 0, note: note.into(), held: Some(h.clone()) };
     let mut renewed = false;
     loop {
@@ -719,15 +760,16 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
         return match import(c, &body, &key, bytes) {
             Import::Done(mut e) => {
                 match e.status {
-                    Status::Imported => {
-                        if h.stripped.is_some() {
-                            i3cm_tickets::forgotten("i3cm-imap", "stripped copy, read by mail without consuming", h.stripped_size);
-                        }
-                    }
+                    Status::Imported => {}
                     Status::Duplicate => h.forget("duplicate", bytes),
                     _ => h.forget("mail:import refused", bytes),
                 }
-                e.held = if e.status == Status::Failed { failed_held(h, max_uploads) } else { None };
+                e.held = match e.status {
+                    Status::Failed => failed_held(h, max_uploads),
+                    // mail does not take it yet: again after a day
+                    Status::Deferred => Some(Held { retry_at: Some(now + DAY), ..failed_held(h, max_uploads).unwrap_or_default() }),
+                    _ => None,
+                };
                 Import::Done(e)
             }
             Import::Infra(m, _) => Import::Infra(m, Some(pend(&h, "sent; answer lost"))),
@@ -800,10 +842,8 @@ enum Import {
     Again(Error),
 }
 
-/// Refusals that are final for this message: booked as skipped.
-fn final_refusal(error_id: &str) -> bool {
-    matches!(error_id, "mail.too_many_parts" | "mail.too_large")
-}
+/// The note of a message mail does not take yet for its size.
+const TOO_LARGE: &str = "mail.too_large: mail takes no original of this size yet; tried again in a day";
 
 fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import {
     let t0 = Instant::now();
@@ -814,11 +854,14 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
         Ok(rep) => {
             let v = rep.body.get("result").unwrap_or(&rep.body);
             let dup = v.get("duplicate").and_then(|d| d.as_bool()).unwrap_or(false);
+            // A large mail waits for the cutting drone.
+            let cut = v.get("cut").and_then(|c| c.as_str()).map(|c| format!("cut {c}"));
+            let note = [rep.replay.then(|| "replay".to_string()), cut].into_iter().flatten().collect::<Vec<_>>().join("; ");
             entry(
                 if dup { Status::Duplicate } else { Status::Imported },
                 v.get("mail").and_then(|m| m.as_str()).map(String::from),
                 v.get("attachments").and_then(|x| x.as_array()).map(|x| x.len()).unwrap_or(0),
-                if rep.replay { "replay".into() } else { String::new() },
+                note,
             )
         }
         Err(Error::Infra(m)) => Import::Infra(redact(&m), None),
@@ -837,7 +880,11 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
         Err(Error::Refused { error_id, params, .. }) if error_id == "mail.duplicate" => {
             entry(Status::Duplicate, params.get("existing").and_then(|e| e.as_str()).map(String::from), 0, error_id)
         }
-        Err(Error::Refused { ref error_id, .. }) if final_refusal(error_id) => entry(Status::Skipped, None, 0, error_id.clone()),
+        // A mail before the cutting path: the message waits, the run goes on.
+        Err(Error::Refused { ref error_id, .. }) if error_id == "mail.too_large" => entry(Status::Deferred, None, 0, TOO_LARGE.into()),
+        // Final for this message; not the note of an earlier version, so it
+        // is not tried again.
+        Err(Error::Refused { ref error_id, .. }) if error_id == "mail.too_many_parts" => entry(Status::Skipped, None, 0, format!("{error_id}: final")),
         Err(e) => entry(Status::Failed, None, 0, redact(&e.to_string()).chars().take(400).collect()),
     }
 }
@@ -851,6 +898,8 @@ struct Totals {
     infra: bool,
     last_failure: Option<String>,
     streak: u32,
+    /// Entries of an earlier version still to try again in this run.
+    requeue: usize,
 }
 
 type ImapSession = imap::Session<imap::Connection>;
@@ -894,7 +943,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
     if a.new_only {
         keep_new(&mut all, fs);
     }
-    let todo: Vec<u32> = pending(&all, &fs.done, now()).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
+    let todo: Vec<u32> = pending(&all, &fs.done, now(), &mut t.requeue).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
     let as_mail = if mail_folder != folder { format!(" (to mail as {mail_folder})") } else { String::new() };
     eprintln!("i3cm-imap: {} / {folder}{as_mail}: {} messages, {} handled before, {} to do now{}", def.name, all.len(), fs.done.len(), todo.len(), if a.dry_run { " (dry run)" } else { "" });
     let target = a.target.clone().unwrap_or(Target::Mailbox(String::new()));
@@ -1085,7 +1134,7 @@ fn main() {
     let folders = if a.all_folders { plan_all(&listed, a.include_trash, a.skip_junk) } else { plan_named(&a.folders, &listed) };
 
     let started = Instant::now();
-    let mut t = Totals::default();
+    let mut t = Totals { requeue: REQUEUE_PER_RUN, ..Totals::default() };
     let run = Run { client: client.as_ref(), args: &a, def: &def };
     for f in &folders {
         if t.stopped || t.infra || t.n as usize >= a.max {
@@ -1135,8 +1184,37 @@ mod tests {
         let mut failed_waiting = e(Status::Failed);
         failed_waiting.held = Some(Held { retry_at: Some(100), ..Held::default() });
         done.insert(9, failed_waiting);
-        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &done, 99), vec![2, 5, 6, 8]);
-        assert_eq!(pending(&[7, 9], &done, 100), vec![7, 9]);
+        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &done, 99, &mut 0), vec![2, 5, 6, 8]);
+        assert_eq!(pending(&[7, 9], &done, 100, &mut 0), vec![7, 9]);
+    }
+
+    #[test]
+    fn entries_skipped_by_an_earlier_version_for_their_size_come_again_twenty_a_run() {
+        let mut done = BTreeMap::new();
+        for u in 1..=30u32 {
+            let mut s = e(Status::Skipped);
+            s.note = if u % 2 == 0 { "mail.too_large".into() } else { "mail.too_many_parts".into() };
+            done.insert(u, s);
+        }
+        let mut final_now = e(Status::Skipped);
+        final_now.note = "mail.too_many_parts: final".into();
+        done.insert(31, final_now);
+        let mut dry = e(Status::Skipped);
+        dry.note = "dry run".into();
+        done.insert(32, dry);
+        let all: Vec<u32> = (1..=32).collect();
+        let mut left = REQUEUE_PER_RUN;
+        let first = pending(&all, &done, 0, &mut left);
+        assert_eq!(first, (1..=20).collect::<Vec<u32>>());
+        assert_eq!(left, 0);
+        assert!(pending(&all, &done, 0, &mut left).is_empty(), "the budget holds for the run");
+        // refused for its parts now: final, not tried again
+        let m = Mock::start();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.too_many_parts"}"#, false);
+        let Import::Done(again) = import(&c, &json!({}), "k", 1) else { panic!() };
+        assert_eq!((again.status, again.note.as_str()), (Status::Skipped, "mail.too_many_parts: final"));
     }
 
     #[test]
@@ -1253,7 +1331,7 @@ mod tests {
         let loaded = State::load(&path).unwrap();
         assert_eq!(loaded.folders.keys().collect::<Vec<_>>(), ["Spam-Ordner"]);
         // a second run finds nothing to do in the folder
-        assert!(pending(&[1], &loaded.folders["Spam-Ordner"].done, 0).is_empty());
+        assert!(pending(&[1], &loaded.folders["Spam-Ordner"].done, 0, &mut 0).is_empty());
         assert_eq!(key, message_key("mailbox:mb", "n", "Spam-Ordner", 7, 1), "the key keeps the server's name");
         let _ = std::fs::remove_file(&path);
     }
@@ -1289,6 +1367,8 @@ mod tests {
         assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Failed, .. })), "other uniqueness is no duplicate");
         m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.too_many_parts"}"#, false);
         assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Skipped, .. })));
+        m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.too_large"}"#, false);
+        assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Deferred, .. })));
         m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.bad_message"}"#, false);
         assert!(matches!(import(&c, &body, "k", 1), Import::Done(Entry { status: Status::Failed, .. })));
         m.answer("POST /v1/modules/mail/ops/import", 401, r#"{"error_id":"auth.invalid_token"}"#, false);
@@ -1380,44 +1460,54 @@ mod tests {
     }
 
     #[test]
-    fn large_message_goes_with_stripped_and_parts() {
+    fn a_large_message_goes_as_its_original_alone_with_its_message_id() {
         let m = Mock::start();
         let mut c = Client::new(&m.base(), "t");
         c.backoff = Duration::ZERO;
         let tmp = std::env::temp_dir().join(format!("imap-big-{}.tmp", std::process::id()));
         let data: Vec<u8> = (0..(13usize << 20)).map(|i| (i % 253) as u8).collect();
         let enc = base64::engine::general_purpose::STANDARD.encode(&data);
-        let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
-        assert!(raw.len() > big::ORIGINAL_LIMIT);
-        let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
-        let mut held = Held::default();
-        upload_message(&c, &tmp, raw.as_bytes(), &mut held, &mut false, &mut |_| {}).unwrap();
-        assert_eq!((held.stripped.is_some(), held.parts.len()), (true, 1));
-        put_tickets(&mut body, &held);
-        assert!(body["ticket"].as_str().unwrap().starts_with("tk_") && body["stripped"].as_str().unwrap().starts_with("tk_"));
-        let parts = body["parts"].as_array().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0]["part"], "2");
-        assert_eq!(parts[0]["size"], data.len());
-        let sid = body["stripped"].as_str().unwrap();
-        let stripped = m.assembled(sid);
-        assert!(stripped.len() < 200, "stripped keeps headers only: {}", stripped.len());
-        assert_eq!(m.assembled(parts[0]["ticket"].as_str().unwrap()), data);
-        assert!(parts[0].get("upload").is_none() && parts[0]["sha256"].as_str().unwrap().len() == 64);
-        assert_eq!(m.assembled(body["ticket"].as_str().unwrap()).len(), raw.len());
-        // after the import: the stripped copy is forgotten; a duplicate forgets all three
-        let msg = Message { target: &Target::Mailbox("mb".into()), key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[] };
-        let prev = Entry { status: Status::Pending, mail: None, attachments: 0, bytes: 0, ms: 0, note: String::new(), held: Some(held.clone()) };
-        m.answer("POST /v1/modules/mail/ops/import", 200, r#"{"mail":"m1","attachments":[]}"#, false);
-        let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &msg, Some(&prev), 0, &mut |_| {}));
-        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, held: None, .. })));
-        assert_eq!(said, [format!("i3cm-imap: ticket forgotten: stripped copy, read by mail without consuming; {} bytes", held.stripped_size)]);
-        m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, false);
-        let (_, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &msg, Some(&prev), 0, &mut |_| {}));
-        assert_eq!(said.len(), 3);
-        assert!(said.iter().all(|l| l.contains("duplicate") && !l.contains("tk_")));
+        let raw = format!("Subject: big\r\nMessage-ID:\r\n <big.1@example.org>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
+        assert!(raw.len() > 16 << 20);
+        let target = Target::Mailbox("mb".into());
+        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[] };
+        // a mail with the cutting path: the original alone, the cut pending
+        m.answer("POST /v1/modules/mail/ops/import", 200, r#"{"result": {"mail": "m1", "cut": "pending"}}"#, false);
+        let r = import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, held: None, ref mail, ref note, .. }) if mail.as_deref() == Some("m1") && note == "cut pending"));
+        let b: serde_json::Value = serde_json::from_slice(&m.bodies("POST /v1/modules/mail/ops/import")[0]).unwrap();
+        assert_eq!(b["messageId"], "big.1@example.org");
+        assert_eq!(m.assembled(b["ticket"].as_str().unwrap()).len(), raw.len(), "the original");
+        assert!(b.get("stripped").is_none() && b.get("parts").is_none(), "{b}");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("POST /upload/")).count(), 1, "one upload");
+        // a mail before the cutting path: deferred for a day, the run goes on
+        m.answer("POST /v1/modules/mail/ops/import", 400, r#"{"error_id":"mail.too_large"}"#, false);
+        let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &msg, None, 1000, &mut |_| {}));
+        let Import::Done(e) = r else { panic!("the run goes on") };
+        assert_eq!(e.status, Status::Deferred);
+        assert!(e.note.starts_with("mail.too_large"));
+        let h = e.held.clone().unwrap();
+        assert_eq!((h.retry_at, h.ticket.is_none(), h.uploads.len()), (Some(1000 + DAY), true, 1));
+        assert_eq!(said.len(), 1, "the original's ticket forgotten: {said:?}");
+        let mut done = BTreeMap::new();
+        done.insert(7, e);
+        assert!(pending(&[7], &done, 1000 + DAY - 1, &mut 0).is_empty());
+        assert_eq!(pending(&[7], &done, 1000 + DAY, &mut 0), [7]);
     }
 
+    #[test]
+    fn message_ids_are_read_from_the_header_block() {
+        assert_eq!(message_id(b"Subject: x\r\nMessage-Id: <a.b@c>\r\n\r\nbody").as_deref(), Some("a.b@c"));
+        assert_eq!(message_id(b"MESSAGE-ID:\n\t<folded@x>\n\n").as_deref(), Some("folded@x"));
+        assert_eq!(message_id(b"Message-ID: bare@x\r\n\r\n").as_deref(), Some("bare@x"));
+        assert_eq!(message_id(b"Subject: x\r\n\r\nMessage-ID: <in-body@x>\r\n"), None, "only the header block");
+        assert_eq!(message_id(b"Message-ID: <a b@x>\r\n\r\n"), None, "with a space");
+        assert_eq!(message_id(b"Message-ID: <>\r\n\r\n"), None);
+        assert_eq!(message_id(b"Subject: x\r\n\r\n"), None);
+        // a room of mail 0.2 takes no messageId
+        let b = import_body(&Target::Room("r".into()), b"Message-ID: <a@b>\r\n\r\nx", None, "INBOX", &[]);
+        assert!(b.get("messageId").is_none());
+    }
     const IMPORT: &str = "POST /v1/modules/mail/ops/import";
     const RAW: &[u8] = b"Subject: x\r\n\r\nhi";
 
@@ -1487,7 +1577,7 @@ mod tests {
         let mut done = BTreeMap::new();
         let t = 1_000_000;
         for round in 0..6 {
-            if pending(&[1], &done, t + round).is_empty() {
+            if pending(&[1], &done, t + round, &mut 0).is_empty() {
                 continue;
             }
             let prev = done.get(&1).cloned();
@@ -1500,13 +1590,13 @@ mod tests {
         let h = done[&1].held.clone().unwrap();
         assert!(h.ticket.is_none() && h.uploads.len() == 3 && h.retry_at == Some(t + DAY));
         assert_eq!((h.folder.as_str(), h.flags.as_slice()), ("INBOX", flags.as_slice()), "the body's parts stay");
-        assert_eq!(pending(&[1], &done, t + DAY), vec![1], "a day later it goes again");
+        assert_eq!(pending(&[1], &done, t + DAY, &mut 0), vec![1], "a day later it goes again");
         // an upload refused as such counts as well
         let (m, c, tmp) = setup("failcap2");
         m.answer("POST /upload/t1", 422, r#"{"error_id":"upload.bad_request"}"#, false);
         let mut prev: Option<Entry> = None;
         for round in 0..5 {
-            if prev.as_ref().is_some_and(|e| pending(&[1], &BTreeMap::from([(1, e.clone())]), t + round).is_empty()) {
+            if prev.as_ref().is_some_and(|e| pending(&[1], &BTreeMap::from([(1, e.clone())]), t + round, &mut 0).is_empty()) {
                 continue;
             }
             let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), prev.as_ref(), t + round, &mut |_| {});
@@ -1516,32 +1606,22 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_between_the_save_and_the_call_uploads_only_the_missing_parts() {
+    fn a_stripped_copy_and_parts_of_an_earlier_version_are_forgotten_not_sent() {
         let (m, c, tmp) = setup("partial");
-        let data: Vec<u8> = (0..(13usize << 20)).map(|i| (i % 251) as u8).collect();
-        let enc = base64::engine::general_purpose::STANDARD.encode(&data);
-        let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
-        // the state as a crash left it: original and stripped copy saved, the part not yet
-        let mut held = Held { folder: "INBOX".into(), uploads: vec![5], ..Held::default() };
-        upload_message(&c, &tmp, raw.as_bytes(), &mut held, &mut false, &mut |_| {}).unwrap();
-        held.parts.clear();
-        let prev = Entry { status: Status::Pending, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: "uploading".into(), held: Some(held.clone()) };
-        let target = Target::Mailbox("mb".into());
-        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[] };
+        let flags = Vec::new();
+        let msg = small(&flags, "2026-01-01T00:00:00+00:00");
+        let held: Held = serde_json::from_value(json!({"ticket": "tk_old1", "stripped": "tk_old2", "stripped_size": 7, "parts": [{"part": "2", "ticket": "tk_old3", "size": 9, "sha256": "00"}], "folder": "INBOX", "uploads": [5]})).unwrap();
+        let prev = Entry { status: Status::Pending, mail: None, attachments: 0, bytes: RAW.len() as u64, ms: 0, note: "sent".into(), held: Some(held) };
         m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
-        let mut saved = Vec::new();
-        let r = import_message(&c, &tmp, 3, &msg, Some(&prev), 10, &mut |e| saved.push(e.clone()));
+        let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &msg, Some(&prev), 10, &mut |_| {}));
         assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
-        let b = bodies(&m);
-        assert_eq!(b.len(), 1);
-        assert_eq!(b[0]["ticket"].as_str(), held.ticket.as_ref().map(|t| t.as_str()), "the saved original");
-        assert_eq!(b[0]["stripped"].as_str(), held.stripped.as_ref().map(|t| t.as_str()), "the saved stripped copy");
-        assert_eq!(b[0]["parts"].as_array().unwrap().len(), 1, "the missing part, uploaded now");
-        assert_eq!(m.assembled(b[0]["parts"][0]["ticket"].as_str().unwrap()), data);
-        assert!(saved.iter().all(|e| e.held.as_ref().unwrap().uploads == vec![5]), "no new count: the original was there");
-        assert!(saved.iter().any(|e| e.held.as_ref().unwrap().parts.len() == 1), "the part's ticket saved before the call");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said.iter().all(|l| l.contains("earlier version") && !l.contains("tk_")));
+        let b = &bodies(&m)[0];
+        assert_eq!(b["ticket"], "tk_old1", "the saved original");
+        assert!(b.get("stripped").is_none() && b.get("parts").is_none(), "{b}");
+        assert_eq!(uploads(&m), 0);
     }
-
     #[test]
     fn an_outage_does_not_use_up_the_uploads() {
         let flags = ["\\Seen".to_string()];
@@ -1577,38 +1657,22 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_upload_keeps_the_tickets_it_got() {
+    fn an_interrupted_upload_is_said_and_the_next_round_uploads_once() {
         let (m, c, tmp) = setup("abort");
-        let data: Vec<u8> = (0..(13usize << 20)).map(|i| (i % 253) as u8).collect();
-        let enc = base64::engine::general_purpose::STANDARD.encode(&data);
-        let raw = format!("Subject: big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
-        let target = Target::Mailbox("mb".into());
-        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[] };
-        let mut saved: Vec<Entry> = Vec::new();
-        let (r, said) = i3cm_tickets::capture(|| {
-            import_message(&c, &tmp, 3, &msg, None, 0, &mut |e| {
-                saved.push(e.clone());
-                // the count, the original, the stripped copy: then the third upload breaks
-                if saved.len() == 3 {
-                    m.queue("POST /upload/t1", 502, "");
-                }
-            })
-        });
+        let flags = Vec::new();
+        let msg = small(&flags, "2026-01-01T00:00:00+00:00");
+        m.queue("POST /upload/t1", 502, "");
+        let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {}));
         let Import::Infra(_, Some(e)) = r else { panic!("infra") };
-        let h = e.held.clone().unwrap();
-        assert!(h.ticket.is_some() && h.stripped.is_some() && h.parts.is_empty(), "two tickets of three");
+        assert!(e.held.as_ref().unwrap().ticket.is_none());
         assert_eq!(said.len(), 1, "one interrupted upload: {said:?}");
         assert!(said[0].contains("interrupted") && !said[0].contains("tk_"));
         let before = uploads(&m);
         m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
         let r = import_message(&c, &tmp, 3, &msg, Some(&e), 10, &mut |_| {});
         assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
-        assert_eq!(uploads(&m) - before, 1, "only the third");
-        let b = &bodies(&m)[0];
-        assert_eq!(b["ticket"], h.ticket.unwrap().as_str());
-        assert_eq!(b["stripped"], h.stripped.unwrap().as_str());
+        assert_eq!(uploads(&m) - before, 1);
     }
-
     #[test]
     fn an_invalid_ticket_is_replaced_and_sent_under_the_same_key() {
         let (m, c, tmp) = setup("invalid");

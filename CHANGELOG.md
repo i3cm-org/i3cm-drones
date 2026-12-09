@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/) (before 1.0, a minor version may break).
 
+## [Unreleased]
+
+### Added
+
+- **Cutting executor `--worker mail-cut`** in the job mode, for mail's `mail:cutJob` →
+  `mail:cutMail` / `mail:failCut`: a mail the module could not read itself is read in a child
+  process with limits (twice the original plus 256 MiB of memory, 10 minutes) and reported in
+  groups of at most 100 parts, 20 nested mails and 32 MiB of texts as tickets, in the order of
+  the MIME paths; group 1 carries `totals`, `headers`, `texts` and `warnings`; only the last
+  report releases the lock. Each report has the key `cut:<id>:<sha256>:<round>:<group>:<toolVersion>`
+  and is kept in `<out>/work/pending.cut/` until answered, so a lost answer is repeated with the
+  same body and tickets. A changed reader restarts the mail's cut (`restart`, `cut.parser_changed`)
+  instead of going on with another reading's groups; a drone that died during a cut reports the
+  mail at its next start (`retry`, `cut.crashed`). New flag `--max-mail-size MiB` (default 512;
+  setting `maxMailSize`); the account needs mail's profile `mail:cutter`.
+- **The build has no mail reader yet.** The reading follows the mail module's own parsing
+  library, which plugs in at one place (`crates/drone/src/cut/reader.rs`, `built_in`); until then
+  a drone started with `--worker mail-cut` ends with exit code 2, and the manifest has no kind for
+  it.
+
+### Changed
+
+- **i3cm-imap sends the original alone**, whatever its size, with the `Message-ID` as
+  `messageId`. The stripped copy and the parts of messages above 16 MiB are gone. A mail that
+  answers `cut: "pending"` cuts the message with the cutting drone; one that answers
+  `mail.too_large` leaves the message `deferred` for a day, and the run goes on (before, such a
+  message was `skipped`). Stripped copies and parts held in a state file are forgotten with a log
+  line. Messages an earlier version skipped with `mail.too_large` or `mail.too_many_parts` are
+  tried again, at most 20 a run; `mail.too_many_parts` from now on stays final.
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed (breaking)
