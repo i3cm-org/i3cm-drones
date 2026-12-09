@@ -44,19 +44,26 @@ pub(crate) fn done_mark(r: &Result<Reply, Error>) -> Option<String> {
 
 /// Counts in a row per record, in memory (a restart starts them again).
 #[derive(Default)]
-pub(crate) struct Streak(Mutex<HashMap<String, u32>>);
+pub(crate) struct Streak(Mutex<HashMap<String, (u32, Instant)>>);
+
+/// Most keys a per-record map holds; the oldest go first.
+const MAX_KEYS: usize = 10_000;
 
 impl Streak {
     /// One more for `id`; gives the count.
     pub(crate) fn bump(&self, id: &str) -> u32 {
         let mut m = self.0.lock().unwrap();
-        // Records seen once and never again would stay for the process's life.
-        if m.len() >= 10_000 {
-            m.clear();
+        // Records seen once and never again would stay for the process's
+        // life: past the bound the one touched longest ago goes.
+        if m.len() >= MAX_KEYS && !m.contains_key(id) {
+            if let Some(old) = m.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
+                m.remove(&old);
+            }
         }
-        let n = m.entry(id.to_string()).or_insert(0);
-        *n += 1;
-        *n
+        let e = m.entry(id.to_string()).or_insert((0, Instant::now()));
+        e.0 += 1;
+        e.1 = Instant::now();
+        e.0
     }
 
     /// The job on `id` ended otherwise: the count starts again.
@@ -71,6 +78,31 @@ pub(crate) static HASH_MISMATCH: std::sync::LazyLock<Streak> = std::sync::LazyLo
 /// Mismatches in a row after which a record is listed.
 pub(crate) const MISMATCHES: u32 = 3;
 
+/// Keys whose last try failed, so the next one waits a while.
+#[derive(Default)]
+pub(crate) struct Pace(Mutex<HashMap<String, Instant>>);
+
+impl Pace {
+    /// True when `key` may be tried now: never failed, or failed `every` ago.
+    pub(crate) fn due(&self, key: &str, every: Duration) -> bool {
+        self.0.lock().unwrap().get(key).is_none_or(|at| at.elapsed() >= every)
+    }
+
+    /// The try of `key` did not get through.
+    pub(crate) fn failed(&self, key: &str) {
+        let mut m = self.0.lock().unwrap();
+        if m.len() >= MAX_KEYS {
+            m.clear();
+        }
+        m.insert(key.to_string(), Instant::now());
+    }
+
+    /// `key` is settled.
+    pub(crate) fn clear(&self, key: &str) {
+        self.0.lock().unwrap().remove(key);
+    }
+}
+
 /// At most one log line per key in a while.
 #[derive(Default)]
 pub(crate) struct Quiet(Mutex<HashMap<String, (Instant, u32)>>);
@@ -80,7 +112,7 @@ impl Quiet {
     /// again once `every` has passed since the last line.
     pub(crate) fn may_say(&self, key: &str, every: Duration) -> bool {
         let mut m = self.0.lock().unwrap();
-        if m.len() >= 10_000 {
+        if m.len() >= MAX_KEYS {
             m.clear();
         }
         let (at, n) = m.entry(key.to_string()).or_insert((Instant::now(), 0));
@@ -129,5 +161,11 @@ mod tests {
         assert!(!q.may_say("k", Duration::from_secs(600)));
         assert!(q.may_say("k", Duration::ZERO));
         assert_eq!(q.said("k"), 2);
+        let p = Pace::default();
+        assert!(p.due("r", Duration::from_secs(60)));
+        p.failed("r");
+        assert!(!p.due("r", Duration::from_secs(60)) && p.due("r", Duration::ZERO));
+        p.clear("r");
+        assert!(p.due("r", Duration::from_secs(60)));
     }
 }

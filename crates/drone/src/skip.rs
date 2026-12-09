@@ -22,9 +22,11 @@
 //! frozen, every entry for frozen objects goes. Deleting the file empties
 //! the list.
 //!
-//! The file carries a format number ([`FORMAT`]): since the module's work
-//! lists hand out records instead of documents, entries are ids of records.
-//! A file without it, or with another one, loses all its entries at start.
+//! The file of a drone whose filter hands out records instead of documents
+//! (the unpacker, [`SkipList::open_records`]) carries a format number
+//! ([`FORMAT`]): its entries are ids of records. Such a file without it, or
+//! with another one, loses all its entries at start. Other drones' files
+//! carry no format and are read as before.
 //!
 //! Some reasons only let an object rest for a few minutes, in memory
 //! ([`Reason::rests`]): its lock is freed as for a listed object, but it
@@ -89,6 +91,9 @@ pub enum Reason {
     /// Someone else holds the document (`lock.held` on an op under the
     /// record's lock): resting, in memory only.
     LockHeld,
+    /// The record is gone, or settled with a mark that may leave it in a
+    /// filter that lags behind: resting, in memory only.
+    Gone,
 }
 
 impl Reason {
@@ -96,18 +101,18 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::DocumentUnreadable => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::HashMismatch => PASSING,
-            Reason::Stale | Reason::LockHeld => REST,
+            Reason::Stale | Reason::LockHeld | Reason::Gone => REST,
         }
     }
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone)
     }
 
     /// For the log line of a halt.
@@ -121,6 +126,7 @@ impl Reason {
             Reason::HashMismatch => "content hash differs",
             Reason::Stale => "old parts still to be cleared (resting)",
             Reason::LockHeld => "document locked by someone else (resting)",
+            Reason::Gone => "record gone or settled (resting)",
         }
     }
 }
@@ -133,14 +139,26 @@ struct Entry {
 
 #[derive(Default, Serialize, Deserialize)]
 struct File {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     format: u32,
     fingerprint: String,
     entries: BTreeMap<String, Entry>,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Entries that a changed setup may have caused: dropped when the
+/// fingerprint differs.
+fn setup_bound(r: Reason) -> bool {
+    matches!(r, Reason::Frozen | Reason::DocumentUnreadable)
+}
+
 pub struct SkipList {
     path: Option<PathBuf>,
+    /// The entries are ids of records: the file carries [`FORMAT`].
+    records: bool,
     fingerprint: String,
     entries: Mutex<HashMap<String, Entry>>,
     full: AtomicU32,
@@ -205,7 +223,7 @@ impl std::fmt::Debug for SkipList {
 impl SkipList {
     /// A list in memory only (tests, a work directory that cannot be written).
     pub fn in_memory() -> SkipList {
-        SkipList { path: None, fingerprint: String::new(), entries: Mutex::new(HashMap::new()), full: AtomicU32::new(0) }
+        SkipList { path: None, records: false, fingerprint: String::new(), entries: Mutex::new(HashMap::new()), full: AtomicU32::new(0) }
     }
 
     /// Reads the list of `filter` and `worker` from `work`. A file with
@@ -216,6 +234,17 @@ impl SkipList {
     /// objects go, since it may have been another worker's. It is left in
     /// place for the other workers of the filter.
     pub fn open(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>) -> SkipList {
+        SkipList::open_as(work, filter, worker, fingerprint, false)
+    }
+
+    /// As [`SkipList::open`], for a filter that hands out records: the file
+    /// carries [`FORMAT`], and one without it loses all its entries (they
+    /// name documents).
+    pub fn open_records(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>) -> SkipList {
+        SkipList::open_as(work, filter, worker, fingerprint, true)
+    }
+
+    fn open_as(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>, records: bool) -> SkipList {
         let path = work.join(file_name(filter, worker));
         let old = work.join(old_file_name(filter));
         let (read_from, migrated) = if !path.exists() && old.exists() { (old.clone(), true) } else { (path.clone(), false) };
@@ -228,19 +257,19 @@ impl SkipList {
                     if fingerprint.is_none() {
                         kept = Some(f.fingerprint.clone());
                     }
-                    let old = f.format != FORMAT;
+                    let old = records && f.format != FORMAT;
                     if old && !f.entries.is_empty() {
                         eprintln!("skip list {}: written by an earlier build (entries name documents, not records); {} entries dropped", path.display(), f.entries.len());
                     }
                     let t = now();
                     for (id, e) in f.entries {
-                        if old || t.saturating_sub(e.at) >= e.reason.life() || e.reason.in_memory() || (!same && e.reason == Reason::Frozen) {
+                        if old || t.saturating_sub(e.at) >= e.reason.life() || e.reason.in_memory() || (!same && setup_bound(e.reason)) {
                             continue;
                         }
                         entries.insert(id, e);
                     }
                     if !same && !old {
-                        eprintln!("skip list {}: the setup changed; entries for frozen objects dropped", path.display());
+                        eprintln!("skip list {}: the setup changed; entries for frozen and unreadable objects dropped", path.display());
                     }
                 }
                 Err(e) => eprintln!("skip list {}: unreadable ({e}); starting empty", path.display()),
@@ -248,7 +277,7 @@ impl SkipList {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("skip list {}: {e}; starting empty", path.display()),
         }
-        let s = SkipList { path: Some(path), fingerprint: kept.unwrap_or_default(), entries: Mutex::new(entries), full: AtomicU32::new(0) };
+        let s = SkipList { path: Some(path), records, fingerprint: kept.unwrap_or_default(), entries: Mutex::new(entries), full: AtomicU32::new(0) };
         if s.len() > 0 {
             eprintln!("skip list: {} entries ({})", s.len(), s.summary());
         }
@@ -372,7 +401,7 @@ impl SkipList {
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let f = File {
-            format: FORMAT,
+            format: if self.records { FORMAT } else { 0 },
             fingerprint: self.fingerprint.clone(),
             entries: self.entries.lock().unwrap().iter().filter(|(_, e)| !e.reason.in_memory()).map(|(k, e)| (k.clone(), *e)).collect(),
         };
@@ -544,7 +573,7 @@ mod tests {
         let file = d.join(file_name(f, w));
         let at = now();
         std::fs::write(&file, format!(r#"{{"fingerprint":"fp","entries":{{"a1":{{"reason":"frozen","at":{at}}},"a2":{{"reason":"ticket_invalid","at":{at}}}}}}}"#)).unwrap();
-        let s = SkipList::open(&d, f, w, Some("fp"));
+        let s = SkipList::open_records(&d, f, w, Some("fp"));
         assert_eq!(s.len(), 0, "ids of an earlier build name documents");
         assert!(std::fs::read_to_string(&file).unwrap().contains(r#""format":2"#));
         s.add("u1", Reason::Stale);
@@ -553,12 +582,23 @@ mod tests {
         s.add("u4", Reason::DocumentUnreadable);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("u1") && !text.contains("u2") && text.contains("u3") && text.contains("u4"), "{text}");
-        let s = SkipList::open(&d, f, w, Some("fp"));
+        let s = SkipList::open_records(&d, f, w, Some("fp"));
         assert_eq!((s.reason("u1"), s.reason("u3"), s.reason("u4")), (None, Some(Reason::HashMismatch), Some(Reason::DocumentUnreadable)));
         assert!(Reason::Stale.rests() && Reason::LockHeld.rests() && !Reason::HashMismatch.rests());
+        // a changed setup drops unreadable entries too
+        let s = SkipList::open_records(&d, f, w, Some("fp-new"));
+        assert_eq!((s.reason("u3"), s.reason("u4")), (Some(Reason::HashMismatch), None));
+        assert!(Reason::Gone.rests() && Reason::Gone.in_memory());
         let m = SkipList::in_memory();
         m.entries.lock().unwrap().insert("r".into(), Entry { reason: Reason::Stale, at: now() - REST });
         assert_eq!(m.reason("r"), None, "a rest ends after ten minutes");
+        // the files of other drones carry no format and keep their entries
+        let (f2, w2) = ("@mail:tnefJobs", "tnef");
+        let file2 = d.join(file_name(f2, w2));
+        std::fs::write(&file2, format!(r#"{{"fingerprint":"fp","entries":{{"o1":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
+        let s = SkipList::open(&d, f2, w2, Some("fp"));
+        assert_eq!(s.reason("o1"), Some(Reason::Frozen));
+        assert!(!std::fs::read_to_string(&file2).unwrap().contains("format"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -44,7 +44,7 @@
 
 use crate::container::Extractor;
 use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Keeper, Outcome, Step, DENIED, PASSING};
-use crate::record::{attr, document_id, done_mark, first_ref, Quiet, HASH_MISMATCH, MISMATCHES};
+use crate::record::{attr, document_id, done_mark, first_ref, Pace, Quiet, HASH_MISMATCH, MISMATCHES};
 use crate::skip::{Reason, SkipList, TICKETS};
 use i3cm_core_client::{idempotency_key, Client, Error, Granted, Reply};
 use i3cm_tickets::redact;
@@ -125,10 +125,10 @@ struct Place {
 
 /// The archive one level up: `container`, else `containerOf`. With both
 /// (the module refuses that binding elsewhere), `container` wins.
-fn up(o: &Value, cfg: &UnpackConfig) -> Option<String> {
+fn up(o: &Value, cfg: &UnpackConfig, say: bool) -> Option<String> {
     let c = first_ref(o, &cfg.container_end);
     let co = first_ref(o, &cfg.container_of_end);
-    if let (Some(c), Some(co)) = (&c, &co) {
+    if let (true, Some(c), Some(co)) = (say, &c, &co) {
         eprintln!("unpack: {} names both {} {c} and {} {co}; following {}", o["id"].as_str().unwrap_or("?"), cfg.container_end, cfg.container_of_end, cfg.container_end);
     }
     c.or(co)
@@ -166,7 +166,7 @@ fn chain(client: &Client, cfg: &UnpackConfig, id: &str) -> Result<Place, Error> 
     let mut cur = with_refs(client, id)?;
     let mut outermost = false;
     while depth <= cfg.max_depth {
-        let Some(parent) = up(&cur, cfg) else {
+        let Some(parent) = up(&cur, cfg, true) else {
             outermost = true;
             break;
         };
@@ -181,7 +181,7 @@ fn chain(client: &Client, cfg: &UnpackConfig, id: &str) -> Result<Place, Error> 
         cur = p;
     }
     // Ended at the depth limit: the last one read may still be the outermost.
-    if !outermost && depth > 0 && up(&cur, cfg).is_none() {
+    if !outermost && depth > 0 && up(&cur, cfg, false).is_none() {
         outermost = true;
     }
     // The counts of the tree stand only at the outermost archive's record.
@@ -269,18 +269,21 @@ fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str
 
 /// How an answer of the parts or the done op ends the record at once.
 enum Settled {
-    /// `done` (any mark) or `dms.no_content`: nothing more to do.
-    Gone(String),
+    /// `done` (any mark) or `dms.no_content`: nothing more to do. True
+    /// when the record may still be in the filter (a mark other than
+    /// `document_gone`): it rests for a while.
+    Gone(String, bool),
     /// `dms.unpack_stale`: old parts are still to be cleared; rest.
     Stale,
 }
 
 fn settled(r: &Result<Reply, Error>) -> Option<Settled> {
     if let Some(mark) = done_mark(r) {
-        return Some(Settled::Gone(format!("done: {}", redact(&mark).chars().take(80).collect::<String>())));
+        let rest = mark != "document_gone";
+        return Some(Settled::Gone(format!("done: {}", redact(&mark).chars().take(80).collect::<String>()), rest));
     }
     match r {
-        Err(e) if e.error_id() == "dms.no_content" => Some(Settled::Gone("dms.no_content".into())),
+        Err(e) if e.error_id() == "dms.no_content" => Some(Settled::Gone("dms.no_content".into(), false)),
         Err(Error::Refused { status: 409, error_id, .. }) if error_id == "dms.unpack_stale" => Some(Settled::Stale),
         _ => None,
     }
@@ -299,8 +302,8 @@ enum Batch {
 /// How the work on one record ended before the done op.
 enum End {
     Step(Step),
-    /// Nothing more to send (`done`, `dms.no_content`).
-    Gone(String),
+    /// Nothing more to send (`done`, `dms.no_content`); true to rest.
+    Gone(String, bool),
     /// The record rests for a while (`dms.unpack_stale`, `lock.held`).
     Rest(Reason, String),
     /// The content did not match its hash; its size.
@@ -323,7 +326,7 @@ struct Job<'a> {
 
 /// Sends one group of parts; fills `ids` with the parts made or found.
 #[allow(clippy::too_many_arguments)]
-fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: Option<&str>, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Batch, End> {
+fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Batch, End> {
     let mut ups = crate::job::upload_entries(client, "unpack", r, out, which)?;
     let record = &job.grant.object;
     for round in 0..3 {
@@ -333,15 +336,13 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: Option<&str>
         let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"ticket": u.ticket.as_str(), "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
         let k = idempotency_key(&["unpack", &job.archive, &job.grant.lock, "parts", &n.to_string(), &round.to_string()]);
         let mut body = json!({"id": job.archive, "parts": parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION});
-        if let Some(h) = hash {
-            body["contentHash"] = json!(h);
-        }
+        body["contentHash"] = json!(hash);
         let res = op_locked(client, &cfg.parts_op, &body, &k, &job.grant.lock, false);
         // Settled, or resting: the tickets of the group were not taken.
         match settled(&res) {
-            Some(Settled::Gone(why)) => {
+            Some(Settled::Gone(why, rest)) => {
                 drop_uploads("unpack", &format!("{} {why}", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
-                return Err(End::Gone(why));
+                return Err(End::Gone(why, rest));
             }
             Some(Settled::Stale) => {
                 drop_uploads("unpack", &format!("{} dms.unpack_stale", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
@@ -399,7 +400,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: Option<&str>
                         return Err(Step::Stop(format!("ticket.invalid on {} archives in a row", i3cm_core_client::MAX_DENIED_IN_A_ROW)).into());
                     }
                 }
-                if matches!(e.error_id(), "dms.outermost_in_progress" | "dms.archive_waiting" | "dms.container_in_progress") {
+                if matches!(e.error_id(), "dms.outermost_in_progress" | "dms.outermost_not_unpacked" | "dms.archive_waiting" | "dms.container_in_progress") {
                     return Err(Step::Infra(format!("{}: an archive above is still being unpacked ({})", cfg.parts_op, e.error_id())).into());
                 }
                 // New content under the archive: dms dropped the parts; nothing to report.
@@ -424,8 +425,8 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: Option<&str>
 /// The archive as read for a job.
 struct Archive {
     id: String,
-    /// `sha256:<hex>` of the content, when the object names a valid one.
-    hash: Option<String>,
+    /// `sha256:<hex>` of the content.
+    hash: String,
     size: u64,
 }
 
@@ -448,6 +449,8 @@ fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive
         Err(Error::Refused { status: 404, .. }) => {
             release();
             eprintln!("unpack: record {} is gone", job.object);
+            // A filter that lags behind would hand it out again at once.
+            cfg.skip.add(&job.object, Reason::Gone);
             return Err(Outcome::Skipped("record gone".into()));
         }
         Err(e) => {
@@ -457,6 +460,11 @@ fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive
     };
     let Some(id) = document_id(&rec) else {
         release();
+        if let Some(bad) = attr(&rec, "documentId").filter(|v| !v.is_null()) {
+            eprintln!("unpack: record {}: documentId {} is no object id", job.object, redact(&bad.to_string()).chars().take(80).collect::<String>());
+            cfg.skip.add(&job.object, Reason::DocumentUnreadable);
+            return Err(Outcome::Skipped("documentId is no object id".into()));
+        }
         return Err(Outcome::Stop(format!("{} from {} names no documentId: the module is older than its unpacking records, or the profile lacks read on the record", job.object, cfg.filter)));
     };
     let meta = match client.get(&format!("/v1/objects/{id}")) {
@@ -472,7 +480,13 @@ fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive
             return Err(outcome_of(infra_or_fail(e, "archive")));
         }
     };
-    let hash = meta["content"]["sha256"].as_str().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).map(|h| format!("sha256:{}", h.to_ascii_lowercase()));
+    // Without the content's hash there is no `contentHash`: nothing to do.
+    let Some(hash) = meta["content"]["sha256"].as_str().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).map(|h| format!("sha256:{}", h.to_ascii_lowercase())) else {
+        release();
+        eprintln!("unpack: record {}: archive {id} has no valid content hash (no content?); listed", job.object);
+        cfg.skip.add(&job.object, Reason::DocumentUnreadable);
+        return Err(Outcome::Skipped("archive without a content hash".into()));
+    };
     // Read for the log only: a frozen archive is unpacked like any other.
     if meta["frozen"].as_bool() == Some(true) {
         eprintln!("unpack: record {}: archive {id} is frozen; its files become loose parts", job.object);
@@ -511,9 +525,6 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     // The content's hash as read when the archive was taken: with every
     // call, so new content in between is not taken for the old.
     let hash = archive.hash.clone();
-    if hash.is_none() {
-        eprintln!("unpack: {record}: archive {} has no content hash; a finish after parts is not kept should it fail", archive.id);
-    }
     let r = (|| -> Result<Value, End> {
         let Place { depth, above, outermost_partial, tree_parts, tree_bytes } = chain(client, cfg, &job.archive).map_err(|e| infra_or_fail(e, "references"))?;
         if depth > 0 && outermost_partial && depth < cfg.max_depth {
@@ -554,7 +565,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
             res.map_err(|e| infra_or_fail(e, "content"))?;
             // The content changed between the read and the download.
             let got = format!("sha256:{}", i3cm_unpack::hex(&sha2::Digest::finalize(w.hash)));
-            if hash.as_deref().is_some_and(|h| h != got) {
+            if hash != got {
                 let _ = std::fs::remove_file(&input);
                 return Err(End::Mismatch(w.size));
             }
@@ -567,15 +578,11 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
         let mut ids = BTreeMap::new();
         for (n, group) in files.chunks(cfg.batch.max(1)).enumerate() {
-            let res = send_batch(client, cfg, &job, hash.as_deref(), &r, &out, group, n, &mut ids);
+            let res = send_batch(client, cfg, &job, &hash, &r, &out, group, n, &mut ids);
             // Parts made or confirmed (`existing`): the archive has parts now.
             if !ids.is_empty() && !sent {
                 sent = true;
-                // Only with a hash: without one, a later finish could close
-                // new content of the same object unseen.
-                if hash.is_some() {
-                    keep_pending(work, record, &interrupted(&job.archive, hash.as_deref(), "the drone ended while sending parts"));
-                }
+                keep_pending(work, record, &interrupted(&job.archive, Some(&hash), "the drone ended while sending parts"));
             }
             match res? {
                 Batch::Done => {}
@@ -607,9 +614,12 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     let closing = if sent { "skipped" } else { "failed" };
     let mut body = match r {
         Ok(b) => b,
-        Err(End::Gone(why)) => {
+        Err(End::Gone(why, rest)) => {
             drop_pending(work, record);
             release();
+            if rest {
+                cfg.skip.add(record, Reason::Gone);
+            }
             eprintln!("unpack: {record}: archive {} settled ({why}); nothing more sent", job.archive);
             return (Outcome::Done, false);
         }
@@ -625,12 +635,13 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         Err(End::Mismatch(size)) => {
             release();
             let n = HASH_MISMATCH.bump(record);
-            eprintln!("unpack: {record}: archive {} downloaded with another hash than read ({size} bytes; {n} in a row)", job.archive);
+            let line = format!("archive {} downloaded with another hash than read ({size} bytes; {n} in a row)", job.archive);
+            eprintln!("unpack: {record}: {line}");
             if n >= MISMATCHES {
                 HASH_MISMATCH.clear(record);
                 cfg.skip.add(record, Reason::HashMismatch);
             }
-            return (Outcome::Infra(format!("content of {} does not match its hash", job.archive)), true);
+            return (Outcome::Infra(line), true);
         }
         Err(End::Step(Step::Infra(m))) if m == FROZEN => {
             drop_pending(work, record);
@@ -645,7 +656,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         }
         Err(End::Step(Step::Infra(m))) | Err(End::Step(Step::Stop(m))) if sent => {
             eprintln!("unpack: {record}: stopped after parts were sent: {m}", m = redact(&m));
-            interrupted(&job.archive, hash.as_deref(), &m)
+            interrupted(&job.archive, Some(&hash), &m)
         }
         Err(End::Step(Step::Infra(m))) => {
             release();
@@ -657,8 +668,8 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         }
         Err(End::Step(Step::Fail(f))) => json!({"id": job.archive, "outcome": closing, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("{}: {}", f.error_id, f.description).chars().take(2000).collect::<String>()}),
     };
-    if let (Some(h), Some(o)) = (&hash, body.as_object_mut()) {
-        o.entry("contentHash").or_insert_with(|| json!(h));
+    if let Some(o) = body.as_object_mut() {
+        o.entry("contentHash").or_insert_with(|| json!(hash));
     }
     let mut res = finish(&body, "1");
     // Refused for good (not a 409 of a closed attempt): once more without
@@ -677,9 +688,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     if permanent(&res) && !minimal(&body) {
         let why = res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default();
         body = json!({"id": job.archive, "outcome": closing, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "note": format!("drone.finish_refused: {why}").chars().take(2000).collect::<String>()});
-        if let Some(h) = &hash {
-            body["contentHash"] = json!(h);
-        }
+        body["contentHash"] = json!(hash);
         res = finish(&body, "3");
     }
     // With parts, never give up on the finish: repeat while the keeper holds
@@ -694,9 +703,12 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     }
     // `done` comes before the outcome the body named.
     match settled(&res) {
-        Some(Settled::Gone(why)) => {
+        Some(Settled::Gone(why, rest)) => {
             drop_pending(work, record);
             release();
+            if rest {
+                cfg.skip.add(record, Reason::Gone);
+            }
             eprintln!("unpack: {record}: archive {} settled on {} ({why})", job.archive, cfg.done_op);
             return (Outcome::Done, false);
         }
@@ -708,7 +720,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         }
         None => {}
     }
-    if sent && hash.is_some() && res.is_err() && !permanent(&res) && !closed(&res) {
+    if sent && res.is_err() && !permanent(&res) && !closed(&res) {
         keep_pending(work, record, &body);
     } else {
         drop_pending(work, record);
@@ -807,6 +819,9 @@ fn report_old_pending(work: &Path) {
 /// file in ten minutes.
 static LOCK_LINES: std::sync::LazyLock<Quiet> = std::sync::LazyLock::new(Default::default);
 
+/// Kept finishes whose last try did not get through, per record.
+static REPLAY: std::sync::LazyLock<Pace> = std::sync::LazyLock::new(Default::default);
+
 /// Sends the finishes kept from earlier rounds, each under a new lock on
 /// its record. Those that get through, or find the attempt closed or the
 /// archive settled, go.
@@ -820,17 +835,26 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
             continue;
         };
         let archive = body["id"].as_str().unwrap_or("").to_string();
+        // At most one try per file in a while after one that did not get through.
+        if !REPLAY.due(&record, Duration::from_secs(60)) {
+            continue;
+        }
         let lock = match client.lock_object(&record, cfg.ttl) {
             Ok(g) => match g.into_iter().next() {
                 Some(g) => g.lock,
-                None => continue,
+                None => {
+                    REPLAY.failed(&record);
+                    continue;
+                }
             },
             Err(Error::Refused { status: 404, .. }) => {
+                REPLAY.clear(&record);
                 eprintln!("unpack: {record}: kept finish dropped, the record is gone");
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
             Err(e) => {
+                REPLAY.failed(&record);
                 if LOCK_LINES.may_say(&record, Duration::from_secs(600)) {
                     eprintln!("unpack: {record}: kept finish, lock: {e}", e = redact(&e.to_string()));
                 }
@@ -845,13 +869,15 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
         let key = idempotency_key(&["unpack", &archive, &lock, "finish", "kept"]);
         let res = op_locked(client, &cfg.done_op, &body, &key, &lock, true);
         match settled(&res) {
-            Some(Settled::Gone(why)) => {
+            Some(Settled::Gone(why, _)) => {
+                REPLAY.clear(&record);
                 eprintln!("unpack: {record}: kept finish settled ({why})");
                 release();
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
             Some(Settled::Stale) => {
+                REPLAY.clear(&record);
                 eprintln!("unpack: {record}: kept finish refused, dms.unpack_stale; dropped");
                 release();
                 let _ = std::fs::remove_file(&path);
@@ -862,10 +888,12 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
         }
         match res {
             Ok(_) => {
+                REPLAY.clear(&record);
                 eprintln!("unpack: {record}: kept finish sent");
                 let _ = std::fs::remove_file(&path);
             }
             Err(Error::Refused { status: 409, ref error_id, .. }) if !PASSING.contains(&error_id.as_str()) => {
+                REPLAY.clear(&record);
                 release();
                 let _ = std::fs::remove_file(&path);
             }
@@ -878,9 +906,11 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
                 if op_locked(client, &cfg.done_op, &b, &key, &lock, true).is_err() {
                     release();
                 }
+                REPLAY.clear(&record);
                 let _ = std::fs::remove_file(&path);
             }
             Err(e) => {
+                REPLAY.failed(&record);
                 release();
                 eprintln!("unpack: {record}: kept finish not through: {e}", e = redact(&e.to_string()));
             }
@@ -1052,6 +1082,14 @@ mod tests {
         m.bodies(route).iter().map(|b| serde_json::from_slice(b).unwrap()).collect()
     }
 
+/// Every parts op is taken: the answer names a part for each name the
+    /// tests use, so the archive has parts after the first group.
+    fn taken(m: &Mock) {
+        let names = ["a.txt", "b.txt", "c.txt"].iter().map(|n| n.to_string()).chain((0..120).map(|i| format!("f{i:03}.txt")));
+        let parts: Vec<Value> = names.enumerate().map(|(i, n)| json!({"path": n, "id": format!("p{i}")})).collect();
+        m.answer("POST /v1/modules/dms/ops/addParts", 200, &json!({ "parts": parts }).to_string(), false);
+    }
+
     fn uploads(m: &Mock) -> usize {
         m.log().iter().filter(|l| l.starts_with("POST /upload/")).count()
     }
@@ -1143,13 +1181,15 @@ mod tests {
         let (m, c, mut cfg, work) = setup(&z);
         cfg.batch = 50;
         m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","frozen":true,"content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, z.len(), sha_hex(&z)), false);
-        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+        taken(&m);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
         assert_eq!(adds.iter().map(|a| a["parts"].as_array().unwrap().len()).collect::<Vec<_>>(), [50, 50, 20], "no empty list, no probe");
         assert!(m.bodies("GET /v1/objects/arc/content").len() == 1);
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
-        assert_eq!((fin.len(), fin[0]["total"].as_u64()), (1, Some(120)));
+        assert_eq!((fin.len(), fin[0]["total"].as_u64(), fin[0]["outcome"].as_str()), (1, Some(120), Some("ok")));
+        assert!(fin[0]["md"].as_str().unwrap().contains("`p3`"), "the parts made are listed");
+        assert!(!kept(&work, "rec").exists(), "the finish got through");
         assert_eq!(cfg.skip.len(), 0, "nothing listed");
         no_tickets(&m, &work);
         let _ = std::fs::remove_dir_all(&work);
@@ -1177,25 +1217,25 @@ mod tests {
         assert!(!m.log().iter().any(|l| l.contains("/ops/") || l.contains("/content") || l.contains("/objects/batch")), "{:?}", m.log());
         assert!(released(&m, "lk"));
         assert_eq!(cfg.skip.reason("rec"), Some(Reason::DocumentUnreadable));
-        // a record that is gone: lock back, nothing listed
+        // a record that is gone: lock back, a rest in memory only
         let (m, c, cfg, work2) = setup(&z);
         m.answer("GET /v1/objects/rec", 404, r#"{"error_id":"object.not_found"}"#, false);
         assert!(matches!(run_one(&c, &cfg, &work2, &job()), Outcome::Skipped(_)));
-        assert!(released(&m, "lk") && cfg.skip.len() == 0);
+        assert!(released(&m, "lk") && cfg.skip.reason("rec") == Some(Reason::Gone));
         // the probe at the next start reads the archive the listed record names
         let d = work.join("probe");
         std::fs::create_dir_all(&d).unwrap();
-        let s = SkipList::open(&d, "@dms:needsUnpack", "unpack", Some("fp"));
+        let s = SkipList::open_records(&d, "@dms:needsUnpack", "unpack", Some("fp"));
         s.add("rec", Reason::Frozen);
         let (m, c, _, work3) = setup(&z);
-        let s = SkipList::open(&d, "@dms:needsUnpack", "unpack", Some("fp"));
+        let s = SkipList::open_records(&d, "@dms:needsUnpack", "unpack", Some("fp"));
         s.probe_records(&c);
         assert!(m.log().iter().any(|l| l.starts_with("GET /v1/objects/arc ")), "{:?}", m.log());
         // a file of an earlier build (ids of archives, no format): all entries go, nothing read
         let file = std::fs::read_dir(&d).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("skip-")).unwrap().path();
         std::fs::write(&file, format!(r#"{{"fingerprint":"fp","entries":{{"arc":{{"reason":"frozen","at":{}}}}}}}"#, SystemNow::secs())).unwrap();
         let (m, c, _, work4) = setup(&z);
-        let s = SkipList::open(&d, "@dms:needsUnpack", "unpack", Some("fp"));
+        let s = SkipList::open_records(&d, "@dms:needsUnpack", "unpack", Some("fp"));
         s.probe_records(&c);
         assert_eq!((s.len(), m.log().len()), (0, 0));
         for w in [work, work2, work3, work4] {
@@ -1291,7 +1331,7 @@ mod tests {
         let (m, c, cfg, work) = setup(&z);
         let d = work.join("list");
         std::fs::create_dir_all(&d).unwrap();
-        let cfg = UnpackConfig { skip: std::sync::Arc::new(SkipList::open(&d, "@dms:needsUnpack", "unpack", Some("fp"))), ..cfg };
+        let cfg = UnpackConfig { skip: std::sync::Arc::new(SkipList::open_records(&d, "@dms:needsUnpack", "unpack", Some("fp"))), ..cfg };
         m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.unpack_stale","params":{"id":"arc"}}"#, false);
         let (o, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &job()));
         assert!(resting(&o), "{o:?}");
@@ -1346,24 +1386,42 @@ mod tests {
     #[test]
     fn stale_after_parts_and_on_the_finish() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        // the first group taken writes the finish in advance (seen when the
+        // second is refused with lock.held, which leaves it)
+        let (m, c, cfg, work) = setup(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"},{"path":"b.txt","id":"p2"}]}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"lock.held"}"#);
+        assert!(resting(&run_one(&c, &cfg, &work, &job())));
+        assert!(kept(&work, "rec").exists());
+        drop_pending(&work, "rec");
+        // with dms.unpack_stale instead, it goes
         let (m, c, cfg, work) = setup(&z);
         m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"},{"path":"b.txt","id":"p2"}]}"#);
         m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.unpack_stale"}"#);
-        assert!(resting(&run_one(&c, &cfg, &work, &job())));
+        let (o, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &job()));
+        assert!(resting(&o));
+        assert_eq!(said, ["unpack: ticket forgotten: dms:addParts dms.unpack_stale; 1 bytes"]);
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty(), "no finish");
         assert!(released(&m, "lk") && !kept(&work, "rec").exists());
+        no_tickets(&m, &work);
         // a restart after it: nothing kept, nothing locked or sent
         let before = m.log().len();
         replay_pending(&c, &cfg, &work);
         assert_eq!(m.log().len(), before);
-        // on the finish: once, nothing kept, not failed, resting
+        // on the finish: once, nothing kept, not failed, resting (a finish
+        // that does not get through is kept: the control)
         let (m, c, cfg, work2) = setup(&z);
-        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+        taken(&m);
+        m.answer("POST /v1/modules/dms/ops/finishUnpack", 503, r#"{"error_id":"core.unavailable"}"#, false);
+        assert!(matches!(run_one(&c, &cfg, &work2, &job()), Outcome::Infra(_)));
+        assert!(kept(&work2, "rec").exists());
+        let before = m.bodies("POST /v1/modules/dms/ops/finishUnpack").len();
         m.answer("POST /v1/modules/dms/ops/finishUnpack", 409, r#"{"error_id":"dms.unpack_stale"}"#, false);
         let o = run_one(&c, &cfg, &work2, &job());
         assert!(resting(&o), "{o:?}");
-        assert_eq!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").len(), 1);
+        assert_eq!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").len(), before + 1);
         assert!(released(&m, "lk") && !kept(&work2, "rec").exists());
+        no_tickets(&m, &work2);
         assert_eq!(cfg.skip.reason("rec"), Some(Reason::Stale));
         // on a kept finish: the file goes
         std::fs::create_dir_all(pending_dir(&work2)).unwrap();
@@ -1391,21 +1449,33 @@ mod tests {
             assert_eq!(uploads(&m), 2, "the second group is not uploaded");
             assert_eq!(m.bodies("POST /v1/modules/dms/ops/addParts").len(), 1);
             assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
-            assert!(released(&m, "lk") && !kept(&work, "rec").exists() && cfg.skip.len() == 0);
+            // an unknown mark may leave the record in a lagging filter: a short rest
+            let rest = if mark == "x_new" { Some(Reason::Gone) } else { None };
+            assert!(released(&m, "lk") && !kept(&work, "rec").exists());
+            assert_eq!((cfg.skip.reason("rec"), cfg.skip.len()), (rest, rest.iter().count()));
+            no_tickets(&m, &work);
             let _ = std::fs::remove_dir_all(&work);
-            // on the finish: done, whatever was sent before
+            // on the finish: done, whatever was sent before; the finish kept
+            // after parts (control: a finish not through) goes
             let (m, c, cfg, work) = setup(&z);
-            m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+            taken(&m);
+            m.answer("POST /v1/modules/dms/ops/finishUnpack", 503, r#"{"error_id":"core.unavailable"}"#, false);
+            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Infra(_)));
+            assert!(kept(&work, "rec").exists());
+            let before = m.bodies("POST /v1/modules/dms/ops/finishUnpack").len();
             m.answer("POST /v1/modules/dms/ops/finishUnpack", 200, &format!(r#"{{"id":"arc","done":"{mark}"}}"#), false);
             assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
-            assert_eq!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").len(), 1);
-            assert!(!kept(&work, "rec").exists() && cfg.skip.len() == 0);
+            assert_eq!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").len(), before + 1);
+            assert!(!kept(&work, "rec").exists());
+            assert_eq!(cfg.skip.reason("rec"), rest);
+            no_tickets(&m, &work);
+            let cfg = UnpackConfig { skip: Default::default(), ..cfg };
             // on a kept finish: the file goes
             std::fs::create_dir_all(pending_dir(&work)).unwrap();
             std::fs::write(kept(&work, "rec"), json!({"id": "arc", "outcome": "ok"}).to_string()).unwrap();
             m.answer("POST /v1/locks", 200, r#"{"lock":"lk3","objects":["rec"]}"#, false);
             replay_pending(&c, &cfg, &work);
-            assert!(!kept(&work, "rec").exists() && cfg.skip.len() == 0);
+            assert!(!kept(&work, "rec").exists() && cfg.skip.len() == 0, "no entry from a kept finish");
             let _ = std::fs::remove_dir_all(&work);
         }
         // dms.no_content on the parts op: as gone
@@ -1416,7 +1486,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work);
         // and on the finish: no second finish without contents
         let (m, c, cfg, work) = setup(&z);
-        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+        taken(&m);
         m.answer("POST /v1/modules/dms/ops/finishUnpack", 422, r#"{"error_id":"dms.no_content"}"#, false);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").len(), 1);
@@ -1506,7 +1576,7 @@ mod tests {
         let (m, c, mut cfg, work) = setup(&z);
         cfg.limits.max_entries = 3;
         above(&m, (200, r#"{"id":"up1","parts":[{"attributes":{"documentId":"p1","unpackOutcome":"ok","unpackParts":2}}]}"#));
-        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+        taken(&m);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(json_bodies(&m, "POST /v1/modules/dms/ops/addParts")[0]["parts"].as_array().unwrap().len(), 1);
         assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/objects/p1 ")), "attached types are not read");
@@ -1515,7 +1585,7 @@ mod tests {
         let (m, c, mut cfg, work) = setup(&z);
         cfg.limits.max_entries = 3;
         above(&m, (404, r#"{"error_id":"object.not_found"}"#));
-        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+        taken(&m);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(json_bodies(&m, "POST /v1/modules/dms/ops/addParts")[0]["parts"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&work);
@@ -1538,7 +1608,7 @@ mod tests {
         m.queue("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"arc","references":{"containerOf":["p1"]}}]}"#);
         m.queue("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"p1","references":{"unpackRecord":["up1"]}}]}"#);
         m.answer("GET /v1/objects/up1", 200, r#"{"id":"up1","parts":[{"attributes":{"unpackOutcome":"ok","unpackParts":1,"unpackTreeParts":4,"unpackTreeBytes":10}}]}"#, false);
-        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+        taken(&m);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(json_bodies(&m, "POST /v1/modules/dms/ops/addParts")[0]["parts"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&work);
@@ -1553,7 +1623,7 @@ mod tests {
         let (m, c, mut cfg, work) = setup(&z);
         cfg.container_of_end = "containerOf".into();
         m.queue("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"arc","references":{"container":["p1"],"containerOf":["px"]}}]}"#);
-        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+        taken(&m);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(json_bodies(&m, "POST /v1/objects/batch")[1]["ids"], json!(["p1"]));
         let _ = std::fs::remove_dir_all(&work);
@@ -1562,7 +1632,7 @@ mod tests {
         cfg.container_of_end = "looseOf".into();
         m.queue("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"arc","references":{"looseOf":["p1"]}}]}"#);
         m.queue("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"p1","references":{"containerOf":["p0"]}}]}"#);
-        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[]}"#, false);
+        taken(&m);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(json_bodies(&m, "POST /v1/objects/batch").len(), 2, "p0 is not followed under another name");
         let _ = std::fs::remove_dir_all(&work);
@@ -1636,7 +1706,10 @@ mod tests {
         m.answer("GET /v1/objects/hm1", 200, &rec_body("hm1", "arc"), false);
         m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","content":{{"size":{},"sha256":"{}"}}}}"#, z.len(), "ab".repeat(32)), false);
         for n in 1..=3 {
-            assert!(matches!(run_one(&c, &cfg, &work, &grant("hm1")), Outcome::Infra(_)));
+            let o = run_one(&c, &cfg, &work, &grant("hm1"));
+            // the line names the size and the count
+            let want = format!("downloaded with another hash than read ({} bytes; {n} in a row)", z.len());
+            assert!(matches!(&o, Outcome::Infra(m) if m.contains(&want)), "{o:?}");
             assert_eq!(cfg.skip.reason("hm1"), if n < 3 { None } else { Some(Reason::HashMismatch) }, "{n}");
         }
         assert!(!m.log().iter().any(|l| l.contains("/ops/") || l.starts_with("POST /upload/")));
@@ -1778,11 +1851,15 @@ mod tests {
         std::fs::write(kept(&work, "rec5"), body.to_string()).unwrap();
         let (m5, c5, _, _) = setup(&z);
         m5.answer("POST /v1/locks", 500, r#"{"error_id":"server.error"}"#, false);
-        for _ in 0..5 {
+        replay_pending(&c5, &cfg, &work);
+        // the client repeats a 500 itself: count the requests of one try
+        let one_try = m5.bodies("POST /v1/locks").len();
+        for _ in 0..4 {
             replay_pending(&c5, &cfg, &work);
         }
         assert!(kept(&work, "rec5").exists() && m5.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
         assert_eq!(LOCK_LINES.said("rec5"), 1);
+        assert_eq!(m5.bodies("POST /v1/locks").len(), one_try, "one try per file in a minute");
         let _ = std::fs::remove_file(kept(&work, "rec5"));
         // While parts go out, an interrupted finish is kept; a finish that
         // got through removes it.
@@ -1907,6 +1984,44 @@ mod tests {
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(m.bodies("POST /v1/modules/dms/ops/addParts").len(), 2);
         assert!(!m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/")));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn an_archive_without_a_valid_hash_or_a_bad_document_id_is_listed() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        for content in [r#"{"size":9}"#, r#"{"size":9,"sha256":"xyz"}"#] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","content":{content}}}"#), false);
+            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)));
+            assert!(!m.log().iter().any(|l| l.contains("/content") || l.contains("/ops/") || l.contains("/objects/batch")), "{:?}", m.log());
+            assert!(released(&m, "lk"));
+            assert_eq!(cfg.skip.reason("rec"), Some(Reason::DocumentUnreadable));
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        // documentId there, but no object id: listed, the drone goes on
+        let (m, c, cfg, work) = setup(&z);
+        m.answer("GET /v1/objects/rec", 200, r#"{"id":"rec","parts":[{"attributes":{"documentId":"../x"}}]}"#, false);
+        assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)));
+        assert!(released(&m, "lk") && !m.log().iter().any(|l| l.contains("/objects/arc")));
+        assert_eq!(cfg.skip.reason("rec"), Some(Reason::DocumentUnreadable));
+        let _ = std::fs::remove_dir_all(&work);
+        // a record that is gone rests a while, in memory
+        let (m, c, cfg, work) = setup(&z);
+        m.answer("GET /v1/objects/rec", 404, r#"{"error_id":"object.not_found"}"#, false);
+        assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)));
+        assert_eq!(cfg.skip.reason("rec"), Some(Reason::Gone));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn an_outermost_archive_not_unpacked_yet_is_waited_for() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.outermost_not_unpacked"}"#, false);
+        assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Infra(_)));
+        assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty(), "no failed finish");
+        assert!(released(&m, "lk"));
         let _ = std::fs::remove_dir_all(&work);
     }
 

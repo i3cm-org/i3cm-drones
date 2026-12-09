@@ -431,7 +431,7 @@ fn open_skip(client: &i3cm_core_client::Client, work: &std::path::Path, filter: 
 fn open_skip_records(client: &i3cm_core_client::Client, work: &std::path::Path, filter: &str, worker: &str) -> Arc<skip::SkipList> {
     std::fs::create_dir_all(work).unwrap_or_else(|e| die(&format!("work dir: {e}")));
     let me = DRONE_ME.get().and_then(|m| m.as_ref());
-    let s = skip::SkipList::open(work, filter, worker, skip::fingerprint(filter, worker, false, me).as_deref());
+    let s = skip::SkipList::open_records(work, filter, worker, skip::fingerprint(filter, worker, false, me).as_deref());
     s.probe_records(client);
     Arc::new(s)
 }

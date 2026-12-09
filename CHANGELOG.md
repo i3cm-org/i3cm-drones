@@ -21,8 +21,8 @@ All notable changes to this project are documented here. The format follows
 - **Kept finishes** live in `<out>/work/pending.unpack-rec/<record>.json` and are replayed under a
   lock on the record. The old directory `pending.unpack/` is left alone and named in a log line
   at start; let it run empty before the switch.
-- **Skip-list files carry `"format": 2`.** A file without it loses all its entries once at start
-  (its ids named documents, not records).
+- **The unpacker's skip-list file carries `"format": 2`.** Such a file without it loses all its
+  entries once at start (its ids named archives, not records). Other drones' files are unchanged.
 
 ### Added
 
@@ -37,11 +37,14 @@ All notable changes to this project are documented here. The format follows
   finish. `dms.unpack_stale` and `lock.held` let the record rest for 10 minutes in memory: the lock
   is freed, no `failed`, and resting records never count towards exit code 5.
 - The downloaded archive is checked against the `content.sha256` read before; a mismatch frees
-  the lock, and three in a row on one record list it for 4 hours. An archive that is gone or not
-  readable lists its record for 24 hours.
+  the lock, and three in a row on one record list it for 4 hours. An archive that is gone, not
+  readable or without a valid `content.sha256`, and a record whose `documentId` is no object id,
+  list the record for 24 hours; a gone record, and one settled with an unknown `done` mark, rest
+  for 10 minutes. A changed setup also drops the entries for unreadable archives.
+- `dms.outermost_not_unpacked` on `dms:addParts` is waited for like `dms.archive_waiting`.
 - The skip-list probe at start reads a listed record's archive through `documentId`.
-- A kept finish whose record is gone is deleted; other failures to lock it log once per file in 10
-  minutes.
+- A kept finish whose record is gone is deleted; after a try that did not get through it waits a
+  minute; failures to lock its record log once per file in 10 minutes.
 
 ## [0.2.0] - 2026-12-08
 
