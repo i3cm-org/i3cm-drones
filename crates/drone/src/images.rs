@@ -189,6 +189,130 @@ pub fn rename(md: &str, images: &[(String, Vec<u8>)]) -> (String, Vec<NamedImage
     (out, named.into_iter().map(|(_, n)| n).collect())
 }
 
+/// The factor between an image input and the pictures docling exports of
+/// it. Set from a test run of the tool image (see the manifest's tested
+/// version): docling never repeated the original, and its one cut-out kept
+/// the original's resolution, so 1.0. The rule stays as a guard.
+pub const DOCLING_IMAGE_SCALE: f64 = 1.0;
+
+/// Most pages of a TIFF looked at.
+const MAX_TIFF_PAGES: usize = 10_000;
+
+/// Width and height of a JPEG from its frame header (SOF), without decoding.
+fn jpeg_dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    if !b.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2;
+    while i + 4 <= b.len() {
+        if b[i] != 0xFF {
+            return None;
+        }
+        let m = b[i + 1];
+        // fill bytes, and markers without a length
+        if m == 0xFF {
+            i += 1;
+            continue;
+        }
+        if m == 0x01 || (0xD0..=0xD8).contains(&m) {
+            i += 2;
+            continue;
+        }
+        if m == 0xD9 || m == 0xDA {
+            return None;
+        }
+        let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        if len < 2 {
+            return None;
+        }
+        if (0xC0..=0xCF).contains(&m) && ![0xC4, 0xC8, 0xCC].contains(&m) {
+            let f = b.get(i + 4..i + 9)?;
+            let (h, w) = (u16::from_be_bytes([f[1], f[2]]) as u32, u16::from_be_bytes([f[3], f[4]]) as u32);
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// Width and height of an image from its header: a JPEG from its frame
+/// header, PNG, GIF, WebP, BMP and TIFF through the decoder's header.
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_dimensions(bytes);
+    }
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok().filter(|(w, h)| *w > 0 && *h > 0)
+}
+
+fn tiff_decoder(path: &std::path::Path) -> Option<tiff::decoder::Decoder<std::io::BufReader<std::fs::File>>> {
+    tiff::decoder::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?)).ok()
+}
+
+/// Pixel sizes of each page of a TIFF; `None` when it cannot be read.
+fn tiff_page_dimensions(path: &std::path::Path) -> Option<Vec<(u32, u32)>> {
+    let mut d = tiff_decoder(path)?;
+    let mut out = Vec::new();
+    loop {
+        out.push(d.dimensions().ok()?);
+        if !d.more_images() || out.len() >= MAX_TIFF_PAGES {
+            return Some(out);
+        }
+        d.next_image().ok()?;
+    }
+}
+
+/// Pages of a TIFF; `None` when they cannot be counted.
+pub fn tiff_pages(path: &std::path::Path) -> Option<u32> {
+    tiff_page_dimensions(path).map(|p| p.len() as u32)
+}
+
+/// Pixel sizes of the pages of an image file: each page of a TIFF, the one
+/// page of any other type; `None` when they cannot be read.
+pub fn page_dimensions(path: &std::path::Path, ext: &str) -> Option<Vec<(u32, u32)>> {
+    if ext == "tif" || ext == "tiff" {
+        return tiff_page_dimensions(path);
+    }
+    // A JPEG's frame header may stand behind large metadata: 16 MiB at most.
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, 16 << 20), &mut head).ok()?;
+    if head.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_dimensions(&head).map(|d| vec![d]);
+    }
+    let d = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()?;
+    Some(vec![d])
+}
+
+/// Whether an image of `img` pixels only repeats a page of `page` pixels
+/// that a tool rendered at `scale`: the aspect ratio within 2 %, both sides
+/// at least 90 % of the page's times the factor.
+pub fn repeats_page(img: (u32, u32), page: (u32, u32), scale: f64) -> bool {
+    let (w, h, pw, ph) = (img.0 as f64, img.1 as f64, page.0 as f64, page.1 as f64);
+    if w == 0.0 || h == 0.0 || pw == 0.0 || ph == 0.0 {
+        return false;
+    }
+    ((w / h) / (pw / ph) - 1.0).abs() <= 0.02 && w >= 0.9 * pw * scale && h >= 0.9 * ph * scale
+}
+
+/// Takes out of `images` every image that only repeats a page of the
+/// original (`pages`, see [`repeats_page`]); gives back their paths.
+pub fn drop_repeats(images: &mut Vec<(String, Vec<u8>)>, pages: &[(u32, u32)], scale: f64) -> Vec<String> {
+    let mut gone = Vec::new();
+    images.retain(|(p, b)| {
+        let repeat = dimensions(b).is_some_and(|d| pages.iter().any(|pg| repeats_page(d, *pg, scale)));
+        if repeat {
+            gone.push(p.clone());
+        }
+        !repeat
+    });
+    gone
+}
+
+/// Whether a target in `md` names one of `paths` (as written, or with `%20`).
+pub fn names_one_of(target: &str, paths: &[String]) -> bool {
+    let decoded = target.replace("%20", " ");
+    paths.iter().any(|p| p == target || *p == decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

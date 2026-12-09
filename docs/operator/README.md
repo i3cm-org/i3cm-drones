@@ -20,18 +20,21 @@ are created by a tenant administrator ([../tenant-admin/README.md](../tenant-adm
 | drone | `ghcr.io/i3cm-org/i3cm-drone` | the tool network, and a way to the core (directly or through the relay) | its data volume (`--out`), its token file, secrets if any |
 | egress / relay (optional) | `ghcr.io/i3cm-org/i3cm-drone` with entrypoint `/i3cm/i3cm-egress` | the drone network and the outside | none |
 
-One drone serves one tool family (`--worker`) on one filter. Each `--runner` is one thread of the
+One drone serves one tool family (`--worker`) on its filters (`--filter`, in their order of
+priority; the docling drone has three). Each `--runner` is one thread of the
 drone, and a runner runs one task at a time: for more throughput, start more tool containers and
 name each with its own `--runner`. The drone keeps its work directory in `--out` (downloads,
 results, the SMTP journal, unfinished unpack finishes): give every drone its own data volume.
 
 ## A drone with a tool, step by step
 
-The example runs an OCR drone. Names in angle brackets are yours.
+The example runs the docling drone. Names in angle brackets are yours. The textlayer drone is set
+up the same way, with the OCRmyPDF image as its tool (`docker.io/jbarlow83/ocrmypdf:v17.14.2`, for
+its pdfminer), `--filter @dms:needsMdTextLayer --worker textlayer`.
 
 ```sh
 # 1. An internal network for the tool: no way out, no published port.
-docker network create --internal i3cm-tools-ocr
+docker network create --internal i3cm-tools-docling
 
 # 2. The runner as a read-only volume, filled once from the drone image.
 #    The volume must be new and empty, so it takes over the owner of /target.
@@ -39,24 +42,25 @@ docker run --rm --network none --entrypoint /i3cm/i3cm-runner \
   -v i3cm-runner:/target ghcr.io/i3cm-org/i3cm-drone:<tag> install /target
 
 # 3. The official tool image, unchanged, with the runner as entrypoint.
-docker run -d --name ocrmypdf-1 --network i3cm-tools-ocr --user 0:0 \
+docker run -d --name docling-1 --network i3cm-tools-docling --user 0:0 \
   --entrypoint /i3cm/i3cm-runner -v i3cm-runner:/i3cm:ro \
   --tmpfs /work:size=3g,mode=711 -e I3CM_RUNNER_SPOOL=/work/spool \
-  docker.io/jbarlow83/ocrmypdf:v17.14.2
+  ghcr.io/docling-project/docling-serve-cpu:v1.40.0
 
 # 4. The drone: token file owned by uid 10001, mode 600 or 400.
-docker run -d --name drone-ocr --network i3cm-tools-ocr \
-  -v drone-ocr-data:/data -v /srv/i3cm/ocr.token:/run/secrets/token:ro \
+docker run -d --name drone-docling --network i3cm-tools-docling \
+  -v drone-docling-data:/data -v /srv/i3cm/docling.token:/run/secrets/token:ro \
   ghcr.io/i3cm-org/i3cm-drone:<tag> \
   --core https://i3cm.example --token-file /run/secrets/token \
-  --filter @dms:needsMdOcr --worker ocrmypdf --runner ocrmypdf-1:8700,ocrmypdf-1:8701 --out /data
-docker network connect <network that reaches the core> drone-ocr
+  --filter @dms:needsMdDocling --filter @dms:needsMdDoclingAfter --filter @dms:needsMdDoclingBacklog \
+  --worker docling --runner docling-1:8700,docling-1:8701 --out /data
+docker network connect <network that reaches the core> drone-docling
 ```
 
 The drone logs one line per object to stderr (`core: <id>: rendered ok (try 1)`). With nothing to
-do it long-polls the filter's events. It ends at once on SIGTERM.
+do it long-polls the first filter's events. It ends at once on SIGTERM.
 
-`deploy/compose.example.yml` shows the tool side for `ocrmypdf`, `docling` and `convert` in one
+`deploy/compose.example.yml` shows the tool side for `docling` and `convert` in one
 internal network: the official images unchanged, the runner mounted read-only from `./bin` and set
 as entrypoint, `user: "0:0"`, `/work` as `tmpfs` with `mode=711`, no published ports. It defines
 no drone service; add one per tool family as in step 4.

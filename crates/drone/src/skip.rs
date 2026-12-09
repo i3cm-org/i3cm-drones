@@ -2,8 +2,10 @@
 //!
 //! An object goes on the list when it is frozen and the drone would create
 //! parts or images for it, when its texts are refused for lack of the right
-//! `derive`, when `ticket.invalid` came twice in a row on it, or when the key
-//! of its render stays taken. No upload and no operation is made for a listed
+//! `derive`, when `ticket.invalid` came twice in a row on it, when the key
+//! of its render stays taken, and on the ladder when the document of a
+//! record cannot be read, its content keeps changing or differs from its
+//! hash, or the module refuses to replace its earlier images. No upload and no operation is made for a listed
 //! object; its lock is held until the round ends (so the filter hands out the
 //! objects behind it) and then freed, as with cooling objects.
 //!
@@ -13,8 +15,11 @@
 //! reason, time; never a ticket) and is read at start, so a restart does not
 //! upload again. Entries end after 24 hours, the passing reasons
 //! (`ticket.invalid` twice, key taken) after 4. "Derive missing" is kept in
-//! memory only. The file carries a fingerprint of the setup (filter, worker,
-//! the frozen switch, the drone account's profiles); when it differs at
+//! memory only. The file names its format (2: the entries of the ladder are
+//! work records, not documents); a file without it or with another one
+//! loses all its entries at start. It carries a fingerprint of the setup
+//! (the filters, worker, the frozen switch where it has an effect, the drone
+//! account's profiles); when it differs at
 //! start, the entries for frozen objects go. When the drone's entry could not
 //! be read at start, nothing is compared: the entries and the stored
 //! fingerprint stay.
@@ -64,13 +69,30 @@ pub enum Reason {
     TicketInvalid,
     /// The render's key stays taken (`idempotency.conflict` twice).
     KeyTaken,
+    /// The document a record names is gone, cannot be read or has no
+    /// valid content hash.
+    Unreadable,
+    /// The content changed under the render three times in a row
+    /// (`dms.content_changed`, `version.changed`).
+    ContentChanging,
+    /// The content downloaded did not match the hash read three times in a row.
+    HashDiffers,
+    /// An object of a filter of another module names no document.
+    NoRecord,
+    /// An image of the document's earlier `md` is bound twice (`dms.bad_binding`).
+    BindingTwice,
+    /// The document has too many images of an earlier `md` (`dms.too_many_images`).
+    TooManyImages,
+    /// `dms:render` refused the record three times in a row without a way
+    /// of its own, or the record could not be prepared as often.
+    Refused,
 }
 
 impl Reason {
     fn life(self) -> u64 {
         match self {
-            Reason::Frozen | Reason::NoDerive => DAY,
-            Reason::TicketInvalid | Reason::KeyTaken => PASSING,
+            Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
+            Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
         }
     }
 
@@ -78,9 +100,16 @@ impl Reason {
     pub fn hint(self) -> &'static str {
         match self {
             Reason::Frozen => "frozen (the module's filter probably lacks _frozen)",
-            Reason::NoDerive => "texts refused on frozen objects (the profile probably lacks derive)",
+            Reason::NoDerive => "texts refused (the profile probably lacks derive on the document or write on the record)",
             Reason::TicketInvalid => "ticket.invalid twice",
             Reason::KeyTaken => "render key taken",
+            Reason::Unreadable => "document deleted or not readable",
+            Reason::ContentChanging => "content keeps changing",
+            Reason::HashDiffers => "content differs from its hash",
+            Reason::NoRecord => "no record (no documentId)",
+            Reason::BindingTwice => "an image bound twice",
+            Reason::TooManyImages => "too many images of an earlier md",
+            Reason::Refused => "refused three times in a row",
         }
     }
 }
@@ -91,8 +120,14 @@ struct Entry {
     at: u64,
 }
 
+/// The file's format: 2 since its entries are ids of work records. A file
+/// without it, or with another one, loses all its entries at start.
+pub const FORMAT: u32 = 2;
+
 #[derive(Default, Serialize, Deserialize)]
 struct File {
+    #[serde(default)]
+    format: u32,
     fingerprint: String,
     entries: BTreeMap<String, Entry>,
 }
@@ -181,6 +216,14 @@ impl SkipList {
         let mut kept = fingerprint.map(String::from);
         match std::fs::read(&read_from) {
             Ok(b) => match serde_json::from_slice::<File>(&b) {
+                Ok(f) if f.format != FORMAT => {
+                    if !f.entries.is_empty() {
+                        eprintln!("skip list {}: format {} is not {FORMAT}; its {} entries dropped", path.display(), f.format, f.entries.len());
+                    }
+                    if fingerprint.is_none() {
+                        kept = Some(f.fingerprint.clone());
+                    }
+                }
                 Ok(f) => {
                     let same = !migrated && fingerprint.is_none_or(|fp| f.fingerprint == fp);
                     if fingerprint.is_none() {
@@ -296,6 +339,7 @@ impl SkipList {
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let f = File {
+            format: FORMAT,
             fingerprint: self.fingerprint.clone(),
             entries: self.entries.lock().unwrap().iter().filter(|(_, e)| e.reason != Reason::NoDerive).map(|(k, e)| (k.clone(), *e)).collect(),
         };
@@ -403,7 +447,7 @@ mod tests {
         // a file under the older name is taken over once; frozen entries go
         let old = d.join(old_file_name("@dms:x"));
         let at = now();
-        std::fs::write(&old, format!(r#"{{"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"f":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
+        std::fs::write(&old, format!(r#"{{"format":2,"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"f":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
         let s = SkipList::open(&d, "@dms:x", "w", Some("fp"));
         assert_eq!((s.reason("k"), s.reason("f")), (Some(Reason::KeyTaken), None));
         assert!(old.exists() && d.join(file_name("@dms:x", "w")).exists(), "the old file stays");
@@ -458,6 +502,28 @@ mod tests {
         m.answer("GET /v1/objects/p2", 404, r#"{"error_id":"object.not_found"}"#, false);
         s.probe(&c, false);
         assert_eq!((s.reason("p1"), s.reason("p2"), s.reason("p3")), (None, None, Some(Reason::TicketInvalid)));
+    }
+
+    #[test]
+    fn a_file_of_another_format_loses_all_entries() {
+        let d = dir("format");
+        let (f, w) = ("@dms:needsMdDocling", "docling");
+        let file = d.join(file_name(f, w));
+        let at = now();
+        for head in ["", r#""format":1,"#] {
+            std::fs::write(&file, format!(r#"{{{head}"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"t":{{"reason":"ticket_invalid","at":{at}}}}}}}"#)).unwrap();
+            let s = SkipList::open(&d, f, w, Some("fp"));
+            assert_eq!(s.len(), 0, "{head:?}: every entry goes, also key taken");
+            let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(back["format"], 2, "the file is written anew with the format");
+        }
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        s.add("u", Reason::Unreadable);
+        s.add("h", Reason::HashDiffers);
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        assert_eq!((s.reason("u"), s.reason("h")), (Some(Reason::Unreadable), Some(Reason::HashDiffers)));
+        assert_eq!((Reason::HashDiffers.life(), Reason::ContentChanging.life(), Reason::Unreadable.life(), Reason::BindingTwice.life(), Reason::TooManyImages.life(), Reason::NoRecord.life()), (PASSING, PASSING, DAY, DAY, DAY, DAY));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

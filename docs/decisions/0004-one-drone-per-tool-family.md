@@ -18,6 +18,11 @@ every document.
 3. A drone reports each result with an outcome (`ok`, `poor`, `empty`, `skipped`, `failed`);
    dms moves the document to the next filter or ends.
 
+Note (2026-12-09): dms 0.5 has no OCR rung and no `needsMdOcr`; images and scans go to docling.
+A drone may now work through several filters of its family in their order of priority (docling:
+`needsMdDocling`, `needsMdDoclingAfter`, `needsMdDoclingBacklog`); it still knows its rung, not
+the ladder.
+
 ## Alternatives considered
 
 - **One drone that walks the whole ladder:** it would need every tool at once, duplicate the
