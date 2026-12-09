@@ -24,12 +24,17 @@
 //! * **A wait before the end.** When no token is accepted and the file
 //!   holds nothing new, one thread reads the file again after 1, 2, 4, 8 and
 //!   then every 15 s, for at most [`WAIT`] (`I3CM_TOKEN_WAIT`, seconds), while
-//!   the other calls wait for its outcome (no new work, no lock renewals).
+//!   the other calls wait for its outcome (no new work); lock renewals and
+//!   releases do not wait but fail as infrastructure errors. A token taken
+//!   meanwhile (by the timer, say) wakes the waiting thread at once. A drone
+//!   cuts the wait to half its lock time ([`Client::limit_wait`]); a call
+//!   whose lock ran out during a wait gets an infrastructure error.
 //!   `auth.invalid_token` waits only during a token change (a previous token
 //!   held, or a new one taken from the file in the last 10 minutes);
-//!   otherwise it is handed on at once, as before. After the wait the call
-//!   gets its refusal, [`no_token`] turns true and the program ends with
-//!   [`EXIT_NO_TOKEN`].
+//!   otherwise it is handed on at once, as before, except on the first
+//!   request ever answered with this token: then the program ends at once.
+//!   After the wait the call gets its refusal, [`no_token`] turns true and
+//!   the program ends with [`EXIT_NO_TOKEN`].
 //!
 //! Upload-token refusals (`upload.*`) are the kernel client's own business
 //! and change nothing here. Log lines name every change, confirmation and
@@ -41,8 +46,8 @@ use std::fmt;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 /// How often the timer reads the token file.
@@ -51,6 +56,9 @@ pub const TICK: Duration = Duration::from_secs(60);
 pub const WAIT: Duration = Duration::from_secs(120);
 /// The first pause of that wait; the pauses are 1, 2, 4, 8 and then 15 times it.
 pub const PAUSE: Duration = Duration::from_secs(1);
+/// A tick longer than this draws a warning: a provisional token expires
+/// 10 minutes after it was issued.
+pub const LONGEST_TICK: Duration = Duration::from_secs(600);
 /// A token taken from the file this recently still counts as a change:
 /// `auth.invalid_token` then waits for the file like a revoked token.
 pub const CHANGE_WINDOW: Duration = Duration::from_secs(600);
@@ -81,15 +89,41 @@ pub struct Settings {
 impl Settings {
     /// [`TICK`] and [`WAIT`], or `I3CM_TOKEN_TICK` and `I3CM_TOKEN_WAIT`
     /// (whole seconds; the tick at least 1); the name of the program from argv.
+    /// A value that is no whole number, out of range or unusual gets a log line.
     pub fn from_env() -> Settings {
-        let secs = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let who = std::env::args().next().and_then(|a| Path::new(&a).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "i3cm".into());
-        Settings {
-            tick: secs("I3CM_TOKEN_TICK").map(|s| Duration::from_secs(s.max(1))).unwrap_or(TICK),
-            wait: secs("I3CM_TOKEN_WAIT").map(Duration::from_secs).unwrap_or(WAIT),
-            pause: PAUSE,
-            who,
+        Settings::from_values(&who, std::env::var("I3CM_TOKEN_TICK").ok().as_deref(), std::env::var("I3CM_TOKEN_WAIT").ok().as_deref(), &mut |m| eprintln!("{who}: token: {m}"))
+    }
+
+    /// The settings from the two values as they stand in the environment;
+    /// `say` gets the log lines.
+    pub fn from_values(who: &str, tick: Option<&str>, wait: Option<&str>, say: &mut dyn FnMut(&str)) -> Settings {
+        let mut secs = |k: &str, v: Option<&str>| match v.map(|v| (v, v.trim().parse::<u64>())) {
+            None => None,
+            Some((_, Ok(n))) => Some(n),
+            Some((v, Err(_))) => {
+                say(&format!("{k}={v:?} is no whole number of seconds; the default is used"));
+                None
+            }
+        };
+        let tick = secs("I3CM_TOKEN_TICK", tick);
+        let wait = secs("I3CM_TOKEN_WAIT", wait);
+        let tick = match tick {
+            Some(0) => {
+                say("I3CM_TOKEN_TICK=0 is too short; 1 s is used");
+                Duration::from_secs(1)
+            }
+            Some(n) => Duration::from_secs(n),
+            None => TICK,
+        };
+        if tick > LONGEST_TICK {
+            say(&format!("I3CM_TOKEN_TICK={} s is longer than {} s: a provisional token may expire before it is confirmed", tick.as_secs(), LONGEST_TICK.as_secs()));
         }
+        let wait = wait.map(Duration::from_secs).unwrap_or(WAIT);
+        if wait.is_zero() {
+            say("I3CM_TOKEN_WAIT=0: no wait for a new token file once no token is accepted");
+        }
+        Settings { tick, wait, pause: PAUSE, who: who.to_string() }
     }
 
     /// The pause after `n` reads while waiting for the file.
@@ -115,6 +149,13 @@ struct Watch {
     waiting: AtomicBool,
     /// No token is accepted any more.
     dead: AtomicBool,
+    /// The core answered a request with the bearer token at least once.
+    answered: AtomicBool,
+    /// The wait for a new token file, in milliseconds (see [`Client::limit_wait`]).
+    wait_ms: AtomicU64,
+    /// Rung when the token changes, so the waiting thread need not sleep out its pause.
+    bell: Mutex<()>,
+    ring: Condvar,
     timer: std::sync::Once,
     /// Last log line of a failed confirmation and of an unusable file.
     quiet: Mutex<[Option<Instant>; 2]>,
@@ -149,6 +190,30 @@ impl Watch {
         }
     }
 
+    fn wait(&self) -> Duration {
+        Duration::from_millis(self.wait_ms.load(Ordering::Relaxed))
+    }
+
+    /// Wakes a thread that waits for a new token.
+    fn ring_bell(&self) {
+        let _g = lock(&self.bell);
+        self.ring.notify_all();
+    }
+
+    /// Sleeps for `d` or until the token changes from `generation`.
+    fn nap(&self, c: &Core, generation: u64, d: Duration) {
+        let g = lock(&self.bell);
+        let _ = self.ring.wait_timeout_while(g, d, |_| c.token_generation() == generation);
+    }
+
+    /// Notes that the core took the bearer token (an answer or a refusal of
+    /// the request itself, not of the token).
+    fn note<T>(&self, r: &Result<T, Error>) {
+        if matches!(r, Ok(_) | Err(Error::Refused { .. })) {
+            self.answered.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn changed_recently(&self) -> bool {
         lock(&self.taken_at).is_some_and(|t| t.elapsed() < CHANGE_WINDOW)
     }
@@ -159,6 +224,7 @@ impl Watch {
             Ok(Reload::Taken) => {
                 *lock(&self.taken_at) = Some(Instant::now());
                 self.say(&format!("took a new token from the token file (change {})", c.token_generation()));
+                self.ring_bell();
                 true
             }
             Ok(Reload::Unchanged) | Ok(Reload::Refused) => false,
@@ -180,6 +246,7 @@ impl Watch {
             }
             match c.confirm_token() {
                 Ok(TokenCheck::Confirmed) => {
+                    self.answered.store(true, Ordering::Relaxed);
                     lock(&self.quiet)[CONFIRM] = None;
                     self.say(&format!("new token confirmed, the previous one dropped (change {})", c.token_generation()));
                     return Ok(TokenCheck::Confirmed);
@@ -187,6 +254,7 @@ impl Watch {
                 Ok(TokenCheck::RolledBack) => {
                     lock(&self.quiet)[CONFIRM] = None;
                     self.say(&format!("the core refused the new token; back to the previous one (change {}), the refused one is not taken again", c.token_generation()));
+                    self.ring_bell();
                     return Ok(TokenCheck::RolledBack);
                 }
                 Ok(TokenCheck::Superseded) => {
@@ -225,6 +293,17 @@ impl Drop for Raised<'_> {
 fn lock_gone(e: &Error) -> bool {
     ["lock.expired", "lock.unknown"].contains(&e.error_id())
 }
+
+/// A result after this thread waited for a token: a lock that ran out
+/// meanwhile is an infrastructure error, not a refusal of the item.
+fn after_wait<T>(r: Result<T, Error>, waited: bool) -> Result<T, Error> {
+    match r {
+        Err(e) if waited && lock_gone(&e) => Err(Error::Infra(format!("lock ran out while waiting for a token ({e})"))),
+        r => r,
+    }
+}
+
+const WAITING: &str = "waiting for a new token file; the call is left for later";
 
 /// Whether a refusal waits for a new token file: revoked and expired
 /// always, `auth.invalid_token` only during a token change.
@@ -282,6 +361,7 @@ impl Client {
     /// timer ([`Client::start_timer`], [`Client::tick`]).
     pub fn watching(base: &str, path: &Path, set: Settings) -> std::io::Result<Client> {
         let core = Core::from_token_file(base, path)?;
+        let wait_ms = set.wait.as_millis() as u64;
         let watch = Watch {
             path: path.to_path_buf(),
             set,
@@ -289,6 +369,10 @@ impl Client {
             one_reads: Mutex::new(()),
             waiting: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
+            wait_ms: AtomicU64::new(wait_ms),
+            bell: Mutex::new(()),
+            ring: Condvar::new(),
             timer: std::sync::Once::new(),
             quiet: Mutex::new([None, None]),
             said: Mutex::new(Vec::new()),
@@ -361,29 +445,50 @@ impl Client {
         self.watch.as_ref().map(|w| lock(&w.said).clone()).unwrap_or_default()
     }
 
-    /// Runs `f`, recovering from a refused bearer token.
-    fn guarded<T>(&self, mut f: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
-        let Some(w) = &self.watch else { return f() };
-        if w.waiting.load(Ordering::Relaxed) {
-            // one thread waits for a new token file: no new work meanwhile
-            drop(lock(&w.one_reads));
-        }
-        let generation = self.core.token_generation();
-        match f() {
-            Err(e) if is_token_refusal(&e) => self.recover(w, generation, e, &mut f),
-            r => r,
+    /// Lowers the wait for a new token file to `max` (a drone passes half its
+    /// lock time, so a lock outlives the wait); one log line when it does.
+    pub fn limit_wait(&self, max: Duration) {
+        let Some(w) = &self.watch else { return };
+        if w.wait() > max {
+            w.wait_ms.store(max.as_millis() as u64, Ordering::Relaxed);
+            w.say(&format!("the wait for a new token file is cut to {} s, half the lock time", max.as_secs()));
         }
     }
 
-    fn recover<T>(&self, w: &Watch, mut generation: u64, mut err: Error, f: &mut dyn FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    /// Runs `f`, recovering from a refused bearer token. `fast`: a call that
+    /// must not wait for another thread's wait (lock renewal and release)
+    /// gives an infrastructure error instead.
+    fn guarded<T>(&self, fast: bool, mut f: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+        let Some(w) = &self.watch else { return f() };
+        let mut waited = false;
+        if w.waiting.load(Ordering::Relaxed) {
+            if fast {
+                return Err(Error::Infra(WAITING.into()));
+            }
+            // one thread waits for a new token file: no new work meanwhile
+            drop(lock(&w.one_reads));
+            waited = true;
+        }
+        let generation = self.core.token_generation();
+        let r = f();
+        w.note(&r);
+        match r {
+            Err(e) if is_token_refusal(&e) => self.recover(w, generation, e, waited, fast, &mut f),
+            r => after_wait(r, waited),
+        }
+    }
+
+    fn recover<T>(&self, w: &Watch, mut generation: u64, mut err: Error, mut waited: bool, fast: bool, f: &mut dyn FnMut() -> Result<T, Error>) -> Result<T, Error> {
         let c = &self.core;
         let in_change = c.token_pending() || w.changed_recently();
         // 1. another thread took another token meanwhile: repeat once
         if c.token_generation() != generation {
             generation = c.token_generation();
-            match f() {
+            let r = f();
+            w.note(&r);
+            match r {
                 Err(e) if is_token_refusal(&e) => err = e,
-                r => return r,
+                r => return after_wait(r, waited),
             }
         }
         // 2. a new token waits for its confirmation: decide it, then repeat once
@@ -395,111 +500,131 @@ impl Client {
                 }
             }
             generation = c.token_generation();
-            match f() {
+            let r = f();
+            w.note(&r);
+            match r {
                 Err(e) if is_token_refusal(&e) => err = e,
-                r => return r,
+                r => return after_wait(r, waited),
             }
         }
         // 3. read the file: one thread, the others wait for its outcome
-        let _one = lock(&w.one_reads);
+        let _one = match w.one_reads.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                if fast {
+                    return Err(Error::Infra(WAITING.into()));
+                }
+                waited = true;
+                lock(&w.one_reads)
+            }
+        };
         if w.dead.load(Ordering::Relaxed) {
             return Err(err);
         }
+        // nothing with this token was ever answered: a token the core does not know ends at once
+        let first = !w.answered.load(Ordering::Relaxed);
         let _waiting = Raised::new(&w.waiting);
         let start = Instant::now();
         let mut pauses = 0u32;
-        loop {
+        let why = loop {
             if w.read_file(c) {
                 // decided now, or left to the timer: the repeat carries the current token
                 let _ = w.confirm(c, true);
             }
             if c.token_generation() != generation {
                 generation = c.token_generation();
-                match f() {
+                let r = f();
+                w.note(&r);
+                match r {
                     Err(e) if is_token_refusal(&e) => err = e,
-                    Err(e) if pauses > 0 && lock_gone(&e) => return Err(Error::Infra(format!("lock ran out while waiting for a token ({e})"))),
-                    r => return r,
+                    r => return after_wait(r, waited),
                 }
             }
-            if !waits_for_file(&err, in_change || w.changed_recently()) {
+            let changing = in_change || w.changed_recently();
+            if first && err.error_id() == "auth.invalid_token" && !changing {
+                break "the core does not know the token of the first request";
+            }
+            if !waits_for_file(&err, changing) {
                 return Err(err);
             }
-            let left = w.set.wait.saturating_sub(start.elapsed());
+            let left = w.wait().saturating_sub(start.elapsed());
             if left.is_zero() {
-                break;
+                break "no token is accepted any more";
             }
             if pauses == 0 {
-                w.say(&format!("{}: waiting up to {} s for a new token in the token file, taking no new work", err.error_id(), w.set.wait.as_secs()));
+                w.say(&format!("{}: waiting up to {} s for a new token in the token file, taking no new work", err.error_id(), w.wait().as_secs()));
             }
-            std::thread::sleep(w.set.pause_after(pauses).min(left));
+            w.nap(c, generation, w.set.pause_after(pauses).min(left));
             pauses += 1;
-        }
+            waited = true;
+        };
         w.dead.store(true, Ordering::Relaxed);
         NO_TOKEN.store(true, Ordering::Relaxed);
-        w.say(&format!("no token is accepted any more ({}); ending with exit code {EXIT_NO_TOKEN}", err.error_id()));
+        w.say(&format!("{why} ({}); ending with exit code {EXIT_NO_TOKEN}", err.error_id()));
         Err(err)
     }
 
     // The kernel client's calls, each guarded.
 
     pub fn get(&self, path: &str) -> Result<Reply, Error> {
-        self.guarded(|| self.core.get(path))
+        self.guarded(false, || self.core.get(path))
     }
 
     pub fn post(&self, path: &str, body: &Value, key: Option<&str>) -> Result<Reply, Error> {
-        self.guarded(|| self.core.post(path, body, key))
+        self.guarded(false, || self.core.post(path, body, key))
     }
 
     pub fn delete(&self, path: &str) -> Result<Reply, Error> {
-        self.guarded(|| self.core.delete(path))
+        self.guarded(false, || self.core.delete(path))
     }
 
     pub fn module_op(&self, module: &str, op: &str, body: &Value, key: &str, lock: Option<(&str, bool)>) -> Result<Reply, Error> {
-        self.guarded(|| self.core.module_op(module, op, body, key, lock))
+        self.guarded(false, || self.core.module_op(module, op, body, key, lock))
     }
 
     pub fn upload(&self, path: &Path, sha256: &str, media_type: Option<&str>, filename: Option<&str>, resume: Option<&str>, on_open: &mut dyn FnMut(&str)) -> Result<Uploaded, Error> {
-        self.guarded(|| self.core.upload(path, sha256, media_type, filename, resume, &mut *on_open))
+        self.guarded(false, || self.core.upload(path, sha256, media_type, filename, resume, &mut *on_open))
     }
 
     pub fn content_ticket(&self, object: &str) -> Result<Uploaded, Error> {
-        self.guarded(|| self.core.content_ticket(object))
+        self.guarded(false, || self.core.content_ticket(object))
     }
 
     pub fn download(&self, object: &str, out: &mut dyn Write) -> Result<u64, Error> {
-        self.guarded(|| self.core.download(object, &mut *out))
+        self.guarded(false, || self.core.download(object, &mut *out))
     }
 
     pub fn download_text(&self, object: &str, text_type: &str, out: &mut dyn Write) -> Result<u64, Error> {
-        self.guarded(|| self.core.download_text(object, text_type, &mut *out))
+        self.guarded(false, || self.core.download_text(object, text_type, &mut *out))
     }
 
     pub fn drone_me(&self) -> Result<Value, Error> {
-        self.guarded(|| self.core.drone_me())
+        self.guarded(false, || self.core.drone_me())
     }
 
     pub fn worker_package(&self, name: &str) -> Result<WorkerPackage, Error> {
-        self.guarded(|| self.core.worker_package(name))
+        self.guarded(false, || self.core.worker_package(name))
     }
 
     pub fn lock_by_filter(&self, filter: &str, limit: u32, ttl_s: u32) -> Result<Vec<Granted>, Error> {
-        self.guarded(|| self.core.lock_by_filter(filter, limit, ttl_s))
+        self.guarded(false, || self.core.lock_by_filter(filter, limit, ttl_s))
     }
 
     pub fn lock_object(&self, object: &str, ttl_s: u32) -> Result<Vec<Granted>, Error> {
-        self.guarded(|| self.core.lock_object(object, ttl_s))
+        self.guarded(false, || self.core.lock_object(object, ttl_s))
     }
 
     pub fn refresh_lock(&self, lock: &str, ttl_s: u32) -> Result<(), Error> {
-        self.guarded(|| self.core.refresh_lock(lock, ttl_s))
+        self.guarded(true, || self.core.refresh_lock(lock, ttl_s))
     }
 
     pub fn release_lock(&self, lock: &str) -> Result<(), Error> {
-        self.guarded(|| self.core.release_lock(lock))
+        self.guarded(true, || self.core.release_lock(lock))
     }
 
     pub fn wait_events(&self, filter: &str, after: Option<&str>, wait_s: u32) -> Result<Events, Error> {
-        self.guarded(|| self.core.wait_events(filter, after, wait_s))
+        self.guarded(false, || self.core.wait_events(filter, after, wait_s))
     }
 }
 

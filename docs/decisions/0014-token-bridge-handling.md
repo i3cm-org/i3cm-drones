@@ -1,6 +1,6 @@
 # 0014 — Drones and importers take over a new token from their file while running
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-06
 
 ## Context

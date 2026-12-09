@@ -90,7 +90,8 @@ fn the_timer_confirms_a_new_token_while_an_upload_runs_and_when_idle() {
         let sha = sha256_file(&f).unwrap();
         c2.upload(&f, &sha, None, None, None, &mut |_| {})
     });
-    thread::sleep(Duration::from_millis(100));
+    // the upload has its upload token and is on its way
+    assert!(until(Duration::from_secs(2), || m.log().iter().any(|l| l.starts_with("POST /v1/upload-tokens "))));
     write_private(&p, b"tok-new").unwrap();
     assert!(until(Duration::from_secs(1), || sent(&m, "GET /v1/drones/me", "tok-new") == 1), "{:?}", m.log());
     assert!(!up.is_finished(), "confirmed while the upload still runs");
@@ -143,7 +144,8 @@ fn two_refused_threads_take_the_new_token_once() {
             thread::spawn(move || c.get(&format!("/v1/objects/o{n}")))
         })
         .collect();
-    thread::sleep(Duration::from_millis(300));
+    // both are refused and one waits
+    assert!(until(Duration::from_secs(5), || waited(&c) && sent(&m, "GET /v1/objects/o1", "tok-a") + sent(&m, "GET /v1/objects/o2", "tok-a") == 2));
     write_private(&p, b"tok-b").unwrap();
     for h in calls {
         assert_eq!(h.join().unwrap().unwrap().status, 200);
@@ -157,21 +159,104 @@ fn two_refused_threads_take_the_new_token_once() {
 }
 
 #[test]
-fn a_call_whose_lock_ran_out_during_the_wait_is_an_infrastructure_error() {
+fn every_call_whose_lock_ran_out_during_a_wait_is_an_infrastructure_error() {
     let m = Mock::start();
     answer_me(&m);
+    m.answer("POST /v1/modules/dms/ops/render", 409, r#"{"error_id":"lock.expired","description":"the lock expired"}"#, false);
     m.answer("POST /v1/locks/L1/refresh", 404, r#"{"error_id":"lock.unknown","description":"no such lock (or it expired)"}"#, false);
     let p = token_file("lease", "tok-a");
     let c = client(&m, &p, Duration::from_secs(10));
     m.revoke_bearer("tok-a");
-    let c2 = c.clone();
-    let h = thread::spawn(move || c2.refresh_lock("L1", 60));
-    thread::sleep(Duration::from_millis(200));
+    let render = |n: u32| {
+        let c = c.clone();
+        thread::spawn(move || c.module_op("dms", "render", &json!({"id": format!("o{n}")}), &format!("k{n}"), Some(("L1", true))))
+    };
+    // two renders under a lock: one waits for the file, the other waits for it
+    let (r1, r2) = (render(1), render(2));
+    let c3 = c.clone();
+    let renewal = thread::spawn(move || c3.refresh_lock("L1", 60));
+    let ops = || sent(&m, "POST /v1/modules/dms/ops/render", "tok-a");
+    assert!(until(Duration::from_secs(5), || waited(&c) && ops() == 2 && (renewal.is_finished() || sent(&m, "POST /v1/locks/L1/refresh", "tok-a") == 1)));
     write_private(&p, b"tok-b").unwrap();
-    let r = h.join().unwrap();
+    for (n, h) in [r1, r2].into_iter().enumerate() {
+        let r = h.join().unwrap();
+        assert!(matches!(r, Err(Error::Infra(_))), "render {n}: {r:?}");
+    }
+    // the renewal does not wait for the file: given up as an infrastructure error, or the waiting thread's own
+    let r = renewal.join().unwrap();
     assert!(matches!(r, Err(Error::Infra(_))), "{r:?}");
     assert!(!c.no_token_left());
     discreet(&c);
+}
+
+#[test]
+fn lock_calls_do_not_wait_for_another_threads_wait() {
+    let m = Mock::start();
+    answer_me(&m);
+    let p = token_file("renewal", "tok-a");
+    let c = client(&m, &p, Duration::from_secs(10));
+    m.revoke_bearer("tok-a");
+    let c2 = c.clone();
+    let h = thread::spawn(move || c2.get("/v1/objects/o1"));
+    assert!(until(Duration::from_secs(5), || waited(&c)));
+    let t0 = Instant::now();
+    assert!(matches!(c.refresh_lock("L1", 60), Err(Error::Infra(_))));
+    assert!(matches!(c.release_lock("L1"), Err(Error::Infra(_))));
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    write_private(&p, b"tok-b").unwrap();
+    assert!(h.join().unwrap().is_ok());
+    discreet(&c);
+}
+
+#[test]
+fn a_token_the_timer_takes_wakes_the_waiting_thread() {
+    let m = Mock::start();
+    answer_me(&m);
+    let p = token_file("wake", "tok-a");
+    let mut set = settings(Duration::from_secs(60));
+    set.pause = Duration::from_secs(10);
+    let mut c = Client::watching(&m.base(), &p, set).unwrap();
+    c.backoff = Duration::ZERO;
+    c.start_timer();
+    m.revoke_bearer("tok-a");
+    let c2 = c.clone();
+    let h = thread::spawn(move || c2.get("/v1/objects/o1"));
+    assert!(until(Duration::from_secs(5), || waited(&c)));
+    let t0 = Instant::now();
+    write_private(&p, b"tok-b").unwrap();
+    assert!(h.join().unwrap().is_ok());
+    assert!(t0.elapsed() < Duration::from_secs(5), "woken, not after the pause of 10 s: {:?}", t0.elapsed());
+    discreet(&c);
+}
+
+#[test]
+fn the_wait_is_cut_to_half_the_lock_time() {
+    let m = Mock::start();
+    let p = token_file("cut", "tok-a");
+    let c = client(&m, &p, Duration::from_secs(120));
+    c.limit_wait(Duration::from_secs(300));
+    assert!(c.said().is_empty(), "120 s stays below 300 s");
+    c.limit_wait(Duration::from_secs(30));
+    assert_eq!(c.said().iter().filter(|l| l.contains("cut to 30 s")).count(), 1);
+}
+
+#[test]
+fn settings_from_the_environment_log_what_they_do_not_take() {
+    let mut said = Vec::new();
+    let s = Settings::from_values("t", None, None, &mut |m| said.push(m.to_string()));
+    assert_eq!((s.tick, s.wait), (TICK, WAIT));
+    assert!(said.is_empty());
+    let s = Settings::from_values("t", Some("soon"), Some("-1"), &mut |m| said.push(m.to_string()));
+    assert_eq!((s.tick, s.wait), (TICK, WAIT));
+    assert_eq!(said.len(), 2, "{said:?}");
+    said.clear();
+    let s = Settings::from_values("t", Some("0"), Some("0"), &mut |m| said.push(m.to_string()));
+    assert_eq!((s.tick, s.wait), (Duration::from_secs(1), Duration::ZERO));
+    assert_eq!(said.len(), 2, "{said:?}");
+    said.clear();
+    let s = Settings::from_values("t", Some(" 900 "), Some("30"), &mut |m| said.push(m.to_string()));
+    assert_eq!((s.tick, s.wait), (Duration::from_secs(900), Duration::from_secs(30)));
+    assert!(said.len() == 1 && said[0].contains("provisional token"), "{said:?}");
 }
 
 #[test]
@@ -237,6 +322,7 @@ fn an_unknown_token_without_a_change_is_handed_on_at_once() {
     let m = Mock::start();
     let p = token_file("unknown", "tok-a");
     let c = client(&m, &p, Duration::from_secs(10));
+    c.get("/v1/objects/o1").unwrap();
     m.unknown_bearer("tok-a");
     let t0 = Instant::now();
     let r = c.get("/v1/objects/o1");
@@ -244,6 +330,28 @@ fn an_unknown_token_without_a_change_is_handed_on_at_once() {
     assert!(t0.elapsed() < Duration::from_secs(2));
     assert!(!waited(&c));
     assert!(!c.no_token_left(), "an ordinary stop (exit code 3), not the end for want of a token");
+    discreet(&c);
+}
+
+#[test]
+fn an_unknown_token_on_the_first_request_ends_at_once() {
+    let m = Mock::start();
+    let p = token_file("unknown-first", "tok-a");
+    let c = client(&m, &p, Duration::from_secs(10));
+    m.unknown_bearer("tok-a");
+    let t0 = Instant::now();
+    let r = c.get("/v1/objects/o1");
+    assert!(matches!(&r, Err(e) if e.error_id() == "auth.invalid_token"), "{r:?}");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(!waited(&c));
+    assert!(c.no_token_left(), "exit code 4 without the wait");
+    assert!(c.said().iter().any(|l| l.contains("first request") && l.contains("exit code 4")));
+    // an importer's acknowledgement does not swallow it
+    let m = Mock::start();
+    let c = client(&m, &p, Duration::from_secs(10));
+    m.unknown_bearer("tok-a");
+    c.acknowledge();
+    assert!(c.no_token_left());
     discreet(&c);
 }
 
@@ -260,7 +368,7 @@ fn an_unknown_token_during_a_change_waits_for_the_file() {
     m.unknown_bearer("tok-b");
     let c2 = c.clone();
     let h = thread::spawn(move || c2.get("/v1/objects/o1"));
-    thread::sleep(Duration::from_millis(200));
+    assert!(until(Duration::from_secs(5), || waited(&c)));
     write_private(&p, b"tok-c").unwrap();
     assert!(h.join().unwrap().is_ok());
     assert!(waited(&c));
@@ -370,11 +478,12 @@ fn no_token_accepted_ends_after_the_wait() {
     let p = token_file("dead", "tok-a");
     let c = client(&m, &p, Duration::from_millis(400));
     m.expire_bearer("tok-a");
-    let p2 = p.clone();
+    let (p2, c2) = (p.clone(), c.clone());
     // an empty file during the wait counts as not replaced yet
     let h = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
-        write_private(&p2, b"").unwrap();
+        if until(Duration::from_secs(5), || waited(&c2)) {
+            write_private(&p2, b"").unwrap();
+        }
     });
     let t0 = Instant::now();
     let r = c.get("/v1/objects/o1");

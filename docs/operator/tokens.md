@@ -47,11 +47,17 @@ token from their file while they run (see
   new token from it.
 * **Waiting for a new file.** When no token is accepted and the file holds nothing new (or only the
   token already refused), one thread reads it again after 1, 2, 4, 8 and then every 15 s, for at
-  most 120 s (`I3CM_TOKEN_WAIT`, seconds). Meanwhile the program takes no new work and renews no
-  locks; a call whose lock ran out during the wait ends as a network error. `auth.revoked_token`
-  and `auth.expired_token` always wait; `auth.invalid_token` waits only during a token change (a
-  previous token held, or a new one taken from the file in the last 10 minutes), otherwise it stops
-  at once as before (drone: exit code 3, importers: 1). Other `auth.*` ids stop at once as well.
+  most 120 s (`I3CM_TOKEN_WAIT`, seconds; the drone cuts it to half its `--lock-ttl`, so locks
+  outlive the wait). A token the timer takes meanwhile ends the wait at once. Meanwhile the program
+  takes no new work; lock renewals and releases do not wait but fail like a network error and are
+  tried again later. Every call whose lock ran out during a wait ends as a network error, never as
+  `failed`. `auth.revoked_token` and `auth.expired_token` always wait; `auth.invalid_token` waits
+  only during a token change (a previous token held, or a new one taken from the file in the last
+  10 minutes). Outside a change it stops at once as before (drone: exit code 3, importers: 1), with
+  one exception: on the first request after the start, before the core ever answered a request with
+  this token, it ends the program at once with **exit code 4** (a container starter's provisional
+  token that was deleted meanwhile; the starter sees "token rejected"). Other `auth.*` ids stop at
+  once as well.
 * **End.** When no token is accepted after the wait, the program ends with **exit code 4** and a
   log line with the error id. Locks expire on their own, finishes kept in the work directory stay
   there, and the importers save their state first.
@@ -77,8 +83,9 @@ with 401 `auth.revoked_token`; the program waits up to 120 s for the new file an
 A file written later than that ends the program with exit code 4: write the file, then restart it.
 
 A drone that starts with a revoked or expired token waits the same way and then ends with exit
-code 4. A token the core does not know (`auth.invalid_token`) in a file unchanged since the start
-stops it at once:
+code 4; one the core does not know (`auth.invalid_token`) ends it at once with exit code 4. Other
+refusals of the token (403, other `auth.*` ids), and a later `auth.invalid_token` outside a token
+change, stop the drone at once:
 
 * **Exit code 2** when a start-up request is refused. The drone makes such a request only when it
   needs the core before work starts: `GET /v1/drones/me` when `--filter` or `--worker` is missing
@@ -110,11 +117,12 @@ it has written a new token file; a restart without one ends with 4 again.
 | Program | Situation | Code |
 |---|---|---|
 | `i3cm-drone` | token file missing, unreadable or wrong mode at start | 2 |
-| `i3cm-drone` | `auth.invalid_token` outside a token change on a start-up request (`GET /v1/drones/me`, worker package) | 2 |
-| `i3cm-drone` | `auth.invalid_token` outside a token change on any other request, other `auth.*` refusals, `upload.wrong_tenant` | 3 |
+| `i3cm-drone` | `auth.invalid_token` on the first request after the start, before the core ever answered one with this token | 4 |
+| `i3cm-drone` | `auth.invalid_token` outside a token change on a later request, other `auth.*` refusals, `upload.wrong_tenant` | 3 |
 | `i3cm-drone` | no token accepted: the current one, the previous one and none from the file within the wait | 4 |
 | `i3cm-scan`, `i3cm-imap` | token file missing, unreadable or wrong mode at start | 2 |
-| `i3cm-scan`, `i3cm-imap` | `auth.invalid_token` outside a token change, other refusals of the token (401, 403, `auth.*`) | 1 |
+| `i3cm-scan`, `i3cm-imap` | `auth.invalid_token` on the run's first request (`GET /v1/drones/me`) | 4 |
+| `i3cm-scan`, `i3cm-imap` | `auth.invalid_token` outside a token change later, other refusals of the token (401, 403, `auth.*`) | 1 |
 | `i3cm-scan`, `i3cm-imap` | no token accepted (state saved) | 4 |
 
 Open points:

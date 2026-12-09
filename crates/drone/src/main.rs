@@ -407,7 +407,13 @@ fn die(msg: &str) -> ! {
 /// the timer that reads the token file again and the wait for a new one.
 fn core_client(url: &str, a: &Args) -> i3cm_token::Client {
     static CORE: std::sync::OnceLock<i3cm_token::Client> = std::sync::OnceLock::new();
-    CORE.get_or_init(|| i3cm_token::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")))).clone()
+    CORE.get_or_init(|| {
+        let c = i3cm_token::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+        // locks must outlive a wait for a new token file
+        c.limit_wait(Duration::from_secs(u64::from(a.lock_ttl) / 2));
+        c
+    })
+    .clone()
 }
 
 /// End of the run: `--max-minutes` from the start of the process (set first
