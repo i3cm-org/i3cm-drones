@@ -7,9 +7,11 @@
 //!   receivedAt?}, inputs: [{name: "eml", object, sha256}]}`
 //! * done op, once per group from `groups + 1`: `{id, sha256, idempotencyKey,
 //!   group, more?, totals?, headers?, texts?, parts, nested, warnings?, tool,
-//!   toolVersion}`; `totals`, `headers`, `texts` and `warnings` in group 1
-//!   only; `more: true` on every group but the last, which alone releases
-//!   the lock
+//!   toolVersion}`; `totals`, `headers` and `texts` in group 1 only,
+//!   `warnings` in the group of the entry they concern (else group 1);
+//!   `sha256` as the input op gave it; `headers.receivedAt` only when the
+//!   task had none; `more: true` on every group but the last, which alone
+//!   releases the lock
 //! * fail op `{id, status: "failed" | "retry" | "restart", errorId,
 //!   description, error}` (release)
 //!
@@ -43,10 +45,12 @@ pub const DEFAULT_MAX_MAIL: u64 = 512 << 20;
 
 /// Module refusals that say the mail is not waiting for a cut any more.
 const CLOSED_IDS: &[&str] = &["mail.not_waiting", "mail.cut_failed"];
-/// Refusals that hold for every mail: the account lacks the profile.
-const STOP_IDS: &[&str] = &["mail.not_cutter", "rights.denied"];
+/// Refusals that hold for every mail: the account lacks the profile. A
+/// refusal of rights (`rights.denied`) holds for one mail only and counts
+/// towards the drone's limit of refusals in a row.
+const STOP_IDS: &[&str] = &["mail.not_cutter"];
 /// Refusals of a report after which the next run reads the job afresh.
-const RELEASE_IDS: &[&str] = &["mail.cut_stale_round", "mail.cut_out_of_order", "mail.content_changed"];
+const RELEASE_IDS: &[&str] = &["mail.cut_stale_round", "mail.cut_out_of_order"];
 /// Passing refusals after which a report is sent once more at once.
 const REPEAT_IDS: &[&str] = &["lock.held", "order.retry", "version.changed"];
 
@@ -79,14 +83,14 @@ impl Cutter {
 
     /// `toolVersion`: the reader's revision and the drone's cutting format.
     pub fn tool_version(&self) -> String {
-        format!("{}+f{CUT_FORMAT}", self.revision)
+        format!("{}+f{CUT_FORMAT}", self.revision.replace(':', "_"))
     }
 
     fn read(&self, input: &Path, out: &Path, received_at: Option<&str>, size: u64) -> child::Outcome {
         match &self.reading {
             Reading::Child => child::run(input, out, received_at, size),
             #[cfg(test)]
-            Reading::InProcess(r) => child::of_report(child::read_into(r.as_ref(), input, out, received_at, &reader::Limits::DRONE), out),
+            Reading::InProcess(r) => child::of_report(child::read_into(r.as_ref(), input, out, received_at, &reader::Limits::DRONE), out, size),
         }
     }
 }
@@ -163,7 +167,10 @@ struct Task {
     last_key: Option<String>,
     received_at: Option<String>,
     object: String,
+    /// As the input op gave it: sent back and part of the keys so.
     sha256: String,
+    /// Bare lowercase hex, to compare with the original read.
+    sha_hex: String,
 }
 
 fn task_of(input: &Value, job: &str) -> Result<Task, End> {
@@ -176,23 +183,25 @@ fn task_of(input: &Value, job: &str) -> Result<Task, End> {
     if t["id"].as_str().is_some_and(|i| i != job) {
         return Err(bad("the task names another mail"));
     }
-    let round = t["round"].as_u64().filter(|r| *r >= 1).ok_or_else(|| bad("the task has no round"))?;
+    // No round: a module that does not speak this contract (yet); the mail
+    // comes again, nothing is failed.
+    let round = t["round"].as_u64().filter(|r| *r >= 1).ok_or_else(|| End::Infra(format!("{job}: the task has no round")))?;
     let groups = t["groups"].as_u64().unwrap_or(0);
     let i = &input["inputs"][0];
     let object = i["object"].as_str().filter(|o| crate::unpack::is_id(o)).ok_or_else(|| bad("the job names no original"))?.to_string();
-    let sha256 = i["sha256"].as_str().map(|s| s.trim_start_matches("sha256:").to_ascii_lowercase()).filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(|| bad("the original has no sha256"))?;
+    let sha256 = i["sha256"].as_str().filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_graphic())).ok_or_else(|| bad("the original has no sha256"))?.to_string();
+    let sha_hex = sha256.trim_start_matches("sha256:").to_ascii_lowercase();
+    if sha_hex.len() != 64 || !sha_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad("the original has no sha256"));
+    }
     let text = |k: &str| t[k].as_str().filter(|s| !s.is_empty()).map(String::from);
-    Ok(Task { groups, round, last_key: text("lastKey"), received_at: text("receivedAt"), object, sha256 })
+    Ok(Task { groups, round, last_key: text("lastKey"), received_at: text("receivedAt"), object, sha256, sha_hex })
 }
 
-/// The `toolVersion` a group key ends with.
+/// The `toolVersion` a group key ends with: its last segment (a
+/// `toolVersion` holds no colon; the sha256 before it may).
 fn key_rev(key: &str) -> Option<&str> {
-    let mut it = key.splitn(6, ':');
-    (it.next()? == "cut").then_some(())?;
-    for _ in 0..4 {
-        it.next()?;
-    }
-    it.next()
+    key.strip_prefix("cut:")?.rsplit_once(':').map(|(_, r)| r).filter(|r| !r.is_empty())
 }
 
 /// The key of a group (also its idempotency key at the core).
@@ -294,7 +303,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, j
             Pending::drop_file(work, &job.object);
         }
     }
-    let o = settle(client, cfg, job, r);
+    let o = settle(client, cfg, work, job, r);
     let _ = std::fs::remove_file(&marker);
     o
 }
@@ -342,7 +351,7 @@ fn cut(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, dir: &Pat
         Pending::drop_file(work, id);
     }
     let out = dir.join("out");
-    let ctx = Ctx { client, cfg, job, work, out: &out, task: &task, report: &report, tool_version: &tool_version, total };
+    let ctx = Ctx { client, cfg, job, work, out: &out, task: &task, report: &report, tool_version: &tool_version, plan: &plan, total };
     for (n, range) in plan.iter().enumerate().skip(task.groups as usize) {
         ctx.send_group(n + 1, range.clone())?;
     }
@@ -364,7 +373,7 @@ fn download(client: &Client, cfg: &JobConfig, task: &Task, to: &Path, max: u64) 
     r.map_err(|e| refusal(cfg, e, &format!("content of {}", task.object)))?;
     let got = child::hex(&w.h.finalize());
     let n = w.n;
-    if got != task.sha256 {
+    if got != task.sha_hex {
         return Err(fail(Status::Retry, "drone.input_changed", format!("the original {} read has sha256 {got}, the job names {}", task.object, task.sha256)));
     }
     Ok(n)
@@ -380,6 +389,7 @@ struct Ctx<'a> {
     task: &'a Task,
     report: &'a Report,
     tool_version: &'a str,
+    plan: &'a [std::ops::Range<usize>],
     total: usize,
 }
 
@@ -391,8 +401,7 @@ struct Uploads {
 }
 
 impl Ctx<'_> {
-    /// Uploads one file of the child; forgets the tickets of this report
-    /// when it fails. An upload never fails the mail.
+    /// Uploads one file of the child. An upload never fails the mail.
     fn upload(&self, ups: &mut Uploads, f: &FileRef, media_type: &str, filename: &str, text: bool) -> Result<Up, End> {
         match self.client.upload(&self.out.join(&f.file), &f.sha256, Some(media_type), Some(&job::upload_name(filename)), None, &mut |_| {}) {
             Ok(u) => {
@@ -405,13 +414,21 @@ impl Ctx<'_> {
                 if let Error::Infra(m) = &e {
                     i3cm_tickets::interrupted("cut", m, f.size);
                 }
-                job::drop_uploads("cut", "another upload of the same report failed", ups.sizes.iter().chain(&ups.text_sizes).copied());
                 if job::is_stop(&e) {
                     return Err(End::Stop(i3cm_tickets::redact(&format!("upload: {e}"))));
                 }
                 Err(End::Infra(i3cm_tickets::redact(&format!("upload: {e}"))))
             }
         }
+    }
+
+    /// The group a warning goes with: that of the entry its path names, or
+    /// of the nearest entry above it; else group 1.
+    fn group_of(&self, w: &reader::Warning) -> usize {
+        let Some(p) = w.path.as_deref() else { return 1 };
+        let above = |e: &&Desc| p == e.path || p.strip_prefix(e.path.as_str()).is_some_and(|rest| rest.starts_with('.'));
+        let Some(i) = self.report.entries.iter().enumerate().filter(|(_, e)| above(e)).max_by_key(|(_, e)| e.path.len()).map(|(i, _)| i) else { return 1 };
+        self.plan.iter().position(|r| r.contains(&i)).map_or(1, |n| n + 1)
     }
 
     /// `{txt?, html?}`: inline up to 64 KiB, else a ticket.
@@ -440,11 +457,17 @@ impl Ctx<'_> {
         if g == 1 {
             let parts = r.entries.iter().filter(|e| e.kind == Kind::Part).count();
             b["totals"] = json!({"parts": parts, "nested": r.entries.len() - parts, "groups": self.total});
-            b["headers"] = json!(r.header);
-            b["texts"] = self.texts(ups, &r.texts)?;
-            if !r.warnings.is_empty() {
-                b["warnings"] = json!(r.warnings);
+            let mut header = r.header.clone();
+            // The module keeps the time it has from the import.
+            if self.task.received_at.is_some() {
+                header.received_at = None;
             }
+            b["headers"] = json!(header);
+            b["texts"] = self.texts(ups, &r.texts)?;
+        }
+        let warnings: Vec<Value> = r.warnings.iter().filter(|w| self.group_of(w) == g).map(|w| json!({"errorId": w.error_id, "detail": w.detail})).collect();
+        if !warnings.is_empty() {
+            b["warnings"] = Value::Array(warnings);
         }
         let (mut parts, mut nested) = (Vec::new(), Vec::new());
         for e in &r.entries[range] {
@@ -490,7 +513,15 @@ impl Ctx<'_> {
             }
             None => {
                 let mut ups = Uploads::default();
-                let body = self.body(g, range, &key, &mut ups)?;
+                // Tickets made for a report that is not made are forgotten,
+                // its text tickets with them.
+                let body = match self.body(g, range, &key, &mut ups) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        job::drop_uploads("cut", "the report could not be made", ups.sizes.iter().chain(&ups.text_sizes).copied());
+                        return Err(e);
+                    }
+                };
                 let p = Pending { key: key.clone(), body, sizes: ups.sizes, text_sizes: ups.text_sizes };
                 if let Err(e) = p.save(self.work, id) {
                     job::drop_uploads("cut", "the report could not be kept", p.all_sizes());
@@ -542,10 +573,10 @@ impl Ctx<'_> {
             self.cfg.skip.add(id, Reason::KeyTaken);
             return Err(End::Infra(format!("{what}: idempotency.conflict")));
         }
-        if eid == "mail.content_changed" {
-            job::say(format!("cut: {id} warning: {what}: mail.content_changed although the original is fixed"));
-        }
         match eid.as_str() {
+            // The original is fixed, so this should not be; a retry counts an
+            // attempt at the module, and the third ends the cut.
+            "mail.content_changed" => Err(fail(Status::Retry, &eid, format!("{what}: the module says the mail changed although the original is fixed"))),
             i if RELEASE_IDS.contains(&i) => Err(End::Released(format!("{what}: {i}"))),
             "mail.cut_incomplete" => Err(fail(Status::Retry, &eid, format!("{what}: the module misses entries of earlier groups"))),
             "mail.cut_too_large" | "mail.bad_params" => Err(fail(Status::Failed, &eid, i3cm_tickets::redact(&format!("{what}: {e}")))),
@@ -555,7 +586,7 @@ impl Ctx<'_> {
 }
 
 /// Reports how a cut ended and frees what is left.
-fn settle(client: &Client, cfg: &JobConfig, job: &Granted, r: Result<(), End>) -> Outcome {
+fn settle(client: &Client, cfg: &JobConfig, work: &Path, job: &Granted, r: Result<(), End>) -> Outcome {
     let release = || {
         let _ = client.release_lock(&job.lock);
     };
@@ -580,13 +611,20 @@ fn settle(client: &Client, cfg: &JobConfig, job: &Granted, r: Result<(), End>) -
             release();
             Outcome::Stop(m)
         }
-        Err(End::Fail(status, id, description)) => report_fail(client, cfg, job, status, &id, &description),
+        Err(End::Fail(status, id, description)) => report_fail(client, cfg, work, job, status, &id, &description),
     }
 }
 
 /// The fail op: `retry` at the limit of attempts goes as `failed`; a 409 of
-/// the module (not a passing one) means the mail is closed already.
-fn report_fail(client: &Client, cfg: &JobConfig, job: &Granted, mut status: Status, id: &str, description: &str) -> Outcome {
+/// the module (not a passing one) means the mail is closed already. A mail
+/// that ended so drops the report kept for it.
+fn report_fail(client: &Client, cfg: &JobConfig, work: &Path, job: &Granted, mut status: Status, id: &str, description: &str) -> Outcome {
+    let forget = || {
+        if let Some(p) = Pending::load(work, &job.object) {
+            job::drop_uploads("cut", "the cut ended before the kept report was answered", p.all_sizes());
+            Pending::drop_file(work, &job.object);
+        }
+    };
     let mut description = description.to_string();
     if status == Status::Retry && !cfg.attempts_attr.is_empty() && cfg.max_attempts > 0 {
         let n = job::attempts_of(client, &job.object, &cfg.attempts_attr).unwrap_or(0);
@@ -602,12 +640,16 @@ fn report_fail(client: &Client, cfg: &JobConfig, job: &Granted, mut status: Stat
         Ok(r) => {
             job::log_warnings(&job.object, &cfg.fail_op, &r.body);
             match status {
-                Status::Failed => Outcome::Failed(id.into()),
+                Status::Failed => {
+                    forget();
+                    Outcome::Failed(id.into())
+                }
                 Status::Retry | Status::Restart => Outcome::Retry(id.into()),
             }
         }
         Err(Error::Refused { status: 409, ref error_id, .. }) if !job::PASSING.contains(&error_id.as_str()) => {
             let _ = client.release_lock(&job.lock);
+            forget();
             Outcome::Done
         }
         Err(e) if job::is_stop(&e) || STOP_IDS.contains(&e.error_id()) => {
@@ -616,7 +658,8 @@ fn report_fail(client: &Client, cfg: &JobConfig, job: &Granted, mut status: Stat
         }
         Err(e) => {
             let _ = client.release_lock(&job.lock);
-            Outcome::Infra(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
+            let denied = if i3cm_core_client::is_denied(&e) { job::DENIED } else { "" };
+            Outcome::Infra(i3cm_tickets::redact(&format!("{denied}{}: {e}", cfg.fail_op)))
         }
     }
 }
@@ -635,7 +678,7 @@ pub fn recover(client: &Client, cfg: &JobConfig, work: &Path) {
     match client.lock_object(&id, cfg.ttl) {
         Ok(g) => match g.into_iter().find(|g| g.object == id) {
             Some(job) => {
-                let o = report_fail(client, cfg, &job, Status::Retry, "cut.crashed", "the drone ended while it cut this mail");
+                let o = report_fail(client, cfg, work, &job, Status::Retry, "cut.crashed", "the drone ended while it cut this mail");
                 job::say(format!("cut: {id} was being cut when the drone ended: {o:?}"));
             }
             None => job::say(format!("cut: {id} was being cut when the drone ended; not granted, left alone")),

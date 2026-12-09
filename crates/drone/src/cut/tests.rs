@@ -102,7 +102,7 @@ fn a_mail_without_parts_is_one_report_with_headers_and_texts() {
     assert_eq!(b["headers"]["subject"], "Hallo");
     assert_eq!(b["headers"]["messageId"], "m1@example.org");
     assert_eq!(b["headers"]["sentAt"], "2026-12-01T10:00:00Z");
-    assert_eq!(b["headers"]["receivedAt"], "2026-12-01T10:00:09Z", "from the task");
+    assert!(b["headers"].get("receivedAt").is_none(), "the module keeps the time the task gave");
     assert!(b["headers"].get("dateAsWritten").is_none());
     assert_eq!(b["texts"], json!({"txt": "Hallo Welt"}));
     assert_eq!((b["parts"].as_array().map(Vec::len), b["nested"].as_array().map(Vec::len)), (Some(0), Some(0)));
@@ -325,10 +325,16 @@ fn refusals_of_a_report() {
     assert!(matches!(o, Outcome::Infra(_)) && f.is_none());
     assert_eq!(m.bodies(CUT_MAIL).len(), 2);
     assert!(std::env::temp_dir().join(format!("cut-test-r8-{}", std::process::id())).join("pending.cut").join("r8.json").exists(), "kept for the next run");
-    // rights refused on the input: the drone stops
+    // rights refused on one mail: that mail only, counted as a denial
     let m = setup("r9");
     m.answer(CUT_JOB, 404, r#"{"error_id": "rights.denied"}"#, false);
-    assert!(matches!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("r9"), &job("r9")), Outcome::Stop(_)));
+    let o = run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("r9"), &job("r9"));
+    assert!(matches!(&o, Outcome::Infra(m) if m.starts_with(job::DENIED)), "{o:?}");
+    let (o, f, _) = run("r9b", r#"{"error_id": "rights.denied"}"#);
+    assert!(f.is_none() && matches!(&o, Outcome::Infra(m) if m.starts_with(job::DENIED)), "{o:?}");
+    // the module says the mail changed: a retry, counted, not a loop
+    let (o, f, _) = run("r11", r#"{"error_id": "mail.content_changed"}"#);
+    assert_eq!((o, f.unwrap()["status"].clone()), (Outcome::Retry("mail.content_changed".into()), json!("retry")));
     // a foreign worker
     let m = setup("r10");
     m.answer(CUT_JOB, 200, &input("r10", 0, 1, None, &sha(EML)).replace("mail-cut", "tnef"), false);
@@ -381,10 +387,15 @@ fn nested_mails_carry_name_size_hash_headers_and_texts() {
 fn keys_and_tasks() {
     assert_eq!(key_rev("cut:m1:abc:2:3:mail-logic@1+f1"), Some("mail-logic@1+f1"));
     assert_eq!(key_rev("job:m1"), None);
-    let t = task_of(&serde_json::from_str(&input("m1", 0, 2, None, &format!("sha256:{}", "AB".repeat(32)))).unwrap(), "m1").unwrap();
-    assert_eq!((t.round, t.sha256.as_str()), (2, "ab".repeat(32).as_str()));
+    let given = format!("sha256:{}", "AB".repeat(32));
+    let t = task_of(&serde_json::from_str(&input("m1", 0, 2, None, &given)).unwrap(), "m1").unwrap();
+    assert_eq!((t.round, t.sha256.as_str(), t.sha_hex.as_str()), (2, given.as_str(), "ab".repeat(32).as_str()));
+    let k = group_key("m1", &t, 3, "mail-logic@1+f1");
+    assert_eq!(k, format!("cut:m1:{given}:2:3:mail-logic@1+f1"));
+    assert_eq!(key_rev(&k), Some("mail-logic@1+f1"));
     assert!(task_of(&serde_json::from_str(&input("m2", 0, 1, None, &sha(EML))).unwrap(), "m1").is_err(), "another mail");
-    assert!(task_of(&serde_json::from_str(&input("m1", 0, 0, None, &sha(EML))).unwrap(), "m1").is_err(), "no round");
+    assert!(matches!(task_of(&serde_json::from_str(&input("m1", 0, 0, None, &sha(EML))).unwrap(), "m1"), Err(End::Infra(_))), "no round: not failed");
+    assert!(matches!(task_of(&serde_json::from_str(&input("m1", 0, 1, None, "xyz")).unwrap(), "m1"), Err(End::Fail(Status::Failed, ..))));
 }
 
 #[test]
@@ -408,4 +419,78 @@ fn a_kept_report_the_module_took_is_dropped_without_forgetting_its_parts() {
     let b = bodies(&m, CUT_MAIL);
     assert_eq!((b.len(), b[0]["group"].as_u64()), (1, Some(2)));
     assert!(!w.join("pending.cut").join("c10.json").exists());
+}
+
+#[test]
+fn the_hash_goes_back_as_the_module_gave_it() {
+    let given = format!("sha256:{}", sha(EML).to_ascii_uppercase());
+    let m = setup("c11");
+    m.answer(CUT_JOB, 200, &input("c11", 0, 1, None, &given), false);
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("c11"), &job("c11")), Outcome::Done, "{:?}", m.log());
+    let b = &bodies(&m, CUT_MAIL)[0];
+    assert_eq!(b["sha256"], json!(given));
+    assert_eq!(b["idempotencyKey"], format!("cut:c11:{given}:1:1:mail-logic@0000000+f1"));
+}
+
+#[test]
+fn without_a_time_from_the_task_the_reader_s_goes() {
+    let m = setup("c12");
+    let mut i: Value = serde_json::from_str(&input("c12", 0, 1, None, &sha(EML))).unwrap();
+    i["task"].as_object_mut().unwrap().remove("receivedAt");
+    m.answer(CUT_JOB, 200, &i.to_string(), false);
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &work("c12"), &job("c12")), Outcome::Done);
+    assert_eq!(bodies(&m, CUT_MAIL)[0]["headers"]["receivedAt"], "2026-12-01T10:00:05Z");
+}
+
+#[test]
+fn warnings_go_with_the_group_of_their_entry() {
+    let m = setup("c13");
+    let mut f = Fake::new();
+    for k in 1..=101 {
+        f = f.part(&k.to_string(), b"x");
+    }
+    f = f.nested("200", b"Subject: n\r\n\r\nn");
+    if let reader::fake::Entry::Nested { texts, .. } = &mut f.entries[101] {
+        *texts = Texts { txt: Some("t".repeat(child::TEXT_MAX + 10)), html: None };
+    }
+    f.top.warnings = vec![Warning::new("mail.bad_date", "z")];
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(f), &work("c13"), &job("c13")), Outcome::Done);
+    let b = bodies(&m, CUT_MAIL);
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0]["warnings"], json!([{"errorId": "mail.bad_date", "detail": "z"}]), "no path: group 1");
+    assert_eq!(b[1]["nested"][0]["path"], "200");
+    assert_eq!(b[1]["warnings"][0]["errorId"], "cut.text_truncated", "with the nested mail in group 2");
+    assert!(b[1]["warnings"][0].get("path").is_none(), "the path stays in the drone");
+}
+
+#[test]
+fn a_failed_cut_drops_the_report_kept_for_it() {
+    let w = work("failkept");
+    let f = Fake::new().part("2", b"PDF");
+    let m = setup("c14");
+    m.answer(CUT_MAIL, 503, r#"{"error_id": "server.busy"}"#, false);
+    run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(f.clone()), &w, &job("c14"));
+    assert!(w.join("pending.cut").join("c14.json").exists());
+    let m = setup("c14");
+    m.answer("GET /v1/objects/o1", 200, r#"{"content": {"size": 4096}}"#, false);
+    let client = Client::new(&m.base(), "t");
+    let (out, said) = i3cm_tickets::capture(|| run_one(&client, &cfg(), &Cutter::in_process(Arc::new(f), 10), &w, &job("c14")));
+    assert_eq!(out, Outcome::Failed("cut.too_large".into()));
+    assert!(!w.join("pending.cut").join("c14.json").exists());
+    assert!(said.iter().any(|l| l.contains("the cut ended before the kept report was answered")), "{said:?}");
+}
+
+#[test]
+fn tickets_of_a_report_that_could_not_be_made_are_forgotten() {
+    // the first upload goes, the second is refused for good
+    let m = setup("c15");
+    let w = work("c15");
+    let f = Fake::new().part("2", b"PDF").part("3", b"DOC");
+    m.queue("POST /upload/t1", 200, r#"{"ticket": "tk_q"}"#);
+    m.answer("POST /upload/t1", 400, r#"{"error_id": "upload.bad"}"#, false);
+    let client = Client::new(&m.base(), "t");
+    let (out, said) = i3cm_tickets::capture(|| run_one(&client, &cfg(), &cutter(f), &w, &job("c15")));
+    assert!(matches!(out, Outcome::Infra(_)), "{out:?}");
+    assert!(said.iter().any(|l| l.contains("the report could not be made")), "{said:?}");
+    assert!(!w.join("pending.cut").join("c15.json").exists());
 }

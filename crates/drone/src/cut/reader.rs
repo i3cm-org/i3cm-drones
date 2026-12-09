@@ -101,11 +101,15 @@ pub struct Warning {
     pub error_id: String,
     #[serde(default)]
     pub detail: String,
+    /// The MIME path of the entry it concerns; it goes with that entry's
+    /// report (none: the first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 impl Warning {
     pub fn new(id: &str, detail: impl Into<String>) -> Warning {
-        Warning { error_id: id.into(), detail: detail.into() }
+        Warning { error_id: id.into(), detail: detail.into(), path: None }
     }
 }
 

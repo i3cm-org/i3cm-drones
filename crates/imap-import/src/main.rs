@@ -436,18 +436,25 @@ fn keep_new(all: &mut Vec<u32>, fs: &mut FolderState) {
     all.retain(|u| *u > after);
 }
 
+/// An entry an earlier version skipped for its size or its parts.
+fn requeued(e: &Entry) -> bool {
+    e.status == Status::Skipped && REQUEUED_NOTES.contains(&e.note.as_str())
+}
+
 /// UIDs not yet handled (deferred, failed and pending ones once their time
-/// has come), ascending. Entries an earlier version skipped for their size
-/// or parts come again while `requeue` lasts (one each).
-fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, now: i64, requeue: &mut usize) -> Vec<u32> {
+/// has come), ascending. Of the entries an earlier version skipped for their
+/// size or parts, at most `requeue` come again; the caller counts those it
+/// takes against its budget.
+fn pending(all: &[u32], done: &BTreeMap<u32, Entry>, now: i64, requeue: usize) -> Vec<u32> {
+    let mut left = requeue;
     all.iter()
         .copied()
         .filter(|u| {
             done.get(u)
                 .map(|e| match e.status {
                     Status::Deferred | Status::Failed | Status::Pending => e.held.as_ref().and_then(|h| h.retry_at).is_none_or(|t| now >= t),
-                    Status::Skipped if REQUEUED_NOTES.contains(&e.note.as_str()) && *requeue > 0 => {
-                        *requeue -= 1;
+                    _ if requeued(e) && left > 0 => {
+                        left -= 1;
                         true
                     }
                     _ => false,
@@ -943,7 +950,9 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
     if a.new_only {
         keep_new(&mut all, fs);
     }
-    let todo: Vec<u32> = pending(&all, &fs.done, now(), &mut t.requeue).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
+    let todo: Vec<u32> = pending(&all, &fs.done, now(), t.requeue).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
+    // Only the entries taken now count against the budget of the run.
+    t.requeue -= todo.iter().filter(|u| fs.done.get(u).is_some_and(requeued)).count().min(t.requeue);
     let as_mail = if mail_folder != folder { format!(" (to mail as {mail_folder})") } else { String::new() };
     eprintln!("i3cm-imap: {} / {folder}{as_mail}: {} messages, {} handled before, {} to do now{}", def.name, all.len(), fs.done.len(), todo.len(), if a.dry_run { " (dry run)" } else { "" });
     let target = a.target.clone().unwrap_or(Target::Mailbox(String::new()));
@@ -1184,8 +1193,8 @@ mod tests {
         let mut failed_waiting = e(Status::Failed);
         failed_waiting.held = Some(Held { retry_at: Some(100), ..Held::default() });
         done.insert(9, failed_waiting);
-        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &done, 99, &mut 0), vec![2, 5, 6, 8]);
-        assert_eq!(pending(&[7, 9], &done, 100, &mut 0), vec![7, 9]);
+        assert_eq!(pending(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &done, 99, 0), vec![2, 5, 6, 8]);
+        assert_eq!(pending(&[7, 9], &done, 100, 0), vec![7, 9]);
     }
 
     #[test]
@@ -1203,11 +1212,10 @@ mod tests {
         dry.note = "dry run".into();
         done.insert(32, dry);
         let all: Vec<u32> = (1..=32).collect();
-        let mut left = REQUEUE_PER_RUN;
-        let first = pending(&all, &done, 0, &mut left);
+        let first = pending(&all, &done, 0, REQUEUE_PER_RUN);
         assert_eq!(first, (1..=20).collect::<Vec<u32>>());
-        assert_eq!(left, 0);
-        assert!(pending(&all, &done, 0, &mut left).is_empty(), "the budget holds for the run");
+        assert!(pending(&all, &done, 0, 0).is_empty(), "the budget holds for the run");
+        assert_eq!(pending(&all, &done, 0, 5), (1..=5).collect::<Vec<u32>>());
         // refused for its parts now: final, not tried again
         let m = Mock::start();
         let mut c = Client::new(&m.base(), "t");
@@ -1331,7 +1339,7 @@ mod tests {
         let loaded = State::load(&path).unwrap();
         assert_eq!(loaded.folders.keys().collect::<Vec<_>>(), ["Spam-Ordner"]);
         // a second run finds nothing to do in the folder
-        assert!(pending(&[1], &loaded.folders["Spam-Ordner"].done, 0, &mut 0).is_empty());
+        assert!(pending(&[1], &loaded.folders["Spam-Ordner"].done, 0, 0).is_empty());
         assert_eq!(key, message_key("mailbox:mb", "n", "Spam-Ordner", 7, 1), "the key keeps the server's name");
         let _ = std::fs::remove_file(&path);
     }
@@ -1491,8 +1499,8 @@ mod tests {
         assert_eq!(said.len(), 1, "the original's ticket forgotten: {said:?}");
         let mut done = BTreeMap::new();
         done.insert(7, e);
-        assert!(pending(&[7], &done, 1000 + DAY - 1, &mut 0).is_empty());
-        assert_eq!(pending(&[7], &done, 1000 + DAY, &mut 0), [7]);
+        assert!(pending(&[7], &done, 1000 + DAY - 1, 0).is_empty());
+        assert_eq!(pending(&[7], &done, 1000 + DAY, 0), [7]);
     }
 
     #[test]
@@ -1577,7 +1585,7 @@ mod tests {
         let mut done = BTreeMap::new();
         let t = 1_000_000;
         for round in 0..6 {
-            if pending(&[1], &done, t + round, &mut 0).is_empty() {
+            if pending(&[1], &done, t + round, 0).is_empty() {
                 continue;
             }
             let prev = done.get(&1).cloned();
@@ -1590,13 +1598,13 @@ mod tests {
         let h = done[&1].held.clone().unwrap();
         assert!(h.ticket.is_none() && h.uploads.len() == 3 && h.retry_at == Some(t + DAY));
         assert_eq!((h.folder.as_str(), h.flags.as_slice()), ("INBOX", flags.as_slice()), "the body's parts stay");
-        assert_eq!(pending(&[1], &done, t + DAY, &mut 0), vec![1], "a day later it goes again");
+        assert_eq!(pending(&[1], &done, t + DAY, 0), vec![1], "a day later it goes again");
         // an upload refused as such counts as well
         let (m, c, tmp) = setup("failcap2");
         m.answer("POST /upload/t1", 422, r#"{"error_id":"upload.bad_request"}"#, false);
         let mut prev: Option<Entry> = None;
         for round in 0..5 {
-            if prev.as_ref().is_some_and(|e| pending(&[1], &BTreeMap::from([(1, e.clone())]), t + round, &mut 0).is_empty()) {
+            if prev.as_ref().is_some_and(|e| pending(&[1], &BTreeMap::from([(1, e.clone())]), t + round, 0).is_empty()) {
                 continue;
             }
             let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), prev.as_ref(), t + round, &mut |_| {});

@@ -2,11 +2,12 @@
 //!
 //! The drone starts itself again as `i3cm-drone --extract mail-cut IN OUT
 //! CPU_S MEMORY FILE RECEIVED_AT` with limits on CPU time, address space,
-//! file size, open files and processes. The child reads the original with the
+//! the size of each file it writes, open files and processes. The child reads the original with the
 //! built-in reader, writes every part decoded, every nested mail raw and every
 //! text to `OUT/e-NNNNNN` (one file after the other) and prints one report as
 //! JSON: the descriptors of what it wrote. The parent checks the report and
-//! only uploads. A child that dies (a signal, memory, time) is a crash the
+//! only uploads; it bounds the sum of all files itself (the file size limit
+//! holds per file) and refuses files the report does not name. A child that dies (a signal, memory, time) is a crash the
 //! drone reports itself; the drone goes on.
 
 use super::reader::{Header, Item, Limits, MailReader, ReadError, Texts, Warning};
@@ -129,14 +130,16 @@ impl Writer<'_> {
     }
 
     /// A text, cut at a character boundary at [`TEXT_MAX`] with a warning.
-    fn text(&mut self, t: Option<&str>, whose: &str, which: &str) -> Result<Option<FileRef>, String> {
+    fn text(&mut self, t: Option<&str>, whose: &str, which: &str, path: Option<&str>) -> Result<Option<FileRef>, String> {
         let Some(t) = t else { return Ok(None) };
         let t = if t.len() > TEXT_MAX {
             let mut end = TEXT_MAX;
             while !t.is_char_boundary(end) {
                 end -= 1;
             }
-            self.warnings.push(Warning::new("cut.text_truncated", format!("{which} of {whose} cut from {} to {end} bytes", t.len())));
+            let mut w = Warning::new("cut.text_truncated", format!("{which} of {whose} cut from {} to {end} bytes", t.len()));
+            w.path = path.map(String::from);
+            self.warnings.push(w);
             &t[..end]
         } else {
             t
@@ -144,8 +147,8 @@ impl Writer<'_> {
         self.file(t.as_bytes()).map(Some)
     }
 
-    fn texts(&mut self, t: &Texts, whose: &str) -> Result<TextFiles, String> {
-        Ok(TextFiles { txt: self.text(t.txt.as_deref(), whose, "txt")?, html: self.text(t.html.as_deref(), whose, "html")? })
+    fn texts(&mut self, t: &Texts, whose: &str, path: Option<&str>) -> Result<TextFiles, String> {
+        Ok(TextFiles { txt: self.text(t.txt.as_deref(), whose, "txt", path)?, html: self.text(t.html.as_deref(), whose, "html", path)? })
     }
 }
 
@@ -172,9 +175,7 @@ pub fn read_into(reader: &dyn MailReader, input: &Path, out: &Path, received_at:
             return report;
         }
     };
-    // Every entry is at most as large as the original; nested mails repeat
-    // what they hold once per level.
-    let max_total = (raw.len() as u64).saturating_mul(limits.max_level as u64 + 1).saturating_add(64 << 20);
+    let max_total = max_output(raw.len() as u64, limits.max_level);
     let mut w = Writer { out, next: 0, total: 0, max_total, warnings: Vec::new() };
     let mut entries = Vec::new();
     let mut failed: Option<String> = None;
@@ -196,7 +197,7 @@ pub fn read_into(reader: &dyn MailReader, input: &Path, out: &Path, received_at:
                         return Err(format!("mail.too_many_parts: more than {} nested mails", limits.max_nested));
                     }
                     let file = w.file(n.raw)?;
-                    let texts = w.texts(n.texts, &format!("the nested mail {}", n.path))?;
+                    let texts = w.texts(n.texts, &format!("the nested mail {}", n.path), Some(n.path))?;
                     let header = n.header.clone().normalized();
                     Ok(Desc { kind: Kind::Nested, path: n.path.into(), filename: n.filename.into(), file, media_type: "message/rfc822".into(), inline: false, content_id: None, header: Some(header), texts })
                 }
@@ -214,7 +215,7 @@ pub fn read_into(reader: &dyn MailReader, input: &Path, out: &Path, received_at:
         }
     });
     match r {
-        Ok(top) => match w.texts(&top.texts, "the mail") {
+        Ok(top) => match w.texts(&top.texts, "the mail", None) {
             Ok(texts) => {
                 report.header = top.header.normalized();
                 report.texts = texts;
@@ -248,6 +249,19 @@ pub enum Outcome {
     Infra(String),
 }
 
+/// The most the child may write for an original of `size` bytes, all files
+/// together: every entry is at most as large as the original, and nested
+/// mails repeat what they hold once per level.
+pub fn max_output(size: u64, max_level: usize) -> u64 {
+    size.saturating_mul(max_level as u64 + 1).saturating_add(64 << 20)
+}
+
+/// The size limit of each file the child writes: the original, or the
+/// longest text, whichever is larger.
+pub fn file_limit(size: u64) -> u64 {
+    size.max(TEXT_MAX as u64).saturating_add(1 << 20)
+}
+
 /// Memory of the child for an original of `size` bytes.
 pub fn memory_for(size: u64) -> u64 {
     size.saturating_mul(2).saturating_add(256 << 20)
@@ -266,7 +280,7 @@ pub fn run(input: &Path, out: &Path, received_at: Option<&str>, size: u64) -> Ou
         .arg(out)
         .arg(TIME.as_secs().to_string())
         .arg(memory_for(size).to_string())
-        .arg(size.saturating_add(1 << 20).to_string())
+        .arg(file_limit(size).to_string())
         .arg(received_at.unwrap_or("-"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -315,7 +329,7 @@ pub fn run(input: &Path, out: &Path, received_at: Option<&str>, size: u64) -> Ou
         status.and_then(|s| s.signal())
     };
     let ended = Ended { timed_out, success: status.is_some_and(|s| s.success()), code: status.and_then(|s| s.code()), signal, awaited: status.is_some() };
-    judge(&ended, &stdout, &stderr, out)
+    judge(&ended, &stdout, &stderr, out, size)
 }
 
 /// How the child ended.
@@ -329,7 +343,7 @@ pub struct Ended {
 }
 
 /// The outcome of a child from how it ended and what it printed.
-pub fn judge(e: &Ended, stdout: &str, stderr: &str, out: &Path) -> Outcome {
+pub fn judge(e: &Ended, stdout: &str, stderr: &str, out: &Path, size: u64) -> Outcome {
     let detail = if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) };
     if e.timed_out {
         return Outcome::Crashed(format!("timeout: the reading took more than {} minutes", TIME.as_secs() / 60));
@@ -338,7 +352,7 @@ pub fn judge(e: &Ended, stdout: &str, stderr: &str, out: &Path) -> Outcome {
         let Ok(r) = serde_json::from_str::<Report>(stdout.lines().next().unwrap_or("")) else {
             return Outcome::Crashed("no usable report from the cutting child".into());
         };
-        return of_report(r, out);
+        return of_report(r, out, size);
     }
     match (e.signal, e.code) {
         (Some(24), _) => Outcome::Crashed(format!("timeout: the reading ran out of {} s of CPU time", TIME.as_secs())),
@@ -351,8 +365,9 @@ pub fn judge(e: &Ended, stdout: &str, stderr: &str, out: &Path) -> Outcome {
     }
 }
 
-/// The outcome of a report, checked against the output directory.
-pub fn of_report(r: Report, out: &Path) -> Outcome {
+/// The outcome of a report, checked against the output directory and the
+/// size of the original.
+pub fn of_report(r: Report, out: &Path, size: u64) -> Outcome {
     if let Some(e) = &r.error {
         if !plain_id(&e.error_id) {
             return Outcome::Crashed("the cutting child's report is not usable: error id".into());
@@ -364,7 +379,7 @@ pub fn of_report(r: Report, out: &Path) -> Outcome {
             id => Outcome::Crashed(format!("{id}: {detail}")),
         };
     }
-    match sane(&r, out) {
+    match sane(&r, out, size) {
         Ok(()) => Outcome::Read(Box::new(r)),
         Err(why) => Outcome::Crashed(format!("the cutting child's report is not usable: {why}")),
     }
@@ -410,8 +425,14 @@ fn check_texts(t: &TextFiles, out: &Path, files: &mut std::collections::HashSet<
 /// The child's report is checked before anything in it is used: files only as
 /// `e-NNNNNN`, plain and of the size named, each once; paths, names, media
 /// types and counts within bounds; texts no longer than [`TEXT_MAX`] and
-/// UTF-8 where they go inline.
-pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
+/// UTF-8 where they go inline; all files together no larger than
+/// [`max_output`] of the original's `size`, and no file in `out` the report
+/// does not name.
+///
+/// These checks protect the drone's resources (disk, memory, uploads), not
+/// confidentiality: the child runs under the drone's own user, held by
+/// resource limits only.
+pub fn sane(r: &Report, out: &Path, size: u64) -> Result<(), String> {
     let mut files = std::collections::HashSet::new();
     if r.revision.is_empty() || r.revision.len() > 128 || !r.revision.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("revision".into());
@@ -446,8 +467,29 @@ pub fn sane(r: &Report, out: &Path) -> Result<(), String> {
     if parts > super::reader::MAX_PARTS || nested > super::reader::MAX_NESTED || r.warnings.len() > MAX_WARNINGS + 1 {
         return Err("counts".into());
     }
-    if r.warnings.iter().any(|w| !plain_id(&w.error_id) || w.detail.len() > 4000) {
+    if r.warnings.iter().any(|w| !plain_id(&w.error_id) || w.detail.len() > 4000 || w.path.as_deref().is_some_and(|p| !plain_path(p))) {
         return Err("warnings".into());
+    }
+    let mut total = 0u64;
+    let mut sizes = |t: &TextFiles| {
+        for f in [&t.txt, &t.html].into_iter().flatten() {
+            total = total.saturating_add(f.size);
+        }
+    };
+    sizes(&r.texts);
+    for e in &r.entries {
+        sizes(&e.texts);
+    }
+    total = r.entries.iter().fold(total, |n, e| n.saturating_add(e.file.size));
+    if total > max_output(size, super::reader::MAX_LEVEL) {
+        return Err(format!("the files hold {total} bytes, more than an original of {size} bytes can give"));
+    }
+    let listed = std::fs::read_dir(out).map_err(|e| format!("output directory: {e}"))?;
+    for f in listed {
+        let name = f.map_err(|e| format!("output directory: {e}"))?.file_name();
+        if !name.to_str().is_some_and(|n| files.contains(n)) {
+            return Err(format!("a file the report does not name: {:?}", name.to_string_lossy().chars().take(40).collect::<String>()));
+        }
     }
     Ok(())
 }
@@ -481,6 +523,9 @@ mod tests {
     use super::super::reader::fake::Fake;
     use super::*;
 
+    /// The size of the original `dir` writes.
+    const S: u64 = 12;
+
     fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("cut-child-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -500,11 +545,11 @@ mod tests {
         assert_eq!(r.entries[0].file.file, "e-000001");
         assert_eq!(r.entries[0].file.sha256, hex(&Sha256::digest(b"PDF")));
         assert!(r.entries[1].texts.txt.is_some() && r.entries[1].header.is_some());
-        assert!(sane(&r, &d.join("out")).is_ok());
+        assert!(sane(&r, &d.join("out"), S).is_ok());
         // the report survives the pipe
         let back: Report = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
-        assert!(matches!(of_report(back, &d.join("out")), Outcome::Read(_)));
+        assert!(matches!(of_report(back, &d.join("out"), S), Outcome::Read(_)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -515,24 +560,52 @@ mod tests {
         let good = read_into(&f, &d.join("eml"), &d.join("out"), None, &Limits::DRONE);
         let mut r = good.clone();
         r.entries[0].file.file = "../eml".into();
-        assert!(sane(&r, &d.join("out")).is_err());
+        assert!(sane(&r, &d.join("out"), S).is_err());
         let mut r = good.clone();
         r.entries[0].file.size += 1;
-        assert!(sane(&r, &d.join("out")).is_err(), "size differs from the file");
+        assert!(sane(&r, &d.join("out"), S).is_err(), "size differs from the file");
         let mut r = good.clone();
         r.entries[0].path = "2/../x".into();
-        assert!(sane(&r, &d.join("out")).is_err());
+        assert!(sane(&r, &d.join("out"), S).is_err());
         let mut r = good.clone();
         r.entries.push(r.entries[0].clone());
-        assert!(sane(&r, &d.join("out")).is_err(), "the same file twice");
+        assert!(sane(&r, &d.join("out"), S).is_err(), "the same file twice");
         let mut r = good.clone();
         r.entries[0].kind = Kind::Nested;
-        assert!(sane(&r, &d.join("out")).is_err(), "a nested mail without headers");
+        assert!(sane(&r, &d.join("out"), S).is_err(), "a nested mail without headers");
         std::os::unix::fs::symlink("/etc/hostname", d.join("out/e-000009")).unwrap();
         let mut r = good.clone();
         r.entries[0].file.file = "e-000009".into();
-        assert!(sane(&r, &d.join("out")).is_err(), "a link");
-        assert!(matches!(of_report(r, &d.join("out")), Outcome::Crashed(_)));
+        assert!(sane(&r, &d.join("out"), S).is_err(), "a link");
+        assert!(matches!(of_report(r, &d.join("out"), S), Outcome::Crashed(_)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_parent_bounds_what_the_child_wrote_in_all() {
+        let d = dir("bound");
+        let out = d.join("out");
+        let good = read_into(&Fake::new().part("2", b"PDF"), &d.join("eml"), &out, None, &Limits::DRONE);
+        assert!(sane(&good, &out, S).is_ok());
+        // a file the report does not name
+        std::fs::write(out.join("e-000077"), b"hidden").unwrap();
+        assert!(sane(&good, &out, S).unwrap_err().contains("does not name"));
+        std::fs::remove_file(out.join("e-000077")).unwrap();
+        // more than an original of this size can give (a sparse file each
+        // smaller than the per-file limit, together too much)
+        let mut r = good.clone();
+        for n in 0..5u32 {
+            let name = format!("e-1000{n:02}");
+            std::fs::File::create(out.join(&name)).unwrap().set_len(16 << 20).unwrap();
+            let mut e = r.entries[0].clone();
+            e.path = format!("{}", 10 + n);
+            e.file = FileRef { file: name, size: 16 << 20, sha256: "0".repeat(64) };
+            r.entries.push(e);
+        }
+        assert!(sane(&r, &out, S).unwrap_err().contains("more than an original"));
+        assert!(sane(&r, &out, 8 << 20).is_ok(), "within four times the original plus 64 MiB");
+        assert_eq!(file_limit(1), (16 << 20) + (1 << 20), "a text may be longer than a small original");
+        assert_eq!(file_limit(100 << 20), 101 << 20);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -542,17 +615,17 @@ mod tests {
         let mut f = Fake::new();
         f.error = Some(Warning::new("mail.unparsable", "no headers"));
         let r = read_into(&f, &d.join("eml"), &d.join("out"), None, &Limits::DRONE);
-        assert_eq!(of_report(r, &d.join("out")), Outcome::Mail(Warning::new("mail.unparsable", "no headers")));
+        assert_eq!(of_report(r, &d.join("out"), S), Outcome::Mail(Warning::new("mail.unparsable", "no headers")));
         // over the limits given
         let f = Fake::new().part("2", b"a").part("3", b"b");
         let limits = Limits { max_parts: 1, ..Limits::DRONE };
         let r = read_into(&f, &d.join("eml"), &d.join("out"), None, &limits);
-        assert!(matches!(of_report(r, &d.join("out")), Outcome::Mail(w) if w.error_id == "mail.too_many_parts"));
+        assert!(matches!(of_report(r, &d.join("out"), S), Outcome::Mail(w) if w.error_id == "mail.too_many_parts"));
         // a file already there: the child cannot write
         let d2 = dir("err2");
         std::fs::write(d2.join("out/e-000001"), b"x").unwrap();
         let r = read_into(&Fake::new().part("2", b"a"), &d2.join("eml"), &d2.join("out"), None, &Limits::DRONE);
-        assert!(matches!(of_report(r, &d2.join("out")), Outcome::Infra(_)));
+        assert!(matches!(of_report(r, &d2.join("out"), S), Outcome::Infra(_)));
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d2);
     }
@@ -570,7 +643,7 @@ mod tests {
         let r = read_into(&f, &d.join("eml"), &d.join("out"), None, &Limits::DRONE);
         assert_eq!(r.warnings.iter().map(|w| w.error_id.as_str()).collect::<Vec<_>>(), ["mail.bad_date", "cut.text_truncated"]);
         assert_eq!(r.texts.html.as_ref().unwrap().size, (TEXT_MAX - 1) as u64, "cut before the character");
-        assert!(sane(&r, &d.join("out")).is_ok());
+        assert!(sane(&r, &d.join("out"), S).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -579,14 +652,14 @@ mod tests {
         let d = dir("judge");
         let out = d.join("out");
         let e = |signal, code, success| Ended { timed_out: false, success, code, signal, awaited: true };
-        assert!(matches!(judge(&Ended { timed_out: true, ..e(Some(9), None, false) }, "", "", &out), Outcome::Crashed(m) if m.starts_with("timeout")));
-        assert!(matches!(judge(&e(Some(24), None, false), "", "", &out), Outcome::Crashed(m) if m.starts_with("timeout")));
-        assert!(matches!(judge(&e(Some(9), None, false), "", "", &out), Outcome::Crashed(m) if m.contains("signal 9")));
-        assert!(matches!(judge(&e(None, Some(2), false), "", "no reader", &out), Outcome::Infra(_)));
-        assert!(matches!(judge(&e(None, Some(101), false), "", "panic", &out), Outcome::Crashed(_)));
-        assert!(matches!(judge(&e(None, Some(0), true), "not json", "", &out), Outcome::Crashed(_)));
+        assert!(matches!(judge(&Ended { timed_out: true, ..e(Some(9), None, false) }, "", "", &out, S), Outcome::Crashed(m) if m.starts_with("timeout")));
+        assert!(matches!(judge(&e(Some(24), None, false), "", "", &out, S), Outcome::Crashed(m) if m.starts_with("timeout")));
+        assert!(matches!(judge(&e(Some(9), None, false), "", "", &out, S), Outcome::Crashed(m) if m.contains("signal 9")));
+        assert!(matches!(judge(&e(None, Some(2), false), "", "no reader", &out, S), Outcome::Infra(_)));
+        assert!(matches!(judge(&e(None, Some(101), false), "", "panic", &out, S), Outcome::Crashed(_)));
+        assert!(matches!(judge(&e(None, Some(0), true), "not json", "", &out, S), Outcome::Crashed(_)));
         let r = Report { revision: "x@1".into(), ..Report::default() };
-        assert!(matches!(judge(&e(None, Some(0), true), &serde_json::to_string(&r).unwrap(), "", &out), Outcome::Read(_)));
+        assert!(matches!(judge(&e(None, Some(0), true), &serde_json::to_string(&r).unwrap(), "", &out, S), Outcome::Read(_)));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

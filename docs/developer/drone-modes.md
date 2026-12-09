@@ -372,7 +372,8 @@ i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /da
 directory (no larger than `--max-mail-size`, checked against the object's size first and while
 downloading) and checks its sha256 against the input's. A child process reads it (see
 [extract child](#extract-child): `--extract mail-cut`, address space twice the original plus
-256 MiB, 10 minutes of CPU and wall clock, every file at most the original plus 1 MiB). The child
+256 MiB, 10 minutes of CPU and wall clock, each file at most the original or 16 MiB, whichever is
+larger, plus 1 MiB). The child
 writes every part decoded, every nested mail raw and every text into numbered files and prints one
 report; the drone checks the report and only uploads. The reader is given at most 10,000 parts,
 1,000 nested mails and 3 levels; it makes no Markdown (the module makes `md`).
@@ -380,19 +381,20 @@ report; the drone checks the report and only uploads. The reader is given at mos
 **Groups.** All parts and nested mails in the order of their MIME paths (numbers compared as
 numbers, `1.10` after `1.9`; a nested mail before its parts), filled in that order: at most 100
 parts, 20 nested mails and 32 MiB of texts sent as tickets per report. Group 1 carries `totals`
-(`{parts, nested, groups}`), `headers`, `texts` and `warnings` of the mail itself; its texts count
+(`{parts, nested, groups}`), `headers` and `texts` of the mail itself; its texts count
 in group 1, which may then stay without entries. A mail without parts is one report. Every group
 but the last carries `more: true`; only the last releases the lock. The limits are fixed: the
 same original and the same `toolVersion` give the same groups.
 
 | Field | Content |
 |---|---|
-| `idempotencyKey` | `cut:<id>:<sha256>:<round>:<group>:<toolVersion>`; also the report's idempotency key at the core |
-| `headers` | `{messageId, subject, from, fromName, to, cc, bcc, replyTo, sentAt, dateAsWritten, receivedAt, inReplyTo, references, contentType}`; `sentAt` in RFC 3339 UTC, `dateAsWritten` only without `sentAt`; `receivedAt` from the task, else the mail |
+| `sha256` | the original's hash exactly as the input operation gave it (compared, in bare lowercase hex, with the download) |
+| `idempotencyKey` | `cut:<id>:<sha256>:<round>:<group>:<toolVersion>` with `sha256` as given; also the report's idempotency key at the core |
+| `headers` | `{messageId, subject, from, fromName, to, cc, bcc, replyTo, sentAt, dateAsWritten, receivedAt, inReplyTo, references, contentType}`; `sentAt` in RFC 3339 UTC, `dateAsWritten` only without `sentAt`; `receivedAt` only when the task had none (then as the reader found it): the module keeps its own |
 | `texts` | `{txt?, html?}`: inline up to 64 KiB, else `{"ticket"}`; a text above 16 MiB is cut at a character boundary (warning `cut.text_truncated`) |
 | `parts` | `[{path, ticket, filename, mediaType, size, sha256, inline, contentId?}]`, size and hash of the decoded bytes |
 | `nested` | `[{path, ticket, filename, size, sha256, headers, texts?}]`, size and hash of the nested mail's raw bytes |
-| `warnings` | `[{errorId, detail}]`: the reader's (except those the module makes itself with `md`) and the drone's |
+| `warnings` | `[{errorId, detail}]`: the reader's (except those the module makes itself with `md`) and the drone's, each in the group of the entry it concerns (a text cut short in a nested mail: that mail's group), the others in group 1 |
 | `tool`, `toolVersion` | `i3cm-drone mail-cut <version>`; `<reader>@<revision>+f<format>` (the format counts changes to grouping and cutting) |
 
 **Going on.** The task names the groups the module has (`groups`) and the last key. The drone
@@ -418,15 +420,19 @@ after a success.
 | the original's sha256 differs | `retry`, `drone.input_changed` | retry |
 | network, uploads, staging limits | nothing | infrastructure |
 | `mail.not_waiting`, `mail.cut_failed` | nothing | closed already (rests 10 minutes) |
-| `mail.cut_stale_round`, `mail.cut_out_of_order`, `mail.content_changed` | nothing, the lock freed; the next run reads the job afresh | infrastructure |
+| `mail.cut_stale_round`, `mail.cut_out_of_order` | nothing, the lock freed; the next run reads the job afresh | infrastructure |
+| `mail.content_changed` | `retry` with that id (the module counts it; the third attempt ends the cut) | retry |
 | `mail.cut_too_large`, `mail.bad_params` | `failed` with that id | failed |
 | `mail.cut_incomplete` | `retry` with that id | retry |
 | `ticket.invalid`, `idempotency.conflict` | as for every job (twice `ticket.invalid`: `retry`, `drone.ticket_invalid`; a conflict lists the mail for a while) | infrastructure or retry |
-| `rights.denied`, `mail.not_cutter` | nothing | stop, exit code 3 |
+| `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row that stop the drone |
+| `mail.not_cutter` | nothing | stop, exit code 3 |
+| missing `round` in the task | nothing, the lock freed | infrastructure |
 | warning `mail.cannot_freeze` in the answer | nothing (logged) | done |
 
 `retry` at the limit of `--attempts-attr`/`--max-attempts` goes as `failed`; `restart` never
-counts. The module counts the attempts itself as well.
+counts. The module counts the attempts itself as well. A mail reported `failed`, or found closed,
+drops the report kept for it (its tickets logged as forgotten).
 
 ## Unpack mode
 
@@ -627,11 +633,15 @@ bounded names, notes (at most 200 kept) and body (at most 2 MiB).
 
 The cutting executor reads a mail the same way: `i3cm-drone --extract mail-cut IN OUT CPU_S
 MEMORY FILE RECEIVED_AT` (600 s CPU time and wall clock, address space twice the original plus
-256 MiB, file size the original plus 1 MiB, the other limits as above). It writes every part,
-nested mail and text to `OUT/e-NNNNNN`, at most as many bytes in all as the original times four
-plus 64 MiB, and prints one JSON report of descriptors (path, file, size, sha256, name, media
-type, headers). The drone checks it as above, and also that each file has the size named, that
-paths are MIME paths, and that texts sent inline are UTF-8. A child that times out or dies is
+256 MiB, each file the original or 16 MiB, whichever is larger, plus 1 MiB; the other limits as
+above). The file size limit holds per file, not for all of them: the child stops itself at the
+original times four plus 64 MiB in all, and the drone checks that bound again on the report. It
+writes every part, nested mail and text to `OUT/e-NNNNNN` and prints one JSON report of
+descriptors (path, file, size, sha256, name, media type, headers). The drone checks it as above,
+and also that each file has the size named, that the sizes together stay within the bound, that
+`OUT` holds no file the report does not name, that paths are MIME paths, and that texts sent
+inline are UTF-8. These checks protect the drone's resources (disk, memory, uploads), not
+confidentiality: the child runs under the drone's own user, held by resource limits only. A child that times out or dies is
 `retry` with `cut.crashed`; one that did not start or could not write is infrastructure; the
 reader's own refusals (`mail.unparsable`, `mail.no_date`, `mail.too_many_parts`) are `failed`.
 
