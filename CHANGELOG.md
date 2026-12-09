@@ -97,6 +97,15 @@ All notable changes to this project are documented here. The format follows
   `mail.cannot_freeze`) are logged, one line each (control characters replaced, at most 20); they
   never change the outcome.
 
+### Fixed
+
+- The unpacker uploads an archive entry that sits in a folder under the
+  last segment of its path; the core refuses file names with path
+  separators, so such archives used to fail as a whole. The full path
+  still goes to the module.
+- The docling tool version is recorded without its "Docling version:"
+  label.
+
 ## [0.2.0] - 2026-12-08
 
 ### Changed (breaking)
