@@ -2,8 +2,10 @@
 //!
 //! An object goes on the list when it is frozen and the drone would create
 //! parts or images for it, when its texts are refused for lack of the right
-//! `derive`, when `ticket.invalid` came twice in a row on it, or when the key
-//! of its render stays taken. No upload and no operation is made for a listed
+//! `derive`, when `ticket.invalid` came twice in a row on it, when the key
+//! of its render stays taken, and on the ladder when the document of a
+//! record cannot be read, its content keeps changing or differs from its
+//! hash, or the module refuses to replace its earlier images. No upload and no operation is made for a listed
 //! object; its lock is held until the round ends (so the filter hands out the
 //! objects behind it) and then freed, as with cooling objects.
 //!
@@ -13,20 +15,17 @@
 //! reason, time; never a ticket) and is read at start, so a restart does not
 //! upload again. Entries end after 24 hours, the passing reasons
 //! (`ticket.invalid` twice, key taken) after 4. "Derive missing" is kept in
-//! memory only. The file carries a fingerprint of the setup (filter, worker,
-//! the frozen switch, the drone account's profiles); when it differs at
-//! start, the entries for frozen objects go. When the drone's entry could not
+//! memory only. The file names its format (2: the entries of the ladder are
+//! work records, not documents); a file without it or with another one
+//! loses all its entries at start. It carries a fingerprint of the setup
+//! (the filters, worker, the frozen switch where it has an effect, the drone
+//! account's profiles); when it differs at
+//! start, the entries for frozen and unreadable objects go. When the drone's entry could not
 //! be read at start, nothing is compared: the entries and the stored
 //! fingerprint stay.
 //! At start one listed frozen object is read again; when it is no longer
 //! frozen, every entry for frozen objects goes. Deleting the file empties
 //! the list.
-//!
-//! The file of a drone whose filter hands out records instead of documents
-//! (the unpacker, [`SkipList::open_records`]) carries a format number
-//! ([`FORMAT`]): its entries are ids of records. Such a file without it, or
-//! with another one, loses all its entries at start. Other drones' files
-//! carry no format and are read as before.
 //!
 //! Some reasons only let an object rest for a few minutes, in memory
 //! ([`Reason::rests`]): its lock is freed as for a listed object, but it
@@ -63,10 +62,6 @@ const PASSING: u64 = 4 * 3600;
 /// How long a resting object is passed over.
 pub const REST: u64 = 600;
 
-/// The format of the file: entries are ids of records (a file without it
-/// holds ids of documents and loses its entries at start).
-pub const FORMAT: u32 = 2;
-
 /// Set when a drone halts on its skip list: the process ends with [`HALTED`].
 pub static HALT: AtomicBool = AtomicBool::new(false);
 
@@ -81,10 +76,23 @@ pub enum Reason {
     TicketInvalid,
     /// The render's key stays taken (`idempotency.conflict` twice).
     KeyTaken,
-    /// The record's document is gone or cannot be read.
-    DocumentUnreadable,
-    /// The downloaded content did not match its hash, three times in a row.
-    HashMismatch,
+    /// The document a record names is gone, cannot be read or has no
+    /// valid content hash.
+    Unreadable,
+    /// The content changed under the render three times in a row
+    /// (`dms.content_changed`, `version.changed`).
+    ContentChanging,
+    /// The content downloaded did not match the hash read three times in a row.
+    HashDiffers,
+    /// An object of a filter of another module names no document.
+    NoRecord,
+    /// An image of the document's earlier `md` is bound twice (`dms.bad_binding`).
+    BindingTwice,
+    /// The document has too many images of an earlier `md` (`dms.too_many_images`).
+    TooManyImages,
+    /// `dms:render` refused the record three times in a row without a way
+    /// of its own, or the record could not be prepared as often.
+    Refused,
     /// The module still clears old parts of the archive (`dms.unpack_stale`):
     /// resting, in memory only.
     Stale,
@@ -99,8 +107,8 @@ pub enum Reason {
 impl Reason {
     fn life(self) -> u64 {
         match self {
-            Reason::Frozen | Reason::NoDerive | Reason::DocumentUnreadable => DAY,
-            Reason::TicketInvalid | Reason::KeyTaken | Reason::HashMismatch => PASSING,
+            Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
+            Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
             Reason::Stale | Reason::LockHeld | Reason::Gone => REST,
         }
     }
@@ -119,11 +127,16 @@ impl Reason {
     pub fn hint(self) -> &'static str {
         match self {
             Reason::Frozen => "frozen (the module's filter probably lacks _frozen)",
-            Reason::NoDerive => "texts refused on frozen objects (the profile probably lacks derive)",
+            Reason::NoDerive => "texts refused (the profile probably lacks derive on the document or write on the record)",
             Reason::TicketInvalid => "ticket.invalid twice",
             Reason::KeyTaken => "render key taken",
-            Reason::DocumentUnreadable => "document deleted or not readable",
-            Reason::HashMismatch => "content hash differs",
+            Reason::Unreadable => "document deleted or not readable",
+            Reason::ContentChanging => "content keeps changing",
+            Reason::HashDiffers => "content differs from its hash",
+            Reason::NoRecord => "no record (no documentId)",
+            Reason::BindingTwice => "an image bound twice",
+            Reason::TooManyImages => "too many images of an earlier md",
+            Reason::Refused => "refused three times in a row",
             Reason::Stale => "old parts still to be cleared (resting)",
             Reason::LockHeld => "document locked by someone else (resting)",
             Reason::Gone => "record gone or settled (resting)",
@@ -137,28 +150,26 @@ struct Entry {
     at: u64,
 }
 
+/// The file's format: 2 since its entries are ids of work records. A file
+/// without it, or with another one, loses all its entries at start.
+pub const FORMAT: u32 = 2;
+
 #[derive(Default, Serialize, Deserialize)]
 struct File {
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     format: u32,
     fingerprint: String,
     entries: BTreeMap<String, Entry>,
 }
 
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
 /// Entries that a changed setup may have caused: dropped when the
 /// fingerprint differs.
 fn setup_bound(r: Reason) -> bool {
-    matches!(r, Reason::Frozen | Reason::DocumentUnreadable)
+    matches!(r, Reason::Frozen | Reason::Unreadable)
 }
 
 pub struct SkipList {
     path: Option<PathBuf>,
-    /// The entries are ids of records: the file carries [`FORMAT`].
-    records: bool,
     fingerprint: String,
     entries: Mutex<HashMap<String, Entry>>,
     full: AtomicU32,
@@ -223,7 +234,7 @@ impl std::fmt::Debug for SkipList {
 impl SkipList {
     /// A list in memory only (tests, a work directory that cannot be written).
     pub fn in_memory() -> SkipList {
-        SkipList { path: None, records: false, fingerprint: String::new(), entries: Mutex::new(HashMap::new()), full: AtomicU32::new(0) }
+        SkipList { path: None, fingerprint: String::new(), entries: Mutex::new(HashMap::new()), full: AtomicU32::new(0) }
     }
 
     /// Reads the list of `filter` and `worker` from `work`. A file with
@@ -234,17 +245,6 @@ impl SkipList {
     /// objects go, since it may have been another worker's. It is left in
     /// place for the other workers of the filter.
     pub fn open(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>) -> SkipList {
-        SkipList::open_as(work, filter, worker, fingerprint, false)
-    }
-
-    /// As [`SkipList::open`], for a filter that hands out records: the file
-    /// carries [`FORMAT`], and one without it loses all its entries (they
-    /// name documents).
-    pub fn open_records(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>) -> SkipList {
-        SkipList::open_as(work, filter, worker, fingerprint, true)
-    }
-
-    fn open_as(work: &Path, filter: &str, worker: &str, fingerprint: Option<&str>, records: bool) -> SkipList {
         let path = work.join(file_name(filter, worker));
         let old = work.join(old_file_name(filter));
         let (read_from, migrated) = if !path.exists() && old.exists() { (old.clone(), true) } else { (path.clone(), false) };
@@ -252,23 +252,27 @@ impl SkipList {
         let mut kept = fingerprint.map(String::from);
         match std::fs::read(&read_from) {
             Ok(b) => match serde_json::from_slice::<File>(&b) {
+                Ok(f) if f.format != FORMAT => {
+                    if !f.entries.is_empty() {
+                        eprintln!("skip list {}: format {} is not {FORMAT}; its {} entries dropped", path.display(), f.format, f.entries.len());
+                    }
+                    if fingerprint.is_none() {
+                        kept = Some(f.fingerprint.clone());
+                    }
+                }
                 Ok(f) => {
                     let same = !migrated && fingerprint.is_none_or(|fp| f.fingerprint == fp);
                     if fingerprint.is_none() {
                         kept = Some(f.fingerprint.clone());
                     }
-                    let old = records && f.format != FORMAT;
-                    if old && !f.entries.is_empty() {
-                        eprintln!("skip list {}: written by an earlier build (entries name documents, not records); {} entries dropped", path.display(), f.entries.len());
-                    }
                     let t = now();
                     for (id, e) in f.entries {
-                        if old || t.saturating_sub(e.at) >= e.reason.life() || e.reason.in_memory() || (!same && setup_bound(e.reason)) {
+                        if t.saturating_sub(e.at) >= e.reason.life() || e.reason.in_memory() || (!same && setup_bound(e.reason)) {
                             continue;
                         }
                         entries.insert(id, e);
                     }
-                    if !same && !old {
+                    if !same {
                         eprintln!("skip list {}: the setup changed; entries for frozen and unreadable objects dropped", path.display());
                     }
                 }
@@ -277,7 +281,7 @@ impl SkipList {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("skip list {}: {e}; starting empty", path.display()),
         }
-        let s = SkipList { path: Some(path), records, fingerprint: kept.unwrap_or_default(), entries: Mutex::new(entries), full: AtomicU32::new(0) };
+        let s = SkipList { path: Some(path), fingerprint: kept.unwrap_or_default(), entries: Mutex::new(entries), full: AtomicU32::new(0) };
         if s.len() > 0 {
             eprintln!("skip list: {} entries ({})", s.len(), s.summary());
         }
@@ -401,7 +405,7 @@ impl SkipList {
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let f = File {
-            format: if self.records { FORMAT } else { 0 },
+            format: FORMAT,
             fingerprint: self.fingerprint.clone(),
             entries: self.entries.lock().unwrap().iter().filter(|(_, e)| !e.reason.in_memory()).map(|(k, e)| (k.clone(), *e)).collect(),
         };
@@ -567,38 +571,48 @@ mod tests {
     }
 
     #[test]
-    fn a_file_without_the_format_loses_its_entries_and_resting_stays_in_memory() {
+    fn a_file_of_another_format_loses_all_entries() {
         let d = dir("format");
-        let (f, w) = ("@dms:needsUnpack", "unpack");
+        let (f, w) = ("@dms:needsMdDocling", "docling");
         let file = d.join(file_name(f, w));
         let at = now();
-        std::fs::write(&file, format!(r#"{{"fingerprint":"fp","entries":{{"a1":{{"reason":"frozen","at":{at}}},"a2":{{"reason":"ticket_invalid","at":{at}}}}}}}"#)).unwrap();
-        let s = SkipList::open_records(&d, f, w, Some("fp"));
-        assert_eq!(s.len(), 0, "ids of an earlier build name documents");
-        assert!(std::fs::read_to_string(&file).unwrap().contains(r#""format":2"#));
+        for head in ["", r#""format":1,"#] {
+            std::fs::write(&file, format!(r#"{{{head}"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"t":{{"reason":"ticket_invalid","at":{at}}}}}}}"#)).unwrap();
+            let s = SkipList::open(&d, f, w, Some("fp"));
+            assert_eq!(s.len(), 0, "{head:?}: every entry goes, also key taken");
+            let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(back["format"], 2, "the file is written anew with the format");
+        }
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        s.add("u", Reason::Unreadable);
+        s.add("h", Reason::HashDiffers);
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        assert_eq!((s.reason("u"), s.reason("h")), (Some(Reason::Unreadable), Some(Reason::HashDiffers)));
+        assert_eq!((Reason::HashDiffers.life(), Reason::ContentChanging.life(), Reason::Unreadable.life(), Reason::BindingTwice.life(), Reason::TooManyImages.life(), Reason::NoRecord.life()), (PASSING, PASSING, DAY, DAY, DAY, DAY));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn resting_stays_in_memory_and_a_new_setup_drops_unreadable() {
+        let d = dir("resting");
+        let (f, w) = ("@dms:needsUnpack", "unpack");
+        let file = d.join(file_name(f, w));
+        let s = SkipList::open(&d, f, w, Some("fp"));
         s.add("u1", Reason::Stale);
         s.add("u2", Reason::LockHeld);
-        s.add("u3", Reason::HashMismatch);
-        s.add("u4", Reason::DocumentUnreadable);
+        s.add("u5", Reason::Gone);
+        s.add("u3", Reason::HashDiffers);
+        s.add("u4", Reason::Unreadable);
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(!text.contains("u1") && !text.contains("u2") && text.contains("u3") && text.contains("u4"), "{text}");
-        let s = SkipList::open_records(&d, f, w, Some("fp"));
-        assert_eq!((s.reason("u1"), s.reason("u3"), s.reason("u4")), (None, Some(Reason::HashMismatch), Some(Reason::DocumentUnreadable)));
-        assert!(Reason::Stale.rests() && Reason::LockHeld.rests() && !Reason::HashMismatch.rests());
-        // a changed setup drops unreadable entries too
-        let s = SkipList::open_records(&d, f, w, Some("fp-new"));
-        assert_eq!((s.reason("u3"), s.reason("u4")), (Some(Reason::HashMismatch), None));
-        assert!(Reason::Gone.rests() && Reason::Gone.in_memory());
+        assert!(!text.contains("u1") && !text.contains("u2") && !text.contains("u5") && text.contains("u3") && text.contains("u4"), "{text}");
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        assert_eq!((s.reason("u1"), s.reason("u3"), s.reason("u4")), (None, Some(Reason::HashDiffers), Some(Reason::Unreadable)));
+        let s = SkipList::open(&d, f, w, Some("fp-new"));
+        assert_eq!((s.reason("u3"), s.reason("u4")), (Some(Reason::HashDiffers), None));
+        assert!(Reason::Stale.rests() && Reason::LockHeld.rests() && Reason::Gone.rests() && !Reason::HashDiffers.rests());
         let m = SkipList::in_memory();
         m.entries.lock().unwrap().insert("r".into(), Entry { reason: Reason::Stale, at: now() - REST });
         assert_eq!(m.reason("r"), None, "a rest ends after ten minutes");
-        // the files of other drones carry no format and keep their entries
-        let (f2, w2) = ("@mail:tnefJobs", "tnef");
-        let file2 = d.join(file_name(f2, w2));
-        std::fs::write(&file2, format!(r#"{{"fingerprint":"fp","entries":{{"o1":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
-        let s = SkipList::open(&d, f2, w2, Some("fp"));
-        assert_eq!(s.reason("o1"), Some(Reason::Frozen));
-        assert!(!std::fs::read_to_string(&file2).unwrap().contains("format"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

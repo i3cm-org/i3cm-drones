@@ -28,7 +28,7 @@
 //!   unpacked (`partial`, or `dms.outermost_in_progress` before any part was
 //!   sent), the lock goes back without a report;
 //! * the done op (`dms:finishUnpack {id, outcome, tool, toolVersion, total,
-//!   note?, md?, contentHash}`) releases the lock. `ok`, and `skipped` after
+//!   note?, md?, contentHash}`, never `mdplain`: dms cuts it from `md`) releases the lock. `ok`, and `skipped` after
 //!   entries were read, carry the table of contents as `md`.
 //!
 //! A success with `done` (the archive is gone, or any other mark) and the
@@ -462,7 +462,7 @@ fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive
         release();
         if let Some(bad) = attr(&rec, "documentId").filter(|v| !v.is_null()) {
             eprintln!("unpack: record {}: documentId {} is no object id", job.object, redact(&bad.to_string()).chars().take(80).collect::<String>());
-            cfg.skip.add(&job.object, Reason::DocumentUnreadable);
+            cfg.skip.add(&job.object, Reason::Unreadable);
             return Err(Outcome::Skipped("documentId is no object id".into()));
         }
         return Err(Outcome::Stop(format!("{} from {} names no documentId: the module is older than its unpacking records, or the profile lacks read on the record", job.object, cfg.filter)));
@@ -472,7 +472,7 @@ fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive
         Err(Error::Refused { status: 404, .. }) => {
             release();
             eprintln!("unpack: record {}: archive {id} deleted or not readable (read right?)", job.object);
-            cfg.skip.add(&job.object, Reason::DocumentUnreadable);
+            cfg.skip.add(&job.object, Reason::Unreadable);
             return Err(Outcome::Skipped("document deleted or not readable".into()));
         }
         Err(e) => {
@@ -484,7 +484,7 @@ fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive
     let Some(hash) = meta["content"]["sha256"].as_str().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).map(|h| format!("sha256:{}", h.to_ascii_lowercase())) else {
         release();
         eprintln!("unpack: record {}: archive {id} has no valid content hash (no content?); listed", job.object);
-        cfg.skip.add(&job.object, Reason::DocumentUnreadable);
+        cfg.skip.add(&job.object, Reason::Unreadable);
         return Err(Outcome::Skipped("archive without a content hash".into()));
     };
     // Read for the log only: a frozen archive is unpacked like any other.
@@ -639,7 +639,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
             eprintln!("unpack: {record}: {line}");
             if n >= MISMATCHES {
                 HASH_MISMATCH.clear(record);
-                cfg.skip.add(record, Reason::HashMismatch);
+                cfg.skip.add(record, Reason::HashDiffers);
             }
             return (Outcome::Infra(line), true);
         }
@@ -1216,7 +1216,7 @@ mod tests {
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)));
         assert!(!m.log().iter().any(|l| l.contains("/ops/") || l.contains("/content") || l.contains("/objects/batch")), "{:?}", m.log());
         assert!(released(&m, "lk"));
-        assert_eq!(cfg.skip.reason("rec"), Some(Reason::DocumentUnreadable));
+        assert_eq!(cfg.skip.reason("rec"), Some(Reason::Unreadable));
         // a record that is gone: lock back, a rest in memory only
         let (m, c, cfg, work2) = setup(&z);
         m.answer("GET /v1/objects/rec", 404, r#"{"error_id":"object.not_found"}"#, false);
@@ -1225,17 +1225,17 @@ mod tests {
         // the probe at the next start reads the archive the listed record names
         let d = work.join("probe");
         std::fs::create_dir_all(&d).unwrap();
-        let s = SkipList::open_records(&d, "@dms:needsUnpack", "unpack", Some("fp"));
+        let s = SkipList::open(&d, "@dms:needsUnpack", "unpack", Some("fp"));
         s.add("rec", Reason::Frozen);
         let (m, c, _, work3) = setup(&z);
-        let s = SkipList::open_records(&d, "@dms:needsUnpack", "unpack", Some("fp"));
+        let s = SkipList::open(&d, "@dms:needsUnpack", "unpack", Some("fp"));
         s.probe_records(&c);
         assert!(m.log().iter().any(|l| l.starts_with("GET /v1/objects/arc ")), "{:?}", m.log());
         // a file of an earlier build (ids of archives, no format): all entries go, nothing read
         let file = std::fs::read_dir(&d).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("skip-")).unwrap().path();
         std::fs::write(&file, format!(r#"{{"fingerprint":"fp","entries":{{"arc":{{"reason":"frozen","at":{}}}}}}}"#, SystemNow::secs())).unwrap();
         let (m, c, _, work4) = setup(&z);
-        let s = SkipList::open_records(&d, "@dms:needsUnpack", "unpack", Some("fp"));
+        let s = SkipList::open(&d, "@dms:needsUnpack", "unpack", Some("fp"));
         s.probe_records(&c);
         assert_eq!((s.len(), m.log().len()), (0, 0));
         for w in [work, work2, work3, work4] {
@@ -1307,7 +1307,7 @@ mod tests {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         let ids: Vec<String> = (0..50).map(|i| format!("u{i}")).collect();
-        ids.iter().for_each(|id| cfg.skip.add(id, Reason::DocumentUnreadable));
+        ids.iter().for_each(|id| cfg.skip.add(id, Reason::Unreadable));
         for _ in 0..3 {
             for id in &ids {
                 m.queue("POST /v1/locks", 200, &json!({"lock": format!("L_{id}"), "objects": [id]}).to_string());
@@ -1331,7 +1331,7 @@ mod tests {
         let (m, c, cfg, work) = setup(&z);
         let d = work.join("list");
         std::fs::create_dir_all(&d).unwrap();
-        let cfg = UnpackConfig { skip: std::sync::Arc::new(SkipList::open_records(&d, "@dms:needsUnpack", "unpack", Some("fp"))), ..cfg };
+        let cfg = UnpackConfig { skip: std::sync::Arc::new(SkipList::open(&d, "@dms:needsUnpack", "unpack", Some("fp"))), ..cfg };
         m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.unpack_stale","params":{"id":"arc"}}"#, false);
         let (o, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &job()));
         assert!(resting(&o), "{o:?}");
@@ -1710,7 +1710,7 @@ mod tests {
             // the line names the size and the count
             let want = format!("downloaded with another hash than read ({} bytes; {n} in a row)", z.len());
             assert!(matches!(&o, Outcome::Infra(m) if m.contains(&want)), "{o:?}");
-            assert_eq!(cfg.skip.reason("hm1"), if n < 3 { None } else { Some(Reason::HashMismatch) }, "{n}");
+            assert_eq!(cfg.skip.reason("hm1"), if n < 3 { None } else { Some(Reason::HashDiffers) }, "{n}");
         }
         assert!(!m.log().iter().any(|l| l.contains("/ops/") || l.starts_with("POST /upload/")));
         assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/lk ")).count(), 3);
@@ -1996,7 +1996,7 @@ mod tests {
             assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)));
             assert!(!m.log().iter().any(|l| l.contains("/content") || l.contains("/ops/") || l.contains("/objects/batch")), "{:?}", m.log());
             assert!(released(&m, "lk"));
-            assert_eq!(cfg.skip.reason("rec"), Some(Reason::DocumentUnreadable));
+            assert_eq!(cfg.skip.reason("rec"), Some(Reason::Unreadable));
             let _ = std::fs::remove_dir_all(&work);
         }
         // documentId there, but no object id: listed, the drone goes on
@@ -2004,7 +2004,7 @@ mod tests {
         m.answer("GET /v1/objects/rec", 200, r#"{"id":"rec","parts":[{"attributes":{"documentId":"../x"}}]}"#, false);
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)));
         assert!(released(&m, "lk") && !m.log().iter().any(|l| l.contains("/objects/arc")));
-        assert_eq!(cfg.skip.reason("rec"), Some(Reason::DocumentUnreadable));
+        assert_eq!(cfg.skip.reason("rec"), Some(Reason::Unreadable));
         let _ = std::fs::remove_dir_all(&work);
         // a record that is gone rests a while, in memory
         let (m, c, cfg, work) = setup(&z);

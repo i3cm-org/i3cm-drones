@@ -45,6 +45,10 @@ pub struct Rendition {
     #[serde(skip)]
     pub image_data: Vec<(String, Vec<u8>)>,
     pub tool_ms: u64,
+    /// The page count is a guess (a TIFF whose pages could not be counted):
+    /// the verdict used one page, and `pages` is not reported.
+    #[serde(skip)]
+    pub pages_unknown: bool,
 }
 
 impl Rendition {
@@ -61,6 +65,7 @@ impl Rendition {
             images: vec![],
             image_data: vec![],
             tool_ms,
+            pages_unknown: false,
         }
     }
 
@@ -88,6 +93,7 @@ impl Rendition {
             images: vec![],
             image_data: vec![],
             tool_ms,
+            pages_unknown: false,
         }
     }
 }
@@ -473,8 +479,17 @@ impl Worker for TextLayer {
 
 // ---------------------------------------------------------------- docling
 
+/// Image types docling takes as they are (`--from image`, the original
+/// bytes): no `img2pdf`, no laying onto white as for OCR.
+pub const DOCLING_IMAGE_EXTS: &[&str] = &["tif", "tiff", "jpg", "jpeg", "png", "webp", "bmp", "gif"];
+
+/// Image types docling does not read, handed to it as a PNG copy instead.
+/// Empty: in a test run of the tool image (see the manifest's tested
+/// version) docling read all six image types as they are, PNG with
+/// transparency and multi-page TIFF included; another version may differ.
+pub const DOCLING_IMAGE_TO_PNG: &[&str] = &[];
+
 /// docling through its command line (never the docling-serve queue).
-/// Prepared; runs as soon as the docling image is on the host.
 pub struct Docling {
     pub ocr_lang: String,
     pub threads: u32,
@@ -483,11 +498,15 @@ pub struct Docling {
     /// `--pdf-backend pypdfium2`, `--table-mode fast`, `--no-ocr`, …), for
     /// measuring settings; they come after the frame's own.
     pub extra: Vec<String>,
+    /// Image types converted to PNG first (by default [`DOCLING_IMAGE_TO_PNG`]).
+    pub to_png: Vec<String>,
+    /// The drone's work directory: PNG copies are written there.
+    pub work: PathBuf,
 }
 
 impl Docling {
-    /// `format` is the docling input format and the file extension: `pdf`,
-    /// `docx`, `pptx`, `xlsx`.
+    /// `format` is the docling input format: `pdf`, `docx`, `pptx`, `xlsx`
+    /// or `image`.
     pub fn args<'a>(&'a self, format: &'a str, input: &'a str, threads: &'a str, timeout: &'a str) -> Vec<&'a str> {
         let mut a = vec![
             "--from", format, "--to", "md", "--image-export-mode", "referenced", "--ocr-lang", &self.ocr_lang,
@@ -496,6 +515,16 @@ impl Docling {
         a.extend(self.extra.iter().map(String::as_str));
         a.push(input);
         a
+    }
+}
+
+/// Pages of an image as the drone counts them: a TIFF's pages, one for any
+/// other type; `None` for a TIFF that cannot be counted.
+pub fn image_pages(input: &Path, ext: &str) -> Option<u32> {
+    if ext == "tif" || ext == "tiff" {
+        crate::images::tiff_pages(input)
+    } else {
+        Some(1)
     }
 }
 
@@ -512,12 +541,35 @@ impl Worker for Docling {
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
         let size = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
         let ext = input.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "pdf".into());
+        let image = DOCLING_IMAGE_EXTS.contains(&ext.as_str());
         let format = match ext.as_str() {
             "pdf" | "docx" | "pptx" | "xlsx" => ext.clone(),
+            _ if image => "image".to_string(),
             other => return Ok(Rendition::skipped("docling", version, format!("not a docling format: .{other}"))),
         };
-        let name = format!("in.{format}");
-        stage_as(runner, input, job, &name)?;
+        // Pages of an image are counted here, on the original.
+        let image_pages = if image { image_pages(input, &ext) } else { None };
+        // A type docling does not read goes as a PNG copy; a copy that cannot
+        // be made fails the try (the image has no other way to its text).
+        let tmp = self.work.join(format!("png-{}", job.trim_start_matches('/').replace('/', "_")));
+        let mut source = input.to_path_buf();
+        let mut name = format!("in.{ext}");
+        if image && self.to_png.iter().any(|t| t.eq_ignore_ascii_case(&ext)) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            match crate::flatten::to_png(input, &tmp) {
+                Ok(p) => {
+                    source = p;
+                    name = "in.png".into();
+                }
+                Err(why) => {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    return Ok(Rendition::failed("docling", version, format!("image not converted to PNG for docling: {why}"), 0));
+                }
+            }
+        }
+        let staged = stage_as(runner, &source, job, &name);
+        let _ = std::fs::remove_dir_all(&tmp);
+        staged?;
         if format == "pdf" && names_encrypt(input) && locked(runner, job, PROBE_PDFIUM)? {
             runner.remove(job)?;
             return Ok(skipped_encrypted("docling", version));
@@ -529,23 +581,29 @@ impl Worker for Docling {
         let o = runner.run(&t)?;
         let ms = o.duration_ms;
         let md_file = o.files.iter().find(|f| f.path.starts_with("out/") && f.path.ends_with(".md")).map(|f| f.path.clone());
-        // Pages of a PDF, from the PDF itself.
-        let pdf_pages = || {
+        // Pages of a PDF, from the PDF itself; of an image, as counted above.
+        let pages = |md: &str| -> (u32, bool) {
+            if image {
+                return (image_pages.unwrap_or(1), image_pages.is_none());
+            }
+            if format != "pdf" {
+                // Office formats: docling's page markers, else one.
+                return ((md.matches("<!-- page").count() as u32).max(1), false);
+            }
             let pt = Task::new(
                 "python3",
                 &["-c", "import sys,pypdfium2 as p;print(len(p.PdfDocument(sys.argv[1])))", "in.pdf"],
                 job,
                 60.0,
             );
-            runner.run(&pt).ok().and_then(|p| p.stdout.trim().parse().ok()).unwrap_or(1)
+            (runner.run(&pt).ok().and_then(|p| p.stdout.trim().parse().ok()).unwrap_or(1), false)
         };
         let r = match (o.exit_code, md_file) {
             (Some(0), Some(mdp)) => {
                 let md = String::from_utf8_lossy(&runner.fetch(&format!("{job}/{mdp}"))?).into_owned();
-                // Pages: from the PDF; for Office formats from docling's page
-                // markers, else one.
-                let pages = if format == "pdf" { pdf_pages() } else { (md.matches("<!-- page").count() as u32).max(1) };
-                let mut r = Rendition::from_md("docling", version, "docling", md, pages, &self.th, ms);
+                let (n, unknown) = pages(&md);
+                let mut r = Rendition::from_md("docling", version, "docling", md, n, &self.th, ms);
+                r.pages_unknown = unknown;
                 r.images = o.files.iter().filter(|f| f.path.contains("_artifacts/")).map(|f| f.path.clone()).collect();
                 if matches!(r.outcome, RenditionOutcome::Ok | RenditionOutcome::Poor) {
                     for p in &r.images {
@@ -560,8 +618,9 @@ impl Worker for Docling {
             // text (it may leave an empty .md behind): a result like an empty
             // one of the other tools, not a failure to try again.
             (Some(1), _) if empty_export(&o) => {
-                let pages = if format == "pdf" { pdf_pages() } else { 1 };
-                let mut r = Rendition::from_md("docling", version, "docling", String::new(), pages, &self.th, ms);
+                let (n, unknown) = pages("");
+                let mut r = Rendition::from_md("docling", version, "docling", String::new(), n, &self.th, ms);
+                r.pages_unknown = unknown;
                 // Empty whatever the thresholds say: there is no text at all.
                 r.outcome = RenditionOutcome::Empty;
                 r.note = "docling: empty Markdown export".into();
@@ -903,7 +962,7 @@ mod tests {
 
     #[test]
     fn docling_uses_cli_with_referenced_images() {
-        let d = Docling { ocr_lang: "de,en".into(), threads: 4, th: Thresholds::default(), extra: vec!["--ocr-engine".into(), "tesseract".into()] };
+        let d = Docling { ocr_lang: "de,en".into(), threads: 4, th: Thresholds::default(), extra: vec!["--ocr-engine".into(), "tesseract".into()], to_png: vec![], work: std::env::temp_dir() };
         let a = d.args("pdf", "in.pdf", "4", "600");
         let s = a.join(" ");
         assert!(s.contains("--image-export-mode referenced"));
@@ -911,5 +970,177 @@ mod tests {
         assert!(s.ends_with("--ocr-engine tesseract in.pdf"), "{s}");
         let s = d.args("docx", "in.docx", "4", "600").join(" ");
         assert!(s.contains("--from docx") && s.ends_with("in.docx"));
+    }
+
+    type Placed = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// A runner in miniature for docling: uploads, placed files, runs
+    /// logged; `docling` answers with `exit` and writes `md` to `out/in.md`.
+    struct FakeRunner {
+        runner: Runner,
+        runs: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        placed: Placed,
+    }
+
+    fn fake_runner(exit: i32, md: &str, stderr: &str) -> FakeRunner {
+        use std::collections::HashMap;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let runs: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let placed: Placed = Arc::default();
+        let raw = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (ra, ha) = (raw.local_addr().unwrap().to_string(), http.local_addr().unwrap().to_string());
+        let b = blobs.clone();
+        std::thread::spawn(move || {
+            for (n, mut s) in raw.incoming().flatten().enumerate() {
+                let mut buf = Vec::new();
+                s.read_to_end(&mut buf).unwrap();
+                let id = format!("u{n}");
+                writeln!(s, "{id} {}", buf.len()).unwrap();
+                b.lock().unwrap().insert(id, buf);
+            }
+        });
+        let (f, r2, p2, md, stderr) = (files.clone(), runs.clone(), placed.clone(), md.to_string(), stderr.to_string());
+        std::thread::spawn(move || {
+            for s in http.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut len = 0;
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (status, out): (u16, Vec<u8>) = if target.starts_with("/place") {
+                    let data = blobs.lock().unwrap().remove(v["id"].as_str().unwrap()).unwrap();
+                    p2.lock().unwrap().push((v["path"].as_str().unwrap().to_string(), data.clone()));
+                    f.lock().unwrap().insert(v["path"].as_str().unwrap().to_string(), data);
+                    (200, b"{}".to_vec())
+                } else if target.starts_with("/run") {
+                    r2.lock().unwrap().push(v.clone());
+                    let cwd = v["cwd"].as_str().unwrap().to_string();
+                    let cmd = v["cmd"].as_str().unwrap_or("");
+                    let args: Vec<String> = v["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+                    let (code, stdout, err) = match cmd {
+                        "docling" if args.iter().any(|a| a == "--version") => (0, "Docling version: 2.1".to_string(), String::new()),
+                        "docling" => {
+                            if exit == 0 {
+                                f.lock().unwrap().insert(format!("{cwd}/out/in.md"), md.clone().into_bytes());
+                            }
+                            (exit, String::new(), stderr.clone())
+                        }
+                        _ => (0, "1".to_string(), String::new()),
+                    };
+                    let fs = f.lock().unwrap();
+                    let list: Vec<_> = fs.keys().filter_map(|k| k.strip_prefix(&format!("{cwd}/")).map(|r| serde_json::json!({"path": r, "size": 1}))).collect();
+                    (200, serde_json::json!({"exit_code": code, "timed_out": false, "duration_ms": 5, "stdout": stdout, "stderr": err, "files": list}).to_string().into_bytes())
+                } else if target.starts_with("/file") {
+                    let p = target.split("path=").nth(1).unwrap().replace("%2F", "/");
+                    match f.lock().unwrap().get(&p) {
+                        Some(d) => (200, d.clone()),
+                        None => (404, b"{}".to_vec()),
+                    }
+                } else {
+                    let p = v["path"].as_str().unwrap_or("").to_string();
+                    f.lock().unwrap().retain(|k, _| !k.starts_with(&p));
+                    (200, b"{}".to_vec())
+                };
+                let mut s = s;
+                write!(s, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len()).unwrap();
+                s.write_all(&out).unwrap();
+            }
+        });
+        FakeRunner { runner: Runner::new(&ha, &ra), runs, placed }
+    }
+
+    fn docling(to_png: &[&str]) -> Docling {
+        Docling { ocr_lang: "de,en".into(), threads: 1, th: Thresholds::default(), extra: vec![], to_png: to_png.iter().map(|s| s.to_string()).collect(), work: std::env::temp_dir() }
+    }
+
+    fn input(name: &str, bytes: &[u8]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("docling-in-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    fn tiff(pages: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut e = tiff::encoder::TiffEncoder::new(&mut out).unwrap();
+            for _ in 0..pages {
+                e.write_image::<tiff::encoder::colortype::Gray8>(4, 4, &[0u8; 16]).unwrap();
+            }
+        }
+        out.into_inner()
+    }
+
+    const JPEG_HEAD: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0x20, 0x03, 0xE8, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xFF, 0xD9];
+
+    #[test]
+    fn docling_takes_an_image_as_it_is() {
+        let text = "Ein Absatz mit genug Worten, damit das Urteil Text sieht. ".repeat(40);
+        let fk = fake_runner(0, &text, "");
+        let p = input("scan.jpg", JPEG_HEAD);
+        let r = docling(&[]).render(&fk.runner, &p, "/work/job-1-1", "2.1").unwrap();
+        assert_ne!(r.outcome, RenditionOutcome::Skipped);
+        assert_eq!((r.verdict.as_ref().unwrap().pages, r.pages_unknown), (1, false));
+        let runs = fk.runs.lock().unwrap().clone();
+        let d = runs.iter().find(|x| x["cmd"] == "docling").unwrap();
+        let args = d["args"].to_string();
+        assert!(args.contains("\"--from\",\"image\"") && args.contains("\"in.jpg\""), "{args}");
+        assert!(!runs.iter().any(|x| x["cmd"] == "img2pdf" || x["cmd"] == "python3"), "{runs:?}");
+        assert_eq!(fk.placed.lock().unwrap()[0], ("/work/job-1-1/in.jpg".to_string(), JPEG_HEAD.to_vec()), "the original bytes");
+        // a TIFF of three pages counts three
+        let fk = fake_runner(0, &text, "");
+        let r = docling(&[]).render(&fk.runner, &input("scan.tif", &tiff(3)), "/work/job-1-2", "2.1").unwrap();
+        assert_eq!(r.verdict.unwrap().pages, 3);
+        // an unreadable TIFF: pages unknown
+        let fk = fake_runner(0, &text, "");
+        let r = docling(&[]).render(&fk.runner, &input("bad.tif", b"II*\0junk"), "/work/job-1-3", "2.1").unwrap();
+        assert!(r.pages_unknown);
+    }
+
+    #[test]
+    fn an_image_docling_does_not_read_fails_or_goes_as_png() {
+        let mut gif = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(3, 2).write_to(&mut gif, image::ImageFormat::Gif).unwrap();
+        let gif = gif.into_inner();
+        // without the type in the list: failed, not skipped
+        let fk = fake_runner(1, "", "ConversionError: format not supported");
+        let r = docling(&[]).render(&fk.runner, &input("a.gif", &gif), "/work/job-2-1", "2.1").unwrap();
+        assert_eq!(r.outcome, RenditionOutcome::Failed);
+        assert!(r.note.contains("format not supported"), "{}", r.note);
+        // in the list: a PNG copy goes to docling
+        let fk = fake_runner(1, "", "x");
+        docling(&["gif"]).render(&fk.runner, &input("b.gif", &gif), "/work/job-2-2", "2.1").unwrap();
+        let placed = fk.placed.lock().unwrap().clone();
+        assert_eq!(placed[0].0, "/work/job-2-2/in.png");
+        assert!(placed[0].1.starts_with(b"\x89PNG"));
+        assert!(fk.runs.lock().unwrap().iter().any(|x| x["args"].to_string().contains("\"in.png\"")));
+        // in the list, but no copy possible (two pages, bytes not decoded): failed, no run
+        for (name, bytes) in [("c.tif", tiff(2)), ("d.gif", b"GIF89a junk".to_vec())] {
+            let fk = fake_runner(0, "x", "");
+            let r = docling(&["gif", "tif"]).render(&fk.runner, &input(name, &bytes), "/work/job-2-3", "2.1").unwrap();
+            assert_eq!(r.outcome, RenditionOutcome::Failed, "{name}");
+            assert!(r.note.contains("PNG"), "{}", r.note);
+            assert!(fk.runs.lock().unwrap().is_empty(), "{name}: the runner does not run");
+        }
+        assert!(DOCLING_IMAGE_TO_PNG.is_empty());
     }
 }

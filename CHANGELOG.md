@@ -17,12 +17,32 @@ All notable changes to this project are documented here. The format follows
 - **Frozen archives are unpacked like any other**; dms makes loose parts of their files. No
   empty `parts` list is ever sent. `--work-on-frozen` has no effect in the unpack mode (a line at
   start says so) and is no longer part of the unpacker's skip-list fingerprint.
-- **`mdplain` is no longer sent** with `dms:finishUnpack`; dms cuts it from `md`.
 - **Kept finishes** live in `<out>/work/pending.unpack-rec/<record>.json` and are replayed under a
   lock on the record. The old directory `pending.unpack/` is left alone and named in a log line
   at start; let it run empty before the switch.
-- **The unpacker's skip-list file carries `"format": 2`.** Such a file without it loses all its
-  entries once at start (its ids named archives, not records). Other drones' files are unchanged.
+- **Core mode: an ordered list of filters.** `--filter` may be given more than once, and the core
+  mode takes the whole list of its `base:DroneConfig`. Each request starts at the first filter and
+  goes on to the next only while the earlier ones give nothing to work on, with one lock per
+  request from a later filter. Each filter at most once. Errors (20 in a row), `failed` (10 in a
+  row) and full windows of passed-over records (three in a row) pause a later filter and those
+  after it; the first filter never pauses.
+- **Render records.** The drone locks the record (`dms:RenderRecord`), takes `documentId`, `hasMd`
+  and the record's version, reads the document and checks the download against its `sha256`.
+  Every render carries `contentHash`; the idempotency key uses the record's version. A record
+  without `documentId` from a dms filter stops the drone (exit code 3).
+- **No `mdplain`** in any render or `dms:finishUnpack` body: dms cuts it from `md`.
+- **docling:** figures always as fields, `pages` left out when unknown; images go as they are
+  (`--from image`, original bytes); the page picture docling exports for an image input is not
+  uploaded. Frozen documents get their images like any other; `--work-on-frozen` has no effect in
+  the core mode.
+- **The pass after an earlier stage** (`docling` on a record with text): only `ok` carries `md` and
+  images.
+- **Skip lists** carry `"format": 2`; a file without it loses its entries. This holds for the
+  skip files of every mode (core, unpack, job, TNEF): each loses its entries once, on the first
+  start of this version. The core mode keeps one
+  file per filter, with a fingerprint over the whole ordered list.
+- **Manifest:** the `ocrmypdf` kind is gone; the ladder kinds name their suggested
+  `droneConfig` (worker and filters).
 
 ### Added
 
@@ -40,11 +60,20 @@ All notable changes to this project are documented here. The format follows
   the lock, and three in a row on one record list it for 4 hours. An archive that is gone, not
   readable or without a valid `content.sha256`, and a record whose `documentId` is no object id,
   list the record for 24 hours; a gone record, and one settled with an unknown `done` mark, rest
-  for 10 minutes. A changed setup also drops the entries for unreadable archives.
+  for 10 minutes. A changed setup also drops the entries for unreadable documents (every mode).
 - `dms.outermost_not_unpacked` on `dms:addParts` is waited for like `dms.archive_waiting`.
 - The skip-list probe at start reads a listed record's archive through `documentId`.
 - A kept finish whose record is gone is deleted; after a try that did not get through it waits a
   minute; failures to lock its record log once per file in 10 minutes.
+- Answers of `dms:render`: `done` (settled, counted as a success), `dms.md_present` (the same),
+  `dms.content_changed` and `version.changed` (freed; listed after three in a row),
+  `dms.bad_binding` and `dms.too_many_images` (listed for 24 hours), `lock.held` (rests),
+  `dms.bad_stage` (exit code 2), `imagesOmitted` (a log line).
+- Documents that are gone, not readable or without a valid `sha256` list the record for 24 hours.
+- An upload refused for the account's limits rests the record and takes no new work for a minute.
+- A refusal of `dms:render` without a way of its own, a record that cannot be prepared, and a record
+  without `_version` rest for 10 minutes; three refusals in a row list the record for a day.
+- `poor` never carries images; the note is redacted; on a stop every held lock is freed.
 
 ## [0.2.0] - 2026-12-08
 
