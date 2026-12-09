@@ -1305,6 +1305,7 @@ mod tests {
 
     #[test]
     fn a_full_window_of_listed_records_halts_the_unpacker() {
+        let _halt = crate::skip::halt_guard();
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         let ids: Vec<String> = (0..50).map(|i| format!("u{i}")).collect();
@@ -1355,6 +1356,7 @@ mod tests {
 
     #[test]
     fn a_full_window_of_resting_records_is_no_halt_and_resting_counts_as_infra_without_a_pause() {
+        let _halt = crate::skip::halt_guard();
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         let ids: Vec<String> = (0..50).map(|i| format!("s{i}")).collect();

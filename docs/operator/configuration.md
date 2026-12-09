@@ -74,6 +74,7 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 | `--attempts-attr A` | — | the job's attribute that counts its reports |
 | `--max-attempts N` | 0 (no limit) | with `--attempts-attr`: a `retry` that would reach N is `failed` |
 | `--retry-ids ID,ID` | — | module refusals reported as `retry` |
+| `--closed-id ID` | — (repeatable; or `closedIds` in the drone's settings) | module refusals that say the job is closed already: no report, the lock freed, the job done; with one set, `object.not_found` naming the job itself at the input operation too; the job then rests for 10 minutes. The setting is read only when the drone reads its entry (not when flags give filter, worker, operations and mode) |
 | `--echo-sha256` | off | send the first input's `sha256` back with the done operation |
 
 ### SMTP executor (`--mode job --worker smtp`)
@@ -201,7 +202,7 @@ i3cm-scan --dir D --source ID --server URL --token-file F --state S
 ```
 i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
           (--target-mailbox ID | --room ID | --mailboxes FILE --mailbox NAME)
-          [--folder F]... | [--folders all [--include-trash]]
+          [--folder F]... | [--folders all [--include-trash] [--skip-junk]]
           [--max N] [--batch 20] [--max-bytes BYTES] [--max-uploads 3]
           [--dry-run] [--new-only]
 ```
@@ -215,8 +216,9 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 | `--room ID` | — | import into a room (older mail contract: base64 up to 25 MiB) |
 | `--mailboxes FILE`, `--mailbox NAME` | — | a local connection definition, needed without `--target-mailbox` in the core |
 | `--folder F` | `INBOX` (repeatable) | folders to import |
-| `--folders all` | off | every selectable folder, INBOX first; trash and junk left out |
-| `--include-trash` | off | with `--folders all`: trash and junk too |
+| `--folders all` | off | every selectable folder, INBOX first; trash left out, junk and drafts taken |
+| `--include-trash` | off | with `--folders all`: trash and the folders below it too |
+| `--skip-junk` | off | with `--folders all`: junk and the folders below it left out; a folder named with `--folder` is fetched all the same |
 | `--max N` | unlimited | messages handled per run |
 | `--batch N` | 20 | messages per IMAP fetch (and at most 64 MiB) |
 | `--max-bytes BYTES` | unlimited | stop the run once this many message bytes were handled |

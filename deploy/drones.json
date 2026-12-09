@@ -145,8 +145,31 @@
       "dataMb": 1024,
       "stopGrace": 300,
       "profiles": [
-        "mail:archiver"
-      ]
+        "mail:archiverRead",
+        "mail:archiverWrite"
+      ],
+      "droneConfig": {
+        "worker": "archive-pdf",
+        "filters": [
+          "mail:readyToArchive"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsArchivePdf",
+          "inputOp": "mail:archiveJob",
+          "doneOp": "mail:storeArchivePdf",
+          "failOp": "mail:failArchivePdf",
+          "echoSha256": true,
+          "retryIds": [
+            "mail.content_changed",
+            "mail.not_frozen"
+          ],
+          "closedIds": [
+            "mail.not_waiting",
+            "mail.no_task"
+          ]
+        }
+      }
     }
   }
 }

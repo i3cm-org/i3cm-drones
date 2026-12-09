@@ -2,8 +2,9 @@
 
 `deploy/drones.json` describes each kind of drone for a container starter: which image, which
 tool containers, how much data space, which secrets, how long to wait on stop, and which profiles
-the drone account needs. For the rungs of the text ladder it also suggests the drone's
-`base:DroneConfig` (`droneConfig`: `worker` and the ordered `filters`); the drone itself reads its
+the drone account needs. For the rungs of the text ladder and for kinds with a fixed setup with a
+module (`archive-pdf`) it also suggests the drone's `base:DroneConfig` (`droneConfig`: `worker`,
+the ordered `filters`, and `settings` for the account's free settings); the drone itself reads its
 filters and worker from the `base:DroneConfig` in the core, never from the manifest. The job settings (mode, operations, done status, attempts) from the account's
 free settings, everything else (rates, runners) from flags (see
 [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)).
@@ -41,7 +42,7 @@ free settings, everything else (rates, runners) from flags (see
 | `secrets` | names of secrets the deployment must provide, each written as a file |
 | `stopGrace` | seconds to wait after SIGTERM; the drone ends at once, so this is an upper bound |
 | `profiles` | profiles for the drone account (see [../tenant-admin/README.md](../tenant-admin/README.md)) |
-| `droneConfig` | the suggested `base:DroneConfig` of the kind: `worker` and `filters` in their order of priority (the core mode works through them in that order) |
+| `droneConfig` | the suggested `base:DroneConfig` of the kind: `worker` and `filters` in their order of priority (the core mode works through them in that order); `settings`, where given, for the account's free settings (see [../tenant-admin/README.md](../tenant-admin/README.md#configuring-a-drone)) |
 | `egressDynamic` | a frame for egress whose names are data: a port and the most names; the names are granted per deployment |
 
 There is no `ocrmypdf` kind: dms has no OCR stage on its ladder; images and scans go to docling.
@@ -58,7 +59,7 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `unpack` | L | none | 8192 | 120 | `dms:unpacker` | |
 | `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
-| `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiver` | |
+| `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiverRead`, `mail:archiverWrite` | filter `mail:readyToArchive`; settings for mail's archive tasks |
 
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see

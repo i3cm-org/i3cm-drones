@@ -65,6 +65,13 @@ pub const REST: u64 = 600;
 /// Set when a drone halts on its skip list: the process ends with [`HALTED`].
 pub static HALT: AtomicBool = AtomicBool::new(false);
 
+/// Tests that drive or read [`HALT`] hold this, so they never run at once.
+#[cfg(test)]
+pub(crate) fn halt_guard() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -102,6 +109,9 @@ pub enum Reason {
     /// The record is gone, or settled with a mark that may leave it in a
     /// filter that lags behind: resting, in memory only.
     Gone,
+    /// The module says the job is closed already while its filter may
+    /// still offer it: resting, in memory only.
+    Closed,
 }
 
 impl Reason {
@@ -109,18 +119,18 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
-            Reason::Stale | Reason::LockHeld | Reason::Gone => REST,
+            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed => REST,
         }
     }
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed)
     }
 
     /// For the log line of a halt.
@@ -140,6 +150,7 @@ impl Reason {
             Reason::Stale => "old parts still to be cleared (resting)",
             Reason::LockHeld => "document locked by someone else (resting)",
             Reason::Gone => "record gone or settled (resting)",
+            Reason::Closed => "job closed already by the module (resting)",
         }
     }
 }
@@ -651,6 +662,7 @@ mod tests {
 
     #[test]
     fn only_a_full_window_three_times_halts() {
+        let _halt = halt_guard();
         HALT.store(false, Ordering::Relaxed);
         let s = SkipList::in_memory();
         for _ in 0..5 {

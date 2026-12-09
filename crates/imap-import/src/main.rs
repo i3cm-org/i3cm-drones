@@ -19,10 +19,16 @@
 //! reference and never printed.
 //!
 //! usage: i3cm-imap --secrets FILE [--mailboxes FILE --mailbox NAME]
-//!                  [--folder F]... | [--folders all [--include-trash]]
+//!                  [--folder F]... | [--folders all [--include-trash] [--skip-junk]]
 //!                  --server URL --token-file FILE (--target-mailbox ID | --room ID)
 //!                  --state FILE [--max N] [--batch 20] [--max-bytes BYTES] [--max-uploads 3]
 //!                  [--dry-run] [--new-only]
+//!
+//! Special folders go to mail under fixed names: `Trash`, `Drafts`, `Junk`,
+//! by their attribute (RFC 6154) or, without one, by a short list of common
+//! names; folders below them keep their path under the fixed name. The state
+//! stays at the server's names. `--folders all` leaves trash out (unless
+//! `--include-trash`) and takes junk and drafts (junk not with `--skip-junk`).
 //!
 //! `--new-only` leaves alone what a folder held when the first such run saw
 //! it and takes only messages that arrived later (for a standing run next to
@@ -282,6 +288,7 @@ struct Args {
     folders: Vec<String>,
     all_folders: bool,
     include_trash: bool,
+    skip_junk: bool,
     server: String,
     token_file: PathBuf,
     target: Option<Target>,
@@ -319,6 +326,7 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         folders: Vec::new(),
         all_folders: false,
         include_trash: false,
+        skip_junk: false,
         server: String::new(),
         token_file: PathBuf::new(),
         target: None,
@@ -343,6 +351,10 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
             "--folders" if val == "all" => a.all_folders = true,
             "--include-trash" => {
                 a.include_trash = true;
+                step = 1;
+            }
+            "--skip-junk" => {
+                a.skip_junk = true;
                 step = 1;
             }
             "--server" => a.server = val.trim_end_matches('/').into(),
@@ -445,21 +457,117 @@ fn folder_name(raw: &str, delimiter: Option<&str>) -> String {
     }
 }
 
-/// Folders a full run leaves out unless asked: not selectable, trash, junk,
-/// and everything below them (`special_parents`: decoded names of folders
-/// the server marks as trash or junk).
-fn skip_folder(attrs: &[imap_proto::NameAttribute], name: &str, include_trash: bool, special_parents: &[String]) -> bool {
-    use imap_proto::NameAttribute as A;
-    if attrs.iter().any(|a| matches!(a, A::NoSelect)) {
-        return true;
+/// A special folder (RFC 6154) that mail knows under a fixed name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Special {
+    Trash,
+    Drafts,
+    Junk,
+}
+
+impl Special {
+    /// The name mail gets for it.
+    fn name(self) -> &'static str {
+        match self {
+            Special::Trash => "Trash",
+            Special::Drafts => "Drafts",
+            Special::Junk => "Junk",
+        }
     }
-    if include_trash {
-        return false;
+
+    /// By the folder's own attribute.
+    fn of_attrs(attrs: &[imap_proto::NameAttribute]) -> Option<Special> {
+        use imap_proto::NameAttribute as A;
+        attrs.iter().find_map(|a| match a {
+            A::Trash => Some(Special::Trash),
+            A::Drafts => Some(Special::Drafts),
+            A::Junk => Some(Special::Junk),
+            _ => None,
+        })
     }
-    let special = attrs.iter().any(|a| matches!(a, A::Trash | A::Junk));
-    let below_special = special_parents.iter().any(|p| name.starts_with(&format!("{p}/")));
-    let named = name.split('/').any(|seg| matches!(seg.to_lowercase().as_str(), "trash" | "papierkorb" | "spam" | "junk" | "junk-e-mail" | "deleted items" | "gelöschte elemente"));
-    special || below_special || named
+
+    /// By the name of one level, for a folder without attribute: only these
+    /// names, case ignored.
+    fn of_name(level: &str) -> Option<Special> {
+        match level.trim().to_lowercase().as_str() {
+            "trash" | "deleted items" | "gelöschte elemente" | "papierkorb" => Some(Special::Trash),
+            "drafts" | "entwürfe" => Some(Special::Drafts),
+            "junk" | "spam" | "junk-e-mail" => Some(Special::Junk),
+            _ => None,
+        }
+    }
+}
+
+/// A folder as LIST shows it: the raw name (for EXAMINE), the decoded one.
+struct Listed {
+    raw: String,
+    name: String,
+    noselect: bool,
+    special: Option<Special>,
+}
+
+/// The name a folder goes to mail under: a special folder and everything
+/// below it under the fixed name (`INBOX/Spam` → `Junk`, `Junk/Alt` →
+/// `Junk/Alt`), any other folder under the server's name. A level is special
+/// by its own attribute (at any depth), or, without one, by its name; the
+/// outermost special level counts. By name, trash and junk count at any
+/// depth, drafts only at the top or right below INBOX (`Projects/Drafts`
+/// may be anything).
+fn mail_folder(name: &str, listed: &[Listed]) -> (String, Option<Special>) {
+    let levels: Vec<&str> = name.split('/').collect();
+    for k in 1..=levels.len() {
+        let path = levels[..k].join("/");
+        let top = k == 1 || (k == 2 && levels[0].eq_ignore_ascii_case("INBOX"));
+        let by_name = Special::of_name(levels[k - 1]).filter(|s| *s != Special::Drafts || top);
+        let special = listed.iter().find(|l| l.name == path).and_then(|l| l.special).or(by_name);
+        if let Some(s) = special {
+            let rest = &levels[k..];
+            return (if rest.is_empty() { s.name().to_string() } else { format!("{}/{}", s.name(), rest.join("/")) }, Some(s));
+        }
+    }
+    (name.to_string(), None)
+}
+
+/// One folder of a run: the raw name for EXAMINE, the name the state and the
+/// keys use (the server's), and the name mail gets.
+#[derive(Debug, PartialEq)]
+struct Planned {
+    raw: String,
+    name: String,
+    mail: String,
+}
+
+/// The folders of `--folders all`: the selectable ones, INBOX first, then by
+/// name. Trash and what lies below it only with `include_trash`; junk and
+/// what lies below it not with `skip_junk`; drafts always.
+fn plan_all(listed: &[Listed], include_trash: bool, skip_junk: bool) -> Vec<Planned> {
+    let mut v: Vec<Planned> = listed
+        .iter()
+        .filter(|l| !l.noselect)
+        .filter_map(|l| {
+            let (mail, special) = mail_folder(&l.name, listed);
+            let skip = match special {
+                Some(Special::Trash) => !include_trash,
+                Some(Special::Junk) => skip_junk,
+                _ => false,
+            };
+            (!skip).then(|| Planned { raw: l.raw.clone(), name: l.name.clone(), mail })
+        })
+        .collect();
+    v.sort_by_key(|p| (p.name != "INBOX", p.name.clone()));
+    v
+}
+
+/// Folders named with `--folder`: taken as asked, under the name given for
+/// the state; mail gets the fixed name of a special folder.
+fn plan_named(folders: &[String], listed: &[Listed]) -> Vec<Planned> {
+    folders
+        .iter()
+        .map(|f| {
+            let decoded = listed.iter().find(|l| &l.raw == f || &l.name == f).map_or(f.as_str(), |l| l.name.as_str());
+            Planned { raw: f.clone(), name: f.clone(), mail: mail_folder(decoded, listed).0 }
+        })
+        .collect()
 }
 
 /// The body of `mail:import`. For a mailbox the original goes as pickup
@@ -756,7 +864,9 @@ struct Run<'a> {
     def: &'a MailboxDef,
 }
 
-fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &str, state: &mut State, t: &mut Totals) {
+/// One folder: `folder` (the server's name) keys the state and the messages,
+/// `mail_folder` goes to mail.
+fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &str, mail_folder: &str, state: &mut State, t: &mut Totals) {
     let (c, a, def) = (run.client, run.args, run.def);
     let mb = match session.examine(folder_raw) {
         Ok(m) => m,
@@ -785,7 +895,8 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
         keep_new(&mut all, fs);
     }
     let todo: Vec<u32> = pending(&all, &fs.done, now()).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
-    eprintln!("i3cm-imap: {} / {folder}: {} messages, {} handled before, {} to do now{}", def.name, all.len(), fs.done.len(), todo.len(), if a.dry_run { " (dry run)" } else { "" });
+    let as_mail = if mail_folder != folder { format!(" (to mail as {mail_folder})") } else { String::new() };
+    eprintln!("i3cm-imap: {} / {folder}{as_mail}: {} messages, {} handled before, {} to do now{}", def.name, all.len(), fs.done.len(), todo.len(), if a.dry_run { " (dry run)" } else { "" });
     let target = a.target.clone().unwrap_or(Target::Mailbox(String::new()));
     let limit = target.limit();
     let tkey = target.key_part();
@@ -840,7 +951,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                         let done = match target {
                             Target::Mailbox(_) => {
                                 let prev = state.folders.get(folder).and_then(|f| f.done.get(&uid)).cloned();
-                                let msg = Message { target: &target, key: &mkey, raw: &raw, received, folder, flags: &flags };
+                                let msg = Message { target: &target, key: &mkey, raw: &raw, received, folder: mail_folder, flags: &flags };
                                 let mut keep = |e: &Entry| {
                                     state.folders.entry(folder.to_string()).or_default().done.insert(uid, e.clone());
                                     if let Err(err) = state.save(&a.state) {
@@ -849,7 +960,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                                 };
                                 import_message(c, &a.state.with_extension("upload.tmp"), a.max_uploads, &msg, prev.as_ref(), now(), &mut keep)
                             }
-                            Target::Room(_) => import(c, &import_body(&target, &raw, received, folder, &flags), &mkey, raw.len() as u64),
+                            Target::Room(_) => import(c, &import_body(&target, &raw, received, mail_folder, &flags), &mkey, raw.len() as u64),
                         };
                         match done {
                             Import::Done(e) => e,
@@ -953,43 +1064,41 @@ fn main() {
     let mut session = client_imap.login(&def.account, &password).map_err(|(e, _)| e).unwrap_or_else(|e| die(&format!("login: {e}")));
     drop(password);
 
-    // (raw name for EXAMINE, decoded name for state and mail)
-    let folders: Vec<(String, String)> = if a.all_folders {
-        let names = session.list(Some(""), Some("*")).unwrap_or_else(|e| die(&format!("list: {e}")));
-        let special_parents: Vec<String> = names
+    // Attributes and decoded names from LIST; needed for `--folders all`, and
+    // for the fixed names of special folders named with `--folder`.
+    let listed: Vec<Listed> = match session.list(Some(""), Some("*")) {
+        Ok(names) => names
             .iter()
-            .filter(|n| n.attributes().iter().any(|a| matches!(a, imap_proto::NameAttribute::Trash | imap_proto::NameAttribute::Junk)))
-            .map(|n| folder_name(n.name(), n.delimiter()))
-            .collect();
-        let mut v: Vec<(String, String)> = names
-            .iter()
-            .filter_map(|n| {
-                let dec = folder_name(n.name(), n.delimiter());
-                (!skip_folder(n.attributes(), &dec, a.include_trash, &special_parents)).then(|| (n.name().to_string(), dec))
+            .map(|n| Listed {
+                raw: n.name().to_string(),
+                name: folder_name(n.name(), n.delimiter()),
+                noselect: n.attributes().iter().any(|a| matches!(a, imap_proto::NameAttribute::NoSelect)),
+                special: Special::of_attrs(n.attributes()),
             })
-            .collect();
-        // INBOX first, then by name.
-        v.sort_by_key(|(_, d)| (d != "INBOX", d.clone()));
-        v
-    } else {
-        a.folders.iter().map(|f| (f.clone(), f.clone())).collect()
+            .collect(),
+        Err(e) if !a.all_folders => {
+            eprintln!("i3cm-imap: list: {e}; special folders known by their names only");
+            Vec::new()
+        }
+        Err(e) => die(&format!("list: {e}")),
     };
+    let folders = if a.all_folders { plan_all(&listed, a.include_trash, a.skip_junk) } else { plan_named(&a.folders, &listed) };
 
     let started = Instant::now();
     let mut t = Totals::default();
     let run = Run { client: client.as_ref(), args: &a, def: &def };
-    for (raw, dec) in &folders {
+    for f in &folders {
         if t.stopped || t.infra || t.n as usize >= a.max {
             break;
         }
-        run_folder(&mut session, &run, raw, dec, &mut state, &mut t);
+        run_folder(&mut session, &run, &f.raw, &f.name, &f.mail, &mut state, &mut t);
     }
     let _ = session.logout();
     let secs = started.elapsed().as_secs_f64().max(0.001);
     println!(
         "{}",
         json!({
-            "mailbox": def.name, "folders": folders.iter().map(|(_, d)| d).collect::<Vec<_>>(), "handled_now": t.n,
+            "mailbox": def.name, "folders": folders.iter().map(|f| &f.name).collect::<Vec<_>>(), "handled_now": t.n,
             "bytes": t.bytes, "seconds": (secs * 10.0).round() / 10.0,
             "per_minute": ((t.n as f64 / secs * 60.0) * 10.0).round() / 10.0,
             "counts": t.counts, "stopped": t.stopped, "infra": t.infra,
@@ -1048,18 +1157,105 @@ mod tests {
         assert_eq!(folder_name("&ZeVnLIqe-", Some("/")), "日本語");
     }
 
+    fn l(name: &str, special: Option<Special>) -> Listed {
+        Listed { raw: name.into(), name: name.into(), noselect: false, special }
+    }
+
+    fn mails(p: &[Planned]) -> Vec<(&str, &str)> {
+        p.iter().map(|p| (p.name.as_str(), p.mail.as_str())).collect()
+    }
+
     #[test]
-    fn trash_and_noselect_are_left_out() {
+    fn special_folders_by_attribute_get_fixed_names() {
         use imap_proto::NameAttribute as A;
-        assert!(skip_folder(&[A::NoSelect], "x", true, &[]));
-        assert!(skip_folder(&[A::Trash], "Deleted", false, &[]));
-        assert!(!skip_folder(&[A::Trash], "Deleted", true, &[]));
-        assert!(skip_folder(&[], "INBOX/Spam", false, &[]));
-        assert!(!skip_folder(&[], "INBOX/Rechnungen", false, &[]));
-        // below trash: by name, or below a folder the server marks as trash
-        assert!(skip_folder(&[], "Papierkorb/RECHNUNGEN 1", false, &[]));
-        assert!(skip_folder(&[], "Deleted/2024", false, &["Deleted".into()]));
-        assert!(!skip_folder(&[], "Deletedx/2024", false, &["Deleted".into()]));
+        assert_eq!(Special::of_attrs(&[A::Marked, A::Junk]), Some(Special::Junk));
+        assert_eq!(Special::of_attrs(&[A::Drafts]), Some(Special::Drafts));
+        assert_eq!(Special::of_attrs(&[A::Trash]), Some(Special::Trash));
+        assert_eq!(Special::of_attrs(&[A::Sent]), None);
+        let listed = [l("INBOX", None), l("Spam-Ordner", Some(Special::Junk)), l("Entwürfe", Some(Special::Drafts)), l("Weg", Some(Special::Trash)), l("Weg/2024", None)];
+        assert_eq!(mails(&plan_all(&listed, false, false)), [("INBOX", "INBOX"), ("Entwürfe", "Drafts"), ("Spam-Ordner", "Junk")]);
+        assert_eq!(mails(&plan_all(&listed, true, false)), [("INBOX", "INBOX"), ("Entwürfe", "Drafts"), ("Spam-Ordner", "Junk"), ("Weg", "Trash"), ("Weg/2024", "Trash/2024")]);
+        // whatever the server calls it
+        let listed = [l("Papierkorb", Some(Special::Junk))];
+        assert_eq!(mail_folder("Papierkorb", &listed), ("Junk".to_string(), Some(Special::Junk)));
+        // not selectable: left out
+        let listed = [Listed { noselect: true, ..l("Archiv", None) }, l("Archiv/2024", None)];
+        assert_eq!(mails(&plan_all(&listed, true, false)), [("Archiv/2024", "Archiv/2024")]);
+    }
+
+    #[test]
+    fn special_folders_without_attribute_go_by_their_names() {
+        let listed = [l("INBOX", None), l("INBOX/Spam", None), l("Gelöschte Elemente", None), l("Papierkorb", None), l("Papierkorb/Alt", None), l("Rechnungen", None), l("Junk", None), l("Junk/Alt", None), l("DRAFTS", None), l("Junk-E-Mail", None), l("Deleted Items", None)];
+        assert_eq!(mails(&plan_all(&listed, false, false)), [("INBOX", "INBOX"), ("DRAFTS", "Drafts"), ("INBOX/Spam", "Junk"), ("Junk", "Junk"), ("Junk-E-Mail", "Junk"), ("Junk/Alt", "Junk/Alt"), ("Rechnungen", "Rechnungen")]);
+        assert_eq!(mail_folder("INBOX/Spam/Alt", &listed).0, "Junk/Alt");
+        assert_eq!(mail_folder("Papierkorb/Alt", &listed), ("Trash/Alt".to_string(), Some(Special::Trash)));
+        assert_eq!(mail_folder("Gelöschte Elemente", &[]).0, "Trash");
+        assert_eq!(mail_folder("Entwürfe", &[]).0, "Drafts");
+        // drafts by name only at the top or right below INBOX; trash and junk at any depth
+        assert_eq!(mail_folder("INBOX/Drafts", &[]).0, "Drafts");
+        assert_eq!(folder_name("INBOX.Entw&APw-rfe", Some(".")), "INBOX/Entwürfe");
+        assert_eq!(mail_folder("INBOX/Entwürfe", &[]).0, "Drafts");
+        assert_eq!(mail_folder("inbox/Drafts/Alt", &[]).0, "Drafts/Alt");
+        assert_eq!(mail_folder("Projekte/Entwürfe", &[]), ("Projekte/Entwürfe".to_string(), None));
+        assert_eq!(mail_folder("INBOX/Projekte/Drafts", &[]).0, "INBOX/Projekte/Drafts");
+        assert_eq!(mail_folder("Projekte/Alt/Papierkorb", &[]).0, "Trash");
+        assert_eq!(mail_folder("Projekte/Spam/2024", &[]).0, "Junk/2024");
+        // with the attribute at any depth
+        let deep = [l("Projekte", None), l("Projekte/Entwürfe", Some(Special::Drafts))];
+        assert_eq!(mail_folder("Projekte/Entwürfe", &deep).0, "Drafts");
+        assert_eq!(mails(&plan_all(&deep, false, false)), [("Projekte", "Projekte"), ("Projekte/Entwürfe", "Drafts")]);
+        // names outside the list stay
+        for n in ["Rechnungen", "INBOX/Spamfilter", "Deleted", "Gesendet", "INBOX"] {
+            assert_eq!(mail_folder(n, &[]), (n.to_string(), None), "{n}");
+        }
+        // folders named with --folder are taken as asked, mail gets the fixed name
+        let listed = [l("INBOX", None), Listed { raw: "Entw&APw-rfe".into(), name: "Entwürfe".into(), noselect: false, special: None }];
+        let p = plan_named(&["Entw&APw-rfe".into(), "Papierkorb".into(), "INBOX".into()], &listed);
+        assert_eq!(mails(&p), [("Entw&APw-rfe", "Drafts"), ("Papierkorb", "Trash"), ("INBOX", "INBOX")]);
+        assert_eq!(p[0].raw, "Entw&APw-rfe");
+    }
+
+    #[test]
+    fn junk_can_be_left_out() {
+        let listed = [l("INBOX", None), l("Spam-Ordner", Some(Special::Junk)), l("Spam-Ordner/Alt", None), l("INBOX/Spam", None), l("Entwürfe", None)];
+        assert_eq!(mails(&plan_all(&listed, false, true)), [("INBOX", "INBOX"), ("Entwürfe", "Drafts")]);
+        let a = parse_args(&["--state", "s", "--secrets", "x", "--dry-run", "--mailboxes", "m", "--mailbox", "n", "--folders", "all", "--skip-junk"].map(String::from)).unwrap();
+        assert!(a.skip_junk && a.all_folders && !a.include_trash);
+        // a folder named with --folder is fetched all the same
+        assert_eq!(mails(&plan_named(&["Spam-Ordner".into(), "Junk".into()], &listed)), [("Spam-Ordner", "Junk"), ("Junk", "Junk")]);
+    }
+
+    #[test]
+    fn named_folders_go_by_their_names_when_list_fails() {
+        // no LIST: no attributes, the names alone
+        let p = plan_named(&["INBOX".into(), "Spam-Ordner".into(), "INBOX/Spam".into(), "Entwürfe".into(), "Projekte/Entwürfe".into()], &[]);
+        assert_eq!(mails(&p), [("INBOX", "INBOX"), ("Spam-Ordner", "Spam-Ordner"), ("INBOX/Spam", "Junk"), ("Entwürfe", "Drafts"), ("Projekte/Entwürfe", "Projekte/Entwürfe")]);
+        assert!(p.iter().all(|p| p.raw == p.name));
+    }
+
+    #[test]
+    fn the_state_stays_at_the_servers_name() {
+        let (m, c, tmp) = setup("junk-state");
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let listed = [l("INBOX", None), l("Spam-Ordner", Some(Special::Junk))];
+        let p = plan_all(&listed, false, false).into_iter().find(|p| p.name == "Spam-Ordner").unwrap();
+        assert_eq!(p.mail, "Junk");
+        let path = std::env::temp_dir().join(format!("imap-junk-state-{}.json", std::process::id()));
+        let mut state = State { version: 2, mailbox: "n".into(), target: "mailbox:mb".into(), ..Default::default() };
+        let key = message_key("mailbox:mb", "n", &p.name, 7, 1);
+        let msg = Message { target: &Target::Mailbox("mb".into()), key: &key, raw: RAW, received: None, folder: &p.mail, flags: &[] };
+        let Import::Done(e) = import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {}) else { panic!("imported") };
+        let fs = state.folders.entry(p.name.clone()).or_default();
+        fs.uid_validity = 7;
+        fs.done.insert(1, e);
+        state.save(&path).unwrap();
+        assert_eq!(bodies(&m)[0]["folder"], "Junk");
+        let loaded = State::load(&path).unwrap();
+        assert_eq!(loaded.folders.keys().collect::<Vec<_>>(), ["Spam-Ordner"]);
+        // a second run finds nothing to do in the folder
+        assert!(pending(&[1], &loaded.folders["Spam-Ordner"].done, 0).is_empty());
+        assert_eq!(key, message_key("mailbox:mb", "n", "Spam-Ordner", 7, 1), "the key keeps the server's name");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
