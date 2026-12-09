@@ -17,11 +17,17 @@
 //! uploaded at most `--max-uploads` times (default 3) in 24 hours, a failed
 //! file as well.
 //!
+//! The token file is read again every 60 s and after a refused token; the
+//! first request of the run (`GET /v1/drones/me`) acknowledges the token, and
+//! a new one is confirmed the same way (see `i3cm-token`).
+//!
 //! Exit 0 when a run ended normally, 1 when it stopped on a refusal that holds
 //! for every file (token, rights, five equal failures in a row), 2 on bad
-//! arguments or an unusable state.
+//! arguments or an unusable state, 4 when no token is accepted any more (after
+//! waiting up to 120 s for a new token file; the state is saved).
 
-use i3cm_core_client::{idempotency_key, sha256_file, write_private, Client, Error, StateLock};
+use i3cm_core_client::{idempotency_key, sha256_file, write_private, Error, StateLock};
+use i3cm_token::Client;
 use i3cm_tickets::{redact, Ticket};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -176,7 +182,19 @@ struct Args {
 
 fn die(msg: &str) -> ! {
     eprintln!("i3cm-scan: {msg}");
-    std::process::exit(2)
+    std::process::exit(if i3cm_token::no_token() { i3cm_token::EXIT_NO_TOKEN } else { 2 })
+}
+
+/// The client for the core: the timer reads the token file again while the
+/// run lasts, and the run's first request acknowledges the token. Ends with
+/// exit code 4 when no token is accepted.
+fn start_client(server: &str, token_file: &Path) -> Client {
+    let c = Client::from_token_file(server, token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+    c.acknowledge();
+    if c.no_token_left() {
+        std::process::exit(i3cm_token::EXIT_NO_TOKEN);
+    }
+    c
 }
 
 fn parse_args(v: &[String]) -> Result<Args, String> {
@@ -627,7 +645,7 @@ fn main() {
     let client = if a.dry_run {
         None
     } else {
-        Some(Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))))
+        Some(start_client(&a.server, &a.token_file))
     };
     let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
     let mut state = State::read(&a.state).unwrap_or_else(|e| die(&e));
@@ -635,7 +653,13 @@ fn main() {
         die("state file belongs to another scan source; use a new state file");
     }
     state.source = a.source.clone();
+    let mut first = true;
     loop {
+        if let Some(c) = client.as_ref().filter(|_| !first) {
+            // the acknowledgement of a later round: decide a pending token change
+            c.acknowledge_pending();
+        }
+        first = false;
         let r = round(client.as_ref(), &a, &mut state);
         println!(
             "{}",
@@ -643,7 +667,8 @@ fn main() {
                    "stopped": r.stopped.is_some(), "infra": r.infra})
         );
         if r.stopped.is_some() {
-            std::process::exit(1);
+            // the state is saved; 4 when no token is accepted any more
+            std::process::exit(if i3cm_token::no_token() { i3cm_token::EXIT_NO_TOKEN } else { 1 });
         }
         match a.watch {
             Some(s) => std::thread::sleep(Duration::from_secs(s)),
@@ -1174,5 +1199,73 @@ mod tests {
         assert!(State::read(&p).is_err());
         std::fs::write(&p, br#"{"source":"s","files":{"a":{"size":"x"}}}"#).unwrap();
         assert!(State::read(&p).is_err());
+    }
+
+    /// A client that reads `token` from a file of its own, with a short tick and wait.
+    fn watching(m: &Mock, name: &str, token: &str) -> (Client, PathBuf) {
+        let p = tmp(&format!("{name}-token")).join("token");
+        write_private(&p, token.as_bytes()).unwrap();
+        let set = i3cm_token::Settings { tick: Duration::from_millis(30), wait: Duration::from_millis(300), pause: Duration::from_millis(20), who: "test".into() };
+        let mut c = Client::watching(&m.base(), &p, set).unwrap();
+        c.backoff = Duration::ZERO;
+        (c, p)
+    }
+
+    fn carried(m: &Mock, route: &str, token: &str) -> usize {
+        m.log().iter().filter(|l| l.starts_with(route) && l.contains(&format!(" auth=Bearer {token} "))).count()
+    }
+
+    #[test]
+    fn a_new_token_file_is_taken_during_the_run_without_a_refusal() {
+        let (m, dir, st, _) = one_file("token-timer");
+        m.answer("GET /v1/drones/me", 200, r#"{"id":"drn_1"}"#, false);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let (c, p) = watching(&m, "token-timer", "tok-a");
+        c.start_timer();
+        write_private(&p, b"tok-b").unwrap();
+        let t0 = std::time::Instant::now();
+        while c.token_pending() || carried(&m, "GET /v1/drones/me", "tok-b") == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", m.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut state = State::default();
+        let r = round(Some(&c), &args(&dir, &st, &m.base()), &mut state);
+        assert_eq!(r.counts.get("imported"), Some(&1));
+        assert_eq!(carried(&m, "POST /v1/modules/dms/ops/import", "tok-b"), 1);
+        assert_eq!(State::load(&st).files["a.pdf"].status, Status::Imported);
+    }
+
+    #[test]
+    fn a_revoked_token_with_a_new_file_repeats_the_call_once() {
+        let (m, dir, st, _) = one_file("token-revoked");
+        m.answer("GET /v1/drones/me", 200, r#"{"id":"drn_1"}"#, false);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let (c, p) = watching(&m, "token-revoked", "tok-a");
+        // the first request of the run acknowledges the token
+        c.acknowledge();
+        assert!(m.log()[0].starts_with("GET /v1/drones/me "), "{:?}", m.log());
+        m.revoke_bearer("tok-a");
+        write_private(&p, b"tok-b").unwrap();
+        let mut state = State::default();
+        let r = round(Some(&c), &args(&dir, &st, &m.base()), &mut state);
+        assert!(r.stopped.is_none() && r.infra.is_none());
+        assert_eq!(r.counts.get("imported"), Some(&1));
+        assert_eq!(uploads(&m), 1);
+        assert_eq!(import_bodies(&m).len(), 1);
+        let e = &State::load(&st).files["a.pdf"];
+        assert_eq!((e.status, e.ticket.is_none()), (Status::Imported, true));
+        assert!(!c.no_token_left());
+    }
+
+    #[test]
+    fn no_token_accepted_stops_the_round_after_the_wait() {
+        let (m, dir, st, _) = one_file("token-dead");
+        let (c, _) = watching(&m, "token-dead", "tok-a");
+        m.expire_bearer("tok-a");
+        let mut state = State::default();
+        let r = round(Some(&c), &args(&dir, &st, &m.base()), &mut state);
+        assert!(r.stopped.as_deref().is_some_and(|s| s.contains("auth.expired_token")), "{:?}", r.stopped);
+        assert!(c.no_token_left());
+        assert_eq!(uploads(&m), 0);
     }
 }

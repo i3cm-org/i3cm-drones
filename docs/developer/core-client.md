@@ -176,9 +176,15 @@ name, upload tokens, uploads in one request or a session with failure injection
 (`fail_put_after`), the content behind a ticket (`assembled`), and frozen objects and refused
 bearer tokens; used by the tests of the kernel's crate and of the drones.
 
-## Planned
+## Token changes while running
 
-The kernel's client can already swap the bearer token while it runs (`set_token`,
-`reload_token_file`, `token_generation`). The drones do not use that yet; reading the token file
-again and confirming a new token are planned for the token bridge (see
-[../operator/tokens.md](../operator/tokens.md#planned-token-bridge)).
+The kernel's client swaps the bearer token while it runs (`reload_token_file`, `set_token`), holds
+the previous one until `confirm_token` decided the change (`token_pending`, `TokenCheck`) and
+counts changes (`token_generation`). The drone and the importers do not call it directly: the
+crate `i3cm-token` (`crates/token`) wraps it in a `Client` of the same name and calls (the kernel's
+client is reached through `Deref`), with a timer thread that reads the token file every 60 s, an
+immediate confirmation of every new token, recovery of calls refused with
+`auth.invalid_token`, `auth.revoked_token` or `auth.expired_token`, and a wait of up to 120 s for
+a new token file before exit code 4. A `Client::new` without a file goes straight through, so
+tests with a fixed token behave as before. Behaviour and exit codes:
+[../operator/tokens.md](../operator/tokens.md).

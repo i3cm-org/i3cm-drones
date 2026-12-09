@@ -22,7 +22,8 @@
 
 use crate::wasm::WasmWorker;
 use crate::skip::{Reason, SkipList, TICKETS};
-use i3cm_core_client::{idempotency_key, Client, Error, Granted, Uploaded};
+use i3cm_core_client::{idempotency_key, Error, Granted, Uploaded};
+use i3cm_token::Client;
 use i3cm_tickets::Ticket;
 use i3cm_worker_host::{Input, RunError, Tools, Verdict};
 use serde_json::{json, Map, Value};

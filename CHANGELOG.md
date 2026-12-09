@@ -88,6 +88,32 @@ All notable changes to this project are documented here. The format follows
 - A refusal of `dms:render` without a way of its own, a record that cannot be prepared, and a record
   without `_version` rest for 10 minutes; three refusals in a row list the record for a day.
 - `poor` never carries images; the note is redacted; on a stop every held lock is freed.
+- **Token changes while running** (`i3cm-drone`, `i3cm-scan`, `i3cm-imap`). A timer thread reads
+  the token file every 60 s (`I3CM_TOKEN_TICK`); a new token is taken at once and confirmed with
+  `GET /v1/drones/me`, repeated on every tick until the change is decided. The previous token is
+  kept until then and taken back when the core refuses the new one; a refused token is not taken
+  again while the file still holds it. A call refused with `auth.invalid_token`,
+  `auth.revoked_token` or `auth.expired_token` is repeated once with the token another thread took,
+  or after the pending change is decided, or with a new token from the file. With a container
+  starter's token bridge a timely file change causes no refusal at all.
+- **Exit code 4**: no token is accepted any more. One thread waits up to 120 s
+  (`I3CM_TOKEN_WAIT`) for a new token file, taking no new work meanwhile, then the program ends
+  with a log line naming the error id; the importers save their state first.
+  `auth.invalid_token` waits only during a token change; otherwise it stops at once as before
+  (drone 3, importers 1).
+- Lock renewals and releases never wait for a token (they fail fast as infrastructure errors and
+  are tried again), a token the timer takes ends the wait at once, the drone cuts the wait to a
+  quarter of its `--lock-ttl` (locks are renewed at half their time), and every call whose lock ran
+  out during a wait ends as an infrastructure error, never as `failed`.
+- `auth.invalid_token` on the first request after the start (before the core ever answered one
+  with this token) ends drone and importers at once with exit code 4.
+- `I3CM_TOKEN_TICK` and `I3CM_TOKEN_WAIT` that are no whole number, a tick above 600 s and a wait
+  of 0 get a log line.
+- The importers acknowledge their token with the first request of a run (`GET /v1/drones/me`;
+  404 `drone.not_a_drone` counts as an answer); `i3cm-scan --watch` decides a pending change at
+  the start of every round.
+- New crate `crates/token` (`i3cm-token`): the kernel's client with the token's lifetime handled,
+  under the same name and calls.
 - Job mode: `--closed-id ID` (repeatable; `closedIds` in the drone's settings): refusals of the
   input or done operation that say the job is closed already. No fail operation, the lock is
   freed, one log line, the job counts as done and rests for 10 minutes; with one set,
@@ -96,6 +122,13 @@ All notable changes to this project are documented here. The format follows
 - Job mode: warnings in the answer of the done or fail operation (for example
   `mail.cannot_freeze`) are logged, one line each (control characters replaced, at most 20); they
   never change the outcome.
+
+### Changed
+
+- The kernel's client is pinned to a commit that holds the previous token until the new one is
+  confirmed (`confirm_token`, `token_pending`).
+- A revoked or expired token no longer stops the drone at once with exit code 3 (importers: 1):
+  it waits for a new token file and ends with exit code 4 when none comes.
 
 ### Fixed
 

@@ -1,0 +1,13 @@
+[package]
+name = "i3cm-token"
+description = "The bearer token of drones and importers while they run: the token file read again on a timer, a new token confirmed, the previous one kept in reserve, a wait for a new file before exit code 4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "2fe922f54de3d4a3a858715732aa16babc340f7d" }
+serde_json = "1"
+
+[dev-dependencies]
+i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "2fe922f54de3d4a3a858715732aa16babc340f7d", features = ["mock"] }

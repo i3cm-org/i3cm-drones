@@ -36,7 +36,7 @@
 //! objects only, three rounds in a row, gives the drone no work at all: it
 //! ends with exit code [`HALTED`]. Fewer listed locks are simply no work.
 
-use i3cm_core_client::Client;
+use i3cm_token::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};

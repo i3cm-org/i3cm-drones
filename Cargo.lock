@@ -1001,7 +1001,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 [[package]]
 name = "i3cm-core-client"
 version = "0.11.3"
-source = "git+https://github.com/i3cm-org/i3cm-base.git?rev=8b9af4cc3bc0f9b93c77ac84bfd72ef257e595e5#8b9af4cc3bc0f9b93c77ac84bfd72ef257e595e5"
+source = "git+https://github.com/i3cm-org/i3cm-base.git?rev=2fe922f54de3d4a3a858715732aa16babc340f7d#2fe922f54de3d4a3a858715732aa16babc340f7d"
 dependencies = [
  "libc",
  "serde",
@@ -1021,6 +1021,7 @@ dependencies = [
  "i3cm-core-client",
  "i3cm-text",
  "i3cm-tickets",
+ "i3cm-token",
  "i3cm-unpack",
  "i3cm-worker-host",
  "image",
@@ -1051,6 +1052,7 @@ dependencies = [
  "base64 0.22.1",
  "i3cm-core-client",
  "i3cm-tickets",
+ "i3cm-token",
  "imap",
  "imap-proto",
  "serde",
@@ -1081,6 +1083,7 @@ version = "0.2.0"
 dependencies = [
  "i3cm-core-client",
  "i3cm-tickets",
+ "i3cm-token",
  "serde",
  "serde_json",
 ]
@@ -1102,6 +1105,14 @@ name = "i3cm-tickets"
 version = "0.2.0"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "i3cm-token"
+version = "0.2.0"
+dependencies = [
+ "i3cm-core-client",
  "serde_json",
 ]
 
