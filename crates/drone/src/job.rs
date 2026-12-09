@@ -390,7 +390,7 @@ pub(crate) fn upload_entries(client: &Client, who: &str, r: &i3cm_unpack::Report
     for &i in which {
         let e = &r.entries[i];
         let (Some(f), Some(sha)) = (e.file.as_deref(), e.sha256.as_deref()) else { continue };
-        match client.upload(&dir.join(f), sha, Some(&e.media_type), Some(&e.name), None, &mut |_| {}) {
+        match client.upload(&dir.join(f), sha, Some(&e.media_type), Some(&upload_name(&e.name)), None, &mut |_| {}) {
             Ok(u) => done.push((i, u.into())),
             Err(err) => {
                 if let Error::Infra(m) = &err {
@@ -402,6 +402,18 @@ pub(crate) fn upload_entries(client: &Client, who: &str, r: &i3cm_unpack::Report
         }
     }
     Ok(done)
+}
+
+/// The file name an upload of an entry carries: the core takes 1 to 255
+/// bytes without path separators. The entry's full path goes to the module
+/// separately; here only its last segment, cut at a character boundary.
+pub(crate) fn upload_name(path: &str) -> String {
+    let last = path.rsplit(['/', '\\']).find(|s| !s.trim().is_empty()).unwrap_or("").trim();
+    let mut end = last.len().min(255);
+    while !last.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 { "part".to_string() } else { last[..end].to_string() }
 }
 
 /// Forgets tickets that no operation took. The core has no way to take a
@@ -1741,5 +1753,24 @@ mod tests {
         assert!(lines[1].contains("mail.x") && !lines.iter().any(|l| l.chars().any(char::is_control)));
         let ((), lines) = said(|| log_warnings("j1", "x:op", &json!({})));
         assert!(lines.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod upload_name_tests {
+    use super::upload_name;
+
+    #[test]
+    fn an_entry_in_a_folder_uploads_under_its_last_segment() {
+        assert_eq!(upload_name("a/b.txt"), "b.txt");
+        assert_eq!(upload_name("dir/inner.tar.gz"), "inner.tar.gz");
+        assert_eq!(upload_name("win\\path\\c.csv"), "c.csv");
+        assert_eq!(upload_name("plain.txt"), "plain.txt");
+        assert_eq!(upload_name("trailing/"), "trailing");
+        assert_eq!(upload_name("/"), "part");
+        assert_eq!(upload_name(""), "part");
+        let long = format!("x/{}", "ä".repeat(200));
+        let n = upload_name(&long);
+        assert!(n.len() <= 255 && n.chars().all(|c| c == 'ä'), "{}", n.len());
     }
 }

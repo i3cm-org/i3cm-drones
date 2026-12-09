@@ -801,7 +801,7 @@ fn keep_pending(work: &Path, record: &str, body: &Value) {
     let d = pending_dir(work);
     let _ = std::fs::create_dir_all(&d);
     match std::fs::write(d.join(format!("{record}.json")), body.to_string()) {
-        Ok(()) => eprintln!("unpack: {record}: finish kept for later"),
+        Ok(()) => {}
         Err(e) => eprintln!("unpack: {record}: finish NOT kept ({e}); the archive has parts and no outcome", e = redact(&e.to_string())),
     }
 }

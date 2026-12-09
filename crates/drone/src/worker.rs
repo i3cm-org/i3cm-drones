@@ -535,7 +535,7 @@ impl Worker for Docling {
 
     fn tool_version(&self, runner: &Runner) -> Result<String, InfraError> {
         let o = runner.run(&Task::new("docling", &["--version"], "/tmp", 120.0))?;
-        Ok(o.stdout.lines().find(|l| l.contains("Docling version")).map(|l| l.trim().to_string()).unwrap_or_else(|| first_line(&o.stdout)))
+        Ok(o.stdout.lines().find(|l| l.contains("Docling version")).map(|l| l.split_once(':').map_or(l, |(_, v)| v).trim().to_string()).unwrap_or_else(|| first_line(&o.stdout)))
     }
 
     fn render(&self, runner: &Runner, input: &Path, job: &str, version: &str) -> Result<Rendition, InfraError> {
