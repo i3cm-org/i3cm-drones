@@ -28,7 +28,7 @@ status, attempts) from the account's free settings (see
 | `--out DIR` | required | work directory and results; `<out>/work` holds downloads, `<out>/journal` the SMTP journal |
 | `--token-file FILE` | — | the drone's token; mode 600 or 400 (group and others no access) |
 | `--filter @ns:name` | `filters` in `base:DroneConfig` (read only when a flag is missing): the core mode takes the whole list, the job and unpack modes the first; `@dms:needsUnpack` in unpack mode | repeatable: the named filters to lock from, in their order of priority (core mode; each at most once); the job and unpack modes take the first |
-| `--worker W` | `worker` in `base:DroneConfig` (read only when a flag is missing); `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `wasm:PKG.tar.gz`, `worker:NAME` |
+| `--worker W` | `worker` in `base:DroneConfig` (read only when a flag is missing); `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `mail-cut`, `wasm:PKG.tar.gz`, `worker:NAME` |
 | `--runner HOST:PORT,HOST:PORT` | — (repeatable) | port A and port B of one runner; one thread per runner. Required for workers that run tools |
 | `--max-minutes N` | unlimited | run time from the start of the process, start-up included; `N ≥ 0` |
 | `--lock-ttl SECONDS` | 600 | lock time, refreshed at half; clamped to 10–3600 in the core mode |
@@ -76,6 +76,18 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 | `--retry-ids ID,ID` | — | module refusals reported as `retry` |
 | `--closed-id ID` | — (repeatable; or `closedIds` in the drone's settings) | module refusals that say the job is closed already: no report, the lock freed, the job done; with one set, `object.not_found` naming the job itself at the input operation too; the job then rests for 10 minutes. The setting is read only when the drone reads its entry (not when flags give filter, worker, operations and mode) |
 | `--echo-sha256` | off | send the first input's `sha256` back with the done operation |
+
+### Cutting executor (`--mode job --worker mail-cut`)
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--max-mail-size MiB` | 512 (or `maxMailSize` in the drone's settings) | the largest original the drone reads; a larger one is reported `failed` with `cut.too_large`, and an operator with a drone of more memory opens it again in mail. The reading child may take twice the original plus 256 MiB of memory, and the work directory up to five times the original |
+
+The account needs the profile `mail:cutter` of the mail module, with no room assigned. The
+drone needs a build with the mail reader; see
+[../developer/drone-modes.md](../developer/drone-modes.md#executor-mail-cut). Run one revision of
+the cutting drone per tenant at a time: two revisions would make mail start each other's mails
+again.
 
 ### SMTP executor (`--mode job --worker smtp`)
 

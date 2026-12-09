@@ -61,6 +61,9 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
 | `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiverRead`, `mail:archiverWrite` | filter `mail:readyToArchive`; settings for mail's archive tasks |
 
+The cutting drone (`--worker mail-cut`, profile `mail:cutter`) has no kind yet: it needs a build
+with the mail module's reader, and the manifest names it once that is built in.
+
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see
 [../developer/drone-modes.md](../developer/drone-modes.md)).

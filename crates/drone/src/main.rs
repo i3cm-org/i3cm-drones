@@ -53,7 +53,10 @@
 //!                   is a component (worker:/wasm:)
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min]
 //!                    [--smtp-connections 4] [--smtp-held 500])
-//!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat).
+//!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat)
+//!                   or mail-cut (mail's cutJob / cutMail / failCut: a mail too large for the module,
+//!                    read in a child process and reported in groups; [--max-mail-size MiB], default 512;
+//!                    needs a build with the mail reader).
 //!        --mode unpack (with --core): unpacking records of --filter (default @dms:needsUnpack):
 //!                   the files of each record's archive become parts through --parts-op
 //!                   (dms:addParts, --batch N parts per call, at most 50), closed by --done-op
@@ -72,6 +75,7 @@
 
 mod container;
 mod core;
+mod cut;
 mod flatten;
 mod job;
 mod images;
@@ -157,7 +161,12 @@ struct Args {
     /// The module makes objects of their own for what the drone sends about
     /// a frozen object: images, parts and TNEF parts go as for any other.
     work_on_frozen: bool,
+    /// `--max-mail-size` in bytes (mail-cut); `None`: the setting, else the default.
+    max_mail_size: Option<u64>,
 }
+
+/// Largest `--max-mail-size` in MiB (1 TiB).
+const MAX_MAIL_MIB: u64 = 1 << 20;
 
 /// Where a starter puts the keys of trusted worker packages.
 const DEFAULT_TRUSTED_FILE: &str = "/run/secrets/trusted-keys";
@@ -283,6 +292,7 @@ fn defaults() -> Args {
         input: String::new(),
         objects: vec![],
         work_on_frozen: false,
+        max_mail_size: None,
     }
 }
 
@@ -337,6 +347,7 @@ fn parse_argv(v: &[String]) -> Args {
             "--done-status" => a.done_status = val,
             "--events-filter" => a.events_filter = val,
             "--attempts-attr" => a.attempts_attr = val,
+            "--max-mail-size" => a.max_mail_size = Some(val.parse::<u64>().ok().filter(|n| (1..=MAX_MAIL_MIB).contains(n)).unwrap_or_else(|| die("--max-mail-size MiB (1 to 1048576)")) << 20),
             "--max-attempts" => a.max_attempts = val.parse().unwrap_or_else(|_| die("--max-attempts N")),
             "--secrets" => a.secrets = val.into(),
             "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
@@ -607,6 +618,9 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     }
     a.echo_sha256 |= setting(cfg, "echoSha256").as_bool().unwrap_or(false);
     a.work_on_frozen |= setting(cfg, "workOnFrozen").as_bool().unwrap_or(false);
+    if a.max_mail_size.is_none() {
+        a.max_mail_size = setting(cfg, "maxMailSize").as_u64().filter(|n| (1..=MAX_MAIL_MIB).contains(n)).map(|n| n << 20);
+    }
     if a.retry_ids.is_empty() {
         a.retry_ids = setting(cfg, "retryIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
@@ -707,6 +721,16 @@ fn job_mode(a: &Args) -> ! {
     let stop = AtomicBool::new(false);
     if a.worker != "smtp" && a.worker != "worker:smtp" {
         cfg.skip = open_skip(&client, &work, &cfg.filter, &a.worker, a.work_on_frozen);
+    }
+    if a.worker == cut::WORKER || a.worker == format!("worker:{}", cut::WORKER) {
+        let reader = cut::reader::built_in().unwrap_or_else(|| die("--worker mail-cut: this build carries no mail reader; the cutting drone cannot run"));
+        let cutter = cut::Cutter::child(reader, a.max_mail_size.unwrap_or(cut::DEFAULT_MAX_MAIL));
+        cfg.worker = cut::WORKER.into();
+        eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
+        cut::recover(&client, &cfg, &work);
+        let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Cut(cutter), &work, deadline, &stop);
+        eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
+        std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
     }
     if a.worker == "tnef" || a.worker == "worker:tnef" {
         cfg.worker = "tnef".into();

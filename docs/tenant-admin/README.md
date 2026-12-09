@@ -40,6 +40,7 @@ From `deploy/drones.json` ([../operator/manifest.md](../operator/manifest.md)):
 | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text` | `dms:renderer` |
 | `unpack` | `dms:unpacker` |
 | `tnef` | `mail:tnefReader` |
+| `mail-cut` (not in the manifest yet: the build needs the mail reader) | `mail:cutter`, no room assigned |
 | `smtp` | `mail:dispatcher` |
 | `archive-pdf` | `mail:archiverRead`, `mail:archiverWrite` |
 
