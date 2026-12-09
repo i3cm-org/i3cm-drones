@@ -101,9 +101,10 @@ All notable changes to this project are documented here. The format follows
   with a log line naming the error id; the importers save their state first.
   `auth.invalid_token` waits only during a token change; otherwise it stops at once as before
   (drone 3, importers 1).
-- During that wait lock renewals and releases fail fast as infrastructure errors, a token the timer
-  takes ends the wait at once, the drone cuts the wait to half its `--lock-ttl`, and every call
-  whose lock ran out during a wait ends as an infrastructure error, never as `failed`.
+- Lock renewals and releases never wait for a token (they fail fast as infrastructure errors and
+  are tried again), a token the timer takes ends the wait at once, the drone cuts the wait to a
+  quarter of its `--lock-ttl` (locks are renewed at half their time), and every call whose lock ran
+  out during a wait ends as an infrastructure error, never as `failed`.
 - `auth.invalid_token` on the first request after the start (before the core ever answered one
   with this token) ends drone and importers at once with exit code 4.
 - `I3CM_TOKEN_TICK` and `I3CM_TOKEN_WAIT` that are no whole number, a tick above 600 s and a wait

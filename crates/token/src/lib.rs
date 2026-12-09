@@ -27,8 +27,11 @@
 //!   the other calls wait for its outcome (no new work); lock renewals and
 //!   releases do not wait but fail as infrastructure errors. A token taken
 //!   meanwhile (by the timer, say) wakes the waiting thread at once. A drone
-//!   cuts the wait to half its lock time ([`Client::limit_wait`]); a call
-//!   whose lock ran out during a wait gets an infrastructure error.
+//!   cuts the wait to a quarter of its lock time ([`Client::limit_wait`]), so
+//!   a lock renewed on schedule (at half its time) still has a quarter of it
+//!   left when the wait ends; a call whose lock ran out during a wait
+//!   anyway gets an infrastructure error. Lock renewals and releases never
+//!   wait themselves: refused, they give an infrastructure error.
 //!   `auth.invalid_token` waits only during a token change (a previous token
 //!   held, or a new one taken from the file in the last 10 minutes);
 //!   otherwise it is handed on at once, as before, except on the first
@@ -46,7 +49,7 @@ use std::fmt;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -147,6 +150,8 @@ struct Watch {
     one_reads: Mutex<()>,
     /// That thread waits for a new file: other calls wait for its outcome.
     waiting: AtomicBool,
+    /// Calls that wait for that thread's outcome (for the tests).
+    queued: AtomicUsize,
     /// No token is accepted any more.
     dead: AtomicBool,
     /// The core answered a request with the bearer token at least once.
@@ -204,6 +209,14 @@ impl Watch {
     fn nap(&self, c: &Core, generation: u64, d: Duration) {
         let g = lock(&self.bell);
         let _ = self.ring.wait_timeout_while(g, d, |_| c.token_generation() == generation);
+    }
+
+    /// Waits for the thread that reads the file to finish.
+    fn queue_behind(&self) -> MutexGuard<'_, ()> {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let g = lock(&self.one_reads);
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+        g
     }
 
     /// Notes that the core took the bearer token (an answer or a refusal of
@@ -368,6 +381,7 @@ impl Client {
             taken_at: Mutex::new(None),
             one_reads: Mutex::new(()),
             waiting: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
             answered: AtomicBool::new(false),
             wait_ms: AtomicU64::new(wait_ms),
@@ -445,19 +459,21 @@ impl Client {
         self.watch.as_ref().map(|w| lock(&w.said).clone()).unwrap_or_default()
     }
 
-    /// Lowers the wait for a new token file to `max` (a drone passes half its
-    /// lock time, so a lock outlives the wait); one log line when it does.
+    /// Lowers the wait for a new token file to `max` (a drone passes a quarter
+    /// of its lock time, so a lock renewed at half its time outlives the
+    /// wait); one log line when it does.
     pub fn limit_wait(&self, max: Duration) {
         let Some(w) = &self.watch else { return };
         if w.wait() > max {
             w.wait_ms.store(max.as_millis() as u64, Ordering::Relaxed);
-            w.say(&format!("the wait for a new token file is cut to {} s, half the lock time", max.as_secs()));
+            w.say(&format!("the wait for a new token file is cut to {} s, a quarter of the lock time", max.as_secs()));
         }
     }
 
     /// Runs `f`, recovering from a refused bearer token. `fast`: a call that
-    /// must not wait for another thread's wait (lock renewal and release)
-    /// gives an infrastructure error instead.
+    /// must never wait for a new token file (lock renewal and release),
+    /// neither behind another thread nor itself, gives an infrastructure
+    /// error instead.
     fn guarded<T>(&self, fast: bool, mut f: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
         let Some(w) = &self.watch else { return f() };
         let mut waited = false;
@@ -466,7 +482,7 @@ impl Client {
                 return Err(Error::Infra(WAITING.into()));
             }
             // one thread waits for a new token file: no new work meanwhile
-            drop(lock(&w.one_reads));
+            drop(w.queue_behind());
             waited = true;
         }
         let generation = self.core.token_generation();
@@ -507,16 +523,17 @@ impl Client {
                 r => return after_wait(r, waited),
             }
         }
-        // 3. read the file: one thread, the others wait for its outcome
+        // 3. read the file: one thread, the others wait for its outcome. A
+        // lock renewal or release never waits: the timer or a work thread does
+        if fast {
+            return Err(Error::Infra(format!("{} on a lock call; the token file is left to the timer and the work", err.error_id())));
+        }
         let _one = match w.one_reads.try_lock() {
             Ok(g) => g,
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
             Err(TryLockError::WouldBlock) => {
-                if fast {
-                    return Err(Error::Infra(WAITING.into()));
-                }
                 waited = true;
-                lock(&w.one_reads)
+                w.queue_behind()
             }
         };
         if w.dead.load(Ordering::Relaxed) {

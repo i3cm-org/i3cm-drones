@@ -47,11 +47,13 @@ token from their file while they run (see
   new token from it.
 * **Waiting for a new file.** When no token is accepted and the file holds nothing new (or only the
   token already refused), one thread reads it again after 1, 2, 4, 8 and then every 15 s, for at
-  most 120 s (`I3CM_TOKEN_WAIT`, seconds; the drone cuts it to half its `--lock-ttl`, so locks
-  outlive the wait). A token the timer takes meanwhile ends the wait at once. Meanwhile the program
-  takes no new work; lock renewals and releases do not wait but fail like a network error and are
-  tried again later. Every call whose lock ran out during a wait ends as a network error, never as
-  `failed`. `auth.revoked_token` and `auth.expired_token` always wait; `auth.invalid_token` waits
+  most 120 s (`I3CM_TOKEN_WAIT`, seconds). The drone cuts it to a quarter of its `--lock-ttl`:
+  locks are renewed at half their time, so a lock renewed on schedule before the wait still has at
+  least a quarter of its time left when the wait ends. A token the timer takes meanwhile ends the
+  wait at once. Meanwhile the program takes no new work; lock renewals and releases never wait
+  (neither for another thread nor for the file themselves) but fail like a network error and are
+  tried again later. A call whose lock ran out during a wait anyway ends as a network error, never
+  as `failed`. `auth.revoked_token` and `auth.expired_token` always wait; `auth.invalid_token` waits
   only during a token change (a previous token held, or a new one taken from the file in the last
   10 minutes). Outside a change it stops at once as before (drone: exit code 3, importers: 1), with
   one exception: on the first request after the start, before the core ever answered a request with

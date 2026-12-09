@@ -409,8 +409,8 @@ fn core_client(url: &str, a: &Args) -> i3cm_token::Client {
     static CORE: std::sync::OnceLock<i3cm_token::Client> = std::sync::OnceLock::new();
     CORE.get_or_init(|| {
         let c = i3cm_token::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
-        // locks must outlive a wait for a new token file
-        c.limit_wait(Duration::from_secs(u64::from(a.lock_ttl) / 2));
+        // a lock renewed at half its time must outlive a wait for a new token file
+        c.limit_wait(Duration::from_secs(u64::from(a.lock_ttl) / 4));
         c
     })
     .clone()
