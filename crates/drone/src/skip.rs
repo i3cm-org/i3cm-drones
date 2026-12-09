@@ -20,12 +20,17 @@
 //! loses all its entries at start. It carries a fingerprint of the setup
 //! (the filters, worker, the frozen switch where it has an effect, the drone
 //! account's profiles); when it differs at
-//! start, the entries for frozen objects go. When the drone's entry could not
+//! start, the entries for frozen and unreadable objects go. When the drone's entry could not
 //! be read at start, nothing is compared: the entries and the stored
 //! fingerprint stay.
 //! At start one listed frozen object is read again; when it is no longer
 //! frozen, every entry for frozen objects goes. Deleting the file empties
 //! the list.
+//!
+//! Some reasons only let an object rest for a few minutes, in memory
+//! ([`Reason::rests`]): its lock is freed as for a listed object, but it
+//! does not count as listed for the halt, and a window with resting objects
+//! starts the count of full windows again.
 //!
 //! A filter that hands out a full window ([`MAX_LOCKS`] locks) of listed
 //! objects only, three rounds in a row, gives the drone no work at all: it
@@ -54,6 +59,8 @@ const MAX_ENTRIES: usize = 10_000;
 
 const DAY: u64 = 24 * 3600;
 const PASSING: u64 = 4 * 3600;
+/// How long a resting object is passed over.
+pub const REST: u64 = 600;
 
 /// Set when a drone halts on its skip list: the process ends with [`HALTED`].
 pub static HALT: AtomicBool = AtomicBool::new(false);
@@ -86,6 +93,15 @@ pub enum Reason {
     /// `dms:render` refused the record three times in a row without a way
     /// of its own, or the record could not be prepared as often.
     Refused,
+    /// The module still clears old parts of the archive (`dms.unpack_stale`):
+    /// resting, in memory only.
+    Stale,
+    /// Someone else holds the document (`lock.held` on an op under the
+    /// record's lock): resting, in memory only.
+    LockHeld,
+    /// The record is gone, or settled with a mark that may leave it in a
+    /// filter that lags behind: resting, in memory only.
+    Gone,
 }
 
 impl Reason {
@@ -93,7 +109,18 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
+            Reason::Stale | Reason::LockHeld | Reason::Gone => REST,
         }
+    }
+
+    /// Kept in memory only, never in the file.
+    pub fn in_memory(self) -> bool {
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone)
+    }
+
+    /// A short rest, not a listing: it does not count for the halt.
+    pub fn rests(self) -> bool {
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone)
     }
 
     /// For the log line of a halt.
@@ -110,6 +137,9 @@ impl Reason {
             Reason::BindingTwice => "an image bound twice",
             Reason::TooManyImages => "too many images of an earlier md",
             Reason::Refused => "refused three times in a row",
+            Reason::Stale => "old parts still to be cleared (resting)",
+            Reason::LockHeld => "document locked by someone else (resting)",
+            Reason::Gone => "record gone or settled (resting)",
         }
     }
 }
@@ -130,6 +160,12 @@ struct File {
     format: u32,
     fingerprint: String,
     entries: BTreeMap<String, Entry>,
+}
+
+/// Entries that a changed setup may have caused: dropped when the
+/// fingerprint differs.
+fn setup_bound(r: Reason) -> bool {
+    matches!(r, Reason::Frozen | Reason::Unreadable)
 }
 
 pub struct SkipList {
@@ -231,13 +267,13 @@ impl SkipList {
                     }
                     let t = now();
                     for (id, e) in f.entries {
-                        if t.saturating_sub(e.at) >= e.reason.life() || e.reason == Reason::NoDerive || (!same && e.reason == Reason::Frozen) {
+                        if t.saturating_sub(e.at) >= e.reason.life() || e.reason.in_memory() || (!same && setup_bound(e.reason)) {
                             continue;
                         }
                         entries.insert(id, e);
                     }
                     if !same {
-                        eprintln!("skip list {}: the setup changed; entries for frozen objects dropped", path.display());
+                        eprintln!("skip list {}: the setup changed; entries for frozen and unreadable objects dropped", path.display());
                     }
                 }
                 Err(e) => eprintln!("skip list {}: unreadable ({e}); starting empty", path.display()),
@@ -271,6 +307,36 @@ impl SkipList {
         }
     }
 
+    /// The probe at start for a list of records: reads one record listed as
+    /// frozen, then the document it names (`documentId`); when that is no
+    /// longer frozen (or gone), every entry for frozen objects goes. A
+    /// listed id that names no document loses its entry. Two requests at
+    /// most.
+    pub fn probe_records(&self, client: &Client) {
+        let one = self.entries.lock().unwrap().iter().find(|(_, e)| e.reason == Reason::Frozen).map(|(id, _)| id.clone());
+        let Some(id) = one else { return };
+        let doc = match client.get(&format!("/v1/objects/{id}")) {
+            Ok(r) => crate::record::document_id(&r.body),
+            Err(e) if e.error_id() == "object.not_found" => None,
+            Err(_) => return,
+        };
+        let Some(doc) = doc else {
+            self.entries.lock().unwrap().remove(&id);
+            eprintln!("skip list: {id} names no document; its entry dropped");
+            self.save();
+            return;
+        };
+        let gone = match client.get(&format!("/v1/objects/{doc}")) {
+            Ok(r) => r.body["frozen"].as_bool() == Some(false),
+            Err(e) => e.error_id() == "object.not_found",
+        };
+        if gone {
+            self.entries.lock().unwrap().retain(|_, e| e.reason != Reason::Frozen);
+            eprintln!("skip list: the document {doc} of {id} is no longer frozen; entries for frozen objects dropped");
+            self.save();
+        }
+    }
+
     /// The reason an object is listed for, if it is (and not expired).
     pub fn reason(&self, id: &str) -> Option<Reason> {
         let mut m = self.entries.lock().unwrap();
@@ -295,7 +361,7 @@ impl SkipList {
             }
         }
         eprintln!("skip list: {id} listed ({})", reason.hint());
-        if reason != Reason::NoDerive {
+        if !reason.in_memory() {
             self.save();
         }
     }
@@ -341,7 +407,7 @@ impl SkipList {
         let f = File {
             format: FORMAT,
             fingerprint: self.fingerprint.clone(),
-            entries: self.entries.lock().unwrap().iter().filter(|(_, e)| e.reason != Reason::NoDerive).map(|(k, e)| (k.clone(), *e)).collect(),
+            entries: self.entries.lock().unwrap().iter().filter(|(_, e)| !e.reason.in_memory()).map(|(k, e)| (k.clone(), *e)).collect(),
         };
         let tmp = path.with_extension("json.tmp");
         let ok = std::fs::write(&tmp, serde_json::to_vec(&f).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, path));
@@ -524,6 +590,54 @@ mod tests {
         assert_eq!((s.reason("u"), s.reason("h")), (Some(Reason::Unreadable), Some(Reason::HashDiffers)));
         assert_eq!((Reason::HashDiffers.life(), Reason::ContentChanging.life(), Reason::Unreadable.life(), Reason::BindingTwice.life(), Reason::TooManyImages.life(), Reason::NoRecord.life()), (PASSING, PASSING, DAY, DAY, DAY, DAY));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn resting_stays_in_memory_and_a_new_setup_drops_unreadable() {
+        let d = dir("resting");
+        let (f, w) = ("@dms:needsUnpack", "unpack");
+        let file = d.join(file_name(f, w));
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        s.add("u1", Reason::Stale);
+        s.add("u2", Reason::LockHeld);
+        s.add("u5", Reason::Gone);
+        s.add("u3", Reason::HashDiffers);
+        s.add("u4", Reason::Unreadable);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("u1") && !text.contains("u2") && !text.contains("u5") && text.contains("u3") && text.contains("u4"), "{text}");
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        assert_eq!((s.reason("u1"), s.reason("u3"), s.reason("u4")), (None, Some(Reason::HashDiffers), Some(Reason::Unreadable)));
+        let s = SkipList::open(&d, f, w, Some("fp-new"));
+        assert_eq!((s.reason("u3"), s.reason("u4")), (Some(Reason::HashDiffers), None));
+        assert!(Reason::Stale.rests() && Reason::LockHeld.rests() && Reason::Gone.rests() && !Reason::HashDiffers.rests());
+        let m = SkipList::in_memory();
+        m.entries.lock().unwrap().insert("r".into(), Entry { reason: Reason::Stale, at: now() - REST });
+        assert_eq!(m.reason("r"), None, "a rest ends after ten minutes");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_probe_of_records_reads_the_document() {
+        use i3cm_core_client::mock::Mock;
+        let m = Mock::start();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = std::time::Duration::ZERO;
+        m.answer("GET /v1/objects/pr1", 200, r#"{"id":"pr1","parts":[{"type":"dms:UnpackRecord","attributes":{"documentId":"pa1"}}]}"#, false);
+        m.freeze("pa1");
+        let s = SkipList::in_memory();
+        s.add("pr1", Reason::Frozen);
+        s.probe_records(&c);
+        assert_eq!(s.reason("pr1"), Some(Reason::Frozen), "still frozen: kept");
+        assert!(m.log().iter().any(|l| l.starts_with("GET /v1/objects/pa1 ")), "the document is read: {:?}", m.log());
+        m.unfreeze("pa1");
+        s.probe_records(&c);
+        assert_eq!(s.reason("pr1"), None);
+        // an entry that names no record of a document goes by itself
+        m.answer("GET /v1/objects/pr2", 200, r#"{"id":"pr2","frozen":true}"#, false);
+        s.add("pr2", Reason::Frozen);
+        s.add("pr3", Reason::KeyTaken);
+        s.probe_records(&c);
+        assert_eq!((s.reason("pr2"), s.reason("pr3")), (None, Some(Reason::KeyTaken)));
     }
 
     #[test]

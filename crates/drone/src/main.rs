@@ -52,13 +52,14 @@
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min]
 //!                    [--smtp-connections 4] [--smtp-held 500])
 //!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat).
-//!        --mode unpack (with --core): archives of --filter (default @dms:needsUnpack) become
-//!                   parts through --parts-op (dms:addParts, --batch N parts per call, at most 50),
-//!                   closed by --done-op (dms:finishUnpack).
+//!        --mode unpack (with --core): unpacking records of --filter (default @dms:needsUnpack):
+//!                   the files of each record's archive become parts through --parts-op
+//!                   (dms:addParts, --batch N parts per call, at most 50), closed by --done-op
+//!                   (dms:finishUnpack); the record is locked, the ops name the archive.
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
-//!                   that makes objects of their own for them); no effect in the core mode,
-//!                   where dms takes images at frozen documents as at any other.
+//!                   that makes objects of their own for them); no effect in the core and unpack
+//!                   modes, where dms takes images and parts at frozen objects as at any other.
 //!        Objects passed over are kept in OUT/work/skip-<filter>-<hash>.json; a (first) filter
 //!        that offers only those (50 locks, three rounds in a row) ends the drone with exit code 5.
 //!        A stage dms refuses (dms.bad_stage) ends it with exit code 2.
@@ -69,6 +70,7 @@ mod flatten;
 mod job;
 mod images;
 mod queue;
+mod record;
 mod relative;
 mod runner;
 mod skip;
@@ -435,6 +437,22 @@ fn open_skip(client: &i3cm_core_client::Client, work: &std::path::Path, filter: 
     Arc::new(s)
 }
 
+/// The skip list of a filter that hands out records: no `--work-on-frozen`
+/// in its fingerprint (it decides nothing there), probed through the
+/// records' documents.
+fn open_skip_records(client: &i3cm_core_client::Client, work: &std::path::Path, filter: &str, worker: &str) -> Arc<skip::SkipList> {
+    std::fs::create_dir_all(work).unwrap_or_else(|e| die(&format!("work dir: {e}")));
+    let me = DRONE_ME.get().and_then(|m| m.as_ref());
+    let s = skip::SkipList::open(work, filter, worker, skip::fingerprint(filter, worker, false, me).as_deref());
+    s.probe_records(client);
+    Arc::new(s)
+}
+
+/// The start line for `--work-on-frozen` in a mode where it does nothing.
+fn frozen_switch_note(mode: &str, work_on_frozen: bool) -> Option<String> {
+    (work_on_frozen && mode == "unpack").then(|| format!("i3cm-drone: --work-on-frozen (workOnFrozen) has no effect in the {mode} mode: a frozen archive is unpacked like any other"))
+}
+
 /// The fingerprint of the ladder's setup: the whole ordered list of filters,
 /// the worker and the profiles; the frozen switch has no effect there.
 fn ladder_fingerprint(filters: &[String], worker: &str, me: Option<&serde_json::Value>) -> Option<String> {
@@ -704,8 +722,10 @@ fn unpack_mode(a: &Args) -> ! {
     }
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
-    cfg.work_on_frozen = a.work_on_frozen;
-    cfg.skip = open_skip(&client, &work, &cfg.filter, "unpack", a.work_on_frozen);
+    if let Some(note) = frozen_switch_note(&a.mode, a.work_on_frozen) {
+        eprintln!("{note}");
+    }
+    cfg.skip = open_skip_records(&client, &work, &cfg.filter, "unpack");
     let stop = AtomicBool::new(false);
     eprintln!("i3cm-drone: unpack mode, filter {}, ops {} / {}, {} {}", cfg.filter, cfg.parts_op, cfg.done_op, container::TOOL, container::TOOL_VERSION);
     let (done, failed, infra) = unpack::run(&client, &cfg, &work, run_until(), &stop);
@@ -1122,5 +1142,12 @@ mod tests {
         assert_eq!(calls, 2, "one pause cut to what was left, then the end");
         let r: Result<(), Error> = until_up_every("x", Duration::ZERO, None, || Err(Error::Auth { status: 401, error_id: "auth.invalid_token".into(), description: String::new() }));
         assert!(matches!(r, Err(Error::Auth { .. })));
+    }
+
+    #[test]
+    fn the_frozen_switch_has_no_effect_in_the_unpack_mode() {
+        assert!(frozen_switch_note("unpack", true).is_some_and(|n| n.contains("no effect")));
+        assert_eq!(frozen_switch_note("unpack", false), None);
+        assert_eq!(frozen_switch_note("job", true), None, "TNEF still follows it");
     }
 }
