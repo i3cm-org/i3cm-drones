@@ -2,9 +2,10 @@
 
 `deploy/drones.json` describes each kind of drone for a container starter: which image, which
 tool containers, how much data space, which secrets, how long to wait on stop, and which profiles
-the drone account needs. It holds no settings of the drone: `filters` and `worker` come from the drone's
+the drone account needs. The drone reads no setting from it: `filters` and `worker` come from the drone's
 `base:DroneConfig`, the job settings (mode, operations, done status, attempts) from the account's
-free settings, everything else (rates, runners) from flags (see
+free settings, everything else (rates, runners) from flags. Where a kind needs a fixed setup with
+a module, `config` carries it for the tenant administrator to attach (see
 [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)).
 
 ## Format
@@ -22,7 +23,8 @@ free settings, everything else (rates, runners) from flags (see
       "secrets": ["smtp-credentials"],
       "stopGrace": 300,
       "profiles": ["dms:renderer"],
-      "egressDynamic": [{"port": 465, "max": 20}]
+      "egressDynamic": [{"port": 465, "max": 20}],
+      "config": {"filters": ["ns:filter"], "worker": "name", "settings": {"mode": "job"}}
     }
   }
 }
@@ -40,6 +42,7 @@ free settings, everything else (rates, runners) from flags (see
 | `stopGrace` | seconds to wait after SIGTERM; the drone ends at once, so this is an upper bound |
 | `profiles` | profiles for the drone account (see [../tenant-admin/README.md](../tenant-admin/README.md)) |
 | `egressDynamic` | a frame for egress whose names are data: a port and the most names; the names are granted per deployment |
+| `config` | optional: the drone's configuration as the kind needs it, `filters` and `worker` for `base:DroneConfig`, `settings` for the account's free settings (see [../tenant-admin/README.md](../tenant-admin/README.md#configuring-a-drone)) |
 
 The manifest names no digests. A starter takes digests from its own signed list.
 
@@ -55,7 +58,7 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `unpack` | L | none | 8192 | 120 | `dms:unpacker` | |
 | `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
-| `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiver` | |
+| `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiverRead`, `mail:archiverWrite` | `config`: mail's archive tasks |
 
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see

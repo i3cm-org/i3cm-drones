@@ -41,7 +41,7 @@ From `deploy/drones.json` ([../operator/manifest.md](../operator/manifest.md)):
 | `unpack` | `dms:unpacker` |
 | `tnef` | `mail:tnefReader` |
 | `smtp` | `mail:dispatcher` |
-| `archive-pdf` | `mail:archiver` |
+| `archive-pdf` | `mail:archiverRead`, `mail:archiverWrite` |
 
 The profiles are defined by the modules dms and mail; a profile is available when its module is
 active. The importers `i3cm-scan` and `i3cm-imap` need the profiles of dms and mail that allow
@@ -62,9 +62,12 @@ at start (`GET /v1/drones/me`) when its flags leave `--filter` or `--worker` ope
 Free settings go into the text `base:settings` of the account (a JSON object). The core refuses
 values that look like credentials (`droneconfig.secret`): credentials stay in files next to the
 drone. The drone reads from it `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`,
-`eventsFilter`, `attemptsAttr`, `maxAttempts`, `echoSha256`, `retryIds` and `workOnFrozen`, for example
+`eventsFilter`, `attemptsAttr`, `maxAttempts`, `echoSha256`, `retryIds`, `closedIds` and `workOnFrozen`, for example
 `{"mode": "job", "inputOp": "mail:sendInput", "doneOp": "mail:sent"}`. A flag given to the drone
 wins over the setting.
+
+Where `deploy/drones.json` gives a kind a `config` (today `archive-pdf`), attach it as it stands:
+`filters` and `worker` into `base:DroneConfig`, `settings` into `base:settings`.
 
 ## Rotating a drone token
 

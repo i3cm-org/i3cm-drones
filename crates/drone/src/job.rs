@@ -15,7 +15,10 @@
 //! passing refusals of the core ([`PASSING`]: `lock.held`, `order.retry`,
 //! `version.changed`, `idempotency.conflict`, `ticket.invalid`, …). Any other refusal (4xx) of the input or the done op is
 //! the job's failure and goes to the fail op; a 409 of the fail op (not a
-//! passing one) means the job is closed already: it counts as done.
+//! passing one) means the job is closed already: it counts as done. So does a
+//! refusal named in `closed_ids` from the input or the done op: nothing is
+//! reported, the lock is freed. Warnings in the answer of the done or fail op
+//! are logged, one line each; they never change the outcome.
 
 use crate::wasm::WasmWorker;
 use crate::skip::{Reason, SkipList, TICKETS};
@@ -59,6 +62,13 @@ pub struct JobConfig {
     /// Refusals of the module that pass: reported as `retry`, not `failed`
     /// (mail: `mail.content_changed`, the next job takes the new original).
     pub retry_ids: Vec<String>,
+    /// Refusals of the module that say the job is closed already (another
+    /// drone finished it, or a report went through before its answer was
+    /// lost): from the input or the done op, no fail op, the lock freed, the
+    /// job done (mail: `mail.not_waiting`, `mail.no_task`). With any set,
+    /// `object.not_found` for the job itself at the input op counts as well
+    /// (the module deletes a job once it is done); for an input it does not.
+    pub closed_ids: Vec<String>,
     /// Jobs passed over (frozen objects of TNEF, `ticket.invalid` twice).
     pub skip: Arc<SkipList>,
     /// TNEF parts go to a frozen object as to any other (the module makes
@@ -149,6 +159,46 @@ pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
             hint: Some(hint).filter(|h| !h.is_empty()),
             retry: false,
         }),
+    }
+}
+
+/// Prefix of an infrastructure outcome that is no trouble: the module says
+/// the job is closed already ([`JobConfig::closed_ids`]).
+const CLOSED: &str = "closed already: ";
+
+/// The id of a refusal that says the job is closed already, if it is one.
+/// `object.not_found` counts only at the input op, only with `closed_ids`
+/// set, and only when it names the job itself or no object.
+fn closed_by(cfg: &JobConfig, job: &Granted, e: &Error, input_op: bool) -> Option<String> {
+    let Error::Refused { error_id, params, .. } = e else { return None };
+    if cfg.closed_ids.iter().any(|c| c == error_id) {
+        return Some(error_id.clone());
+    }
+    let named = params["id"].as_str().or(params["object"].as_str());
+    (input_op && !cfg.closed_ids.is_empty() && error_id == "object.not_found" && named.is_none_or(|n| n == job.object)).then(|| error_id.clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAID: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One log line of a job (kept for the tests as well).
+fn say(line: String) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    SAID.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            v.push(line);
+        }
+    });
+}
+
+/// Logs the warnings of a module's answer, one line each; they change nothing.
+fn log_warnings(job: &str, op: &str, answer: &Value) {
+    for w in answer["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let w = w.as_str().map(String::from).unwrap_or_else(|| w.to_string());
+        say(format!("job: {job} {op}: warning {}", i3cm_tickets::redact(&w).chars().take(300).collect::<String>()));
     }
 }
 
@@ -431,7 +481,10 @@ fn job_key(job: &Granted, op: &str) -> String {
 /// The job's input, from the module's input op.
 fn fetch_input(client: &Client, cfg: &JobConfig, job: &Granted) -> Result<Value, Step> {
     let (m, op) = split_op(&cfg.input_op);
-    client.module_op(m, op, &json!({"id": job.object}), &job_key(job, "input"), Some((&job.lock, false))).map(|r| r.body).map_err(|e| infra_or_fail(e, &cfg.input_op))
+    client.module_op(m, op, &json!({"id": job.object}), &job_key(job, "input"), Some((&job.lock, false))).map(|r| r.body).map_err(|e| match closed_by(cfg, job, &e, true) {
+        Some(id) => Step::Infra(format!("{CLOSED}{}: {id}", cfg.input_op)),
+        None => infra_or_fail(e, &cfg.input_op),
+    })
 }
 
 /// Works on one locked job.
@@ -497,7 +550,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
     let key = |op: &str| job_key(job, op);
     let report = |op_name: &str, body: &Value| {
         let (m, op) = split_op(op_name);
-        client.module_op(m, op, body, &key(op_name), Some((&job.lock, true))).map(|_| ())
+        client.module_op(m, op, body, &key(op_name), Some((&job.lock, true))).map(|r| log_warnings(&job.object, op_name, &r.body))
     };
     let forget = || {
         if let Executor::Smtp(s) = exec {
@@ -524,6 +577,8 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
                     TICKETS.ok(&job.object);
                     return Outcome::Done;
                 }
+                // Closed already (another drone, or a report before a lost answer).
+                Err(e) if closed_by(cfg, job, &e, false).is_some() => Err(Step::Infra(format!("{CLOSED}{}: {}", cfg.done_op, e.error_id()))),
                 // Frozen between the read and the op: left alone as frozen.
                 Err(e) if matches!(exec, Executor::Tnef(_)) && e.error_id() == "object.frozen" => return leave_frozen(client, cfg, job),
                 // A ticket the core does not know: a new attempt uploads
@@ -551,6 +606,12 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
     };
     match r {
         Ok(()) => Outcome::Done,
+        Err(Step::Infra(m)) if m.starts_with(CLOSED) => {
+            let _ = client.release_lock(&job.lock);
+            forget();
+            say(format!("job: {} closed already ({}); nothing reported", job.object, &m[CLOSED.len()..]));
+            Outcome::Done
+        }
         Err(Step::Infra(m)) => {
             let _ = client.release_lock(&job.lock);
             Outcome::Infra(m)
@@ -951,6 +1012,7 @@ mod tests {
             max_attempts: 0,
             echo_sha256: false,
             retry_ids: vec![],
+            closed_ids: vec![],
             skip: Default::default(),
             work_on_frozen: false,
         }
@@ -1299,7 +1361,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
         m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
         assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
@@ -1327,7 +1389,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Executor::Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");
@@ -1365,7 +1427,7 @@ mod tests {
         m.answer("POST /v1/modules/mail/ops/sent", 409, r#"{"error_id": "idempotency.conflict"}"#, false);
         m.answer("DELETE /v1/locks/Lc1", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
         let j = Granted { object: "jc1".into(), lock: "Lc1".into(), expires_at: String::new() };
         assert!(matches!(run_one(&client, &cfg, &Executor::Smtp(&sender), &dir.join("work"), &j), Outcome::Infra(_)));
         assert_eq!(c.mails.lock().unwrap().len(), 1, "sent once");
@@ -1405,7 +1467,7 @@ mod tests {
         }
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
         let stop = AtomicBool::new(false);
         let t = Instant::now();
         let deadline = t + Duration::from_secs(3);
@@ -1447,4 +1509,181 @@ mod tests {
         assert!(!leases.renew(&client, "unknown"));
     }
 
+    /// The lines [`say`] wrote on this thread while `f` ran.
+    fn said<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+        SAID.with(|c| c.replace(Some(Vec::new())));
+        let r = f();
+        (r, SAID.with(|c| c.take()).unwrap_or_default())
+    }
+
+    /// The setup of an archive PDF drone on mail's archive tasks.
+    fn archive(worker: &str) -> JobConfig {
+        JobConfig {
+            filter: "@mail:readyToArchive".into(),
+            events_filter: "@mail:needsArchivePdf".into(),
+            input_op: "mail:archiveJob".into(),
+            done_op: "mail:storeArchivePdf".into(),
+            fail_op: "mail:failArchivePdf".into(),
+            echo_sha256: true,
+            retry_ids: vec!["mail.content_changed".into(), "mail.not_frozen".into()],
+            closed_ids: vec!["mail.not_waiting".into(), "mail.no_task".into()],
+            ..cfg(worker)
+        }
+    }
+
+    const EML: &[u8] = b"From: a@example.org\r\nSubject: x\r\n\r\nHallo\r\n";
+    const INPUT: &str = "POST /v1/modules/mail/ops/archiveJob";
+    const STORE: &str = "POST /v1/modules/mail/ops/storeArchivePdf";
+    const FAIL: &str = "POST /v1/modules/mail/ops/failArchivePdf";
+
+    /// A task `t1` whose input is the frozen mail `m1`.
+    fn archive_mock(worker: &str) -> Mock {
+        let m = Mock::start();
+        let sha = i3cm_worker_host::package::sha256_hex(EML);
+        m.answer(INPUT, 200, &json!({"worker": worker, "task": "blobs:1", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        m.answer("GET /v1/objects/m1", 200, r#"{"id": "m1", "_version": 3, "frozen": true, "content": {"mediaType": "message/rfc822"}}"#, false);
+        m.answer_bytes("GET /v1/objects/m1/content", 200, EML);
+        m.answer(STORE, 200, r#"{"archivePdf": "p1"}"#, false);
+        m.answer(FAIL, 200, "{}", false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        m
+    }
+
+    fn task() -> Granted {
+        Granted { object: "t1".into(), lock: "L1".into(), expires_at: String::new() }
+    }
+
+    #[test]
+    fn a_frozen_input_is_read_and_the_job_never_listed() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let m = archive_mock(&name);
+        let c = archive(&name);
+        let work = std::env::temp_dir().join(format!("job-test-arch-{}", std::process::id()));
+        let out = run_one(&Client::new(&m.base(), "t"), &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task());
+        assert_eq!(out, Outcome::Done, "{:?}", m.log());
+        assert_eq!(body(&m, INPUT)["id"], "t1", "the task's id, unchanged");
+        let b = body(&m, STORE);
+        assert_eq!((b["id"].as_str(), b["status"].as_str()), (Some("t1"), Some("done")));
+        assert_eq!(b["sha256"], json!(i3cm_worker_host::package::sha256_hex(EML)));
+        assert!(b["ticket"].as_str().is_some_and(|t| t.starts_with("tk_")), "{b}");
+        assert!(m.bodies(FAIL).is_empty());
+        assert_eq!((c.skip.reason("t1"), c.skip.reason("m1")), (None, None), "nothing listed");
+    }
+
+    #[test]
+    fn a_job_closed_already_at_the_input_op_is_done_without_a_report() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-closed-{}", std::process::id()));
+        let answers = [
+            (409, r#"{"error_id": "mail.not_waiting"}"#),
+            (409, r#"{"error_id": "mail.no_task"}"#),
+            (404, r#"{"error_id": "object.not_found", "params": {"id": "t1"}}"#),
+            (404, r#"{"error_id": "object.not_found"}"#),
+        ];
+        for (st, answer) in answers {
+            let m = archive_mock(&name);
+            m.answer(INPUT, st, answer, false);
+            let (out, lines) = said(|| run_one(&Client::new(&m.base(), "t"), &archive(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task()));
+            assert_eq!(out, Outcome::Done, "{answer}");
+            assert!(m.bodies(FAIL).is_empty() && m.bodies(STORE).is_empty(), "{answer}: no report");
+            assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "{answer}: lock freed");
+            let id = serde_json::from_str::<Value>(answer).unwrap()["error_id"].as_str().unwrap().to_string();
+            assert_eq!(lines.len(), 1, "{answer}: {lines:?}");
+            assert!(lines[0].contains("t1") && lines[0].contains(&id) && lines[0].contains("mail:archiveJob"), "{lines:?}");
+        }
+        // object.not_found that names another object proves nothing: the job's failure
+        let m = archive_mock(&name);
+        m.answer(INPUT, 404, r#"{"error_id": "object.not_found", "params": {"id": "m1"}}"#, false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &archive(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Failed("object.not_found".into()));
+    }
+
+    #[test]
+    fn a_job_closed_already_at_the_done_op_is_done_without_a_report() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-closed2-{}", std::process::id()));
+        let m = archive_mock(&name);
+        m.answer(STORE, 409, r#"{"error_id": "mail.not_waiting"}"#, false);
+        let (out, lines) = said(|| run_one(&Client::new(&m.base(), "t"), &archive(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task()));
+        assert_eq!(out, Outcome::Done);
+        assert_eq!(m.bodies(STORE).len(), 1);
+        assert!(m.bodies(FAIL).is_empty(), "no failArchivePdf");
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "lock freed");
+        assert!(lines.iter().any(|l| l.contains("t1") && l.contains("mail:storeArchivePdf: mail.not_waiting")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_missing_input_stays_the_jobs_failure() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-noinput-{}", std::process::id()));
+        let m = archive_mock(&name);
+        m.answer("GET /v1/objects/m1", 404, r#"{"error_id": "object.not_found", "params": {"id": "m1"}}"#, false);
+        let out = run_one(&Client::new(&m.base(), "t"), &archive(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task());
+        assert_eq!(out, Outcome::Failed("object.not_found".into()));
+        let f = body(&m, FAIL);
+        assert_eq!((f["id"].as_str(), f["status"].as_str()), (Some("t1"), Some("failed")));
+    }
+
+    #[test]
+    fn a_mail_not_frozen_yet_is_always_retried() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-notfrozen-{}", std::process::id()));
+        let m = archive_mock(&name);
+        m.answer(STORE, 409, r#"{"error_id": "mail.not_frozen"}"#, false);
+        let c = archive(&name);
+        assert!(c.attempts_attr.is_empty());
+        for n in 1..=3 {
+            let out = run_one(&Client::new(&m.base(), "t"), &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task());
+            assert_eq!(out, Outcome::Retry("mail.not_frozen".into()), "attempt {n}");
+            let f = body(&m, FAIL);
+            assert_eq!((f["id"].as_str(), f["status"].as_str(), f["errorId"].as_str()), (Some("t1"), Some("retry"), Some("mail.not_frozen")), "attempt {n}");
+        }
+        assert_eq!(body(&m, STORE)["status"], "done", "the done op never says replaced");
+    }
+
+    #[test]
+    fn without_closed_ids_a_closed_answer_goes_to_the_fail_op() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-noclosed-{}", std::process::id()));
+        let c = JobConfig { closed_ids: vec![], ..archive(&name) };
+        for (st, id) in [(409, "mail.not_waiting"), (409, "mail.no_task"), (404, "object.not_found")] {
+            let m = archive_mock(&name);
+            m.answer(INPUT, st, &json!({"error_id": id, "params": {"id": "t1"}}).to_string(), false);
+            let out = run_one(&Client::new(&m.base(), "t"), &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task());
+            assert_eq!(out, Outcome::Failed(id.into()), "{id}");
+            assert_eq!(body(&m, FAIL)["status"], "failed", "{id}");
+        }
+    }
+
+    #[test]
+    fn a_warning_in_the_answer_is_logged_and_changes_nothing() {
+        let tnef = i3cm_unpack::testdata::sample();
+        let work = std::env::temp_dir().join(format!("job-test-tnef-warn-{}", std::process::id()));
+        let ex = Executor::Tnef(crate::container::Extractor::InProcess);
+        let warned = r#"{"frozen": false, "warnings": ["mail.cannot_freeze"]}"#;
+        let m = Mock::start();
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, r#"{"worker": "tnef", "inputs": [{"name": "tnef", "object": "o1"}]}"#, false);
+        m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "application/ms-tnef"}}"#, false);
+        m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef);
+        m.answer("POST /v1/modules/tpl/ops/store", 200, warned, false);
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, warned, false);
+        let c = JobConfig { work_on_frozen: true, ..cfg("tnef") };
+        let (out, lines) = said(|| run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job()));
+        assert_eq!(out, Outcome::Done);
+        assert_eq!(m.bodies("POST /v1/modules/tpl/ops/store").len(), 1, "not repeated");
+        assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty());
+        assert_eq!(lines, vec!["job: j1 tpl:store: warning mail.cannot_freeze".to_string()]);
+        // the same on the fail op: the reported failure stays
+        m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef[..40]);
+        let (out, lines) = said(|| run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &job()));
+        assert_eq!(out, Outcome::Failed("tnef.broken".into()));
+        assert_eq!(m.bodies("POST /v1/modules/tpl/ops/fail").len(), 1, "not repeated");
+        assert_eq!(lines, vec!["job: j1 tpl:fail: warning mail.cannot_freeze".to_string()]);
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }
