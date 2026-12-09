@@ -170,20 +170,23 @@ Only IMAPS with certificate check is supported; an entry with `"tls": false` is 
 
 ### Target mailbox
 
-`mail:import {mailbox, ticket, receivedAt, folder, flags}`: every original goes as a pickup ticket.
+`mail:import {mailbox, ticket, receivedAt, folder, flags, messageId}`: every original goes as a
+pickup ticket, alone, whatever its size.
 
-* A message above 16 MiB also goes as a `stripped` copy (the bodies of leaf parts above 4 MiB left
-  empty, every header kept) and those parts decoded, by their MIME path in IMAP style (`1`, `1.2`,
-  `2.1.3`): `parts: [{part, ticket, size, sha256}]`; `stripped` names the copy's ticket. A large
-  part inside an attached mail cuts the whole attached mail. Mail reads the `stripped` copy without
-  consuming its ticket: the importer forgets it with a log line, and it uses the account's staging
-  space until it expires. Whether the mail module should consume it is under discussion with that
-  module.
+* `messageId` is the message's `Message-ID` header without angle brackets, read from the fetched
+  message (folded lines joined; left out when there is none or it holds spaces). Mail uses it to
+  find a message, never to refuse one.
+* A message above 16 MiB: mail keeps it uncut and answers `cut: "pending"` (the cutting drone
+  cuts it); the entry is `imported` with the note `cut pending`. A mail that does not take such
+  originals yet answers `mail.too_large`: the message is `deferred` and tried again after a day,
+  and the run goes on. The importer never sends a stripped copy or parts.
 * A message above 512 MiB is kept as `deferred` and tried again on every run.
-* Until an answer settles it, the message's entry holds `held`: the tickets (`ticket`,
-  `stripped`, `parts`), and `folder`, `flags` and `received_at` as first sent, so a repeat sends the
-  same body even when the flags changed in between. An interrupted run uploads only the tickets
-  still missing.
+* Until an answer settles it, the message's entry holds `held`: the ticket, and `folder`, `flags`
+  and `received_at` as first sent, so a repeat sends the same body even when the flags changed in
+  between. An interrupted run uploads only when no ticket is held. A stripped copy or parts held
+  by an earlier version are forgotten with a log line and not sent.
+* Messages an earlier version booked as `skipped` with `mail.too_large` or `mail.too_many_parts`
+  are tried again, at most 20 a run.
 
 With `--room` (older mail contract) the original goes as base64 (`{room, base64, receivedAt}`) up
 to 25 MiB; larger messages are `deferred`.
@@ -192,8 +195,8 @@ to 25 MiB; larger messages are `deferred`.
 |---|---|
 | `imported` | imported |
 | `duplicate` | `mail.duplicate`, or the core's uniqueness check on the mail's content hash |
-| `skipped` | `mail.too_many_parts`, `mail.too_large`, or a dry run |
-| `deferred` | larger than the target takes |
+| `skipped` | `mail.too_many_parts` (final), or a dry run |
+| `deferred` | larger than the target takes, or `mail.too_large` from a mail without the cutting path (again after a day) |
 | `failed` | any other refusal; tried again on every run, at most `--max-uploads` uploads in 24 hours, then it waits for `retry_at`; `held` keeps the count and the body's parts, no tickets |
 | `pending` | holds tickets, or waits for its `retry_at` (conflict, upload limit) |
 

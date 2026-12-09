@@ -225,6 +225,9 @@ pub fn child_main(args: &[String]) -> ! {
     if args.first().map(String::as_str) == Some(crate::flatten::KIND) {
         crate::flatten::child_main(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some(crate::cut::child::KIND) {
+        crate::cut::child::child_main(&args[1..]);
+    }
     let fail = |m: &str| -> ! {
         eprintln!("i3cm-drone --extract: {m}");
         std::process::exit(2)
