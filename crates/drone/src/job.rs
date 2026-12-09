@@ -783,11 +783,16 @@ pub(crate) fn pass_listed(who: &str, client: &Client, skip: &SkipList, grants: V
     let mut listed = 0;
     let mut first = None;
     for g in grants {
-        if skip.reason(&g.object).is_some() {
-            listed += 1;
-        } else if first.is_none() {
-            first = Some(g);
-            continue;
+        match skip.reason(&g.object) {
+            // Resting objects are freed as listed ones, but do not count
+            // for the halt.
+            Some(r) if r.rests() => {}
+            Some(_) => listed += 1,
+            None if first.is_none() => {
+                first = Some(g);
+                continue;
+            }
+            None => {}
         }
         let _ = client.release_lock(&g.lock);
     }

@@ -351,27 +351,73 @@ ZIP (with ZIP64 and deflate64), tar, tar.gz, and gzip as one packed file. 7z and
 `archive.office`) or programs (JAR: `archive.program`). Encrypted entries are listed only; an
 archive of encrypted entries only is `skipped` (`archive.encrypted`).
 
-Per archive, under its lock:
+**Records, not archives.** The filter hands out unpacking records (`dms:UnpackRecord`, dms 0.5),
+objects of their own that name their archive in `documentId`. The drone locks the record, never
+the archive, and keeps that lock alive. Every operation names the archive as `id` and carries the
+record's lock as `I3cm-Lock`. The idempotency keys hold the archive and the record's lock.
 
-0. **Frozen.** A frozen archive (read with the object, or `object.frozen` on the parts operation)
-   is left alone unless `--work-on-frozen`: no extraction, no upload, no operation; the lock is
-   freed and the archive listed. On its next offer only its lock is freed. `ticket.invalid` on the
-   parts operation ends the attempt as infrastructure; twice in a row lists the archive, on 20
-   archives in a row the drone stops.
-1. **Place.** The drone follows the `container` references upwards. An archive with two archives
-   above it is not unpacked (`archive.too_deep`). While the outermost archive is still `partial`,
-   the lock goes back without a report.
-2. **Extract** in a child process (below).
+Per record, under its lock:
+
+0. **Resolve.** Two reads: `GET /v1/objects/{record}` for `documentId`, then
+   `GET /v1/objects/{documentId}` for `content.sha256`, `content.size` and `frozen`.
+   * An object from the filter **without `documentId`** means a module older than its records, or
+     a profile that may not read them: the drone frees the lock first and stops (exit code 3). A
+     restart without a fix does not help.
+   * The **record is gone** (404): the lock is freed, one log line, and the record rests for
+     10 minutes in memory, so a filter that lags behind cannot hand it out again at once.
+   * The **archive is gone or not readable** (404), it has no valid `content.sha256` (64 hex
+     digits; without it there is no `contentHash`), or `documentId` is there but no object id: no
+     download, no operation, the lock is freed, the record is listed for 24 hours (dms clears
+     records of gone archives itself). `rights.denied` on either read frees the
+     lock and counts as a refusal of rights.
+   * A **frozen** archive is unpacked like any other: dms makes loose parts of its files (objects of
+     their own in the archive's rooms, bound by `containerOf`). `frozen` is read for the log only.
+     `--work-on-frozen` has no effect in this mode; when it is set, the drone says so at start.
+1. **Place.** The drone follows the archive's references upwards (`POST /v1/objects/batch` with
+   `references: true`): at each level `container`, and where that is empty `containerOf` (a loose
+   part of a frozen archive); with both, `container` wins and a log line says so. The counts come
+   from the records of the archives above, found through their end `unpackRecord` and read with
+   `GET`: `unpackParts` of each counts against the files limit, `unpackOutcome` `partial` at the
+   last one read sends the lock back without a report, and the counts of the whole tree
+   (`unpackTreeParts`, `unpackTreeBytes`) are taken from the outermost archive's record only. When
+   the walk ends at the depth limit before the outermost archive, the tree counts are unknown and
+   left to dms. A record above that is missing or cannot be read counts as no parts, not `partial`.
+   An archive with two archives above it is not unpacked (`archive.too_deep`). The names of the
+   three ends are settings of `UnpackConfig`: `container_end` (`container`), `container_of_end`
+   (`containerOf`) and `record_end` (`unpackRecord`).
+2. **Extract** in a child process (below), after the download is checked against `content.sha256`
+   as read: when it differs, the content changed in between; the lock is freed without an
+   operation (infrastructure). Three times in a row on the same record lists it for 4 hours, with
+   a log line that names its size; any other ending of a job on the record starts the count again.
 3. **Parts** go in groups of at most `--batch` (default and maximum 50) through `--parts-op`
    (default `dms:addParts`): `{id, parts: [{ticket, mediaType, path, size}], tool, toolVersion,
    contentHash}`. Parts that exist already (`409 dms.duplicate_part`, `params.existing`) are left
    out and the rest sent again with their tickets; the tickets of the left-out parts are forgotten
    with a log line each. `version.changed`, `order.retry` and `tenant.busy` are repeated
    under the same lock. New content (`dms.content_changed`) gives the lock back without a report.
+   An empty list of parts is never sent: an archive without files is finished as `empty`.
+   `ticket.invalid` ends the attempt as infrastructure; twice in a row lists the record, on 20
+   records in a row the drone stops. `object.frozen` (not given by dms 0.5) lists the record.
+   `dms.outermost_not_unpacked` is waited for like `dms.archive_waiting`.
+   `rights.denied` names the likely cause: the profile lacks `derive` on the archive or `write` on
+   the record.
 4. **Finish** with `--done-op` (default `dms:finishUnpack`): `{id, outcome, tool, toolVersion,
-   total, note?, md?, mdplain?, contentHash?}`. `ok`, and `skipped` once entries were read, carry
+   total, note?, md?, contentHash?}`. `ok`, and `skipped` once entries were read, carry
    the table of contents as `md`; names in it are escaped, so they never become links, images or
-   HTML.
+   HTML. `mdplain` is never sent: dms cuts it from `md` itself.
+
+Answers that end a record at once, on either operation:
+
+| Answer | What the drone does |
+|---|---|
+| success with `done` (any mark, for example `document_gone`) | nothing more is sent or uploaded; a kept finish is deleted; the lock is freed (a 404 on that is only a log line); the record counts as done, also when the finish said `failed`; with a mark other than `document_gone` the record rests for 10 minutes in memory |
+| `422 dms.no_content` | as `done` |
+| `409 dms.unpack_stale` (old parts of the archive are still to be cleared) | no finish, nothing kept; the lock is freed; the record rests for 10 minutes, in memory only |
+| `409 lock.held` (someone else holds the archive) | on the parts operation: the lock is freed, a finish kept after earlier parts stays for later; on the finish: repeated as any finish that does not get through, then kept; the record rests for 10 minutes, in memory only |
+
+The tickets of a group that no operation took are forgotten with a log line each. A resting record
+counts as an infrastructure error without the usual pause of 10 seconds; when it is offered again,
+only its lock is freed.
 
 | Limit | Value |
 |---|---|
@@ -386,12 +432,21 @@ Per archive, under its lock:
 **Once an archive has parts, it always gets its finish.** dms no longer offers an archive with
 parts, so every way out ends with the done operation. A failure after the first part ends as
 `skipped` (`drone.interrupted`; `failed` is for a broken archive). A finish that does not get
-through is repeated for some minutes, then kept in `<out>/work/pending.unpack/<id>.json` and sent
-under a new lock at the start of every round until it does. From the first part on, a
+through is repeated for some minutes, then kept in `<out>/work/pending.unpack-rec/<record>.json`
+(named after the record, its body naming the archive, never a ticket) and sent under a new lock on
+the record at the start of every round until it does. When the record is gone (404 on its lock), the
+file is deleted. After a try that did not get through, the file is tried again a minute later at
+the earliest; failures to lock the record write at most one line per file in 10 minutes. From the first part on, a
 `skipped` finish is kept there in advance, so even a killed drone sends it on its next start. A
 finish refused for good goes once more without the table of contents, then as a minimal finish
 with the note `drone.finish_refused: <reason>` and the outcome `failed` (`skipped` once the
 archive has parts).
+
+Builds before records kept finishes in `<out>/work/pending.unpack/`, named after the archive. The
+drone no longer touches that directory: it locks nothing for those files, sends nothing and deletes
+nothing, and names each file in a log line at start. Let the unpack jobs run out before the switch
+so that it is empty; for files left there, a clerk clears the archive with `dms:retry` (`what:
+"unpack"`) and the operator deletes the files.
 
 ## Skip list
 
@@ -404,16 +459,20 @@ new name yet; it stays in place and may be deleted once every drone of the filte
 
 | Reason | Kept |
 |---|---|
-| frozen (unpacker, TNEF) | 24 h |
+| frozen (TNEF; the unpacker only after `object.frozen`) | 24 h |
 | texts refused on a frozen object (`derive` missing) | 24 h, in memory only |
 | `ticket.invalid` twice in a row | 4 h |
 | the render key stays taken | 4 h |
+| the record's document is gone or not readable (unpacker) | 24 h |
+| the downloaded content differs from its hash, three times in a row (unpacker) | 4 h |
+| resting: `dms.unpack_stale`, `lock.held`, a record gone or settled with an unknown mark (unpacker) | 10 min, in memory only |
 | core mode: document gone, not readable, or without a valid `sha256` | 24 h |
 | core mode: a record without `documentId` from a filter of another module | 24 h |
 | core mode: content differs from its hash three times in a row | 4 h |
 | core mode: content or record changed three times in a row | 4 h |
 | core mode: `dms.bad_binding`, `dms.too_many_images` | 24 h |
 
+For the unpacker the entries are ids of records.
 The core mode keeps one file per filter of its list; their fingerprint covers the whole ordered
 list and the worker (not `--work-on-frozen`, which has no effect there). Each file carries
 `"format": 2`; a file without it, or of another format, loses all its entries at start.
@@ -421,16 +480,21 @@ list and the worker (not `--work-on-frozen`, which has no effect there). Each fi
 At most 10,000 entries; the oldest go first. The file holds ids, reasons and times, never a
 ticket, and is read at start, so a restart neither works on nor uploads for a listed object again.
 It carries a fingerprint over filter, worker, `--work-on-frozen` and the drone account's profiles
-(from `GET /v1/drones/me`): when it differs at start, the frozen entries are dropped; when the
+(from `GET /v1/drones/me`): when it differs at start, the frozen entries are dropped (and those for
+unreadable documents); when the
 entry could not be read, nothing is compared and the stored fingerprint stays. At start the drone also reads one listed frozen object again; when it
-is no longer frozen, all frozen entries go. Delete the file to empty the list.
+is no longer frozen, all frozen entries go; the unpacker reads the listed record and then the
+archive it names in `documentId`, and drops an entry that names none. The unpacker's fingerprint
+leaves out `--work-on-frozen`, which decides nothing there. Delete the file to empty the list.
 
 Per round the drone asks for the locks it wants plus the length of the list, at most 50, so the
 filter hands out the objects behind the listed ones. When the locks on listed objects are freed
 depends on the mode: the text ladder frees them once the round's locks are taken and the objects
 to work on are read; the unpacker and the job mode free them at once, right after picking the one
 object they work on. None is held while the work runs. The SMTP lanes do not use the list.
-Fewer than 50 locks, all listed, is no work: the drone waits 30 s and asks again. Only a full window
+Fewer than 50 locks, all listed, is no work: the drone waits 30 s and asks again. Resting records
+are freed like listed ones but never count as listed: a window with a resting record starts the
+count again. Only a full window
 of 50 locks, all listed, in three rounds in a row ends it with exit code 5 and a line that names
 counts and reasons (for example that the module's filter lacks `_frozen`). An entry lives until
 its time is up, also when the object is long gone from the filter; the counts of `ticket.invalid`
