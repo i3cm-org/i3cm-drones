@@ -26,6 +26,10 @@ pub trait Source: Send + Sync {
     fn next(&self) -> Option<Item>;
     /// Gives an item back after an infrastructure failure.
     fn requeue(&self, item: Item);
+    /// Gives an item up for this run after repeated infrastructure failures.
+    fn give_up(&self, _item: Item) {}
+    /// After the last worker ended: whatever is still held is let go.
+    fn finish(&self) {}
     fn remaining(&self) -> usize;
 }
 

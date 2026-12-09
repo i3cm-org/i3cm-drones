@@ -55,7 +55,7 @@ at start (`GET /v1/drones/me`) when its flags leave `--filter` or `--worker` ope
 
 | Value | Meaning |
 |---|---|
-| `filters` | named filters, `ns:name`; the drone uses the first, and the control panel shows the queue of each |
+| `filters` | named filters, `ns:name`, in their order of priority; a ladder drone (core mode) works through all of them, the job and unpack modes use the first; the control panel shows the queue of each |
 | `worker` | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, or the name of an installed worker component |
 | `concurrency`, `pollSeconds` | stored and shown; `pollSeconds` sets when a drone counts as idle. The drone itself takes neither: its threads follow its `--runner` flags |
 
@@ -66,7 +66,7 @@ drone. The drone reads from it `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatu
 `{"mode": "job", "inputOp": "mail:sendInput", "doneOp": "mail:sent"}`. A flag given to the drone
 wins over the setting.
 
-Where `deploy/drones.json` gives a kind a `config` (today `archive-pdf`), attach it as it stands:
+Where `deploy/drones.json` gives a kind a `droneConfig`, attach it as it stands:
 `filters` and `worker` into `base:DroneConfig`, `settings` into `base:settings`.
 
 ## Rotating a drone token

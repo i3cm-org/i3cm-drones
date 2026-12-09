@@ -1,24 +1,6 @@
 {
   "format": 2,
   "drones": {
-    "ocrmypdf": {
-      "image": "ghcr.io/i3cm-org/i3cm-drone",
-      "size": "S",
-      "tools": [
-        {
-          "name": "ocrmypdf",
-          "image": "docker.io/jbarlow83/ocrmypdf",
-          "version": "v17.14.2",
-          "size": "L"
-        }
-      ],
-      "data": "required",
-      "dataMb": 1024,
-      "stopGrace": 300,
-      "profiles": [
-        "dms:renderer"
-      ]
-    },
     "textlayer": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
       "size": "S",
@@ -35,7 +17,13 @@
       "stopGrace": 120,
       "profiles": [
         "dms:renderer"
-      ]
+      ],
+      "droneConfig": {
+        "worker": "textlayer",
+        "filters": [
+          "dms:needsMdTextLayer"
+        ]
+      }
     },
     "docling": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
@@ -53,7 +41,15 @@
       "stopGrace": 600,
       "profiles": [
         "dms:renderer"
-      ]
+      ],
+      "droneConfig": {
+        "worker": "docling",
+        "filters": [
+          "dms:needsMdDocling",
+          "dms:needsMdDoclingAfter",
+          "dms:needsMdDoclingBacklog"
+        ]
+      }
     },
     "convert": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
@@ -71,7 +67,13 @@
       "stopGrace": 300,
       "profiles": [
         "dms:renderer"
-      ]
+      ],
+      "droneConfig": {
+        "worker": "convert",
+        "filters": [
+          "dms:needsMdConvert"
+        ]
+      }
     },
     "text": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
@@ -81,7 +83,13 @@
       "stopGrace": 60,
       "profiles": [
         "dms:renderer"
-      ]
+      ],
+      "droneConfig": {
+        "worker": "text",
+        "filters": [
+          "dms:needsMdText"
+        ]
+      }
     },
     "unpack": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
@@ -140,11 +148,11 @@
         "mail:archiverRead",
         "mail:archiverWrite"
       ],
-      "config": {
+      "droneConfig": {
+        "worker": "archive-pdf",
         "filters": [
           "mail:readyToArchive"
         ],
-        "worker": "archive-pdf",
         "settings": {
           "mode": "job",
           "eventsFilter": "mail:needsArchivePdf",

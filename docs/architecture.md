@@ -8,7 +8,7 @@ details are in the developer and operator guides, the reasons in [decisions/](de
 flowchart LR
   subgraph Core["i3cm core (kernel + modules)"]
     API["REST API /v1<br/>locks, events, uploads,<br/>module operations"]
-    F["named filters of modules<br/>(dms:needsMdOcr, …)"]
+    F["named filters of modules<br/>(dms:needsMdDocling, …)"]
   end
   subgraph DroneNet["drone network (internal)"]
     D["i3cm-drone<br/>frame + worker"]
@@ -64,16 +64,16 @@ no other i3cm repository.
 ## The ladder of renditions
 
 A document gets its text `md` from a ladder of tool families. **The ladder lives in the filters
-of the module dms, not in the drone.** Each drone runs one tool family against one filter; when
+of the module dms, not in the drone.** Each drone runs one tool family against an ordered list of its filters; when
 its result is `poor` or `empty`, dms moves the document into the filter of the next family. The
 filters belong to dms and may change with it; at the time of writing:
 
 | dms filter | Drone kind (`--worker`) | Stage recorded | Takes |
 |---|---|---|---|
 | `needsMdTextLayer` | `textlayer` | `text` | PDFs not tried yet: their text layer, without OCR |
-| `needsMdOcr` | `ocrmypdf` | `ocr` | images; PDFs whose text layer was `poor` or `empty` |
-| `needsMdOcrFirst` | `ocrmypdf` | `ocr` | as `needsMdOcr`, plus fresh PDFs, where no text layer drone runs |
-| `needsMdDocling` | `docling` | `docling` | DOCX, PPTX, XLSX; PDFs after OCR was `poor` or `empty` |
+| `needsMdDocling` | `docling` | `docling` | images, DOCX, PPTX, XLSX, PDFs where no text layer drone runs (first in the docling drone's list) |
+| `needsMdDoclingAfter` | `docling` | `docling` | PDFs whose text layer was `poor` or `empty`; records with text from an earlier stage (only `ok` replaces it) |
+| `needsMdDoclingBacklog` | `docling` | `docling` | older records, offered only while `needsMdDoclingAfter` is empty |
 | `needsMdConvert` | `convert` | `convert` | ODT, ODS, ODP, DOC, XLS, PPT, RTF |
 | `needsMdText` | `text` | `text` | text, Markdown, HTML, CSV, text parts of mails |
 | `needsUnpack` | `--mode unpack` | — | ZIP, tar, gzip archives |
@@ -84,11 +84,11 @@ judged from the output, not from exit codes: visible characters per page (at lea
 replacement characters (at most 1 %), characters in total (at least 20). These are starting
 values. Two refinements:
 
-* **Relative floor.** On the rungs that have a successor (`textlayer`, `ocrmypdf`), an `ok`
+* **Relative floor.** On the rung that has a successor (`textlayer`), an `ok`
   result with fewer words per page than 0.333 × the median of this drone's last 200 `ok` results
   (once there are 30) becomes `poor`, so the next rung gets the document.
-* **Weak text beats no text.** On the last rung for a content (`docling`, `convert`, `text`, and
-  `ocrmypdf` for images), a `poor` result carries its text: search is better with weak text than
+* **Weak text beats no text.** Where dms keeps it (`textlayer`, `convert`, `text`, and `docling` on a
+  record without text), a `poor` result carries its text: search is better with weak text than
   with none. See [decision 0012](decisions/0012-weak-text-beats-no-text.md).
 
 ## The drone frame and its modes
