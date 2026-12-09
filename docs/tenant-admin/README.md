@@ -75,11 +75,12 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 `ttl` is optional, in days (1 to 365, default 90). The answer holds the new `token` (shown once)
 and `revoked`, the number of other tokens of the drone that were revoked **at once**. The running
-drone stops on its next request until the operator writes the new token into its file and restarts
-it ([../operator/tokens.md](../operator/tokens.md#rotation-today)). Agree on the moment with the
-operator. This holds for kernel 0.12 as well: rotation by an administrator always revokes the
-other tokens at once. A rotation without a gap is planned only through a container starter's token
-bridge ([../operator/tokens.md](../operator/tokens.md#planned-token-bridge)).
+drone is refused on its next request and waits up to 120 s for the operator to write the new token
+into its file; it goes on with it, or ends with exit code 4 and needs a restart after the file is
+written ([../operator/tokens.md](../operator/tokens.md#rotation-by-an-administrator)). Agree on the
+moment with the operator. This holds for kernel 0.12 as well: rotation by an administrator always
+revokes the other tokens at once. A rotation without a gap goes through a container starter's
+token bridge ([../operator/tokens.md](../operator/tokens.md#token-bridge)).
 
 Rotate when a token nears its expiry, and at once when a machine that held it is no longer
 trusted. A token unused for 90 days lapses.

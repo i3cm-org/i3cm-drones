@@ -27,7 +27,8 @@
 use crate::container::Extractor;
 use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Keeper, Outcome, Step, DENIED, PASSING};
 use crate::skip::{Reason, SkipList, TICKETS};
-use i3cm_core_client::{idempotency_key, Client, Error, Granted};
+use i3cm_core_client::{idempotency_key, Error, Granted};
+use i3cm_token::Client;
 use i3cm_tickets::redact;
 use i3cm_unpack::{Kind, Limits, Outcome as O, Report};
 use serde_json::{json, Value};

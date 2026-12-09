@@ -2,7 +2,7 @@
 
 Every drone and every importer runs under a drone account of its own, with a token of its own
 (see [decision 0005](../decisions/0005-own-account-and-token-file.md)). This page describes how the
-programs read the token today, how it is replaced, and what is planned.
+programs read the token, how it is replaced while they run, and the exit codes around it.
 
 ## The token file
 
@@ -13,28 +13,72 @@ programs read the token today, how it is replaced, and what is planned.
   is therefore refused; mount it with mode 400 or 600 for the program's user.
 * In the drone image the program runs as user 10001, so the file must be readable by that user.
 * Surrounding whitespace (a trailing newline) is removed. The file holds the token only.
-* The file is read once, when the program starts. A changed file takes effect at the next start.
+* The file is read at start and again while the program runs (see below). It need not be
+  replaced atomically: an empty file counts as "not replaced yet", and a half-written token is
+  refused by the core at its confirmation and taken over once the file holds the whole token.
 * The token goes to the core as `Authorization: Bearer …` and appears in no log or error.
 
 A token file that is missing or has a wrong mode ends `i3cm-drone` with exit code 2 and the
 importers with exit code 2.
 
-## Rotation today
+## Token changes while running
+
+Since 0.3.0 the drone and the importers (`i3cm-drone`, `i3cm-scan`, `i3cm-imap`) take over a new
+token from their file while they run (see
+[decision 0014](../decisions/0014-token-bridge-handling.md)). They never issue a token themselves.
+
+* **Timer.** A thread of its own reads the token file every 60 s (`I3CM_TOKEN_TICK`, seconds),
+  independent of the work, also in the importers.
+* **Confirmation.** A new token is taken at once and confirmed right away with
+  `GET /v1/drones/me`. Only that request decides the change, ordinary work requests do not:
+  * 2xx, or 404 `drone.not_a_drone` for an account that is no drone: **confirmed**, the previous
+    token is dropped;
+  * 401 `auth.invalid_token`, `auth.revoked_token` or `auth.expired_token`: **rolled back**, work
+    goes on with the previous token; the refused token is not taken again while the file still
+    holds it;
+  * any other answer (network, 5xx, 403, a 401 without such an id; it may come from a relay):
+    nothing is decided, both tokens are kept and the timer asks again at every tick.
+* **Previous token in reserve.** Until the new token is confirmed, the previous one is kept, so a
+  wrong or half-written file does not cut the program off.
+* **A refused call.** A request refused with one of the three ids above is repeated once when
+  another thread changed the token meanwhile; else a pending change is decided first and the
+  request repeated (a change that cannot be decided ends the call as a network error: no stop,
+  nothing reported as failed); only then is the file read again, and the request repeated with a
+  new token from it.
+* **Waiting for a new file.** When no token is accepted and the file holds nothing new (or only the
+  token already refused), one thread reads it again after 1, 2, 4, 8 and then every 15 s, for at
+  most 120 s (`I3CM_TOKEN_WAIT`, seconds). Meanwhile the program takes no new work and renews no
+  locks; a call whose lock ran out during the wait ends as a network error. `auth.revoked_token`
+  and `auth.expired_token` always wait; `auth.invalid_token` waits only during a token change (a
+  previous token held, or a new one taken from the file in the last 10 minutes), otherwise it stops
+  at once as before (drone: exit code 3, importers: 1). Other `auth.*` ids stop at once as well.
+* **End.** When no token is accepted after the wait, the program ends with **exit code 4** and a
+  log line with the error id. Locks expire on their own, finishes kept in the work directory stay
+  there, and the importers save their state first.
+* **Importers** acknowledge their token with their first request of a run
+  (`GET /v1/drones/me`); `i3cm-scan --watch` decides a pending change at the start of every round.
+* **Log lines** name every change, confirmation and roll-back, never a token. A confirmation that
+  fails tick after tick, and a token file that cannot be read (missing, wrong mode, implausible),
+  are logged at most once every 10 minutes; the program goes on with its current token.
+* **Upload tokens** (`upload.bad_token`, `upload.token_expired`) are renewed by the client on its
+  own and do not touch the token file; `upload.wrong_tenant` stops with exit code 3.
+
+## Rotation by an administrator
 
 A tenant administrator rotates a drone's token with `POST /v1/drones/{id}/rotate-token` (see
 [../tenant-admin/README.md](../tenant-admin/README.md#rotating-a-drone-token)). The core issues a new
 token and **revokes every other token of the drone at once**. The steps:
 
 1. The administrator rotates the token and passes the new one, shown once, to the operator.
-2. The operator writes it into the token file (mode 600, owned by the program's user).
-3. The operator restarts the drone.
+2. The operator writes it into the token file (mode 600 or 400, owned by the program's user).
 
-Between step 1 and step 3 the running drone holds a revoked token. Its next request is refused
-with 401: the drone stops with exit code 3. A supervisor that restarts it after step 2 brings it
-back with the new token.
+Between step 1 and step 2 the running program holds a revoked token. Its next request is refused
+with 401 `auth.revoked_token`; the program waits up to 120 s for the new file and goes on with it.
+A file written later than that ends the program with exit code 4: write the file, then restart it.
 
-A drone that starts with a revoked or expired token stops on its first request. Which code it
-gives depends on that request:
+A drone that starts with a revoked or expired token waits the same way and then ends with exit
+code 4. A token the core does not know (`auth.invalid_token`) in a file unchanged since the start
+stops it at once:
 
 * **Exit code 2** when a start-up request is refused. The drone makes such a request only when it
   needs the core before work starts: `GET /v1/drones/me` when `--filter` or `--worker` is missing
@@ -51,40 +95,30 @@ are released, and every write is idempotent.
 Tokens expire after their ttl (default 90 days, set when the account is created or the token is
 rotated). Rotate before the expiry; `GET /v1/drones` shows the number of valid tokens per drone.
 
+## Token bridge
+
+A container starter renews a drone's token through the kernel's bridge: it gets a provisional
+token, the old one stays valid until the new one is acknowledged, and a provisional token that is
+not acknowledged within 10 minutes expires. The starter writes the new token into the token file;
+the drone confirms it within a tick (60 s), so it sees no refusal at all. The drone takes the
+confirmation request as the acknowledgement; whether the kernel counts any accepted request with
+the new token is still an assumption. After exit code 4 the starter restarts the drone only once
+it has written a new token file; a restart without one ends with 4 again.
+
 ## Exit codes around the token
 
 | Program | Situation | Code |
 |---|---|---|
-| `i3cm-drone` | token file missing, unreadable or wrong mode | 2 |
-| `i3cm-drone` | token refused on a start-up request (`GET /v1/drones/me`, worker package) | 2 |
-| `i3cm-drone` | token refused on any other request (revoked, expired), including the first lock request when all flags are given | 3 |
-| `i3cm-scan`, `i3cm-imap` | token file missing, unreadable or wrong mode | 2 |
-| `i3cm-scan`, `i3cm-imap` | token refused (401, 403, `auth.*`) | 1 |
+| `i3cm-drone` | token file missing, unreadable or wrong mode at start | 2 |
+| `i3cm-drone` | `auth.invalid_token` outside a token change on a start-up request (`GET /v1/drones/me`, worker package) | 2 |
+| `i3cm-drone` | `auth.invalid_token` outside a token change on any other request, other `auth.*` refusals, `upload.wrong_tenant` | 3 |
+| `i3cm-drone` | no token accepted: the current one, the previous one and none from the file within the wait | 4 |
+| `i3cm-scan`, `i3cm-imap` | token file missing, unreadable or wrong mode at start | 2 |
+| `i3cm-scan`, `i3cm-imap` | `auth.invalid_token` outside a token change, other refusals of the token (401, 403, `auth.*`) | 1 |
+| `i3cm-scan`, `i3cm-imap` | no token accepted (state saved) | 4 |
 
-## Planned: token bridge
-
-**Planned, not built yet.** Version 0.2 already needs kernel 0.12 (pickup tickets) and stops on an
-older kernel (`upload.kernel_too_old`); the bridge handling below is not part of it yet.
-
-Rotation by an administrator (`POST /v1/drones/{id}/rotate-token`) stays as it is, also with
-kernel 0.12: it revokes every other token of the drone at once. The bridge is a second way, used
-by a container starter:
-
-* The starter asks for a provisional token. The old token stays valid until the new one is
-  acknowledged; a provisional token that is not acknowledged within 10 minutes expires.
-* The starter writes the new token into the token file. It is proposed that drones and importers
-  (`i3cm-drone`, `i3cm-scan`, `i3cm-imap`) re-read their token file every 60 s and on a 401 with an
-  `auth.*` id, and confirm a new token with `GET /v1/drones/me`. That this first request counts as
-  the kernel's acknowledgement is an assumption, not yet confirmed by the kernel.
-* It is proposed that drones and importers for which no token is accepted wait up to 120 s for a
-  new file and then end with exit code 4, so a supervisor can tell a token problem from other
-  refusals.
-
-The details are in [decision 0014](../decisions/0014-token-bridge-handling.md). After exit code 4
-the container starter restarts the drone only once it has written a new token file. Open points:
+Open points:
 
 * the kernel's acknowledgement semantics (whether any accepted request with the new token counts);
-* the error id of a provisional token that expired or was replaced;
+* the error id of a provisional token that expired or was replaced (treated as refused);
 * how a drone outside a starter learns when its token expires.
-
-Until then, and for every rotation by an administrator, use the restart procedure above.

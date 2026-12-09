@@ -59,7 +59,11 @@ Both share these rules:
 * **Stops.** A refusal that holds for every item (401, 403, `rights.denied`, an inactive module)
   stops the run with exit code 1, and so do five equal failures in a row. Network and server
   trouble end the round with nothing booked as done; the next run continues.
-* **Token** from `--token-file` (mode 600 or 400), never from argv.
+* **Token** from `--token-file` (mode 600 or 400), never from argv. The file is read again every
+  60 s and after a refused token; the first request of a run (`GET /v1/drones/me`) acknowledges the
+  token, and a new token is confirmed the same way. A revoked or expired token waits up to 120 s
+  for a new file; when none comes, the state is saved and the run ends with exit code 4 (see
+  [tokens.md](tokens.md#token-changes-while-running)).
 
 ## i3cm-scan
 

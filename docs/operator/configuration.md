@@ -103,6 +103,8 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 |---|---|
 | `I3CM_BOUND_SECRETS_ONLY` | any value but empty or `0`: refuse passwords not bound to hosts where the core names the host (SMTP executor); see [importers.md](importers.md#secrets-files) |
 | `I3CM_DRONE_PID` | internal: set by the drone for its extract child |
+| `I3CM_TOKEN_TICK` | seconds between two reads of the token file (default 60, at least 1); also for the importers; see [tokens.md](tokens.md) |
+| `I3CM_TOKEN_WAIT` | seconds to wait for a new token file once no token is accepted, before exit code 4 (default 120); also for the importers |
 | `I3CM_DRONE_TEST_ABORT_AFTER_SMTP` | test hook: aborts the process right after an SMTP server accepted a mail; never set it in production |
 
 ### Exit codes
@@ -112,6 +114,7 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 | 0 | normal end (queue done, `--objects` done, `--max-minutes` passed) |
 | 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline |
 | 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
+| 4 | no token is accepted any more: neither the current one, nor the previous one, nor a new one from the token file within `I3CM_TOKEN_WAIT`; write a new token file before restarting (see [tokens.md](tokens.md)) |
 | 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>-<hash>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
 
@@ -191,6 +194,7 @@ i3cm-scan --dir D --source ID --server URL --token-file F --state S
 | 0 | the run ended normally (also after network trouble, which ends a round) |
 | 1 | stopped on a refusal that holds for every file (token, rights), or after five equal failures in a row |
 | 2 | bad arguments, a folder, token file or state not usable, the state file in use or belonging to another source |
+| 4 | no token is accepted any more (after waiting for a new token file); the state is saved |
 
 ## i3cm-imap
 
@@ -225,5 +229,6 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 | 0 | the run ended normally (also after network trouble, which ends the run) |
 | 1 | stopped on a refusal that holds for every message (token, rights), after five equal failures in a row, or at `--max-bytes` |
 | 2 | bad arguments; secrets, mailbox definition, connection, login or state not usable; the state file in use or belonging to another mailbox or target |
+| 4 | no token is accepted any more (after waiting for a new token file); the state is saved |
 
 Details on both importers: [importers.md](importers.md).

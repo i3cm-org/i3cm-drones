@@ -36,11 +36,18 @@
 //! waits 15 minutes and then goes under a second key. A message is uploaded
 //! anew at most `--max-uploads` times (default 3) in 24 hours, a failed one
 //! as well.
+//!
+//! The token file is read again every 60 s and after a refused token; the
+//! first request of the run (`GET /v1/drones/me`) acknowledges the token, and
+//! a new one is confirmed the same way (see `i3cm-token`). With no token
+//! accepted the importer waits up to 120 s for a new token file, saves its
+//! state and ends with exit code 4.
 
 mod big;
 
 use base64::Engine;
-use i3cm_core_client::{idempotency_key, sha256_file, write_private, Client, Error, StateLock};
+use i3cm_core_client::{idempotency_key, sha256_file, write_private, Error, StateLock};
+use i3cm_token::Client;
 use i3cm_tickets::{redact, Ticket};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -289,7 +296,19 @@ struct Args {
 
 fn die(msg: &str) -> ! {
     eprintln!("i3cm-imap: {msg}");
-    std::process::exit(2)
+    std::process::exit(if i3cm_token::no_token() { i3cm_token::EXIT_NO_TOKEN } else { 2 })
+}
+
+/// The client for the core: the timer reads the token file again while the
+/// run lasts, and the run's first request acknowledges the token. Ends with
+/// exit code 4 when no token is accepted.
+fn start_client(server: &str, token_file: &Path) -> Client {
+    let c = Client::from_token_file(server, token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+    c.acknowledge();
+    if c.no_token_left() {
+        std::process::exit(i3cm_token::EXIT_NO_TOKEN);
+    }
+    c
 }
 
 fn parse_args(v: &[String]) -> Result<Args, String> {
@@ -892,7 +911,7 @@ fn book(state: &mut State, folder: &str, uid: u32, entry: Entry, a: &Args, t: &m
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = parse_args(&argv).unwrap_or_else(|e| die(&e));
-    let core = (!a.server.is_empty() && !a.token_file.as_os_str().is_empty()).then(|| Client::from_token_file(&a.server, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))));
+    let core = (!a.server.is_empty() && !a.token_file.as_os_str().is_empty()).then(|| start_client(&a.server, &a.token_file));
     let def = match (&a.target, &core) {
         (Some(Target::Mailbox(id)), Some(c)) if a.mailboxes.as_os_str().is_empty() => {
             let o = c.get(&format!("/v1/objects/{id}")).unwrap_or_else(|e| die(&format!("mailbox {id}: {e}")));
@@ -977,7 +996,8 @@ fn main() {
         })
     );
     if t.stopped {
-        std::process::exit(1);
+        // the state is saved; 4 when no token is accepted any more
+        std::process::exit(if i3cm_token::no_token() { i3cm_token::EXIT_NO_TOKEN } else { 1 });
     }
 }
 
@@ -1553,5 +1573,71 @@ mod tests {
         std::fs::write(d.join("bad.json"), b"{not json").unwrap();
         assert!(State::load(&d.join("bad.json")).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A client that reads `token` from a file of its own, with a short tick and wait.
+    fn watching(m: &Mock, name: &str, token: &str) -> (Client, PathBuf) {
+        let p = std::env::temp_dir().join(format!("imap-token-{name}-{}", std::process::id()));
+        write_private(&p, token.as_bytes()).unwrap();
+        let set = i3cm_token::Settings { tick: Duration::from_millis(30), wait: Duration::from_millis(300), pause: Duration::from_millis(20), who: "test".into() };
+        let mut c = Client::watching(&m.base(), &p, set).unwrap();
+        c.backoff = Duration::ZERO;
+        (c, p)
+    }
+
+    fn carried(m: &Mock, route: &str, token: &str) -> usize {
+        m.log().iter().filter(|l| l.starts_with(route) && l.contains(&format!(" auth=Bearer {token} "))).count()
+    }
+
+    #[test]
+    fn a_new_token_file_is_taken_during_the_run_without_a_refusal() {
+        let (m, _, tmp) = setup("token-timer");
+        m.answer("GET /v1/drones/me", 200, r#"{"id":"drn_1"}"#, false);
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let (c, p) = watching(&m, "token-timer", "tok-a");
+        c.start_timer();
+        write_private(&p, b"tok-b").unwrap();
+        let t0 = std::time::Instant::now();
+        while c.token_pending() || carried(&m, "GET /v1/drones/me", "tok-b") == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", m.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let flags = ["\\Seen".to_string()];
+        let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), None, 0, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, held: None, .. })));
+        assert_eq!(carried(&m, IMPORT, "tok-b"), 1);
+    }
+
+    #[test]
+    fn a_revoked_token_with_a_new_file_repeats_the_call_once() {
+        let (m, _, tmp) = setup("token-revoked");
+        m.answer("GET /v1/drones/me", 200, r#"{"id":"drn_1"}"#, false);
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let (c, p) = watching(&m, "token-revoked", "tok-a");
+        // the first request of the run acknowledges the token
+        c.acknowledge();
+        assert!(m.log()[0].starts_with("GET /v1/drones/me "), "{:?}", m.log());
+        m.revoke_bearer("tok-a");
+        write_private(&p, b"tok-b").unwrap();
+        let flags = ["\\Seen".to_string()];
+        let mut saved = Vec::new();
+        let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), None, 0, &mut |e| saved.push(e.clone()));
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, held: None, .. })));
+        assert_eq!(uploads(&m), 1);
+        assert_eq!(bodies(&m).len(), 1);
+        assert!(saved.iter().all(|e| e.status == Status::Pending), "only the entry of this one upload");
+        assert!(!c.no_token_left());
+    }
+
+    #[test]
+    fn no_token_accepted_stops_after_the_wait() {
+        let (m, _, tmp) = setup("token-dead");
+        let (c, _) = watching(&m, "token-dead", "tok-a");
+        m.expire_bearer("tok-a");
+        let flags = ["\\Seen".to_string()];
+        let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), None, 0, &mut |_| {});
+        assert!(matches!(r, Import::Stop(..)));
+        assert!(c.no_token_left());
+        assert_eq!(uploads(&m), 0);
     }
 }

@@ -55,6 +55,10 @@
 //!                   any other (only for a module that makes objects of their own for them).
 //!        Objects passed over are kept in OUT/work/skip-<filter>-<hash>.json; a filter that offers
 //!        only those (50 locks, three rounds in a row) ends the drone with exit code 5.
+//!        The token file is read again every 60 s (I3CM_TOKEN_TICK) and after a refused token; a new
+//!        token is confirmed with GET /v1/drones/me, the previous one kept until then. With no token
+//!        accepted the drone waits up to 120 s (I3CM_TOKEN_WAIT) for a new file, then ends with exit
+//!        code 4.
 
 mod container;
 mod core;
@@ -372,7 +376,15 @@ fn check_runners(a: &mut Args, needs_runner: bool) {
 
 fn die(msg: &str) -> ! {
     eprintln!("i3cm-drone: {msg}");
-    std::process::exit(2)
+    // a start-up request refused after the wait for a new token file
+    std::process::exit(if i3cm_token::no_token() { i3cm_token::EXIT_NO_TOKEN } else { 2 })
+}
+
+/// The client for the core, one per process: its clones share the token,
+/// the timer that reads the token file again and the wait for a new one.
+fn core_client(url: &str, a: &Args) -> i3cm_token::Client {
+    static CORE: std::sync::OnceLock<i3cm_token::Client> = std::sync::OnceLock::new();
+    CORE.get_or_init(|| i3cm_token::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")))).clone()
 }
 
 /// End of the run: `--max-minutes` from the start of the process (set first
@@ -414,7 +426,7 @@ const START_PAUSE: Duration = Duration::from_secs(10);
 static DRONE_ME: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
 
 /// The skip list of `filter` in `work`, checked against the setup and probed.
-fn open_skip(client: &i3cm_core_client::Client, work: &std::path::Path, filter: &str, worker: &str, work_on_frozen: bool) -> Arc<skip::SkipList> {
+fn open_skip(client: &i3cm_token::Client, work: &std::path::Path, filter: &str, worker: &str, work_on_frozen: bool) -> Arc<skip::SkipList> {
     std::fs::create_dir_all(work).unwrap_or_else(|e| die(&format!("work dir: {e}")));
     let me = DRONE_ME.get().and_then(|m| m.as_ref());
     let s = skip::SkipList::open(work, filter, worker, skip::fingerprint(filter, worker, work_on_frozen, me).as_deref());
@@ -422,10 +434,12 @@ fn open_skip(client: &i3cm_core_client::Client, work: &std::path::Path, filter: 
     Arc::new(s)
 }
 
-/// The exit code of a drone that ended: 5 when its filter offered only
-/// listed objects, 3 after a stop, else 0.
+/// The exit code of a drone that ended: 4 when no token is accepted any
+/// more, 5 when its filter offered only listed objects, 3 after a stop, else 0.
 fn exit_code(stopped: bool) -> i32 {
-    if skip::HALT.load(Ordering::Relaxed) {
+    if i3cm_token::no_token() {
+        i3cm_token::EXIT_NO_TOKEN
+    } else if skip::HALT.load(Ordering::Relaxed) {
         skip::HALTED
     } else if stopped {
         STOPPED
@@ -479,7 +493,7 @@ struct Stats {
 /// the operations the entry is needed, and a refusal ends the drone. Without
 /// only `--mode` it is read once and a refusal is noted, not fatal. Gives back
 /// the entry when it was read.
-fn apply_config(a: &mut Args, client: &i3cm_core_client::Client) -> Option<serde_json::Value> {
+fn apply_config(a: &mut Args, client: &i3cm_token::Client) -> Option<serde_json::Value> {
     let job_complete = a.mode != "job" || (!a.input_op.is_empty() && !a.done_op.is_empty());
     if !a.filter.is_empty() && !a.worker.is_empty() && job_complete {
         if !a.mode.is_empty() {
@@ -569,7 +583,7 @@ fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
     let mut wk = match a.worker.as_str() {
         w if w.starts_with("worker:") => {
             let url = a.core.as_deref().or(a.packages.as_deref()).unwrap_or_else(|| die("--worker worker:NAME needs --core or --packages"));
-            let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+            let client = core_client(url, &a);
             let p = until_up(&format!("worker package {}", &w[7..]), || client.worker_package(&w[7..]));
             wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &keys, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")))
         }
@@ -588,7 +602,7 @@ fn job_mode(a: &Args) -> ! {
     if a.filter.is_empty() || a.input_op.is_empty() || a.done_op.is_empty() {
         die("--mode job needs --filter, --input-op and --done-op (or them in the drone's configuration)");
     }
-    let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+    let client = core_client(url, &a);
     let mut cfg = job::JobConfig {
         filter: a.filter.clone(),
         events_filter: a.events_filter.clone(),
@@ -651,7 +665,7 @@ fn job_mode(a: &Args) -> ! {
 /// The unpack mode: archives become parts; runs until the deadline.
 fn unpack_mode(a: &Args) -> ! {
     let url = a.core.as_deref().unwrap_or_else(|| die("--mode unpack needs --core"));
-    let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+    let client = core_client(url, &a);
     let mut cfg = unpack::UnpackConfig::new(&a.filter);
     cfg.events_filter = a.events_filter.clone();
     cfg.ttl = a.lock_ttl;
@@ -716,7 +730,7 @@ fn main() {
     }
     let _ = RUN_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9)));
     if let Some(url) = &a.core {
-        let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+        let client = core_client(url, &a);
         // The entry also gives the account's profiles for the skip list's
         // fingerprint; read once more when the flags needed nothing from it.
         let me = apply_config(&mut a, &client).or_else(|| client.drone_me().ok());
@@ -754,7 +768,7 @@ fn main() {
         }
         Some(url) => {
             std::fs::create_dir_all(&a.out).unwrap_or_else(|e| die(&format!("out: {e}")));
-            let client = Arc::new(i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))));
+            let client = Arc::new(core_client(url, &a));
             let cs = core::CoreSource::new(client.clone(), &a.filter, wk.name(), a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
                 .unwrap_or_else(|e| die(&format!("work dir: {e}")));
             if !a.objects.is_empty() {

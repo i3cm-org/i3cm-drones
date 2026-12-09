@@ -10,7 +10,8 @@
 //! the same Message-ID again (the report was lost), the drone reports without
 //! sending a second time.
 
-use i3cm_core_client::{Client, Error};
+use i3cm_core_client::Error;
+use i3cm_token::Client;
 use lettre::address::Envelope;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};

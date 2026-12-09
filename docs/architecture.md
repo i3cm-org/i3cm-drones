@@ -56,6 +56,7 @@ flowchart LR
 | library | `crates/worker-host` | host for worker components |
 | library | `crates/unpack` | TNEF, ZIP, tar, gzip reader within counted limits |
 | library | `crates/mailpage` | a mail (`.eml`) as one HTML page, input of `archive-pdf` |
+| library | `crates/token` | the bearer token while a program runs: token file read again on a timer, new token confirmed, previous one in reserve, exit code 4 |
 
 Apart from the kernel repository (`i3cm-text`, pinned to a commit: the `md` → `mdplain` cutter,
 the verdict on a rendition, HTML → Markdown within limits for untrusted HTML), the drones depend on
@@ -231,21 +232,14 @@ the objects behind them. A filter that offers a full window of 50 listed objects
 row ends the drone with exit code 5
 ([decision 0017](decisions/0017-skip-list-and-exit-code-5.md)).
 
-## Planned
-
-The following is **planned and not built yet**:
-
-* **Token bridge with acknowledgement.** A container starter will fetch a provisional drone token
-  through the kernel and write it into the token file while the drone runs. The old token stays
-  valid until the new one is acknowledged; a provisional token not acknowledged within 10 minutes
-  expires. It is proposed that drones and importers re-read their token file every 60 s, confirm a
-  new token with their first request (that this is the acknowledgement is an assumption), and end
-  with exit code 4 when no token is accepted. After exit code 4 the starter restarts the drone only
-  once it has written a new token file. Open: the error id of an expired provisional token, and how
-  a drone outside a starter learns its expiry.
-  Rotation by an administrator is unchanged: it revokes the other tokens at once. See
-  [decision 0014](decisions/0014-token-bridge-handling.md) and
-  [operator/tokens.md](operator/tokens.md#planned-token-bridge).
+**Token changes while running.** Drone and importers read their token file again every 60 s and
+after a refused token, confirm a new token at once with `GET /v1/drones/me` and keep the previous
+one until then, so a container starter's token bridge (a provisional token, valid together with the
+old one until acknowledged) causes no refusal. With no token accepted they wait up to 120 s for a
+new file and end with exit code 4
+([decision 0014](decisions/0014-token-bridge-handling.md), [operator/tokens.md](operator/tokens.md)).
+Open: whether the kernel counts the confirmation as the acknowledgement, the error id of an expired
+provisional token, and how a drone outside a starter learns its expiry.
 
 The kernel-side parts of this (the client's token swap and the bridge) live in the kernel
 repository.
