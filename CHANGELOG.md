@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/) (before 1.0, a minor version may break).
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- **Core mode: an ordered list of filters.** `--filter` may be given more than once, and the core
+  mode takes the whole list of its `base:DroneConfig`. Each request starts at the first filter and
+  goes on to the next only while the earlier ones give nothing to work on, with one lock per
+  request from a later filter. Each filter at most once. Errors (20 in a row), `failed` (10 in a
+  row) and full windows of passed-over records (three in a row) pause a later filter and those
+  after it; the first filter never pauses.
+- **Render records.** The drone locks the record (`dms:RenderRecord`), takes `documentId`, `hasMd`
+  and the record's version, reads the document and checks the download against its `sha256`.
+  Every render carries `contentHash`; the idempotency key uses the record's version. A record
+  without `documentId` from a dms filter stops the drone (exit code 3).
+- **No `mdplain`** in any render or `dms:finishUnpack` body: dms cuts it from `md`.
+- **docling:** figures always as fields, `pages` left out when unknown; images go as they are
+  (`--from image`, original bytes); the page picture docling exports for an image input is not
+  uploaded. Frozen documents get their images like any other; `--work-on-frozen` has no effect in
+  the core mode.
+- **The pass after an earlier stage** (`docling` on a record with text): only `ok` carries `md` and
+  images.
+- **Skip lists** carry `"format": 2`; a file without it loses its entries. The core mode keeps one
+  file per filter, with a fingerprint over the whole ordered list.
+- **Manifest:** the `ocrmypdf` kind is gone; the ladder kinds name their suggested
+  `droneConfig` (worker and filters).
+
+### Added
+
+- Answers of `dms:render`: `done` (settled, counted as a success), `dms.md_present` (the same),
+  `dms.content_changed` and `version.changed` (freed; listed after three in a row),
+  `dms.bad_binding` and `dms.too_many_images` (listed for 24 hours), `lock.held` (rests),
+  `dms.bad_stage` (exit code 2), `imagesOmitted` (a log line).
+- Documents that are gone, not readable or without a valid `sha256` list the record for 24 hours.
+- An upload refused for the account's limits rests the record and takes no new work for a minute.
+
 ## [0.2.0] - 2026-12-08
 
 ### Changed (breaking)

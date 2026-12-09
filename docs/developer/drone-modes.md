@@ -24,8 +24,10 @@ the [skip list](#skip-list). After a failed read nothing is compared: the list k
 and its stored fingerprint, so a short outage of the core at start does not drop the entries for
 frozen objects. When it reads the entry, it fills only what its flags left open:
 
-* `config.filters`: the first filter is used (with a note when there are more); `@` is added.
-* `config.worker`: `ocrmypdf`, `docling`, `text`, `textlayer` and `convert` are the built-in
+* `config.filters`: the core mode takes the whole list in its order; the job and unpack modes take
+  the first (with a note when there are more); `@` is added.
+* `config.worker`: `docling`, `text`, `textlayer` and `convert` (and `ocrmypdf`, which current dms
+  refuses on its ladder) are the built-in
   workers (outside the job mode); any other name is fetched as `worker:<name>`.
 
 * `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`, `eventsFilter`, `attemptsAttr`,
@@ -39,83 +41,126 @@ mode with `--queue`), without a warning.
 
 ## Core mode
 
-The drone works on the objects of one dms filter with one worker that stands for one rung of the
-ladder (`textlayer`, `ocrmypdf`, `docling`, `convert`, `text`). It refuses to start with a worker
-of another name, or one that reads an input other than `content`.
+The drone works on the render records of dms filters with one worker that stands for one rung of
+the ladder (`textlayer`, `docling`, `convert`, `text`; `ocrmypdf` is still built in, but dms 0.5
+has no OCR stage and refuses it). It refuses to start with a worker of another name, one that reads
+an input other than `content`, or a filter named twice.
+
+**An ordered list of filters.** `--filter` may be given more than once (or the configuration names
+a list): the order is the priority. Each request for work starts at the first filter. Only while
+the earlier filters give nothing to work on (no lock, or only locks on records that rest or are on
+the skip list) does the same request go on to the next filter, and it takes one lock per request
+from there, so the runners return to the first filter as soon as it has work again. An error at a
+filter is not empty: the request ends there and the drone tries again after a pause, from the first
+filter. A line goes to the log when the drone first works on a later filter and when it is back
+(at most one per minute). The docling drone runs with `@dms:needsMdDocling`,
+`@dms:needsMdDoclingAfter`, `@dms:needsMdDoclingBacklog`; the other rungs have one filter each.
+
+Later filters protect the earlier ones:
+
+* 20 errors in a row at a later filter pause it, and every filter after it, for 10 minutes;
+* 10 results `failed` in a row from a later filter (no other end in between; infrastructure does
+  not count) pause it and every filter after it for 60 minutes, with one line naming the filter and
+  the last note; the first filter never pauses, its streak gives one line an hour;
+* a later filter that offers only resting or listed records (50 locks, three windows in a row)
+  pauses for 60 minutes and counts as empty meanwhile; a pause after a pause for 24 hours gives one
+  line. At the first filter this ends the drone with exit code 5 when the records are listed (the
+  same rule as before); resting records never do.
 
 **Taking work.** Each runner (`--runner`, repeatable) is one thread; a worker that needs no runner
 gets one thread. The drone asks for locks with `POST /v1/locks {"filter", "limit": 1, "mode":
-"write", "ttl"}`, once per free thread, so that every object has a lock of its own. `--lock-ttl`
-(default 600 s, clamped to 10–3600 s) is refreshed at half its time while the work runs. With
-nothing to lock, the drone long-polls the filter's events for at most 55 s; an expired cursor
-(`events.gone`) starts again at the end. `--objects ID,…` works on the named objects only
-(locked by id, the skip list not used) and then ends. Objects on the
-[skip list](#skip-list) are passed over: the drone asks for its batch plus the length of the list
-in locks (at most 50) and frees the locks on listed objects once the round's locks are taken.
+"write", "ttl"}`, so that every record has a lock of its own. `--lock-ttl` (default 600 s, clamped
+to 10–3600 s) is refreshed at half its time while the work runs. With nothing to lock in any
+filter, the drone long-polls the first filter's events for at most 55 s and then asks all filters
+again; an expired cursor (`events.gone`) starts again at the end. `--objects ID,…` works on the
+named records only (locked by id, the skip list not used) and then ends. Records on the
+[skip list](#skip-list) and records that rest are passed over: their locks are freed at the end of
+the round. Each lock gives one log line with the record's id and the filter.
 
-**Preparing the input.** The drone reads the object, downloads its content into
-`<out>/work/<id>.<ext>` and picks the extension from the media type (parameters ignored, case
-ignored). Without a usable type (`application/octet-stream`, or an extension no worker takes),
-the first bytes decide for PDF, PNG, JPEG, GIF, TIFF and WebP. A content above 2 GiB is not
-downloaded; dms gets `skipped`. It notes whether the object is `frozen`.
+**Preparing the input.** The lock is on the record (`dms:RenderRecord`); the drone reads it, takes
+`documentId` from the part's attributes, `hasMd` (an earlier stage already gave text) and the
+record's `_version`, then reads the document's `content` (`sha256`, `mediaType`, `size`,
+`filename`) and `frozen`, and downloads the content into `<out>/work/<id>.<ext>`. The extension
+comes from the media type, else from the file name; without a usable one the first bytes decide
+for PDF, PNG, JPEG, GIF, TIFF and WebP. The download is checked against `content.sha256`: a
+mismatch leaves the record (lock freed, no render); three in a row list it for 4 hours. A document
+that is gone, not readable, or has no valid `sha256` (64 hex characters) lists the record for 24
+hours with a line; a record that is gone is freed; a refusal of rights counts towards the stop
+after 20. A record without `documentId` from a dms filter means a dms older than 0.5.0 or a
+missing read right: the lock is freed and the drone stops (exit code 3); from a filter of another
+module the record is listed for 24 hours. A content above 2 GiB is not downloaded; dms gets
+`skipped`.
+
+**Images to docling.** An image (TIFF, JPEG, PNG, WebP, BMP, GIF) goes to docling as it is, with
+`--from image` and its original bytes; its pages are counted (the pages of a TIFF, else one; left
+out when the TIFF cannot be read). docling exports the page itself as a picture: an image whose
+aspect ratio lies within 2 % of the original's (of any of its pages) and that has at least 90 % of
+its size is that repeat; it is not uploaded and its construct is removed from `md`. When the
+original's size cannot be read, no image goes along.
 
 **Writing the result.** `POST /v1/modules/dms/ops/render` with `I3cm-Lock` and
 `I3cm-Lock-Release: true`:
 
 | Field | When | Value |
 |---|---|---|
-| `id` | always | the object |
-| `stage` | always | `text` (textlayer, text), `ocr`, `docling`, `convert` |
+| `id` | always | the document |
+| `stage` | always | `text` (textlayer, text), `docling`, `convert` (`ocr` for ocrmypdf) |
 | `outcome` | always | `ok`, `poor`, `empty`, `skipped`, `failed` |
-| `tool`, `toolVersion` | always | for example `ocrmypdf` and its `--version` line; `ocrmypdf+pdfminer` when pages came from the text layer |
-| `pages`, `chars`, `tables` | `--metrics fields` | the verdict's figures |
-| `note` | when not empty | at most 500 characters; with `--metrics note` (default) it starts with `pages=…; chars=…; tables=…` |
-| `md`, `mdplain` | `ok`, and `poor` on the last rung | the texts; links and images to `data:`, `javascript:`, `vbscript:` removed |
+| `contentHash` | always | `sha256:<hex>` of the content the result belongs to |
+| `tool`, `toolVersion` | always | for example `docling` and its `--version` line |
+| `pages`, `chars`, `tables` | docling always, else `--metrics fields` | the verdict's figures; `pages` left out when unknown |
+| `note` | when not empty | at most 500 characters; with `--metrics note` (default) it starts with `pages=…; chars=…; tables=…` (not for docling) |
+| `md` | `ok`; `poor` where it carries text (below) | the text; links and images to `data:`, `javascript:`, `vbscript:` removed |
 | `images` | with `md`, when the tool extracted images | `[{ticket, mediaType, name}]`; PNG, JPEG, GIF, WebP only |
 
-Images are uploaded first, each as a pickup ticket with its media type and name, at most 50 per rendition, named `img-001.<ext>` in the order `md` first refers to them, and every
-reference becomes `images/<name>/<name>`. Images beyond the 50th are not uploaded, and their
-image constructs (`![alt](…)`) are removed from `md`; so is every other image `md` names that does
-not go along (a path the worker did not export, every local image of a frozen object, and all of
-them when a frozen object is sent again without images), so the text never links a missing file.
-Remote images (`http:`, `https:`) stay as they are. The render's idempotency key is built from object,
-content SHA-256, stage, the object's version when it was taken, tool and tool version: a repeat of
-the same attempt replays, a new attempt gets a new key.
+No body carries `mdplain`: dms cuts it from `md` itself. Images are uploaded first, each as a
+pickup ticket with its media type and name, at most 50 per rendition, named `img-001.<ext>` in the
+order `md` first refers to them, and every reference becomes `images/<name>/<name>`. Images beyond
+the 50th are not uploaded, and their image constructs (`![alt](…)`) are removed from `md`; so is
+every other image `md` names that does not go along, so the text never links a missing file.
+Remote images (`http:`, `https:`) stay as they are. Frozen documents get their images like any
+other (`--work-on-frozen` has no effect in this mode); an answer with `imagesOmitted` gives a log
+line. The render's idempotency key is built from document, content SHA-256, stage, the record's
+version when it was taken, tool and tool version: a repeat of the same attempt replays, a new
+attempt gets a new key.
 
-**Frozen objects.** A frozen object gets its texts without `images`, and no image is uploaded
-(unless `--work-on-frozen`). Should it freeze between the read and the render, the render is
-refused with `object.frozen` (known by its id, whatever the status): the drone sends once more
-without `images` under a new key and forgets the image tickets with a log line. A refusal of
-rights on a frozen object is logged as `frozen object, texts refused: the profile probably lacks
-derive` and lists the object; when 20 such refusals in a row stop the drone, the line names that
-cause.
+**What `poor` carries.** `poor` carries `md` where its stage gives text dms keeps: `text`,
+`convert`, and `docling` on a record without text. On the pass after an earlier stage (`docling`
+with `hasMd`) only `ok` carries `md` and `images`; `poor`, `empty`, `skipped` go without, and the
+earlier text stays. If an older dms refuses a `poor` with text (`dms.poor_not_final`,
+`dms.render_payload_without_ok`, `dms.bad_params`, `dms.bad_param`), the drone sends the same
+result again without text and images, under a new key.
 
-**`idempotency.conflict` on the render.** Another body is under the key, done or still running
-(for example a render cut off by a restart of the core). The drone reads the object again:
+**Answers of the render.**
 
-* a newer version: the object was rendered meanwhile; the lock is freed, nothing is reported;
-* the same version: the same body (the same tickets) once more under a second key, the first one
-  extended by the drone's lock id;
-* a conflict under the second key too: the object goes on the skip list, its tickets are forgotten,
-  the lock is freed. Nothing is ever reported as `failed` for a conflict.
+* `done` in the answer (for example `document_gone`, `md_present`): settled; the lock is freed for
+  safety, the image tickets are forgotten with the line `done <mark>`; it counts as a success,
+  nothing rests or is listed. `409 dms.md_present` is taken the same way.
+* `dms.content_changed`, `version.changed`: the lock is freed, nothing rests; three in a row list
+  the record for 4 hours.
+* `dms.bad_binding`, `dms.too_many_images`: the record is listed for 24 hours, with a line naming
+  record, document and the image of the answer.
+* `lock.held`: the record rests 10 minutes, nothing is reported.
+* `dms.bad_stage`: dms does not know the worker's stage; the lock is freed and the drone ends with
+  exit code 2, a setup error.
+* `object.frozen` (frozen between read and render): once more without `images` under a new key.
+* `idempotency.conflict`: the drone reads the record again; a newer version means it was rendered
+  meanwhile (lock freed, nothing reported); the same version gets the same body once under a
+  second key, the first one extended by the drone's lock id; a conflict there too lists the record.
+* `ticket.invalid`: ends as infrastructure; twice in a row on a record lists it.
+* rights refused (`rights.denied`): names `derive` and `write` on the document and lists the
+  record; 20 such refusals of distinct records without a success stop the drone (exit code 3).
+* infrastructure (5xx, unreachable): the record rests 10 minutes, the tickets are forgotten with a
+  line. An upload refused for the account's limits (`ticket.too_many`, `upload.staging_full`)
+  rests the record and takes no new work for 60 seconds.
 
-**`ticket.invalid` on the render.** The attempt ends as infrastructure (lock freed, tickets
-forgotten). Twice in a row on one object lists it; on 20 objects in a row without a success in
-between the drone stops (exit code 3).
+**Afterwards.** A record reported `failed` rests for 10 minutes: if a filter offers it again, its
+lock is freed at the end of the round so the drone takes the records behind it. The kernel cannot
+take a ticket back: the tickets of images the render surely did not take are forgotten, with one
+log line each naming the cause and the size (`core: ticket forgotten: dms:render refused; 2048
+bytes`), and expire. After a network error or `idempotency.in_progress` nothing is said about them.
 
-**Poor on the last rung.** `poor` carries `md` and `mdplain` only where it is the last word for
-the content: `docling`, `convert`, `text`, and `ocrmypdf` for images (not for PDFs, which climb on
-to docling). If dms refuses that (`dms.poor_not_final`, `dms.render_payload_without_ok`,
-`dms.bad_params`, or `dms.bad_param` from an older dms), the drone sends the same result again without texts and images.
-
-**Afterwards.** An object reported `failed` is left alone for 10 minutes: if the filter offers it
-again, its lock is freed at the end of the round so the drone takes the objects behind it. The
-kernel cannot take a ticket back: the tickets of images the render surely did not take (a
-refusal) are forgotten, with one log line each naming the cause and the size
-(`core: ticket forgotten: dms:render refused; 2048 bytes`), and expire. After a network error or
-`idempotency.in_progress` nothing is said about them: the render may still run or have committed.
-
-**Relative floor.** For `textlayer` and `ocrmypdf` an `ok` result with fewer words per page than
+**Relative floor.** For `textlayer` (and `ocrmypdf`) an `ok` result with fewer words per page than
 `--relative-floor` (default 0.333) × the median becomes `poor`. The median is `--median-wpp`, or
 that of this drone's last 200 `ok` results once there are 30. `--relative-floor 0` switches it off.
 
@@ -329,6 +374,15 @@ new name yet; it stays in place and may be deleted once every drone of the filte
 | texts refused on a frozen object (`derive` missing) | 24 h, in memory only |
 | `ticket.invalid` twice in a row | 4 h |
 | the render key stays taken | 4 h |
+| core mode: document gone, not readable, or without a valid `sha256` | 24 h |
+| core mode: a record without `documentId` from a filter of another module | 24 h |
+| core mode: content differs from its hash three times in a row | 4 h |
+| core mode: content or record changed three times in a row | 4 h |
+| core mode: `dms.bad_binding`, `dms.too_many_images` | 24 h |
+
+The core mode keeps one file per filter of its list; their fingerprint covers the whole ordered
+list and the worker (not `--work-on-frozen`, which has no effect there). Each file carries
+`"format": 2`; a file without it, or of another format, loses all its entries at start.
 
 At most 10,000 entries; the oldest go first. The file holds ids, reasons and times, never a
 ticket, and is read at start, so a restart neither works on nor uploads for a listed object again.
