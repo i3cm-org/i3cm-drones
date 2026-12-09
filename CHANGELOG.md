@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/) (before 1.0, a minor version may break).
 
+## [Unreleased]
+
+### Changed
+
+- **IMAP importer: special folders.** Special folders go to mail under fixed names in `folder`:
+  `Trash`, `Drafts`, `Junk`, by their attribute (RFC 6154) or, without one, by a short list of
+  common names (Trash, Deleted Items, Gelöschte Elemente, Papierkorb; Drafts, Entwürfe; Junk, Spam,
+  Junk-E-Mail). Folders below keep their path under the fixed name (`Junk/Old`); `INBOX/Spam`
+  becomes `Junk`. The state file and the message keys stay at the server's names.
+- **IMAP importer: junk is imported.** `--folders all` now takes junk (and drafts); trash stays
+  out unless `--include-trash`, which no longer concerns junk. New `--skip-junk` leaves junk out
+  for a mailbox. The importer now always lists the folders, also with `--folder`.
+- **Manifest:** `archive-pdf` needs the profiles `mail:archiverRead` and `mail:archiverWrite`
+  (was `mail:archiver`) and carries its setup with mail's archive tasks in the new optional field
+  `config` (filters, worker, settings).
+
+### Added
+
+- Job mode: `--closed-id ID` (repeatable; `closedIds` in the drone's settings): refusals of the
+  input or done operation that say the job is closed already. No fail operation, the lock is
+  freed, one log line, the job counts as done; with one set, `object.not_found` for the job itself
+  at the input operation too. Without the setting nothing changes.
+- Job mode: warnings in the answer of the done or fail operation (for example
+  `mail.cannot_freeze`) are logged, one line each; they never change the outcome.
+
 ## [0.2.0] - 2026-12-08
 
 ### Changed (breaking)
