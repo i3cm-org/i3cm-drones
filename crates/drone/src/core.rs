@@ -174,7 +174,9 @@ pub struct Ladder {
     /// The filter (index) each record's last lock came from.
     origin: Mutex<HashMap<String, usize>>,
     /// Per record: hashes that differed and content changes, in a row.
-    changes: Mutex<HashMap<String, (u32, u32)>>,
+    /// The third: refusals without a way of their own, and records that
+    /// could not be prepared.
+    changes: Mutex<HashMap<String, (u32, u32, u32)>>,
     /// No new work until then.
     hold_until: Mutex<Option<Instant>>,
     /// The filter the last work came from, and the last lines about changes
@@ -274,20 +276,39 @@ impl Ladder {
     }
 
     /// A content change on `record` (`which` 0: the hash differed, 1: the
-    /// module said so); true at the limit, when the counts start again.
+    /// module said so, 2: a refusal without a way of its own); true at the
+    /// limit, when the counts start again.
     fn changed(&self, record: &str, which: usize) -> bool {
         let mut m = self.changes.lock().unwrap();
         if m.len() >= 10_000 {
             m.clear();
         }
         let e = m.entry(record.to_string()).or_default();
-        let n = if which == 0 { &mut e.0 } else { &mut e.1 };
+        let n = match which {
+            0 => &mut e.0,
+            1 => &mut e.1,
+            _ => &mut e.2,
+        };
         *n += 1;
         let at_limit = *n >= CHANGES_IN_A_ROW;
         if at_limit {
             m.remove(record);
         }
         at_limit
+    }
+
+    /// A refusal of `record` without a way of its own (or a record that
+    /// could not be prepared): it rests, so it does not come back at once;
+    /// three in a row list it for a day. The lock is freed by the caller.
+    fn refused(&self, record: &str, lane: usize, why: &str) {
+        self.rest(record);
+        let why = i3cm_tickets::redact(why);
+        if self.changed(record, 2) {
+            say(format!("core: {record}: {why}; refused {CHANGES_IN_A_ROW} times in a row, left out for a day"));
+            self.skip(lane).add(record, Reason::Refused);
+        } else {
+            say(format!("core: {record}: {why}; rests 10 minutes"));
+        }
     }
 
     /// Any other end of a job on `record`: the counts of changes start again.
@@ -372,6 +393,13 @@ pub struct Round {
     pub passed: usize,
     /// Records worked on (also those that ended without an item).
     pub tried: usize,
+}
+
+/// A stage dms does not know: a setup error; the drone stops with exit code 2.
+fn bad_stage(stage: &str, worker: &str, stop: &AtomicBool) {
+    say(format!("core: dms refuses the stage {stage} of the worker {worker} (dms.bad_stage); this worker does not belong on the ladder; stopping with exit code 2"));
+    BAD_SETUP.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
 }
 
 /// An attribute of a typed part of an object view (`parts[].attributes`).
@@ -516,6 +544,13 @@ impl CoreSource {
         // The record's state when we took it: part of the render key, so each
         // new try gets a new key and a repeat of the same try the same one.
         let version = version_of(&r);
+        if version.is_empty() {
+            // No key without it: as if the core had not answered.
+            self.free(record);
+            self.ladder.rest(record);
+            say(format!("core: record {record} has no _version; lock released, it rests"));
+            return Ok(None);
+        }
         let o = match self.client.get(&format!("/v1/objects/{document}")) {
             Ok(o) => o.body,
             Err(e) if gone(&e) => {
@@ -545,19 +580,29 @@ impl CoreSource {
             match self.client.module_op("dms", "render", &body, &key, Some((lock, true))) {
                 Ok(rep) => {
                     self.ladder.success(record);
+                    self.ladder.settled(record);
                     if rep.body.get("done").is_some() {
                         let _ = self.client.release_lock(lock);
+                    } else {
+                        self.ladder.reported(lane, RenditionOutcome::Skipped, "");
                     }
                     eprintln!("core: {record}: {document} of {size} bytes, skipped");
                 }
                 Err(e) => {
-                    eprintln!("core: {record}: skipped not recorded ({e})", e = i3cm_tickets::redact(&e.to_string()));
                     let _ = self.client.release_lock(lock);
                     if i3cm_core_client::stops_all(&e) {
                         return Err(e);
                     }
-                    if i3cm_core_client::is_denied(&e) {
+                    if e.error_id() == "dms.bad_stage" {
+                        bad_stage(&self.stage, &self.tool, &self.stop);
+                    } else if i3cm_core_client::is_denied(&e) {
+                        eprintln!("core: {record}: skipped not recorded ({e})", e = i3cm_tickets::redact(&e.to_string()));
                         self.ladder.denied(record, &self.stop, false);
+                    } else if matches!(e, Error::Refused { .. }) {
+                        self.ladder.refused(record, lane, &format!("skipped (too large) refused: {}", e.error_id()));
+                    } else {
+                        self.ladder.rest(record);
+                        eprintln!("core: {record}: skipped not recorded ({e}); it rests", e = i3cm_tickets::redact(&e.to_string()));
                     }
                 }
             }
@@ -841,6 +886,10 @@ impl CoreSource {
                 }
                 if i3cm_core_client::is_denied(&e) {
                     self.ladder.denied(record, &self.stop, false);
+                } else if matches!(e, Error::Refused { .. }) {
+                    self.ladder.refused(record, lane, &format!("not prepared: {}", e.error_id()));
+                } else {
+                    self.ladder.rest(record);
                 }
                 Ok(0)
             }
@@ -960,6 +1009,25 @@ impl Source for CoreSource {
         let _ = std::fs::remove_file(&item.path);
     }
 
+    fn give_up(&self, item: Item) {
+        // Its lock is freed, and it rests so it does not come back at once.
+        self.free(&item.key);
+        self.ladder.rest(&item.key);
+        let _ = std::fs::remove_file(&item.path);
+    }
+
+    fn finish(&self) {
+        let left: Vec<(String, String)> = self.held.lock().unwrap().drain().collect();
+        for (record, lock) in left {
+            if let Err(e) = self.client.release_lock(&lock) {
+                eprintln!("core: release {lock} for {record}: {e} (expires by itself)", e = i3cm_tickets::redact(&e.to_string()));
+            }
+        }
+        for item in self.buf.lock().unwrap().drain(..) {
+            let _ = std::fs::remove_file(&item.path);
+        }
+    }
+
     fn remaining(&self) -> usize {
         self.buf.lock().unwrap().len()
     }
@@ -1069,7 +1137,7 @@ fn outcome_str(o: RenditionOutcome) -> &'static str {
 pub fn render_body(object: &str, worker: &str, r: &Rendition, md: Option<&str>, metrics: Metrics) -> Value {
     let stage = stage_of(worker);
     let metrics = if stage == "docling" { Metrics::Fields } else { metrics };
-    let mut note = r.note.chars().take(500).collect::<String>();
+    let mut note = i3cm_tickets::redact(&r.note).chars().take(500).collect::<String>();
     let mut b = json!({
         "id": object, "stage": stage, "outcome": outcome_str(r.outcome),
         "tool": r.tool, "toolVersion": r.tool_version,
@@ -1160,7 +1228,8 @@ impl Sink for CoreSink {
         let call = format!("{nanos}-{}", CALLS.fetch_add(1, Ordering::Relaxed));
         let mut body;
         if texts {
-            let mut data = r.image_data.clone();
+            // Images go only with ok; a poor text goes alone.
+            let mut data = if r.outcome == RenditionOutcome::Ok { r.image_data.clone() } else { Vec::new() };
             let mut md = images::strip_unsafe_links(&r.md);
             match originals {
                 Some(Some(pages)) => {
@@ -1309,9 +1378,7 @@ impl Sink for CoreSink {
                 "dms.bad_stage" => {
                     drop_uploads(&id, &mut uploaded);
                     free(&id);
-                    say(format!("core: dms refuses the stage {stage} of the worker {} (dms.bad_stage); this worker does not belong on the ladder; stopping with exit code 2", rec.worker));
-                    BAD_SETUP.store(true, Ordering::Relaxed);
-                    self.stop.store(true, Ordering::Relaxed);
+                    bad_stage(stage, &rec.worker, &self.stop);
                     return Ok(());
                 }
                 // docling is booked for the record already (a race): settled.
@@ -1404,7 +1471,7 @@ impl Sink for CoreSink {
                 }
                 self.ladder.reported(lane, r.outcome, &r.note);
                 if let Some(n) = rep.body.get("imagesOmitted") {
-                    say(format!("core: {record}: dms left out images of {document} (imagesOmitted {n}); dms older than 0.5.0-alpha.5?"));
+                    say(format!("core: {record}: dms left out images of {document} (imagesOmitted {n}); dms older than 0.5.0?"));
                 }
                 let tries = rep.body.get("tries").and_then(|t| t.as_u64()).unwrap_or(0);
                 eprintln!("core: {record}: {document} rendered {} (try {tries}){}", outcome_str(r.outcome), if rep.replay { " [replay]" } else { "" });
@@ -1428,9 +1495,12 @@ impl Sink for CoreSink {
                     skip.add(record, Reason::NoDerive);
                     self.ladder.denied(record, &self.stop, true);
                 }
-                // dms.render_mail, lock.expired …: not ours to write; log and go on.
-                self.ladder.settled(record);
+                // dms.render_mail, lock.expired …: nothing written; the record
+                // rests so the same run does not go round again at once.
                 free(&format!("dms:render refused: {e}"));
+                if !i3cm_core_client::is_denied(&e) {
+                    self.ladder.refused(record, lane, &format!("dms:render refused ({})", e.error_id()));
+                }
                 Ok(())
             }
         };
@@ -2740,6 +2810,148 @@ mod tests {
         let ups: Vec<String> = m.log().into_iter().filter(|l| l.starts_with("POST /upload/t1?single=1")).collect();
         assert_eq!(ups.len(), 2);
         assert!(ups.iter().all(|l| l.contains("idem= ") && l.contains("filename=img-001.png")), "{ups:?}");
+    }
+
+    #[test]
+    fn a_refusal_without_a_way_of_its_own_rests_and_lists_at_three() {
+        for id in ["dms.stage_mismatch", "lock.expired", "dms.render_ok_without_texts"] {
+            let m = Mock::start();
+            m.answer(RENDER, 409, &format!(r#"{{"error_id":"{id}"}}"#), false);
+            let s = sink(&m);
+            for i in 0..3 {
+                let (_, said) = capture(|| s.write(&record("r1", "l1"), &rendition(RenditionOutcome::Ok, "text")).unwrap());
+                assert!(s.ladder.cooling().lock().unwrap().contains_key("r1"), "{id}: rests");
+                assert!(said.iter().any(|l| l.contains("r1") && l.contains(id)), "{said:?}");
+                assert_eq!(s.ladder.skip(0).reason("r1").is_some(), i == 2, "{id}: listed at the third");
+                s.ladder.cooling().lock().unwrap().clear();
+            }
+            assert_eq!(freed(&m, "l1"), 3);
+            assert_eq!(s.ladder.skip(0).reason("r1"), Some(Reason::Refused));
+        }
+        // another end between starts the count again
+        let m = Mock::start();
+        m.answer(RENDER, 409, r#"{"error_id":"dms.stage_mismatch"}"#, false);
+        let s = sink(&m);
+        for _ in 0..2 {
+            s.write(&record("r1", "l1"), &rendition(RenditionOutcome::Ok, "text")).unwrap();
+        }
+        m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
+        s.write(&record("r1", "l1"), &rendition(RenditionOutcome::Ok, "text")).unwrap();
+        m.answer(RENDER, 409, r#"{"error_id":"dms.stage_mismatch"}"#, false);
+        s.write(&record("r1", "l1"), &rendition(RenditionOutcome::Ok, "text")).unwrap();
+        assert!(s.ladder.skip(0).reason("r1").is_none());
+    }
+
+    #[test]
+    fn a_too_large_content_on_its_side_way() {
+        let big = |m: &Mock| {
+            nothing(m);
+            pdf_job(m, "r9", "d9");
+            m.answer("GET /v1/objects/d9", 200, &json!({"id": "d9", "content": {"sha256": SHA, "mediaType": "application/pdf", "size": 99999999999u64, "filename": "x.pdf"}}).to_string(), false);
+            grant(m, "r9");
+        };
+        // refused: the record rests, freed
+        let m = Mock::start();
+        big(&m);
+        m.answer(RENDER, 409, r#"{"error_id":"dms.stage_mismatch"}"#, false);
+        let src = source(&m, &[FIRST], "docling", 1);
+        src.take_more().unwrap();
+        assert!(src.cooling().lock().unwrap().contains_key("r9"));
+        assert_eq!(freed(&m, "lck_r9"), 1);
+        // dms.bad_stage: as on the main way
+        let m = Mock::start();
+        big(&m);
+        m.answer(RENDER, 422, r#"{"error_id":"dms.bad_stage"}"#, false);
+        let src = source(&m, &[FIRST], "ocrmypdf", 1);
+        src.take_more().unwrap();
+        assert!(BAD_SETUP.load(Ordering::Relaxed) && src.stop.load(Ordering::Relaxed));
+        BAD_SETUP.store(false, Ordering::Relaxed);
+        // taken: counts as an outcome, the failed streak of a later filter starts again
+        let m = Mock::start();
+        nothing(&m);
+        m.queue(LOCKS, 200, r#"{"objects":[]}"#);
+        pdf_job(&m, "r9", "d9");
+        m.answer("GET /v1/objects/d9", 200, &json!({"id": "d9", "content": {"sha256": SHA, "mediaType": "application/pdf", "size": 99999999999u64, "filename": "x.pdf"}}).to_string(), false);
+        grant(&m, "r9");
+        m.answer(RENDER, 200, r#"{"id":"d9","tries":1}"#, false);
+        let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
+        src.ladder().lanes[1].st.lock().unwrap().failed = 9;
+        src.take_more().unwrap();
+        assert_eq!(src.ladder().lanes[1].st.lock().unwrap().failed, 0);
+    }
+
+    #[test]
+    fn a_record_without_a_version_rests() {
+        let m = Mock::start();
+        nothing(&m);
+        m.answer("GET /v1/objects/r1", 200, r#"{"id":"r1","parts":[{"type":"dms:RenderRecord","attributes":{"documentId":"d1","hasMd":false}}]}"#, false);
+        grant(&m, "r1");
+        let src = source(&m, &[FIRST], "docling", 1);
+        let r = src.take_more().unwrap();
+        assert_eq!(r.taken, 0);
+        assert_eq!(freed(&m, "lck_r1"), 1);
+        assert!(src.cooling().lock().unwrap().contains_key("r1"));
+        assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/objects/d1")), "the document not read");
+        assert!(m.bodies(RENDER).is_empty());
+    }
+
+    #[test]
+    fn poor_with_text_goes_without_images() {
+        let m = Mock::start();
+        m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
+        let mut r = with_image_as(RenditionOutcome::Poor);
+        r.md = "weak text ![p](in_artifacts/image_0.png)".into();
+        sink(&m).write(&record_of("r1", "l", "docling", false, "/nonexistent/x.docx"), &r).unwrap();
+        let b = &bodies(&m)[0];
+        assert_eq!(b["outcome"], "poor");
+        assert!(b.get("images").is_none() && !b["md"].as_str().unwrap().contains("!["), "{b}");
+        assert!(b["md"].as_str().unwrap().contains("weak text"));
+        assert_eq!(uploads(&m), 0);
+    }
+
+    #[test]
+    fn a_record_of_the_old_ocr_stage_from_the_pass_after() {
+        for (outcome, md) in [(RenditionOutcome::Poor, false), (RenditionOutcome::Ok, true)] {
+            let m = Mock::start();
+            nothing(&m);
+            pdf_job(&m, "r1", "d1");
+            m.answer("GET /v1/objects/r1", 200, &json!({"id": "r1", "_version": 2, "parts": [{"type": "dms:RenderRecord", "attributes": {"documentId": "d1", "hasMd": true, "mdStage": "ocr"}}]}).to_string(), false);
+            m.answer(RENDER, 200, r#"{"id":"d1","tries":1}"#, false);
+            grant(&m, "r1");
+            let src = source(&m, &[AFTER], "docling", 1);
+            let item = src.next().unwrap();
+            assert_eq!(item.tags["hasMd"], true);
+            sink_for(&m, &src).write(&rec_of(&item, "docling"), &rendition(outcome, "docling text")).unwrap();
+            let b = &bodies(&m)[0];
+            assert_eq!((b["stage"].as_str(), b.get("md").is_some()), (Some("docling"), md), "{b}");
+        }
+    }
+
+    #[test]
+    fn a_given_up_item_and_the_end_free_their_locks() {
+        let m = Mock::start();
+        nothing(&m);
+        pdf_job(&m, "r1", "d1");
+        pdf_job(&m, "r2", "d2");
+        grant(&m, "r1");
+        grant(&m, "r2");
+        let src = source(&m, &[FIRST], "docling", 2);
+        let a = src.next().unwrap();
+        src.give_up(a);
+        assert_eq!(freed(&m, "lck_r1"), 1);
+        assert!(src.cooling().lock().unwrap().contains_key("r1"));
+        // the other is still held (buffered or taken); the end lets it go
+        src.finish();
+        assert_eq!(freed(&m, "lck_r2"), 1);
+        assert!(src.held().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_note_is_redacted() {
+        let mut r = rendition(RenditionOutcome::Failed, "");
+        r.note = "upload of tk_0123456789abcdef0123456789abcdef failed".into();
+        let b = render_body("o1", "docling", &r, None, Metrics::Note);
+        assert!(!b["note"].as_str().unwrap().contains("tk_0123456789abcdef"), "{b}");
     }
 
     #[test]

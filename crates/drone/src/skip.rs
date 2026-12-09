@@ -83,12 +83,15 @@ pub enum Reason {
     BindingTwice,
     /// The document has too many images of an earlier `md` (`dms.too_many_images`).
     TooManyImages,
+    /// `dms:render` refused the record three times in a row without a way
+    /// of its own, or the record could not be prepared as often.
+    Refused,
 }
 
 impl Reason {
     fn life(self) -> u64 {
         match self {
-            Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages => DAY,
+            Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
         }
     }
@@ -106,6 +109,7 @@ impl Reason {
             Reason::NoRecord => "no record (no documentId)",
             Reason::BindingTwice => "an image bound twice",
             Reason::TooManyImages => "too many images of an earlier md",
+            Reason::Refused => "refused three times in a row",
         }
     }
 }

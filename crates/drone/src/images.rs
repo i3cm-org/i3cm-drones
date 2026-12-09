@@ -189,8 +189,10 @@ pub fn rename(md: &str, images: &[(String, Vec<u8>)]) -> (String, Vec<NamedImage
     (out, named.into_iter().map(|(_, n)| n).collect())
 }
 
-/// The factor docling renders an image input by. Measured against the tool
-/// image: it gives cut-outs at the original's resolution, so 1.
+/// The factor between an image input and the pictures docling exports of
+/// it. Set from a test run of the tool image (see the manifest's tested
+/// version): docling never repeated the original, and its one cut-out kept
+/// the original's resolution, so 1.0. The rule stays as a guard.
 pub const DOCLING_IMAGE_SCALE: f64 = 1.0;
 
 /// Most pages of a TIFF looked at.

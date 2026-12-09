@@ -1,5 +1,5 @@
-//! The relative floor of the verdict (from the old importer, measured in the
-//! workshop against transcriptions): a result whose words per page stay below
+//! The relative floor of the verdict (from the old importer, measured
+//! against transcriptions): a result whose words per page stay below
 //! `factor` × the median words per page of the results seen so far is `poor`
 //! rather than `ok`, so the next rung of the ladder gets the document. The
 //! fixed thresholds of `mdplain` only catch what is (nearly) empty; this one

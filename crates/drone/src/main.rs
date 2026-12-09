@@ -904,6 +904,7 @@ fn main() {
                         if *tries >= INFRA_RETRIES {
                             stats.lock().unwrap().infra_given_up += 1;
                             eprintln!("{label}: giving up on {} for this run (not recorded as an attempt)", item.key);
+                            src.give_up(item);
                         } else {
                             src.requeue(item);
                         }
@@ -918,6 +919,8 @@ fn main() {
     for h in handles {
         let _ = h.join();
     }
+    // A stop leaves no lock held (core mode).
+    src.finish();
     let s = stats.lock().unwrap();
     write_stats(&s, &stats_path);
     eprintln!("i3cm-drone: done: {}", serde_json::to_string(&*s).unwrap());

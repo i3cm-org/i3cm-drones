@@ -484,8 +484,9 @@ impl Worker for TextLayer {
 pub const DOCLING_IMAGE_EXTS: &[&str] = &["tif", "tiff", "jpg", "jpeg", "png", "webp", "bmp", "gif"];
 
 /// Image types docling does not read, handed to it as a PNG copy instead.
-/// Empty: measured against the tool image, docling reads all six image types
-/// (also PNG with transparency and multi-page TIFF) as they are.
+/// Empty: in a test run of the tool image (see the manifest's tested
+/// version) docling read all six image types as they are, PNG with
+/// transparency and multi-page TIFF included; another version may differ.
 pub const DOCLING_IMAGE_TO_PNG: &[&str] = &[];
 
 /// docling through its command line (never the docling-serve queue).
