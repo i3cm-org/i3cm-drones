@@ -168,14 +168,14 @@ const CLOSED: &str = "closed already: ";
 
 /// The id of a refusal that says the job is closed already, if it is one.
 /// `object.not_found` counts only at the input op, only with `closed_ids`
-/// set, and only when it names the job itself or no object.
+/// set, and only when it names the job itself (a bare one proves nothing).
 fn closed_by(cfg: &JobConfig, job: &Granted, e: &Error, input_op: bool) -> Option<String> {
     let Error::Refused { error_id, params, .. } = e else { return None };
     if cfg.closed_ids.iter().any(|c| c == error_id) {
         return Some(error_id.clone());
     }
     let named = params["id"].as_str().or(params["object"].as_str());
-    (input_op && !cfg.closed_ids.is_empty() && error_id == "object.not_found" && named.is_none_or(|n| n == job.object)).then(|| error_id.clone())
+    (input_op && !cfg.closed_ids.is_empty() && error_id == "object.not_found" && named == Some(job.object.as_str())).then(|| error_id.clone())
 }
 
 #[cfg(test)]
@@ -194,11 +194,20 @@ fn say(line: String) {
     });
 }
 
-/// Logs the warnings of a module's answer, one line each; they change nothing.
+/// Warnings of one answer logged at most.
+const MAX_WARNINGS: usize = 20;
+
+/// Logs the warnings of a module's answer, one line each (control
+/// characters replaced, at most [`MAX_WARNINGS`]); they change nothing.
 fn log_warnings(job: &str, op: &str, answer: &Value) {
-    for w in answer["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+    let all = answer["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    for w in all.iter().take(MAX_WARNINGS) {
         let w = w.as_str().map(String::from).unwrap_or_else(|| w.to_string());
-        say(format!("job: {job} {op}: warning {}", i3cm_tickets::redact(&w).chars().take(300).collect::<String>()));
+        let w: String = i3cm_tickets::redact(&w).chars().take(300).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        say(format!("job: {job} {op}: warning {w}"));
+    }
+    if all.len() > MAX_WARNINGS {
+        say(format!("job: {job} {op}: {} more warnings not logged", all.len() - MAX_WARNINGS));
     }
 }
 
@@ -609,6 +618,9 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
         Err(Step::Infra(m)) if m.starts_with(CLOSED) => {
             let _ = client.release_lock(&job.lock);
             forget();
+            // The filter may still offer it for a while: it rests, so the
+            // drone does not take it again at once.
+            cfg.skip.add(&job.object, Reason::Closed);
             say(format!("job: {} closed already ({}); nothing reported", job.object, &m[CLOSED.len()..]));
             Outcome::Done
         }
@@ -1205,6 +1217,7 @@ mod tests {
 
     #[test]
     fn a_frozen_object_is_left_alone_by_tnef() {
+        let _halt = crate::skip::halt_guard();
         let work = std::env::temp_dir().join(format!("job-test-tnef-frozen-{}", std::process::id()));
         let ex = Executor::Tnef(crate::container::Extractor::InProcess);
         let m = Mock::start();
@@ -1585,23 +1598,48 @@ mod tests {
             (409, r#"{"error_id": "mail.not_waiting"}"#),
             (409, r#"{"error_id": "mail.no_task"}"#),
             (404, r#"{"error_id": "object.not_found", "params": {"id": "t1"}}"#),
-            (404, r#"{"error_id": "object.not_found"}"#),
+            (404, r#"{"error_id": "object.not_found", "params": {"object": "t1"}}"#),
         ];
         for (st, answer) in answers {
             let m = archive_mock(&name);
             m.answer(INPUT, st, answer, false);
-            let (out, lines) = said(|| run_one(&Client::new(&m.base(), "t"), &archive(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task()));
+            let c = archive(&name);
+            let (out, lines) = said(|| run_one(&Client::new(&m.base(), "t"), &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task()));
             assert_eq!(out, Outcome::Done, "{answer}");
+            assert_eq!(c.skip.reason("t1"), Some(Reason::Closed), "{answer}: rests");
             assert!(m.bodies(FAIL).is_empty() && m.bodies(STORE).is_empty(), "{answer}: no report");
             assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "{answer}: lock freed");
             let id = serde_json::from_str::<Value>(answer).unwrap()["error_id"].as_str().unwrap().to_string();
             assert_eq!(lines.len(), 1, "{answer}: {lines:?}");
             assert!(lines[0].contains("t1") && lines[0].contains(&id) && lines[0].contains("mail:archiveJob"), "{lines:?}");
         }
-        // object.not_found that names another object proves nothing: the job's failure
+        // object.not_found that names another object, or none, proves nothing: the job's failure
+        for answer in [r#"{"error_id": "object.not_found", "params": {"id": "m1"}}"#, r#"{"error_id": "object.not_found"}"#] {
+            let m = archive_mock(&name);
+            m.answer(INPUT, 404, answer, false);
+            let c = archive(&name);
+            assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Failed("object.not_found".into()), "{answer}");
+            assert_eq!(body(&m, FAIL)["status"], "failed", "{answer}");
+            assert_eq!(c.skip.reason("t1"), None);
+        }
+    }
+
+    #[test]
+    fn a_closed_job_rests_and_the_run_passes_over_it() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-closed-run-{}", std::process::id()));
         let m = archive_mock(&name);
-        m.answer(INPUT, 404, r#"{"error_id": "object.not_found", "params": {"id": "m1"}}"#, false);
-        assert_eq!(run_one(&Client::new(&m.base(), "t"), &archive(&name), &Executor::Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Failed("object.not_found".into()));
+        m.answer(INPUT, 409, r#"{"error_id": "mail.not_waiting"}"#, false);
+        // the filter keeps offering the task
+        m.answer("POST /v1/locks", 200, r#"{"lock": "L1", "objects": ["t1"]}"#, false);
+        let c = archive(&name);
+        let stop = AtomicBool::new(false);
+        let (done, failed, _) = run(&Client::new(&m.base(), "t"), &c, &Executor::Wasm(&wk, Arc::new(NoTools)), &work, Instant::now() + Duration::from_millis(1500), &stop);
+        assert_eq!((done, failed), (1, 0));
+        assert_eq!(m.bodies(INPUT).len(), 1, "taken once, then passed over");
+        assert_eq!(c.skip.reason("t1"), Some(Reason::Closed));
+        assert!(Reason::Closed.rests() && Reason::Closed.in_memory());
     }
 
     #[test]
@@ -1690,5 +1728,18 @@ mod tests {
         assert_eq!(m.bodies("POST /v1/modules/tpl/ops/fail").len(), 1, "not repeated");
         assert_eq!(lines, vec!["job: j1 tpl:fail: warning mail.cannot_freeze".to_string()]);
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn warnings_are_cleaned_and_capped() {
+        let many: Vec<String> = (0..25).map(|i| format!("w{i}")).collect();
+        let ((), lines) = said(|| log_warnings("j1", "x:op", &json!({"warnings": many})));
+        assert_eq!(lines.len(), MAX_WARNINGS + 1);
+        assert_eq!(lines.last().unwrap(), "job: j1 x:op: 5 more warnings not logged");
+        let ((), lines) = said(|| log_warnings("j1", "x:op", &json!({"warnings": ["a\nb\u{1b}[31m", {"id": "mail.x"}]})));
+        assert_eq!(lines[0], "job: j1 x:op: warning a b [31m");
+        assert!(lines[1].contains("mail.x") && !lines.iter().any(|l| l.chars().any(char::is_control)));
+        let ((), lines) = said(|| log_warnings("j1", "x:op", &json!({})));
+        assert!(lines.is_empty());
     }
 }

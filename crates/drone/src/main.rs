@@ -283,8 +283,11 @@ fn defaults() -> Args {
 }
 
 fn parse_args() -> Args {
+    parse_argv(&std::env::args().skip(1).collect::<Vec<_>>())
+}
+
+fn parse_argv(v: &[String]) -> Args {
     let mut a = defaults();
-    let v: Vec<String> = std::env::args().skip(1).collect();
     let mut trusted_file: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < v.len() {
@@ -1079,6 +1082,14 @@ mod tests {
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"filters": ["x:y"], "worker": "text"}}));
         assert_eq!((a.mode.as_str(), a.worker.as_str()), ("", "text"));
+    }
+
+    #[test]
+    fn closed_ids_repeat_and_split_at_commas() {
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--closed-id", "a.closed", "--closed-id", "b.gone, c.none,", "--retry-ids", "x.busy"].map(String::from).to_vec();
+        let a = parse_argv(&v);
+        assert_eq!(a.closed_ids, ["a.closed", "b.gone", "c.none"]);
+        assert_eq!(a.retry_ids, ["x.busy"]);
     }
 
     #[test]
