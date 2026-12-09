@@ -3,18 +3,10 @@
 # The runner runs as root inside the container (no `user:`): it gives every
 # task a fresh UID and a directory of its own (mode 700), so a tool never sees
 # another task's files or the spool. /work is root's with mode 711.
+# The textlayer drone's tool is the OCRmyPDF image (jbarlow83/ocrmypdf, for
+# its pdfminer); add it the same way when that drone runs. Images and scans
+# go to docling: dms has no OCR stage on its ladder.
 services:
-  ocrmypdf:
-    image: jbarlow83/ocrmypdf:v17.14.2
-    entrypoint: ["/i3cm/i3cm-runner"]
-    user: "0:0"   # images with a USER of their own (docling, collabora) need it
-    volumes:
-      - ./bin/i3cm-runner:/i3cm/i3cm-runner:ro
-    tmpfs:
-      - /work:size=3g,mode=711
-    environment:
-      I3CM_RUNNER_SPOOL: /work/spool
-    networks: [tools]
   docling:
     image: ghcr.io/docling-project/docling-serve-cpu:v1.40.0
     entrypoint: ["/i3cm/i3cm-runner"]

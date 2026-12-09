@@ -111,7 +111,7 @@ original's size cannot be read, no image goes along.
 | `pages`, `chars`, `tables` | docling always, else `--metrics fields` | the verdict's figures; `pages` left out when unknown |
 | `note` | when not empty | at most 500 characters; with `--metrics note` (default) it starts with `pages=…; chars=…; tables=…` (not for docling) |
 | `md` | `ok`; `poor` where it carries text (below) | the text; links and images to `data:`, `javascript:`, `vbscript:` removed |
-| `images` | with `md`, when the tool extracted images | `[{ticket, mediaType, name}]`; PNG, JPEG, GIF, WebP only |
+| `images` | with `md` on `ok`, when the tool extracted images (never with `poor`) | `[{ticket, mediaType, name}]`; PNG, JPEG, GIF, WebP only |
 
 No body carries `mdplain`: dms cuts it from `md` itself. Images are uploaded first, each as a
 pickup ticket with its media type and name, at most 50 per rendition, named `img-001.<ext>` in the
@@ -150,9 +150,14 @@ result again without text and images, under a new key.
 * `ticket.invalid`: ends as infrastructure; twice in a row on a record lists it.
 * rights refused (`rights.denied`): names `derive` and `write` on the document and lists the
   record; 20 such refusals of distinct records without a success stop the drone (exit code 3).
+* any other refusal (for example `lock.expired`, `dms.stage_mismatch`): the lock is freed, the
+  record rests 10 minutes with a line; three such refusals in a row list it for a day. The same
+  holds for a record that could not be prepared and for the `skipped` of a content too large; a
+  record without `_version` rests.
 * infrastructure (5xx, unreachable): the record rests 10 minutes, the tickets are forgotten with a
   line. An upload refused for the account's limits (`ticket.too_many`, `upload.staging_full`)
-  rests the record and takes no new work for 60 seconds.
+  rests the record and takes no new work for 60 seconds. A record given up after three failures of
+  the runner rests as well; when the drone stops, every lock it still holds is freed.
 
 **Afterwards.** A record reported `failed` rests for 10 minutes: if a filter offers it again, its
 lock is freed at the end of the round so the drone takes the records behind it. The kernel cannot

@@ -25,7 +25,9 @@ All notable changes to this project are documented here. The format follows
   the core mode.
 - **The pass after an earlier stage** (`docling` on a record with text): only `ok` carries `md` and
   images.
-- **Skip lists** carry `"format": 2`; a file without it loses its entries. The core mode keeps one
+- **Skip lists** carry `"format": 2`; a file without it loses its entries. This holds for the
+  skip files of every mode (core, unpack, job, TNEF): each loses its entries once, on the first
+  start of this version. The core mode keeps one
   file per filter, with a fingerprint over the whole ordered list.
 - **Manifest:** the `ocrmypdf` kind is gone; the ladder kinds name their suggested
   `droneConfig` (worker and filters).
@@ -38,6 +40,9 @@ All notable changes to this project are documented here. The format follows
   `dms.bad_stage` (exit code 2), `imagesOmitted` (a log line).
 - Documents that are gone, not readable or without a valid `sha256` list the record for 24 hours.
 - An upload refused for the account's limits rests the record and takes no new work for a minute.
+- A refusal of `dms:render` without a way of its own, a record that cannot be prepared, and a record
+  without `_version` rest for 10 minutes; three refusals in a row list the record for a day.
+- `poor` never carries images; the note is redacted; on a stop every held lock is freed.
 
 ## [0.2.0] - 2026-12-08
 
