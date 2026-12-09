@@ -623,7 +623,7 @@ fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
     let mut wk = match a.worker.as_str() {
         w if w.starts_with("worker:") => {
             let url = a.core.as_deref().or(a.packages.as_deref()).unwrap_or_else(|| die("--worker worker:NAME needs --core or --packages"));
-            let client = core_client(url, &a);
+            let client = core_client(url, a);
             let p = until_up(&format!("worker package {}", &w[7..]), || client.worker_package(&w[7..]));
             wasm::WasmWorker::from_bytes(&p.bytes, p.signature.as_deref(), &keys, a.allow_unsigned, th).unwrap_or_else(|e| die(&format!("worker package: {e}")))
         }
@@ -642,7 +642,7 @@ fn job_mode(a: &Args) -> ! {
     if a.filter.is_empty() || a.input_op.is_empty() || a.done_op.is_empty() {
         die("--mode job needs --filter, --input-op and --done-op (or them in the drone's configuration)");
     }
-    let client = core_client(url, &a);
+    let client = core_client(url, a);
     let mut cfg = job::JobConfig {
         filter: a.filter.clone(),
         events_filter: a.events_filter.clone(),
@@ -705,7 +705,7 @@ fn job_mode(a: &Args) -> ! {
 /// The unpack mode: archives become parts; runs until the deadline.
 fn unpack_mode(a: &Args) -> ! {
     let url = a.core.as_deref().unwrap_or_else(|| die("--mode unpack needs --core"));
-    let client = core_client(url, &a);
+    let client = core_client(url, a);
     let mut cfg = unpack::UnpackConfig::new(&a.filter);
     cfg.events_filter = a.events_filter.clone();
     cfg.ttl = a.lock_ttl;
