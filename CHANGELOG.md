@@ -8,6 +8,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed (breaking)
 
+- **Unpacker on unpacking records (dms 0.5).** `--mode unpack` locks the `dms:UnpackRecord`
+  the filter hands out, never the archive, resolves the archive through the record's `documentId`
+  and sends `dms:addParts` and `dms:finishUnpack` with `id` set to the archive under the record's
+  lock. An object without `documentId` (dms before records, or a profile that may not read them)
+  frees the lock and stops the drone with exit code 3. Run it with dms 0.5 only, and stop it before
+  dms is updated.
+- **Frozen archives are unpacked like any other**; dms makes loose parts of their files. No
+  empty `parts` list is ever sent. `--work-on-frozen` has no effect in the unpack mode (a line at
+  start says so) and is no longer part of the unpacker's skip-list fingerprint.
+- **Kept finishes** live in `<out>/work/pending.unpack-rec/<record>.json` and are replayed under a
+  lock on the record. The old directory `pending.unpack/` is left alone and named in a log line
+  at start; let it run empty before the switch.
 - **Core mode: an ordered list of filters.** `--filter` may be given more than once, and the core
   mode takes the whole list of its `base:DroneConfig`. Each request starts at the first filter and
   goes on to the next only while the earlier ones give nothing to work on, with one lock per
@@ -34,6 +46,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The chain of archives reads the counts from the records of the archives above (reference end
+  `unpackRecord`): `unpackParts` of each level, `partial` at the last one read, and the counts of
+  the whole tree from the outermost record only (unknown when the walk ends at the depth limit).
+  Where a level has no `container`, the walk follows `containerOf` (a loose part of a frozen
+  archive); with both, `container` wins. New `UnpackConfig` settings `container_of_end`
+  (`containerOf`) and `record_end` (`unpackRecord`).
+- A success with `done` (any mark) or `dms.no_content` ends the record at once: nothing more is
+  sent or uploaded, a kept finish is deleted, and the record counts as done even after a `failed`
+  finish. `dms.unpack_stale` and `lock.held` let the record rest for 10 minutes in memory: the lock
+  is freed, no `failed`, and resting records never count towards exit code 5.
+- The downloaded archive is checked against the `content.sha256` read before; a mismatch frees
+  the lock, and three in a row on one record list it for 4 hours. An archive that is gone, not
+  readable or without a valid `content.sha256`, and a record whose `documentId` is no object id,
+  list the record for 24 hours; a gone record, and one settled with an unknown `done` mark, rest
+  for 10 minutes. A changed setup also drops the entries for unreadable documents (every mode).
+- `dms.outermost_not_unpacked` on `dms:addParts` is waited for like `dms.archive_waiting`.
+- The skip-list probe at start reads a listed record's archive through `documentId`.
+- A kept finish whose record is gone is deleted; after a try that did not get through it waits a
+  minute; failures to lock its record log once per file in 10 minutes.
 - Answers of `dms:render`: `done` (settled, counted as a success), `dms.md_present` (the same),
   `dms.content_changed` and `version.changed` (freed; listed after three in a row),
   `dms.bad_binding` and `dms.too_many_images` (listed for 24 hours), `lock.held` (rests),

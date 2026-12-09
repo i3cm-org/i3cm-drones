@@ -102,7 +102,7 @@ values. Two refinements:
 | core | `--core` | objects of a dms filter, one lock per object | `dms:render` with the lock |
 | files | `--queue` | a JSONL queue of local files | `md/`, `mdplain/`, `records.jsonl` in `--out` |
 | job | `--mode job` | jobs of a module's filter; the module's input operation names worker, task and inputs | the module's done or fail operation |
-| unpack | `--mode unpack` | archives of `@dms:needsUnpack` | `dms:addParts` in groups of 50, closed by `dms:finishUnpack` |
+| unpack | `--mode unpack` | unpacking records of `@dms:needsUnpack`, one lock per record; the ops name the record's archive | `dms:addParts` in groups of 50, closed by `dms:finishUnpack` |
 | extract child | `--extract` (internal) | one TNEF or archive file, or one image to flatten | numbered files and a JSON report for its parent drone; a flattened PNG |
 
 Common rules of every mode:
@@ -220,9 +220,10 @@ repeat after a lost answer sends the same body under the same key; see
 [operator/importers.md](operator/importers.md).
 
 **Frozen objects.** Before a drone creates or uploads images or parts it reads `frozen` from the
-object. The text ladder sends only the texts to a frozen object; the unpacker and the TNEF
-executor leave it alone. `--work-on-frozen` (off by default) turns this off for a kind of drone
-whose module makes objects of their own for such results
+object. The text ladder sends only the texts to a frozen object; the TNEF executor leaves it
+alone. The unpacker unpacks a frozen archive like any other: dms 0.5 makes loose parts of its
+files, so `--work-on-frozen` has no effect there. `--work-on-frozen` (off by default) turns this
+off for a kind of drone whose module makes objects of their own for such results
 ([decision 0016](decisions/0016-frozen-objects.md)).
 
 **Skip list.** Objects a drone cannot work on for a while (frozen, texts refused for lack of
