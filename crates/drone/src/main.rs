@@ -452,7 +452,7 @@ fn open_skip(client: &i3cm_token::Client, work: &std::path::Path, filter: &str, 
 /// The skip list of a filter that hands out records: no `--work-on-frozen`
 /// in its fingerprint (it decides nothing there), probed through the
 /// records' documents.
-fn open_skip_records(client: &i3cm_core_client::Client, work: &std::path::Path, filter: &str, worker: &str) -> Arc<skip::SkipList> {
+fn open_skip_records(client: &i3cm_token::Client, work: &std::path::Path, filter: &str, worker: &str) -> Arc<skip::SkipList> {
     std::fs::create_dir_all(work).unwrap_or_else(|e| die(&format!("work dir: {e}")));
     let me = DRONE_ME.get().and_then(|m| m.as_ref());
     let s = skip::SkipList::open(work, filter, worker, skip::fingerprint(filter, worker, false, me).as_deref());
