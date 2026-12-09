@@ -10,8 +10,12 @@
 //! usage: i3cm-drone --queue Q.jsonl --out DIR --worker ocrmypdf|docling|convert|text|textlayer
 //!                   --runner HOST:HTTPPORT,HOST:RAWPORT [--runner ...]
 //!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
-//!        i3cm-drone --core URL --token-file F --filter @dms:needsMdOcr --out DIR
+//!        i3cm-drone --core URL --token-file F --filter @dms:needsMdDocling [--filter ...] --out DIR
 //!                   --worker ... --runner ... [--lock-ttl 600] [--metrics note|fields]
+//!        --filter more than once (core mode): the filters in their order of priority; each
+//!                   request starts at the first and asks the next only while the earlier
+//!                   ones give no work (one lock per request from a later one). Each filter
+//!                   at most once. The job and unpack modes take the first.
 //!        --worker convert takes [--soffice PATH] (default: collabora/code image)
 //!        --worker docling takes [--docling-lang de,en] [--docling-args "--ocr-engine tesseract …"]
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
@@ -36,7 +40,8 @@
 //!                   in the files mode --packages URL (with --token-file) names that core
 //!                   without working on its objects.
 //!        With --core, a missing --filter or --worker is taken from the drone's
-//!        configuration (base:DroneConfig, GET /v1/drones/me).
+//!        configuration (base:DroneConfig, GET /v1/drones/me; the core mode takes its whole
+//!        list of filters).
 //!        --mode job (with --core): jobs of a module's --filter; --input-op, --done-op,
 //!                   --fail-op name the module's operations (ns:op), --done-status the
 //!                   word for success (done), --events-filter the filter that wakes it
@@ -51,10 +56,12 @@
 //!                   parts through --parts-op (dms:addParts, --batch N parts per call, at most 50),
 //!                   closed by --done-op (dms:finishUnpack).
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
-//!        --work-on-frozen: images, archive parts and TNEF parts go to frozen objects as to
-//!                   any other (only for a module that makes objects of their own for them).
-//!        Objects passed over are kept in OUT/work/skip-<filter>-<hash>.json; a filter that offers
-//!        only those (50 locks, three rounds in a row) ends the drone with exit code 5.
+//!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
+//!                   that makes objects of their own for them); no effect in the core mode,
+//!                   where dms takes images at frozen documents as at any other.
+//!        Objects passed over are kept in OUT/work/skip-<filter>-<hash>.json; a (first) filter
+//!        that offers only those (50 locks, three rounds in a row) ends the drone with exit code 5.
+//!        A stage dms refuses (dms.bad_stage) ends it with exit code 2.
 
 mod container;
 mod core;
@@ -124,7 +131,11 @@ struct Args {
     median_wpp: Option<f64>,
     docling_lang: String,
     token_file: PathBuf,
+    /// The first filter (job and unpack modes take only it).
     filter: String,
+    /// All filters in their order (`--filter` more than once, or the
+    /// configuration's list): the core mode works through them.
+    filters: Vec<String>,
     lock_ttl: u32,
     metrics: core::Metrics,
     soffice: String,
@@ -252,6 +263,7 @@ fn defaults() -> Args {
         docling_lang: "de,en".into(),
         token_file: PathBuf::new(),
         filter: String::new(),
+        filters: vec![],
         lock_ttl: 600,
         metrics: core::Metrics::Note,
         soffice: worker::DEFAULT_SOFFICE.into(),
@@ -327,7 +339,7 @@ fn parse_args() -> Args {
             "--smtp-rate" => a.smtp_rate = val.parse().unwrap_or_else(|_| die("--smtp-rate N (mails per minute for a mailbox without sendRate)")),
             "--soffice" => a.soffice = val,
             "--token-file" => a.token_file = val.into(),
-            "--filter" => a.filter = val,
+            "--filter" => a.filters.push(val),
             "--lock-ttl" => a.lock_ttl = val.parse().unwrap_or_else(|_| die("--lock-ttl SECONDS")),
             "--metrics" => {
                 a.metrics = match val.as_str() {
@@ -345,6 +357,7 @@ fn parse_args() -> Args {
         i += 2;
     }
     a.trusted_file = trusted_file;
+    a.filter = a.filters.first().cloned().unwrap_or_default();
     if a.out.as_os_str().is_empty() {
         die("--out is required");
     }
@@ -420,6 +433,28 @@ fn open_skip(client: &i3cm_core_client::Client, work: &std::path::Path, filter: 
     let s = skip::SkipList::open(work, filter, worker, skip::fingerprint(filter, worker, work_on_frozen, me).as_deref());
     s.probe(client, work_on_frozen);
     Arc::new(s)
+}
+
+/// The fingerprint of the ladder's setup: the whole ordered list of filters,
+/// the worker and the profiles; the frozen switch has no effect there.
+fn ladder_fingerprint(filters: &[String], worker: &str, me: Option<&serde_json::Value>) -> Option<String> {
+    skip::fingerprint(&filters.join("\n"), worker, false, me)
+}
+
+/// The skip lists of the core mode, one file per filter, each checked
+/// against the setup of the whole list and probed.
+fn open_skips(client: &i3cm_core_client::Client, work: &std::path::Path, filters: &[String], worker: &str) -> Vec<Arc<skip::SkipList>> {
+    std::fs::create_dir_all(work).unwrap_or_else(|e| die(&format!("work dir: {e}")));
+    let me = DRONE_ME.get().and_then(|m| m.as_ref());
+    let fp = ladder_fingerprint(filters, worker, me);
+    filters
+        .iter()
+        .map(|f| {
+            let s = skip::SkipList::open(work, f, worker, fp.as_deref());
+            s.probe(client, false);
+            Arc::new(s)
+        })
+        .collect()
 }
 
 /// The exit code of a drone that ended: 5 when its filter offered only
@@ -543,22 +578,27 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
         }
     }
     if a.filter.is_empty() {
-        let filters: Vec<&str> = cfg["filters"].as_array().map(|f| f.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+        let filters: Vec<String> = cfg["filters"].as_array().map(|f| f.iter().filter_map(|x| x.as_str()).map(|f| format!("@{}", f.trim_start_matches('@'))).collect()).unwrap_or_default();
         match filters.as_slice() {
             [] => die("no --filter and no filters in the drone's configuration"),
+            // The core mode works through the whole list, in its order.
+            [_, ..] if a.mode.is_empty() => a.filters = filters.clone(),
             [f, rest @ ..] => {
                 if !rest.is_empty() {
-                    eprintln!("i3cm-drone: configuration names {} filters; this frame works on the first, {f}", filters.len());
+                    eprintln!("i3cm-drone: configuration names {} filters; this mode works on the first, {f}", filters.len());
                 }
-                a.filter = format!("@{}", f.trim_start_matches('@'));
+                a.filters = vec![f.clone()];
             }
         }
+        a.filter = a.filters[0].clone();
+    } else if a.filters.is_empty() {
+        a.filters = vec![a.filter.clone()];
     }
     if a.worker.is_empty() {
         let w = cfg["worker"].as_str().unwrap_or_else(|| die("no --worker and no worker in the drone's configuration"));
         a.worker = if ["ocrmypdf", "docling", "text", "textlayer", "convert"].contains(&w) && a.mode != "job" { w.to_string() } else { format!("worker:{w}") };
     }
-    eprintln!("i3cm-drone: configuration of {}: mode {}, filter {}, worker {}", me["name"].as_str().unwrap_or("?"), if a.mode.is_empty() { "core" } else { &a.mode }, a.filter, a.worker);
+    eprintln!("i3cm-drone: configuration of {}: mode {}, filter {}, worker {}", me["name"].as_str().unwrap_or("?"), if a.mode.is_empty() { "core" } else { &a.mode }, a.filters.join(", "), a.worker);
 }
 
 /// A worker component from the core (`worker:NAME`) or a file (`wasm:PKG`).
@@ -680,7 +720,14 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
     }
     match a.worker.as_str() {
         "ocrmypdf" => Arc::new(worker::OcrMyPdf { langs: a.langs.clone(), jobs: a.jobs, th, work: a.out.join("work") }),
-        "docling" => Arc::new(worker::Docling { ocr_lang: a.docling_lang.clone(), threads: a.jobs, th, extra: a.docling_args.clone() }),
+        "docling" => Arc::new(worker::Docling {
+            ocr_lang: a.docling_lang.clone(),
+            threads: a.jobs,
+            th,
+            extra: a.docling_args.clone(),
+            to_png: worker::DOCLING_IMAGE_TO_PNG.iter().map(|s| s.to_string()).collect(),
+            work: a.out.join("work"),
+        }),
         "text" => Arc::new(worker::Text { th }),
         "textlayer" => Arc::new(worker::TextLayer { th }),
         "convert" => Arc::new(worker::Convert { soffice: a.soffice.clone(), th }),
@@ -714,6 +761,9 @@ fn main() {
             a.filter = "@dms:needsUnpack".into();
         }
     }
+    if !a.mode.is_empty() && a.filters.len() > 1 {
+        eprintln!("i3cm-drone: {} filters given; this mode works on the first, {}", a.filters.len(), a.filter);
+    }
     let _ = RUN_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9)));
     if let Some(url) = &a.core {
         let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
@@ -742,6 +792,15 @@ fn main() {
         if wk.input_name() != "content" {
             die(&format!("worker {} reads the input {}, but the core mode passes the content", wk.name(), wk.input_name()));
         }
+        if a.filters.is_empty() {
+            a.filters = vec![a.filter.clone()];
+        }
+        if let Err(e) = core::check_filters(&a.filters) {
+            die(&e);
+        }
+        if a.work_on_frozen {
+            eprintln!("i3cm-drone: --work-on-frozen has no effect in this mode: dms takes images at frozen documents as at any other");
+        }
     }
     let started = Instant::now();
     let deadline = run_until();
@@ -755,14 +814,13 @@ fn main() {
         Some(url) => {
             std::fs::create_dir_all(&a.out).unwrap_or_else(|e| die(&format!("out: {e}")));
             let client = Arc::new(i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}"))));
-            let cs = core::CoreSource::new(client.clone(), &a.filter, wk.name(), a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
+            let cs = core::CoreSource::new(client.clone(), &a.filters, wk.name(), a.lock_ttl, a.runners.len() as u32, a.out.join("work"), deadline, stop.clone())
                 .unwrap_or_else(|e| die(&format!("work dir: {e}")));
             if !a.objects.is_empty() {
                 cs.only_objects(a.objects.clone());
             }
-            let skip = open_skip(&client, &a.out.join("work"), &a.filter, wk.name(), a.work_on_frozen);
-            cs.use_skip(skip.clone(), a.work_on_frozen);
-            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_cooling(cs.cooling()).with_skip(skip).with_work(a.out.join("work")));
+            cs.use_skips(open_skips(&client, &a.out.join("work"), &a.filters, wk.name()));
+            let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_ladder(cs.ladder()).with_work(a.out.join("work")));
             (cs as Arc<dyn Source>, sink)
         }
     };
@@ -770,7 +828,7 @@ fn main() {
     let stats_path = a.out.join("stats.json");
     match &a.core {
         None => eprintln!("i3cm-drone: {} items queued, worker {}, {} runner(s)", src.remaining(), wk.name(), a.runners.len()),
-        Some(_) => eprintln!("i3cm-drone: filter {}, worker {}, {} runner(s)", a.filter, wk.name(), a.runners.len()),
+        Some(_) => eprintln!("i3cm-drone: filters {}, worker {}, {} runner(s)", a.filters.join(", "), wk.name(), a.runners.len()),
     }
 
     // Against the core only: there a poor result goes on to the next rung.
@@ -865,6 +923,10 @@ fn main() {
     eprintln!("i3cm-drone: done: {}", serde_json::to_string(&*s).unwrap());
     // A stop (refusal for every object, rights refused on many, a sink that
     // cannot write) is not a normal end; nor is a filter of listed objects.
+    // A stage dms refuses is a setup error, like an invalid flag.
+    if core::BAD_SETUP.load(Ordering::Relaxed) {
+        std::process::exit(2);
+    }
     let code = exit_code(stop.load(Ordering::Relaxed));
     if code != 0 {
         std::process::exit(code);
@@ -980,6 +1042,60 @@ mod tests {
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"filters": ["x:y"], "worker": "text"}}));
         assert_eq!((a.mode.as_str(), a.worker.as_str()), ("", "text"));
+    }
+
+    #[test]
+    fn the_core_mode_takes_the_ordered_list() {
+        let me = json!({"config": {"filters": ["dms:needsMdDoclingAfter", "@dms:needsMdDoclingBacklog"], "worker": "docling"}});
+        let mut a = defaults();
+        apply_drone_config(&mut a, &me);
+        assert_eq!(a.filters, ["@dms:needsMdDoclingAfter", "@dms:needsMdDoclingBacklog"]);
+        assert_eq!(a.filter, "@dms:needsMdDoclingAfter");
+        // a flag beats the configuration
+        let mut a = defaults();
+        a.filters = vec!["@dms:needsMdDocling".into()];
+        a.filter = a.filters[0].clone();
+        apply_drone_config(&mut a, &me);
+        assert_eq!(a.filters, ["@dms:needsMdDocling"]);
+        // the job mode keeps to the first
+        let me = json!({"config": {"filters": ["mail:a", "mail:b"], "worker": "w", "settings": {"mode": "job"}}});
+        let mut a = defaults();
+        apply_drone_config(&mut a, &me);
+        assert_eq!((a.filter.as_str(), a.filters.len()), ("@mail:a", 1));
+        // the manifest's docling kind
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"config": manifest["drones"]["docling"]["droneConfig"]}));
+        assert_eq!(a.filters, ["@dms:needsMdDocling", "@dms:needsMdDoclingAfter", "@dms:needsMdDoclingBacklog"]);
+        assert_eq!(a.worker, "docling");
+        assert!(manifest["drones"].get("ocrmypdf").is_none());
+        assert_eq!(manifest["drones"]["textlayer"]["droneConfig"]["filters"], json!(["dms:needsMdTextLayer"]));
+        // each filter once
+        assert!(core::check_filters(&a.filters).is_ok());
+        a.filters.push("dms:needsMdDocling".into());
+        assert!(core::check_filters(&a.filters).is_err());
+    }
+
+    #[test]
+    fn the_fingerprint_covers_the_whole_list() {
+        let me = json!({"profiles": ["dms:renderer"]});
+        let (a, b) = ("@dms:a".to_string(), "@dms:b".to_string());
+        let ab = ladder_fingerprint(&[a.clone(), b.clone()], "docling", Some(&me)).unwrap();
+        let ba = ladder_fingerprint(&[b.clone(), a.clone()], "docling", Some(&me)).unwrap();
+        assert_ne!(ab, ba);
+        let d = std::env::temp_dir().join(format!("drone-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for f in [&a, &b] {
+            let s = skip::SkipList::open(&d, f, "docling", Some(&ab));
+            s.add("frozen1", skip::Reason::Frozen);
+            s.add("key1", skip::Reason::KeyTaken);
+        }
+        for f in [&a, &b] {
+            let s = skip::SkipList::open(&d, f, "docling", Some(&ba));
+            assert_eq!((s.reason("frozen1"), s.reason("key1")), (None, Some(skip::Reason::KeyTaken)), "{f}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

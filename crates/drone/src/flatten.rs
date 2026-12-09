@@ -201,6 +201,34 @@ pub fn onto_white(input: &Path, ext: &str, out_dir: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// A PNG copy of a single-page image (`in.png` in `out_dir`), for a tool
+/// that does not read the image's own type. The header is read first and the
+/// decoder runs with the limits above. Fails for a TIFF of more than one
+/// page, an animation, an image above the limits and anything not decoded
+/// here (JPEG among them: the decoder is not built in).
+pub fn to_png(input: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    let (w, h) = reader(input).ok_or("not readable")?.into_dimensions().map_err(|e| format!("not decoded: {e}"))?;
+    if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS {
+        return Err(format!("{w}x{h} pixels, beyond the limit"));
+    }
+    let r = reader(input).ok_or("not readable")?;
+    let format = r.format().ok_or("unknown format")?;
+    if format == ImageFormat::Tiff && !single_page(input) {
+        return Err("a TIFF of more than one page".into());
+    }
+    if animated(input, format) {
+        return Err("more than one frame".into());
+    }
+    let ppm = pixels_per_metre(input, format);
+    let img = r.decode().map_err(|e| format!("not decoded: {e}"))?;
+    let rgb = flatten(&img).unwrap_or_else(|| img.to_rgb8());
+    drop(img);
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("work directory: {e}"))?;
+    let out = out_dir.join("in.png");
+    write_png(&out, &rgb, ppm).ok_or("PNG not written")?;
+    Ok(out)
+}
+
 /// Whether a GIF, WebP or PNG holds more than one frame (an unreadable one
 /// counts as animated: it is left alone).
 fn animated(input: &Path, format: ImageFormat) -> bool {
