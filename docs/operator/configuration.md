@@ -27,7 +27,7 @@ status, attempts) from the account's free settings (see
 | `--queue FILE` | — | a JSONL queue of local files; selects the files mode |
 | `--out DIR` | required | work directory and results; `<out>/work` holds downloads, `<out>/journal` the SMTP journal |
 | `--token-file FILE` | — | the drone's token; mode 600 or 400 (group and others no access) |
-| `--filter @ns:name` | first of `filters` in `base:DroneConfig` (read only when a flag is missing); `@dms:needsUnpack` in unpack mode | the named filter to lock from |
+| `--filter @ns:name` | `filters` in `base:DroneConfig` (read only when a flag is missing): the core mode takes the whole list, the job and unpack modes the first; `@dms:needsUnpack` in unpack mode | repeatable: the named filters to lock from, in their order of priority (core mode; each at most once); the job and unpack modes take the first |
 | `--worker W` | `worker` in `base:DroneConfig` (read only when a flag is missing); `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `wasm:PKG.tar.gz`, `worker:NAME` |
 | `--runner HOST:PORT,HOST:PORT` | — (repeatable) | port A and port B of one runner; one thread per runner. Required for workers that run tools |
 | `--max-minutes N` | unlimited | run time from the start of the process, start-up included; `N ≥ 0` |
@@ -110,7 +110,7 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 | Code | Meaning |
 |---|---|
 | 0 | normal end (queue done, `--objects` done, `--max-minutes` passed) |
-| 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline |
+| 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline; a filter named twice; in the core mode a stage dms refuses (`dms.bad_stage`) |
 | 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
 | 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>-<hash>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |

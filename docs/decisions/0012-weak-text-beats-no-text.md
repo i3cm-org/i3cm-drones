@@ -20,6 +20,11 @@ there is no next rung: a `poor` result without text leaves the document unsearch
    with fewer words per page than a share (default 0.333) of the median of the drone's last 200
    `ok` results becomes `poor`. The share 0.333 and the window of 200 are starting values.
 
+Note (2026-12-09): with dms 0.5 there is no OCR rung, so "ocrmypdf for images" no longer
+applies. A `poor` result carries its text where dms keeps it: the text layer, convert, text, and
+docling on a record without text. On docling's pass after an earlier stage only `ok` carries text,
+and `poor` never carries images.
+
 ## Alternatives considered
 
 - **Drop poor text everywhere:** documents that no tool reads well would stay without any text.

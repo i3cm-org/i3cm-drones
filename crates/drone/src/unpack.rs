@@ -15,7 +15,7 @@
 //!   unpacked (`partial`, or `dms.outermost_in_progress` before any part was
 //!   sent), the lock goes back without a report;
 //! * the done op (`dms:finishUnpack {id, outcome, tool, toolVersion, total,
-//!   note?, md?, mdplain?}`) releases the lock. `ok`, and `skipped` after
+//!   note?, md?}`, never `mdplain`: dms cuts it from `md`) releases the lock. `ok`, and `skipped` after
 //!   entries were read, carry the table of contents as `md`.
 //!
 //! Uploads that no op took are deleted (core 0.11.1). An archive with parts
@@ -150,7 +150,6 @@ fn done_body(id: &str, r: &Report, ids: &BTreeMap<String, String>) -> Value {
     }
     if outcome == "ok" || (outcome == "skipped" && !r.entries.is_empty()) {
         let md = crate::container::toc(r, &|name| ids.get(name).cloned());
-        b["mdplain"] = json!(i3cm_text::to_mdplain(&md));
         b["md"] = json!(md);
     }
     b
@@ -431,7 +430,6 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
         eprintln!("unpack: {}: {} refused with the table of contents: {}", job.object, cfg.done_op, res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default());
         if let Some(o) = body.as_object_mut() {
             o.remove("md");
-            o.remove("mdplain");
         }
         res = finish(&body, "2");
     }
@@ -727,7 +725,7 @@ mod tests {
         assert_eq!(fin[0]["total"], 3);
         let md = fin[0]["md"].as_str().unwrap();
         assert!(md.contains("| \\.\\./b\\.txt (as \\_/b\\.txt) | 1 B |") && md.contains("`p3`"), "{md}");
-        assert!(fin[0]["mdplain"].as_str().is_some());
+        assert!(fin[0].get("mdplain").is_none(), "dms cuts mdplain itself");
         // Parts op holds the lock, the finish releases it.
         let log = m.log();
         assert!(log.iter().filter(|l| l.contains("/ops/addParts")).all(|l| l.contains("lock=lk") && l.contains("release= ")), "{log:?}");
