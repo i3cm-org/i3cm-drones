@@ -141,8 +141,9 @@ Only IMAPS with certificate check is supported; an entry with `"tls": false` is 
 * **Special folders** go to mail under fixed names in `folder`, whatever the server calls them:
   1. by their attribute (RFC 6154): `\Trash` → `Trash`, `\Drafts` → `Drafts`, `\Junk` → `Junk`;
   2. without one, only by these names (case ignored): Trash, Deleted Items, Gelöschte Elemente,
-     Papierkorb → `Trash`; Drafts, Entwürfe → `Drafts`; Junk, Spam, Junk-E-Mail → `Junk`. Any
-     other folder keeps the server's name;
+     Papierkorb → `Trash`; Junk, Spam, Junk-E-Mail → `Junk`, at any depth; Drafts, Entwürfe →
+     `Drafts` only at the top or right below INBOX (`INBOX/Drafts`), so `Projects/Drafts` keeps
+     its name. Any other folder keeps the server's name;
   3. folders below a special folder keep their path under the fixed name (`Junk/Old`); a special
      folder below another folder (`INBOX/Spam`) becomes the fixed name as a whole (`Junk`).
 
@@ -150,7 +151,9 @@ Only IMAPS with certificate check is supported; an entry with `"tls": false` is 
 * **Which special folders `--folders all` takes:** junk and drafts (and what lies below them)
   are imported; trash and what lies below it is left out unless `--include-trash`. `--skip-junk`
   leaves junk out for this mailbox. Folders named with `--folder` are imported as asked, under
-  their fixed name.
+  their fixed name, `--skip-junk` or not. The importer lists the folders to learn their
+  attributes; if that fails with `--folder`, it says so and goes by the names alone (with
+  `--folders all` it stops).
 * **State and keys** stay at the server's folder names; only `folder` in the body sent to mail
   changes. Renaming a folder on the server starts it again under the new name.
 * **Per folder** the state keeps UIDVALIDITY and every UID handled. When UIDVALIDITY changes, the

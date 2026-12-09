@@ -490,13 +490,17 @@ struct Listed {
 /// The name a folder goes to mail under: a special folder and everything
 /// below it under the fixed name (`INBOX/Spam` → `Junk`, `Junk/Alt` →
 /// `Junk/Alt`), any other folder under the server's name. A level is special
-/// by its own attribute, or, without one, by its name; the outermost special
-/// level counts.
+/// by its own attribute (at any depth), or, without one, by its name; the
+/// outermost special level counts. By name, trash and junk count at any
+/// depth, drafts only at the top or right below INBOX (`Projects/Drafts`
+/// may be anything).
 fn mail_folder(name: &str, listed: &[Listed]) -> (String, Option<Special>) {
     let levels: Vec<&str> = name.split('/').collect();
     for k in 1..=levels.len() {
         let path = levels[..k].join("/");
-        let special = listed.iter().find(|l| l.name == path).and_then(|l| l.special).or_else(|| Special::of_name(levels[k - 1]));
+        let top = k == 1 || (k == 2 && levels[0].eq_ignore_ascii_case("INBOX"));
+        let by_name = Special::of_name(levels[k - 1]).filter(|s| *s != Special::Drafts || top);
+        let special = listed.iter().find(|l| l.name == path).and_then(|l| l.special).or(by_name);
         if let Some(s) = special {
             let rest = &levels[k..];
             return (if rest.is_empty() { s.name().to_string() } else { format!("{}/{}", s.name(), rest.join("/")) }, Some(s));
@@ -1167,6 +1171,19 @@ mod tests {
         assert_eq!(mail_folder("Papierkorb/Alt", &listed), ("Trash/Alt".to_string(), Some(Special::Trash)));
         assert_eq!(mail_folder("Gelöschte Elemente", &[]).0, "Trash");
         assert_eq!(mail_folder("Entwürfe", &[]).0, "Drafts");
+        // drafts by name only at the top or right below INBOX; trash and junk at any depth
+        assert_eq!(mail_folder("INBOX/Drafts", &[]).0, "Drafts");
+        assert_eq!(folder_name("INBOX.Entw&APw-rfe", Some(".")), "INBOX/Entwürfe");
+        assert_eq!(mail_folder("INBOX/Entwürfe", &[]).0, "Drafts");
+        assert_eq!(mail_folder("inbox/Drafts/Alt", &[]).0, "Drafts/Alt");
+        assert_eq!(mail_folder("Projekte/Entwürfe", &[]), ("Projekte/Entwürfe".to_string(), None));
+        assert_eq!(mail_folder("INBOX/Projekte/Drafts", &[]).0, "INBOX/Projekte/Drafts");
+        assert_eq!(mail_folder("Projekte/Alt/Papierkorb", &[]).0, "Trash");
+        assert_eq!(mail_folder("Projekte/Spam/2024", &[]).0, "Junk/2024");
+        // with the attribute at any depth
+        let deep = [l("Projekte", None), l("Projekte/Entwürfe", Some(Special::Drafts))];
+        assert_eq!(mail_folder("Projekte/Entwürfe", &deep).0, "Drafts");
+        assert_eq!(mails(&plan_all(&deep, false, false)), [("Projekte", "Projekte"), ("Projekte/Entwürfe", "Drafts")]);
         // names outside the list stay
         for n in ["Rechnungen", "INBOX/Spamfilter", "Deleted", "Gesendet", "INBOX"] {
             assert_eq!(mail_folder(n, &[]), (n.to_string(), None), "{n}");
@@ -1184,6 +1201,16 @@ mod tests {
         assert_eq!(mails(&plan_all(&listed, false, true)), [("INBOX", "INBOX"), ("Entwürfe", "Drafts")]);
         let a = parse_args(&["--state", "s", "--secrets", "x", "--dry-run", "--mailboxes", "m", "--mailbox", "n", "--folders", "all", "--skip-junk"].map(String::from)).unwrap();
         assert!(a.skip_junk && a.all_folders && !a.include_trash);
+        // a folder named with --folder is fetched all the same
+        assert_eq!(mails(&plan_named(&["Spam-Ordner".into(), "Junk".into()], &listed)), [("Spam-Ordner", "Junk"), ("Junk", "Junk")]);
+    }
+
+    #[test]
+    fn named_folders_go_by_their_names_when_list_fails() {
+        // no LIST: no attributes, the names alone
+        let p = plan_named(&["INBOX".into(), "Spam-Ordner".into(), "INBOX/Spam".into(), "Entwürfe".into(), "Projekte/Entwürfe".into()], &[]);
+        assert_eq!(mails(&p), [("INBOX", "INBOX"), ("Spam-Ordner", "Spam-Ordner"), ("INBOX/Spam", "Junk"), ("Entwürfe", "Drafts"), ("Projekte/Entwürfe", "Projekte/Entwürfe")]);
+        assert!(p.iter().all(|p| p.raw == p.name));
     }
 
     #[test]

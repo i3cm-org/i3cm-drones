@@ -233,7 +233,7 @@ step has an idempotency key from the job, its lock and the step.
 | Outcome | When | What the drone does |
 |---|---|---|
 | done | the done operation succeeded, or the fail operation answered 409 with the module's own id (closed before, after a lost answer) | next job |
-| closed already | the input or the done operation answered with an id in `--closed-id`; with one set, also `object.not_found` from the input operation that names the job itself or no object (the module deleted the job after a success) | no fail operation, lock released, one log line with the job and the id; counts as done |
+| closed already | the input or the done operation answered with an id in `--closed-id`; with one set, also `object.not_found` from the input operation whose `params.id` (or `params.object`) is the job itself (the module deleted the job after a success); a bare `object.not_found` stays a failure | no fail operation, lock released, one log line with the job and the id; counts as done; the job rests for 10 minutes (in memory), so a filter that still offers it is not taken at once |
 | failed | the worker, the executor or a module refusal (4xx) of the input or done operation failed the job | fail operation with `status: "failed"` |
 | retry | `send.transient`, an id in `--retry-ids`, a TNEF extraction that crashed, `ticket.invalid` on the done operation for the second time in a row (`drone.ticket_invalid`; the job is also listed) | fail operation with `status: "retry"`; the job stays in the filter; 10 s pause |
 | left alone | TNEF: the job's object is frozen (read before the input, or `object.frozen` on the done operation) | lock released, no extraction, no upload, no operation; the object is listed |
@@ -247,12 +247,16 @@ blob), `drone.refused` (a refusal without id), `worker.failed` (verdict `failed`
 host's ids (see [workers.md](workers.md#limits-in-a-drone)).
 
 Without `--closed-id` such answers are module refusals like any other and go to the fail
-operation, so modules that do not use the setting see no change. `object.not_found` for an
+operation, so modules that do not use the setting see no change. `closedIds`, like `retryIds`,
+comes from the drone's entry only when the drone reads it: with `--filter`, `--worker`,
+`--input-op`, `--done-op` and `--mode` all given as flags it does not, and the flags must name the
+ids as well. `object.not_found` for an
 input (reading its content) always stays the job's failure.
 
 **Warnings.** When the done or the fail operation answers with `warnings` (for example mail's
 `mail.cannot_freeze` on `addTnefParts` or `failTnef`), each is logged in one line with the job and
-the operation. Nothing is repeated and the outcome stays: done, or the reported failure.
+the operation (control characters replaced, at most 20 per answer, then one line with the number
+left out). Nothing is repeated and the outcome stays: done, or the reported failure.
 
 **Frozen inputs.** The skip list and `--work-on-frozen` look at the job's own object only, never
 at its inputs: inputs are only read, and a frozen input is read like any other.
