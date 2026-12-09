@@ -22,6 +22,15 @@
 //! frozen, every entry for frozen objects goes. Deleting the file empties
 //! the list.
 //!
+//! The file carries a format number ([`FORMAT`]): since the module's work
+//! lists hand out records instead of documents, entries are ids of records.
+//! A file without it, or with another one, loses all its entries at start.
+//!
+//! Some reasons only let an object rest for a few minutes, in memory
+//! ([`Reason::rests`]): its lock is freed as for a listed object, but it
+//! does not count as listed for the halt, and a window with resting objects
+//! starts the count of full windows again.
+//!
 //! A filter that hands out a full window ([`MAX_LOCKS`] locks) of listed
 //! objects only, three rounds in a row, gives the drone no work at all: it
 //! ends with exit code [`HALTED`]. Fewer listed locks are simply no work.
@@ -49,6 +58,12 @@ const MAX_ENTRIES: usize = 10_000;
 
 const DAY: u64 = 24 * 3600;
 const PASSING: u64 = 4 * 3600;
+/// How long a resting object is passed over.
+pub const REST: u64 = 600;
+
+/// The format of the file: entries are ids of records (a file without it
+/// holds ids of documents and loses its entries at start).
+pub const FORMAT: u32 = 2;
 
 /// Set when a drone halts on its skip list: the process ends with [`HALTED`].
 pub static HALT: AtomicBool = AtomicBool::new(false);
@@ -64,14 +79,35 @@ pub enum Reason {
     TicketInvalid,
     /// The render's key stays taken (`idempotency.conflict` twice).
     KeyTaken,
+    /// The record's document is gone or cannot be read.
+    DocumentUnreadable,
+    /// The downloaded content did not match its hash, three times in a row.
+    HashMismatch,
+    /// The module still clears old parts of the archive (`dms.unpack_stale`):
+    /// resting, in memory only.
+    Stale,
+    /// Someone else holds the document (`lock.held` on an op under the
+    /// record's lock): resting, in memory only.
+    LockHeld,
 }
 
 impl Reason {
     fn life(self) -> u64 {
         match self {
-            Reason::Frozen | Reason::NoDerive => DAY,
-            Reason::TicketInvalid | Reason::KeyTaken => PASSING,
+            Reason::Frozen | Reason::NoDerive | Reason::DocumentUnreadable => DAY,
+            Reason::TicketInvalid | Reason::KeyTaken | Reason::HashMismatch => PASSING,
+            Reason::Stale | Reason::LockHeld => REST,
         }
+    }
+
+    /// Kept in memory only, never in the file.
+    pub fn in_memory(self) -> bool {
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld)
+    }
+
+    /// A short rest, not a listing: it does not count for the halt.
+    pub fn rests(self) -> bool {
+        matches!(self, Reason::Stale | Reason::LockHeld)
     }
 
     /// For the log line of a halt.
@@ -81,6 +117,10 @@ impl Reason {
             Reason::NoDerive => "texts refused on frozen objects (the profile probably lacks derive)",
             Reason::TicketInvalid => "ticket.invalid twice",
             Reason::KeyTaken => "render key taken",
+            Reason::DocumentUnreadable => "document deleted or not readable",
+            Reason::HashMismatch => "content hash differs",
+            Reason::Stale => "old parts still to be cleared (resting)",
+            Reason::LockHeld => "document locked by someone else (resting)",
         }
     }
 }
@@ -93,6 +133,8 @@ struct Entry {
 
 #[derive(Default, Serialize, Deserialize)]
 struct File {
+    #[serde(default)]
+    format: u32,
     fingerprint: String,
     entries: BTreeMap<String, Entry>,
 }
@@ -186,14 +228,18 @@ impl SkipList {
                     if fingerprint.is_none() {
                         kept = Some(f.fingerprint.clone());
                     }
+                    let old = f.format != FORMAT;
+                    if old && !f.entries.is_empty() {
+                        eprintln!("skip list {}: written by an earlier build (entries name documents, not records); {} entries dropped", path.display(), f.entries.len());
+                    }
                     let t = now();
                     for (id, e) in f.entries {
-                        if t.saturating_sub(e.at) >= e.reason.life() || e.reason == Reason::NoDerive || (!same && e.reason == Reason::Frozen) {
+                        if old || t.saturating_sub(e.at) >= e.reason.life() || e.reason.in_memory() || (!same && e.reason == Reason::Frozen) {
                             continue;
                         }
                         entries.insert(id, e);
                     }
-                    if !same {
+                    if !same && !old {
                         eprintln!("skip list {}: the setup changed; entries for frozen objects dropped", path.display());
                     }
                 }
@@ -228,6 +274,36 @@ impl SkipList {
         }
     }
 
+    /// The probe at start for a list of records: reads one record listed as
+    /// frozen, then the document it names (`documentId`); when that is no
+    /// longer frozen (or gone), every entry for frozen objects goes. A
+    /// listed id that names no document loses its entry. Two requests at
+    /// most.
+    pub fn probe_records(&self, client: &Client) {
+        let one = self.entries.lock().unwrap().iter().find(|(_, e)| e.reason == Reason::Frozen).map(|(id, _)| id.clone());
+        let Some(id) = one else { return };
+        let doc = match client.get(&format!("/v1/objects/{id}")) {
+            Ok(r) => crate::record::document_id(&r.body),
+            Err(e) if e.error_id() == "object.not_found" => None,
+            Err(_) => return,
+        };
+        let Some(doc) = doc else {
+            self.entries.lock().unwrap().remove(&id);
+            eprintln!("skip list: {id} names no document; its entry dropped");
+            self.save();
+            return;
+        };
+        let gone = match client.get(&format!("/v1/objects/{doc}")) {
+            Ok(r) => r.body["frozen"].as_bool() == Some(false),
+            Err(e) => e.error_id() == "object.not_found",
+        };
+        if gone {
+            self.entries.lock().unwrap().retain(|_, e| e.reason != Reason::Frozen);
+            eprintln!("skip list: the document {doc} of {id} is no longer frozen; entries for frozen objects dropped");
+            self.save();
+        }
+    }
+
     /// The reason an object is listed for, if it is (and not expired).
     pub fn reason(&self, id: &str) -> Option<Reason> {
         let mut m = self.entries.lock().unwrap();
@@ -252,7 +328,7 @@ impl SkipList {
             }
         }
         eprintln!("skip list: {id} listed ({})", reason.hint());
-        if reason != Reason::NoDerive {
+        if !reason.in_memory() {
             self.save();
         }
     }
@@ -296,8 +372,9 @@ impl SkipList {
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let f = File {
+            format: FORMAT,
             fingerprint: self.fingerprint.clone(),
-            entries: self.entries.lock().unwrap().iter().filter(|(_, e)| e.reason != Reason::NoDerive).map(|(k, e)| (k.clone(), *e)).collect(),
+            entries: self.entries.lock().unwrap().iter().filter(|(_, e)| !e.reason.in_memory()).map(|(k, e)| (k.clone(), *e)).collect(),
         };
         let tmp = path.with_extension("json.tmp");
         let ok = std::fs::write(&tmp, serde_json::to_vec(&f).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, path));
@@ -403,7 +480,7 @@ mod tests {
         // a file under the older name is taken over once; frozen entries go
         let old = d.join(old_file_name("@dms:x"));
         let at = now();
-        std::fs::write(&old, format!(r#"{{"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"f":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
+        std::fs::write(&old, format!(r#"{{"format":2,"fingerprint":"fp","entries":{{"k":{{"reason":"key_taken","at":{at}}},"f":{{"reason":"frozen","at":{at}}}}}}}"#)).unwrap();
         let s = SkipList::open(&d, "@dms:x", "w", Some("fp"));
         assert_eq!((s.reason("k"), s.reason("f")), (Some(Reason::KeyTaken), None));
         assert!(old.exists() && d.join(file_name("@dms:x", "w")).exists(), "the old file stays");
@@ -458,6 +535,55 @@ mod tests {
         m.answer("GET /v1/objects/p2", 404, r#"{"error_id":"object.not_found"}"#, false);
         s.probe(&c, false);
         assert_eq!((s.reason("p1"), s.reason("p2"), s.reason("p3")), (None, None, Some(Reason::TicketInvalid)));
+    }
+
+    #[test]
+    fn a_file_without_the_format_loses_its_entries_and_resting_stays_in_memory() {
+        let d = dir("format");
+        let (f, w) = ("@dms:needsUnpack", "unpack");
+        let file = d.join(file_name(f, w));
+        let at = now();
+        std::fs::write(&file, format!(r#"{{"fingerprint":"fp","entries":{{"a1":{{"reason":"frozen","at":{at}}},"a2":{{"reason":"ticket_invalid","at":{at}}}}}}}"#)).unwrap();
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        assert_eq!(s.len(), 0, "ids of an earlier build name documents");
+        assert!(std::fs::read_to_string(&file).unwrap().contains(r#""format":2"#));
+        s.add("u1", Reason::Stale);
+        s.add("u2", Reason::LockHeld);
+        s.add("u3", Reason::HashMismatch);
+        s.add("u4", Reason::DocumentUnreadable);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("u1") && !text.contains("u2") && text.contains("u3") && text.contains("u4"), "{text}");
+        let s = SkipList::open(&d, f, w, Some("fp"));
+        assert_eq!((s.reason("u1"), s.reason("u3"), s.reason("u4")), (None, Some(Reason::HashMismatch), Some(Reason::DocumentUnreadable)));
+        assert!(Reason::Stale.rests() && Reason::LockHeld.rests() && !Reason::HashMismatch.rests());
+        let m = SkipList::in_memory();
+        m.entries.lock().unwrap().insert("r".into(), Entry { reason: Reason::Stale, at: now() - REST });
+        assert_eq!(m.reason("r"), None, "a rest ends after ten minutes");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_probe_of_records_reads_the_document() {
+        use i3cm_core_client::mock::Mock;
+        let m = Mock::start();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = std::time::Duration::ZERO;
+        m.answer("GET /v1/objects/pr1", 200, r#"{"id":"pr1","parts":[{"type":"dms:UnpackRecord","attributes":{"documentId":"pa1"}}]}"#, false);
+        m.freeze("pa1");
+        let s = SkipList::in_memory();
+        s.add("pr1", Reason::Frozen);
+        s.probe_records(&c);
+        assert_eq!(s.reason("pr1"), Some(Reason::Frozen), "still frozen: kept");
+        assert!(m.log().iter().any(|l| l.starts_with("GET /v1/objects/pa1 ")), "the document is read: {:?}", m.log());
+        m.unfreeze("pa1");
+        s.probe_records(&c);
+        assert_eq!(s.reason("pr1"), None);
+        // an entry that names no record of a document goes by itself
+        m.answer("GET /v1/objects/pr2", 200, r#"{"id":"pr2","frozen":true}"#, false);
+        s.add("pr2", Reason::Frozen);
+        s.add("pr3", Reason::KeyTaken);
+        s.probe_records(&c);
+        assert_eq!((s.reason("pr2"), s.reason("pr3")), (None, Some(Reason::KeyTaken)));
     }
 
     #[test]
