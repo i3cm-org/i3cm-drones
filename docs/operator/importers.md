@@ -136,15 +136,31 @@ Only IMAPS with certificate check is supported; an entry with `"tls": false` is 
 ### What is imported
 
 * **Folders:** `--folder` (repeatable, default `INBOX`), or `--folders all`: every selectable
-  folder, INBOX first, then by name. Folders the server marks as trash or junk, folders below
-  them, and folders named Trash, Papierkorb, Spam, Junk, Junk-E-Mail, Deleted Items or Gelöschte
-  Elemente are left out unless `--include-trash`. Folder names are decoded from IMAP's modified
-  UTF-7, the separator becomes `/`.
+  folder, INBOX first, then by name. Folder names are decoded from IMAP's modified UTF-7, the
+  separator becomes `/`.
+* **Special folders** go to mail under fixed names in `folder`, whatever the server calls them:
+  1. by their attribute (RFC 6154): `\Trash` → `Trash`, `\Drafts` → `Drafts`, `\Junk` → `Junk`;
+  2. without one, only by these names (case ignored): Trash, Deleted Items, Gelöschte Elemente,
+     Papierkorb → `Trash`; Junk, Spam, Junk-E-Mail → `Junk`, at any depth; Drafts, Entwürfe →
+     `Drafts` only at the top or right below INBOX (`INBOX/Drafts`), so `Projects/Drafts` keeps
+     its name. Any other folder keeps the server's name;
+  3. folders below a special folder keep their path under the fixed name (`Junk/Old`); a special
+     folder below another folder (`INBOX/Spam`) becomes the fixed name as a whole (`Junk`).
+
+  mail leaves mails in `Trash`, `Drafts` and `Junk` unfrozen.
+* **Which special folders `--folders all` takes:** junk and drafts (and what lies below them)
+  are imported; trash and what lies below it is left out unless `--include-trash`. `--skip-junk`
+  leaves junk out for this mailbox. Folders named with `--folder` are imported as asked, under
+  their fixed name, `--skip-junk` or not. The importer lists the folders to learn their
+  attributes; if that fails with `--folder`, it says so and goes by the names alone (with
+  `--folders all` it stops).
+* **State and keys** stay at the server's folder names; only `folder` in the body sent to mail
+  changes. Renaming a folder on the server starts it again under the new name.
 * **Per folder** the state keeps UIDVALIDITY and every UID handled. When UIDVALIDITY changes, the
   folder starts again. Deferred messages are tried again on every run, failed ones within the
   upload limit.
 * **Fetching:** groups of at most `--batch` (20) messages and 64 MiB.
-* **Key** per message: `i3cm-imap`, `v3`, target, mailbox, folder, UIDVALIDITY, UID.
+* **Key** per message: `i3cm-imap`, `v3`, target, mailbox, folder (the server's name), UIDVALIDITY, UID.
 * **`--new-only`:** the first such run records the highest UID of each folder and takes only
   messages above it, for a standing run next to a mailbox imported only in part.
 

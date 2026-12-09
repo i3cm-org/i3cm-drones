@@ -44,6 +44,20 @@ All notable changes to this project are documented here. The format follows
 - **Manifest:** the `ocrmypdf` kind is gone; the ladder kinds name their suggested
   `droneConfig` (worker and filters).
 
+### Changed
+
+- **IMAP importer: special folders.** Special folders go to mail under fixed names in `folder`:
+  `Trash`, `Drafts`, `Junk`, by their attribute (RFC 6154) or, without one, by a short list of
+  common names (Trash, Deleted Items, Gelöschte Elemente, Papierkorb; Junk, Spam, Junk-E-Mail; and
+  Drafts, Entwürfe at the top or right below INBOX only). Folders below keep their path under the fixed name (`Junk/Old`); `INBOX/Spam`
+  becomes `Junk`. The state file and the message keys stay at the server's names.
+- **IMAP importer: junk is imported.** `--folders all` now takes junk (and drafts); trash stays
+  out unless `--include-trash`, which no longer concerns junk. New `--skip-junk` leaves junk out
+  for a mailbox. The importer now always lists the folders, also with `--folder`.
+- **Manifest:** `archive-pdf` needs the profiles `mail:archiverRead` and `mail:archiverWrite`
+  (was `mail:archiver`) and carries its setup with mail's archive tasks in `droneConfig` (worker, filters and the new
+  `settings`).
+
 ### Added
 
 - The chain of archives reads the counts from the records of the archives above (reference end
@@ -74,6 +88,14 @@ All notable changes to this project are documented here. The format follows
 - A refusal of `dms:render` without a way of its own, a record that cannot be prepared, and a record
   without `_version` rest for 10 minutes; three refusals in a row list the record for a day.
 - `poor` never carries images; the note is redacted; on a stop every held lock is freed.
+- Job mode: `--closed-id ID` (repeatable; `closedIds` in the drone's settings): refusals of the
+  input or done operation that say the job is closed already. No fail operation, the lock is
+  freed, one log line, the job counts as done and rests for 10 minutes; with one set,
+  `object.not_found` naming the job itself at the input operation too. Without the setting
+  nothing changes.
+- Job mode: warnings in the answer of the done or fail operation (for example
+  `mail.cannot_freeze`) are logged, one line each (control characters replaced, at most 20); they
+  never change the outcome.
 
 ## [0.2.0] - 2026-12-08
 

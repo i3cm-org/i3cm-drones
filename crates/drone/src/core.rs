@@ -2254,6 +2254,7 @@ mod tests {
 
     #[test]
     fn full_windows() {
+        let _halt = crate::skip::halt_guard();
         let ids = |p: &str, n: usize| -> Vec<String> { (0..n).map(|i| format!("{p}{i}")).collect() };
         let list = |src: &CoreSource, lane: usize, ids: &[String]| ids.iter().for_each(|id| src.ladder().skip(lane).add(id, Reason::KeyTaken));
         // the first filter, 50 listed three times: halt

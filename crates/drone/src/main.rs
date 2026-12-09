@@ -47,7 +47,9 @@
 //!                   word for success (done), --events-filter the filter that wakes it
 //!                   (default --filter), --attempts-attr A --max-attempts N a retry at the
 //!                   limit as failed, --echo-sha256 the first input's sha256 back with the
-//!                   done op, --retry-ids ID,ID refusals reported as retry; the worker
+//!                   done op, --retry-ids ID,ID refusals reported as retry, --closed-id ID
+//!                   (repeatable) refusals that say the job is closed already (no report,
+//!                   done; with one set, object.not_found of the job at the input op too); the worker
 //!                   is a component (worker:/wasm:)
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min]
 //!                    [--smtp-connections 4] [--smtp-held 500])
@@ -121,6 +123,7 @@ struct Args {
     max_attempts: u64,
     echo_sha256: bool,
     retry_ids: Vec<String>,
+    closed_ids: Vec<String>,
     secrets: PathBuf,
     smtp_plain_hosts: Vec<String>,
     smtp_rate: u32,
@@ -252,6 +255,7 @@ fn defaults() -> Args {
         max_attempts: 0,
         echo_sha256: false,
         retry_ids: vec![],
+        closed_ids: vec![],
         secrets: PathBuf::new(),
         smtp_plain_hosts: vec![],
         smtp_rate: 30,
@@ -279,8 +283,11 @@ fn defaults() -> Args {
 }
 
 fn parse_args() -> Args {
+    parse_argv(&std::env::args().skip(1).collect::<Vec<_>>())
+}
+
+fn parse_argv(v: &[String]) -> Args {
     let mut a = defaults();
-    let v: Vec<String> = std::env::args().skip(1).collect();
     let mut trusted_file: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < v.len() {
@@ -330,6 +337,7 @@ fn parse_args() -> Args {
             "--secrets" => a.secrets = val.into(),
             "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--retry-ids" => a.retry_ids = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--closed-id" => a.closed_ids.extend(val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
             "--docling-args" => a.docling_args = val.split_whitespace().map(String::from).collect(),
             "--relative-floor" => a.relative_floor = val.parse().ok().filter(|f: &f64| (0.0..1.0).contains(f)).unwrap_or_else(|| die("--relative-floor F (0 ≤ F < 1, 0 = off)")),
             "--median-wpp" => a.median_wpp = Some(val.parse().ok().filter(|m: &f64| *m > 0.0).unwrap_or_else(|| die("--median-wpp N (N > 0)"))),
@@ -582,6 +590,9 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     if a.retry_ids.is_empty() {
         a.retry_ids = setting(cfg, "retryIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
+    if a.closed_ids.is_empty() {
+        a.closed_ids = setting(cfg, "closedIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    }
     for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr")] {
         if field.is_empty() {
             *field = text(key);
@@ -640,20 +651,16 @@ fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
     Some(wk)
 }
 
-/// The job mode: runs until the deadline, then ends.
-fn job_mode(a: &Args) -> ! {
-    let url = a.core.as_deref().unwrap_or_else(|| die("--mode job needs --core"));
-    if a.filter.is_empty() || a.input_op.is_empty() || a.done_op.is_empty() {
-        die("--mode job needs --filter, --input-op and --done-op (or them in the drone's configuration)");
-    }
-    let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
-    let mut cfg = job::JobConfig {
+/// The job mode's settings from the flags (and the drone's configuration).
+fn job_config(a: &Args) -> job::JobConfig {
+    job::JobConfig {
         filter: a.filter.clone(),
         events_filter: a.events_filter.clone(),
         attempts_attr: a.attempts_attr.clone(),
         max_attempts: a.max_attempts,
         echo_sha256: a.echo_sha256,
         retry_ids: a.retry_ids.clone(),
+        closed_ids: a.closed_ids.clone(),
         worker: String::new(),
         input_op: a.input_op.clone(),
         done_op: a.done_op.clone(),
@@ -663,7 +670,17 @@ fn job_mode(a: &Args) -> ! {
         budget: std::time::Duration::from_secs(600),
         skip: Default::default(),
         work_on_frozen: a.work_on_frozen,
-    };
+    }
+}
+
+/// The job mode: runs until the deadline, then ends.
+fn job_mode(a: &Args) -> ! {
+    let url = a.core.as_deref().unwrap_or_else(|| die("--mode job needs --core"));
+    if a.filter.is_empty() || a.input_op.is_empty() || a.done_op.is_empty() {
+        die("--mode job needs --filter, --input-op and --done-op (or them in the drone's configuration)");
+    }
+    let client = i3cm_core_client::Client::from_token_file(url, &a.token_file).unwrap_or_else(|e| die(&format!("token file: {e}")));
+    let mut cfg = job_config(a);
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
     let deadline = run_until();
@@ -1065,6 +1082,42 @@ mod tests {
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"filters": ["x:y"], "worker": "text"}}));
         assert_eq!((a.mode.as_str(), a.worker.as_str()), ("", "text"));
+    }
+
+    #[test]
+    fn closed_ids_repeat_and_split_at_commas() {
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--closed-id", "a.closed", "--closed-id", "b.gone, c.none,", "--retry-ids", "x.busy"].map(String::from).to_vec();
+        let a = parse_argv(&v);
+        assert_eq!(a.closed_ids, ["a.closed", "b.gone", "c.none"]);
+        assert_eq!(a.retry_ids, ["x.busy"]);
+    }
+
+    #[test]
+    fn the_manifest_sets_up_the_archive_pdf_drone() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let d = &m["drones"]["archive-pdf"];
+        assert_eq!(d["profiles"], json!(["mail:archiverRead", "mail:archiverWrite"]));
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"name": "archive-1", "config": d["droneConfig"]}));
+        assert_eq!((a.mode.as_str(), a.filter.as_str(), a.worker.as_str()), ("job", "@mail:readyToArchive", "worker:archive-pdf"));
+        let c = job_config(&a);
+        assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str(), c.fail_op.as_str()), ("mail:needsArchivePdf", "mail:archiveJob", "mail:storeArchivePdf", "mail:failArchivePdf"));
+        assert_eq!((c.done_status.as_str(), c.echo_sha256, c.attempts_attr.as_str()), ("done", true, ""));
+        assert_eq!(c.retry_ids, ["mail.content_changed", "mail.not_frozen"]);
+        assert_eq!(c.closed_ids, ["mail.not_waiting", "mail.no_task"]);
+        assert!(!c.work_on_frozen);
+        // a flag wins over the setting
+        let mut a = defaults();
+        a.closed_ids = vec!["x.closed".into()];
+        apply_drone_config(&mut a, &json!({"config": d["droneConfig"]}));
+        assert_eq!(job_config(&a).closed_ids, ["x.closed"]);
+        // every kind names its profiles; only known fields
+        for (kind, d) in m["drones"].as_object().unwrap() {
+            assert!(d["profiles"].as_array().is_some_and(|p| !p.is_empty()), "{kind}");
+            for k in d.as_object().unwrap().keys() {
+                assert!(["image", "size", "tools", "data", "dataMb", "secrets", "stopGrace", "profiles", "egressDynamic", "droneConfig"].contains(&k.as_str()), "{kind}: {k}");
+            }
+        }
     }
 
     #[test]
