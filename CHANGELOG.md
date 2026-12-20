@@ -12,12 +12,13 @@ All notable changes to this project are documented here. The format follows
   `dms:addParts` names its bytes' bare hex `sha256`, and both operations always carry
   `contentHash` (`sha256:<hex>` from the archive's metadata; required by dms 0.6, optional in
   0.5, which ignores `sha256`). Parts of an earlier run that dms keeps (`kept: true`) count as
-  parts; `replaced` is logged. An answer with `partsMore: true` (dms deleted parts of an earlier
+  parts, and the tickets uploaded for them (which dms does not take) are logged as forgotten;
+  `replaced` is logged. An answer with `partsMore: true` (dms deleted parts of an earlier
   run and took nothing else) repeats the same call under a new key, for `addParts` and for
   `finishUnpack`; the lock is held through the calls and released after the finish's last answer,
   so `finishUnpack` no longer releases it itself. `dms.content_changed` on the finish now also
   gives the lock back without a report; three in a row on a record list it for 4 hours, as for
-  the renderers.
+  the renderers (any settled outcome in between, done, gone or resting, starts the count again).
 - dms 0.5.4: `done: "no_content"` and `dms.not_an_archive` settle the record and let it rest on
   the skip list.
 

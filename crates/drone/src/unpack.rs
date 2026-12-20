@@ -438,18 +438,22 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Re
         }
         match res {
             Ok(reply) => {
-                let mut kept = 0;
+                let mut kept = std::collections::BTreeSet::new();
                 for p in reply.body["parts"].as_array().into_iter().flatten() {
                     if let (Some(path), Some(id)) = (p["path"].as_str(), p["id"].as_str()) {
                         ids.insert(path.into(), id.into());
-                    }
-                    if p["kept"].as_bool() == Some(true) {
-                        kept += 1;
+                        if p["kept"].as_bool() == Some(true) {
+                            kept.insert(path.to_string());
+                        }
                     }
                 }
+                // dms took no bytes for a kept part: its ticket is not ours
+                // to count any more (the pinned client cannot give it back;
+                // it expires in the core).
+                drop_uploads("unpack", &format!("{} kept the part of an earlier run", cfg.parts_op), ups.iter().filter(|(i, _)| kept.contains(&r.entries[*i].name)).map(|(_, u)| u.size));
                 let replaced = reply.body["replaced"].as_u64().unwrap_or(0);
-                if kept > 0 || replaced > 0 {
-                    eprintln!("unpack: {record}: {kept} parts of earlier content kept, {replaced} replaced");
+                if !kept.is_empty() || replaced > 0 {
+                    eprintln!("unpack: {record}: {} parts of earlier content kept, {replaced} replaced", kept.len());
                 }
                 return Ok(Batch::Done);
             }
@@ -590,7 +594,20 @@ pub fn run_one(client: &Client, cfg: &UnpackConfig, work: &Path, job: &Granted) 
     if !mismatch {
         HASH_MISMATCH.clear(&job.object);
     }
+    if settles(&o) {
+        CONTENT_CHANGES.clear(&job.object);
+    }
     o
+}
+
+/// An outcome that ends the work on a record for now (done, failed,
+/// skipped, a retry reported, or resting): `dms.content_changed` in a row
+/// counts again from there. Infrastructure trouble and new content do not.
+fn settles(o: &Outcome) -> bool {
+    match o {
+        Outcome::Infra(m) => m.starts_with(RESTING),
+        _ => true,
+    }
 }
 
 /// Works on one locked record; true with a content that did not match.
@@ -828,9 +845,6 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         return (Outcome::Infra(format!("{RESTING}{}: lock.held", cfg.done_op)), false);
     }
     let outcome = body["outcome"].as_str().unwrap_or("").to_string();
-    if res.is_ok() {
-        CONTENT_CHANGES.clear(record);
-    }
     let o = match res {
         Ok(_) if outcome == "failed" || body["note"].as_str().is_some_and(|n| n.starts_with("drone.")) => Outcome::Failed(body["note"].as_str().unwrap_or("").split([';', ':']).next().unwrap_or("").to_string()),
         Ok(_) => Outcome::Done,
@@ -2177,7 +2191,12 @@ mod tests {
         m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"id":"arc","partsDeleted":50,"partsMore":true}"#);
         m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"id":"arc","partsDeleted":7,"partsMore":true}"#);
         m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"old1","kept":true},{"path":"b.txt","id":"p2"}],"replaced":1}"#);
-        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let (o, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &job()));
+        assert_eq!(o, Outcome::Done);
+        // the kept part's ticket was not taken: forgotten, the other one not
+        let forgotten: Vec<&String> = said.iter().filter(|l| l.contains("ticket forgotten")).collect();
+        assert_eq!(forgotten.len(), 1, "{said:?}");
+        assert!(forgotten[0].contains("kept the part") && forgotten[0].ends_with("; 1 bytes"), "{said:?}");
         let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
         assert_eq!(adds.len(), 3);
         assert!(adds.iter().all(|b| *b == adds[0]), "the same call again");
@@ -2239,6 +2258,31 @@ mod tests {
             assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty() && released(&m, "lk"), "{n}");
             assert_eq!(cfg.skip.reason("rcc"), if n == 3 { Some(Reason::ContentChanging) } else { None }, "{n}");
             let _ = std::fs::remove_dir_all(&w);
+        }
+        // a settled outcome in between starts the count again: done, gone, resting
+        for (status, answer) in [(200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#), (200, r#"{"id":"arc","done":"no_content"}"#), (409, r#"{"error_id":"dms.unpack_stale"}"#)] {
+            let cfg = UnpackConfig { skip: Default::default(), ..cfg.clone() };
+            let changed = |cfg: &UnpackConfig| {
+                let (m, c, _, w) = setup(&z);
+                archive(&m, "rcs", "arc", &z);
+                m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.content_changed"}"#, false);
+                assert!(matches!(run_one(&c, cfg, &w, &grant("rcs")), Outcome::Infra(_)));
+                let _ = std::fs::remove_dir_all(&w);
+            };
+            changed(&cfg);
+            changed(&cfg);
+            let (m, c, _, w) = setup(&z);
+            archive(&m, "rcs", "arc", &z);
+            m.answer("POST /v1/modules/dms/ops/addParts", status, answer, false);
+            let o = run_one(&c, &cfg, &w, &grant("rcs"));
+            assert!(settles(&o), "{answer}: {o:?}");
+            let _ = std::fs::remove_dir_all(&w);
+            let cfg = UnpackConfig { skip: Default::default(), ..cfg.clone() };
+            changed(&cfg);
+            changed(&cfg);
+            assert_eq!(cfg.skip.reason("rcs"), None, "{answer}: counted again from the settled outcome");
+            changed(&cfg);
+            assert_eq!(cfg.skip.reason("rcs"), Some(Reason::ContentChanging), "{answer}");
         }
         let _ = std::fs::remove_dir_all(&work);
     }

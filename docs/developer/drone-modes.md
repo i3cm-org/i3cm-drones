@@ -401,7 +401,8 @@ Per record, under its lock:
    work is on; dms 0.5 takes it as an option). `sha256` of a part is the bare lowercase hex hash of
    its bytes, which the upload was checked against; dms 0.5 ignores it. dms 0.6 keeps a part of an
    earlier run (earlier content of the archive) with the same path and hash (`kept: true`, its id
-   goes into the table of contents) and replaces one with other bytes (`replaced`); both are
+   goes into the table of contents; the ticket uploaded for it was not taken and is logged as
+   forgotten) and replaces one with other bytes (`replaced`); both are
    logged. An answer `{id, partsDeleted, partsMore: true}` deleted up to 50 parts of an earlier run
    and took nothing else: the same call goes again at once, with the same tickets, under a new key,
    until an answer without `partsMore` (at most 400 calls, then the lock goes back). A missing
@@ -410,7 +411,8 @@ Per record, under its lock:
    with a log line each. `version.changed`, `order.retry` and `tenant.busy` are repeated
    under the same lock. New content (`dms.content_changed`, here or on the finish) gives the lock
    back without a report: the new content comes again; three times in a row on the same record
-   list it for 4 hours, as for the renderers.
+   list it for 4 hours, as for the renderers; a settled outcome in between (done, gone, resting)
+   starts the count again.
    An empty list of parts is never sent: an archive without files is finished as `empty`.
    `ticket.invalid` ends the attempt as infrastructure; twice in a row lists the record, on 20
    records in a row the drone stops. `object.frozen` (not given by dms 0.5) lists the record.
