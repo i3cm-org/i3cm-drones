@@ -443,7 +443,7 @@ enum Asked {
 /// An older dms refuses the query (`dms.bad_params`, `param` `ticket`,
 /// nothing written): then, and from then on, every file is uploaded.
 #[allow(clippy::too_many_arguments)]
-fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Asked, End> {
+fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>, asked: &mut Vec<Value>) -> Result<Asked, End> {
     if !cfg.asks.tried() {
         return Ok(Asked::Upload(which.to_vec()));
     }
@@ -462,7 +462,7 @@ fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, w
             })
             .collect();
         let k = idempotency_key(&["unpack", &job.archive, &job.grant.lock, "ask", &n.to_string(), &round.to_string()]);
-        let body = json!({"id": job.archive, "parts": parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "contentHash": hash});
+        let body = json!({"id": job.archive, "parts": &parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "contentHash": hash});
         let res = op_more(client, &cfg.parts_op, &body, &k, &job.grant.lock, false, record);
         match settled(&res) {
             Some(Settled::Gone(why, rest)) => return Err(End::Gone(why, rest)),
@@ -475,17 +475,24 @@ fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, w
         match res {
             Ok(reply) => {
                 cfg.asks.set(true);
+                // Only the paths asked for count; the query entry of each
+                // part confirmed is kept for a later finish (it is asked
+                // for again under that finish's lock).
+                let entries: BTreeMap<&str, &Value> = parts.iter().filter_map(|p| p["path"].as_str().map(|n| (n, p))).collect();
                 let mut answered = std::collections::BTreeSet::new();
                 let mut kept = 0usize;
                 for p in reply.body["parts"].as_array().into_iter().flatten() {
                     let Some(path) = p["path"].as_str() else { continue };
+                    let Some(entry) = entries.get(path) else { continue };
                     if p["needsUpload"].as_bool() == Some(true) {
                         continue;
                     }
                     if let Some(id) = p["id"].as_str() {
-                        ids.insert(path.into(), id.into());
-                        answered.insert(path.to_string());
-                        kept += 1;
+                        if answered.insert(path.to_string()) {
+                            ids.insert(path.into(), id.into());
+                            asked.push((*entry).clone());
+                            kept += 1;
+                        }
                     }
                 }
                 // needsUpload, and (defensively) any file the answer left out
@@ -569,8 +576,8 @@ fn refusal(cfg: &UnpackConfig, record: &str, e: Error) -> Result<Batch, End> {
 /// Asks first (dms 0.6.0-alpha.5), so only the files the archive lacks are
 /// uploaded; nothing is staged before that is known.
 #[allow(clippy::too_many_arguments)]
-fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Batch, End> {
-    let which = match ask(client, cfg, job, hash, r, which, n, ids)? {
+fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>, asked: &mut Vec<Value>) -> Result<Batch, End> {
+    let which = match ask(client, cfg, job, hash, r, which, n, ids, asked)? {
         Asked::Upload(w) => w,
         Asked::Full(d) => return Ok(Batch::Full(d)),
     };
@@ -775,6 +782,9 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     // (A first one whose answer was lost even after repeats counts as not
     // taken; the done op would most likely not get through either.)
     let mut sent = false;
+    // Query entries of parts confirmed in this run: a kept finish carries
+    // them, to ask for them again under its own lock.
+    let mut asked: Vec<Value> = Vec::new();
     // The content's hash as read when the archive was taken: with every
     // call, so new content in between is not taken for the old.
     let hash = archive.hash.clone();
@@ -830,12 +840,15 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         }
         let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
         let mut ids = BTreeMap::new();
+        let mut noted = 0usize;
         for (n, group) in files.chunks(cfg.batch.max(1)).enumerate() {
-            let res = send_batch(client, cfg, &job, &hash, &r, &out, group, n, &mut ids);
+            let res = send_batch(client, cfg, &job, &hash, &r, &out, group, n, &mut ids, &mut asked);
             // Parts made or confirmed (`existing`): the archive has parts now.
-            if !ids.is_empty() && !sent {
+            // The kept finish names the parts confirmed so far.
+            if !ids.is_empty() && (!sent || asked.len() != noted) {
                 sent = true;
-                keep_pending(work, record, &interrupted(&job.archive, Some(&hash), "the drone ended while sending parts"));
+                noted = asked.len();
+                keep_pending(work, record, &with_asked(interrupted(&job.archive, Some(&hash), "the drone ended while sending parts"), &asked));
             }
             match res? {
                 Batch::Done => {}
@@ -981,7 +994,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         None => {}
     }
     if sent && res.is_err() && !permanent(&res) && !closed(&res) {
-        keep_pending(work, record, &body);
+        keep_pending(work, record, &with_asked(body.clone(), &asked));
     } else {
         drop_pending(work, record);
     }
@@ -1069,6 +1082,59 @@ fn interrupted(archive: &str, hash: Option<&str>, why: &str) -> Value {
 
 /// Keeps a finish that did not get through, for the next round: named
 /// after the record, its body names the archive; never a ticket.
+/// Where a kept finish names the parts its run confirmed by a query; never
+/// sent to the module.
+const ASKED: &str = "_asked";
+
+/// A finish to keep, with the parts confirmed by queries in its run.
+fn with_asked(mut body: Value, asked: &[Value]) -> Value {
+    if !asked.is_empty() {
+        body[ASKED] = Value::Array(asked.to_vec());
+    }
+    body
+}
+
+/// How asking again for the confirmed parts of a kept finish went.
+enum Reask {
+    /// All there still, under the new lock: the finish may go.
+    Ok,
+    /// Not so any more (to upload, new content, refused): the kept finish
+    /// goes, the record is unpacked again.
+    Redo(String),
+    /// Passing trouble: try again later.
+    Later(String),
+}
+
+/// Confirmations of a query count only under its lock: before a kept finish
+/// goes under a new lock, its confirmed parts are asked for again (a query
+/// writes nothing).
+fn reask(client: &Client, cfg: &UnpackConfig, record: &str, lock: &str, body: &Value, asked: &[Value]) -> Reask {
+    let archive = body["id"].as_str().unwrap_or("");
+    for (n, chunk) in asked.chunks(50).enumerate() {
+        let q = json!({"id": archive, "parts": chunk, "tool": body["tool"], "toolVersion": body["toolVersion"], "contentHash": body["contentHash"]});
+        let key = idempotency_key(&["unpack", archive, lock, "reask", &n.to_string()]);
+        let res = op_more(client, &cfg.parts_op, &q, &key, lock, false, record);
+        if let Some(s) = settled(&res) {
+            return Reask::Redo(match s {
+                Settled::Gone(why, _) => why,
+                Settled::Stale => "dms.unpack_stale".into(),
+            });
+        }
+        match res {
+            Ok(reply) => {
+                let there: std::collections::BTreeSet<&str> = reply.body["parts"].as_array().into_iter().flatten().filter(|p| p["needsUpload"].as_bool() != Some(true) && p["id"].is_string()).filter_map(|p| p["path"].as_str()).collect();
+                if let Some(missing) = chunk.iter().filter_map(|e| e["path"].as_str()).find(|p| !there.contains(p)) {
+                    return Reask::Redo(format!("{missing} is to upload again"));
+                }
+            }
+            Err(Error::Infra(m)) => return Reask::Later(redact(&m)),
+            Err(e) if PASSING.contains(&e.error_id()) || busy(&e) => return Reask::Later(e.error_id().to_string()),
+            Err(e) => return Reask::Redo(e.error_id().to_string()),
+        }
+    }
+    Reask::Ok
+}
+
 fn keep_pending(work: &Path, record: &str, body: &Value) {
     let d = pending_dir(work);
     let _ = std::fs::create_dir_all(&d);
@@ -1102,10 +1168,11 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
     for f in rd.flatten() {
         let path = f.path();
         let Some(record) = path.file_stem().and_then(|s| s.to_str()).filter(|o| is_id(o)).map(String::from) else { continue };
-        let Ok(body) = std::fs::read_to_string(&path).map_err(|_| ()).and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| ())) else {
+        let Ok(mut body) = std::fs::read_to_string(&path).map_err(|_| ()).and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| ())) else {
             let _ = std::fs::remove_file(&path);
             continue;
         };
+        let asked: Vec<Value> = body.as_object_mut().and_then(|o| o.remove(ASKED)).and_then(|v| v.as_array().cloned()).unwrap_or_default();
         let archive = body["id"].as_str().unwrap_or("").to_string();
         // At most one try per file in a while after one that did not get through.
         if !REPLAY.due(&record, Duration::from_secs(60)) {
@@ -1139,6 +1206,24 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
             }
         };
         let _keeper = Keeper::start(client.clone(), lock.clone(), cfg.ttl);
+        if !asked.is_empty() {
+            match reask(client, cfg, &record, &lock, &body, &asked) {
+                Reask::Ok => {}
+                Reask::Redo(why) => {
+                    REPLAY.clear(&record);
+                    eprintln!("unpack: {record}: kept finish dropped, its confirmed parts do not hold under a new lock ({why}); the record is unpacked again");
+                    release();
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                Reask::Later(why) => {
+                    REPLAY.failed(&record);
+                    eprintln!("unpack: {record}: kept finish waits, asking again for its parts: {why}");
+                    release();
+                    continue;
+                }
+            }
+        }
         let key = idempotency_key(&["unpack", &archive, &lock, "finish", "kept"]);
         let res = op_more(client, &cfg.done_op, &body, &key, &lock, true, &record);
         match settled(&res) {
@@ -2051,6 +2136,95 @@ mod tests {
         assert_eq!(uploads(&m), 1);
         let md = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack")[0]["md"].as_str().unwrap().to_string();
         assert!(md.contains("`old`") && md.contains("`p2`"), "{md}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_kept_finish_names_the_parts_its_queries_confirmed() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"bb")]);
+        let (m, c, cfg, work) = asking(&z);
+        archive(&m, "rka", "arc", &z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"k1","kept":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"b.txt","id":"p2"}]}"#);
+        // the finish does not get through
+        m.answer("POST /v1/modules/dms/ops/finishUnpack", 503, r#"{"error_id":"server.error"}"#, false);
+        let _ = run_one(&c, &cfg, &work, &grant("rka"));
+        let kept_body: Value = serde_json::from_str(&std::fs::read_to_string(kept(&work, "rka")).unwrap()).unwrap();
+        let asked = kept_body[ASKED].as_array().expect("the confirmed parts");
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["path"], "a.txt");
+        assert_eq!(asked[0]["sha256"], sha_hex(b"a"));
+        assert!(asked[0].get("ticket").is_none());
+        // never sent to the module
+        for b in json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack") {
+            assert!(b.get(ASKED).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A kept finish of record `rec` whose run confirmed `a.txt` by a query.
+    fn kept_with_asked(work: &Path, rec: &str) {
+        let body = json!({"id": "arc", "outcome": "ok", "contentHash": "sha256:00", "tool": "t", "toolVersion": "1", "md": "`k1`",
+            ASKED: [{"path": "a.txt", "sha256": sha_hex(b"a"), "size": 1, "mediaType": "text/plain"}]});
+        keep_pending(work, rec, &body);
+    }
+
+    #[test]
+    fn a_kept_finish_asks_again_under_its_new_lock_before_it_goes() {
+        let (m, c, cfg, work) = asking(b"x");
+        kept_with_asked(&work, "rra");
+        m.answer("POST /v1/locks", 200, r#"{"lock":"L2","objects":["rra"]}"#, false);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"k1","kept":true}]}"#);
+        replay_pending(&c, &cfg, &work);
+        let q = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert_eq!(q.len(), 1, "asked again");
+        assert!(q[0]["parts"][0].get("ticket").is_none());
+        assert_eq!(q[0]["contentHash"], "sha256:00");
+        assert!(m.log().iter().any(|l| l.contains("/ops/addParts") && l.contains("lock=L2 ")), "under the new lock");
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin.len(), 1, "then the finish");
+        assert!(fin[0].get(ASKED).is_none(), "the list is not sent");
+        assert!(!kept(&work, "rra").exists());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_kept_finish_whose_parts_do_not_hold_any_more_is_dropped_and_the_record_redone() {
+        for (rec, status, answer) in [
+            ("rrb", 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#),
+            ("rrc", 409, r#"{"error_id":"dms.content_changed"}"#),
+            ("rrd", 200, r#"{"parts":[]}"#),
+        ] {
+            let (m, c, cfg, work) = asking(b"x");
+            kept_with_asked(&work, rec);
+            m.answer("POST /v1/locks", 200, &format!(r#"{{"lock":"L2","objects":["{rec}"]}}"#), false);
+            m.answer("POST /v1/modules/dms/ops/addParts", status, answer, false);
+            replay_pending(&c, &cfg, &work);
+            assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty(), "{answer}: no finish");
+            assert!(!kept(&work, rec).exists(), "{answer}: dropped");
+            assert!(released(&m, "L2"), "{answer}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        // passing trouble: kept for a later try
+        let (m, c, cfg, work) = asking(b"x");
+        kept_with_asked(&work, "rre");
+        m.answer("POST /v1/locks", 200, r#"{"lock":"L2","objects":["rre"]}"#, false);
+        m.answer("POST /v1/modules/dms/ops/addParts", 503, r#"{"error_id":"server.busy"}"#, false);
+        replay_pending(&c, &cfg, &work);
+        assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
+        assert!(kept(&work, "rre").exists(), "kept for later");
+        assert!(released(&m, "L2"));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_query_answer_counts_only_the_paths_asked_for() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = asking(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"k1","kept":true},{"path":"other.txt","id":"x9","kept":true}]}"#);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let md = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack")[0]["md"].as_str().unwrap().to_string();
+        assert!(md.contains("`k1`") && !md.contains("x9"), "{md}");
         let _ = std::fs::remove_dir_all(&work);
     }
 

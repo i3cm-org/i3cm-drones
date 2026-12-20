@@ -15,7 +15,10 @@ All notable changes to this project are documented here. The format follows
   `needsUpload` are uploaded and sent with their tickets. Nothing is staged before the answer.
   An older dms (0.5.x, 0.6 before alpha.5) refuses the query with `dms.bad_params` (`param`
   `ticket`), writing nothing: the drone then uploads every part, as before, for the rest of the
-  process, and logs once which way it works.
+  process (until a restart, so restart the unpacker after a dms upgrade), and logs once which
+  way it works. Confirmations count only under the lock of their query: a finish kept for later
+  asks for its confirmed parts again under its new lock before it goes, and is dropped (the
+  record unpacked again) when one of them is to upload again or the content changed.
 
 - **Unpacker: new content is no infrastructure error.** `dms.content_changed` on `dms:addParts`
   or `dms:finishUnpack` still gives the lock back without a report, but no longer counts as
