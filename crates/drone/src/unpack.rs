@@ -431,9 +431,23 @@ struct Job<'a> {
     archive: String,
 }
 
+/// The line on the parts of earlier content a group kept: those the query
+/// found there (`asked`) and those the parts op kept for an upload
+/// (`uploaded`), with the parts it replaced; none if nothing was kept or
+/// replaced.
+fn kept_line(record: &str, asked: usize, uploaded: usize, replaced: u64) -> Option<String> {
+    if asked + uploaded == 0 && replaced == 0 {
+        return None;
+    }
+    let how = if asked > 0 { format!(" ({asked} found by asking)") } else { String::new() };
+    Some(format!("unpack: {record}: {} parts of earlier content kept{how}, {replaced} replaced", asked + uploaded))
+}
+
 /// What the query of a group left to upload.
 enum Asked {
-    Upload(Vec<usize>),
+    /// The files to upload, and how many parts the module had already
+    /// (confirmed by the query: parts of earlier content kept).
+    Upload(Vec<usize>, usize),
     /// The module refuses more parts (`dms.too_many_parts`).
     Full(String),
 }
@@ -445,14 +459,14 @@ enum Asked {
 #[allow(clippy::too_many_arguments)]
 fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>, asked: &mut Vec<Value>) -> Result<Asked, End> {
     if !cfg.asks.tried() {
-        return Ok(Asked::Upload(which.to_vec()));
+        return Ok(Asked::Upload(which.to_vec(), 0));
     }
     let record = &job.grant.object;
     // Only a file with its hash can be asked for.
     let (mut asking, mut upload): (Vec<usize>, Vec<usize>) = which.iter().partition(|&&i| r.entries[i].sha256.as_deref().is_some_and(|h| h.len() == 64));
     for round in 0..3 {
         if asking.is_empty() {
-            return Ok(Asked::Upload(upload));
+            return Ok(Asked::Upload(upload, 0));
         }
         let parts: Vec<Value> = asking
             .iter()
@@ -498,12 +512,12 @@ fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, w
                 // needsUpload, and (defensively) any file the answer left out
                 upload.extend(asking.iter().filter(|&&i| !answered.contains(&r.entries[i].name)));
                 eprintln!("unpack: {record}: group {n}: {kept} parts there already, {} to upload", upload.len());
-                return Ok(Asked::Upload(upload));
+                return Ok(Asked::Upload(upload, kept));
             }
             Err(Error::Refused { status: 400, ref error_id, ref params, .. }) if error_id == "dms.bad_params" && params["param"].as_str() == Some("ticket") => {
                 cfg.asks.set(false);
                 upload.extend(asking);
-                return Ok(Asked::Upload(upload));
+                return Ok(Asked::Upload(upload, 0));
             }
             Err(Error::Refused { status: 409, ref error_id, ref params, .. }) if error_id == "dms.duplicate_part" => {
                 // Paths the archive has with other bytes in this run (or
@@ -577,17 +591,23 @@ fn refusal(cfg: &UnpackConfig, record: &str, e: Error) -> Result<Batch, End> {
 /// uploaded; nothing is staged before that is known.
 #[allow(clippy::too_many_arguments)]
 fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>, asked: &mut Vec<Value>) -> Result<Batch, End> {
-    let which = match ask(client, cfg, job, hash, r, which, n, ids, asked)? {
-        Asked::Upload(w) => w,
+    let (which, there) = match ask(client, cfg, job, hash, r, which, n, ids, asked)? {
+        Asked::Upload(w, there) => (w, there),
         Asked::Full(d) => return Ok(Batch::Full(d)),
     };
+    let record = &job.grant.object;
     if which.is_empty() {
+        if let Some(line) = kept_line(record, there, 0, 0) {
+            eprintln!("{line}");
+        }
         return Ok(Batch::Done);
     }
     let mut ups = crate::job::upload_entries(client, "unpack", r, out, &which)?;
-    let record = &job.grant.object;
     for round in 0..3 {
         if ups.is_empty() {
+            if let Some(line) = kept_line(record, there, 0, 0) {
+                eprintln!("{line}");
+            }
             return Ok(Batch::Done);
         }
         let parts: Vec<Value> = ups
@@ -639,8 +659,8 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Re
                 // it expires in the core).
                 drop_uploads("unpack", &format!("{} kept the part of an earlier run", cfg.parts_op), ups.iter().filter(|(i, _)| kept.contains(&r.entries[*i].name)).map(|(_, u)| u.size));
                 let replaced = reply.body["replaced"].as_u64().unwrap_or(0);
-                if !kept.is_empty() || replaced > 0 {
-                    eprintln!("unpack: {record}: {} parts of earlier content kept, {replaced} replaced", kept.len());
+                if let Some(line) = kept_line(record, there, kept.len(), replaced) {
+                    eprintln!("{line}");
                 }
                 return Ok(Batch::Done);
             }
@@ -1484,6 +1504,15 @@ mod tests {
 
     fn resting(o: &Outcome) -> bool {
         matches!(o, Outcome::Infra(m) if m.starts_with(RESTING))
+    }
+
+    #[test]
+    fn the_kept_line_counts_the_parts_found_by_asking() {
+        assert_eq!(kept_line("r1", 0, 0, 0), None);
+        assert_eq!(kept_line("r1", 3, 0, 0).as_deref(), Some("unpack: r1: 3 parts of earlier content kept (3 found by asking), 0 replaced"));
+        assert_eq!(kept_line("r1", 2, 1, 4).as_deref(), Some("unpack: r1: 3 parts of earlier content kept (2 found by asking), 4 replaced"));
+        assert_eq!(kept_line("r1", 0, 1, 0).as_deref(), Some("unpack: r1: 1 parts of earlier content kept, 0 replaced"));
+        assert_eq!(kept_line("r1", 0, 0, 2).as_deref(), Some("unpack: r1: 0 parts of earlier content kept, 2 replaced"));
     }
 
     #[test]
