@@ -10,6 +10,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Renderers and unpacker: `done: "content_changed"` is new content, not a success** (dms
+  0.6.0-alpha.5, contract checked against tag `v0.6.0-alpha.5`). dms answers a call on a record
+  taken by a stale mark with 2xx `done: "content_changed"` (reset, nothing stored). It is settled
+  like `dms.content_changed`: the lock is released, nothing reported, no pause, and three in a row
+  list the record for 4 hours. Before, the renderers took it as a success and the unpacker as a
+  settled `done` that rests. `done: "archive_waiting"` settles like any other `done`.
 - **SMTP drone: resting jobs stay unlocked during their rest.** A round of the send lanes that
   offered only resting jobs (after `mail.not_a_mailbox` or `mail.no_sender`) waited 30 s and
   locked them again, every 30 s for the whole rest. Now the lanes wait for an event of the filter

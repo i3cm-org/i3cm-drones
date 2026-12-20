@@ -317,8 +317,25 @@ fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str
                 lost += 1;
                 std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 2000 } * lost));
             }
-            r => return r,
+            r => return content_changed_done(r),
         }
+    }
+}
+
+/// dms 0.6.0-alpha.5 answers a call on a record taken by a stale mark
+/// `done: "content_changed"` (reset, nothing stored): settled like the
+/// refusal `dms.content_changed` (no report, no pause, three in a row list
+/// the record), not as a success and not as any other `done`.
+fn content_changed_done(r: Result<Reply, Error>) -> Result<Reply, Error> {
+    match r {
+        Ok(rep) if rep.body.get("done").and_then(Value::as_str) == Some("content_changed") => Err(Error::Refused {
+            status: 409,
+            error_id: CONTENT_CHANGED.into(),
+            description: "done: content_changed".into(),
+            params: Value::Null,
+            hint: String::new(),
+        }),
+        r => r,
     }
 }
 
@@ -2735,6 +2752,43 @@ mod tests {
         assert!(released(&m, "lk"));
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::remove_dir_all(&work2);
+    }
+
+    #[test]
+    fn done_content_changed_is_settled_as_the_refusal() {
+        // dms 0.6.0-alpha.5: 2xx done content_changed, not a success
+        let z = zip_of(&[("a.txt", b"a")]);
+        let done = r#"{"id":"arc","done":"content_changed"}"#;
+        let (m, c, cfg, work) = setup(&z);
+        taken(&m);
+        m.answer("POST /v1/modules/dms/ops/finishUnpack", 200, done, false);
+        let o = run_one(&c, &cfg, &work, &job());
+        assert!(matches!(&o, Outcome::Infra(s) if s.starts_with("dms.content_changed")), "{o:?}");
+        assert_eq!(json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack").len(), 1, "no closing report");
+        assert!(released(&m, "lk") && !kept(&work, "rec").exists());
+        assert_eq!(cfg.skip.reason("rec"), None, "it does not rest");
+        // on the parts op: no finish; the third in a row lists the record
+        for n in 1..=3 {
+            let (m, c, _, w) = setup(&z);
+            archive(&m, "rdc", "arc", &z);
+            m.answer("POST /v1/modules/dms/ops/addParts", 200, done, false);
+            let o = run_one(&c, &cfg, &w, &grant("rdc"));
+            assert!(matches!(&o, Outcome::Infra(s) if s.starts_with("dms.content_changed")), "{n}: {o:?}");
+            assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty() && released(&m, "lk"), "{n}");
+            assert_eq!(cfg.skip.reason("rdc"), if n == 3 { Some(Reason::ContentChanging) } else { None }, "{n}");
+            let _ = std::fs::remove_dir_all(&w);
+        }
+        // archive_waiting (a stale archive inside an unfinished one) settles
+        // like any other done mark: nothing reported, the record rests
+        let (m, c, _, w) = setup(&z);
+        archive(&m, "rdw", "arc", &z);
+        m.answer("POST /v1/modules/dms/ops/addParts", 200, r#"{"id":"arc","done":"archive_waiting"}"#, false);
+        let o = run_one(&c, &cfg, &w, &grant("rdw"));
+        assert!(settles(&o), "{o:?}");
+        assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
+        assert_eq!(cfg.skip.reason("rdw"), Some(Reason::Gone));
+        let _ = std::fs::remove_dir_all(&w);
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
