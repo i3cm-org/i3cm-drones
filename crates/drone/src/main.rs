@@ -56,7 +56,8 @@
 //!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat)
 //!                   or op (--step-op ns:stepX --fail-op ns:failX, no input op: the module works
 //!                    in portions in its own step operation, called at once again while it answers
-//!                    {"more": true}; the drone writes only through those two operations)
+//!                    {"more": true}; the drone writes only through those two operations; refusals
+//!                    go as retry, those of --failed-ids ID,ID as failed)
 //!                   or mail-cut (mail's cutJob / cutMail / failCut: a mail too large for the module,
 //!                    read in a child process and reported in groups; [--max-mail-size MiB], default 512;
 //!                    needs a build with the mail reader).
@@ -137,6 +138,8 @@ struct Args {
     max_attempts: u64,
     echo_sha256: bool,
     retry_ids: Vec<String>,
+    /// `--worker op`: refusals reported as `failed` (all others as `retry`).
+    failed_ids: Vec<String>,
     closed_ids: Vec<String>,
     secrets: PathBuf,
     smtp_plain_hosts: Vec<String>,
@@ -275,6 +278,7 @@ fn defaults() -> Args {
         max_attempts: 0,
         echo_sha256: false,
         retry_ids: vec![],
+        failed_ids: vec![],
         closed_ids: vec![],
         secrets: PathBuf::new(),
         smtp_plain_hosts: vec![],
@@ -360,6 +364,7 @@ fn parse_argv(v: &[String]) -> Args {
             "--secrets" => a.secrets = val.into(),
             "--smtp-plain-hosts" => a.smtp_plain_hosts = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--retry-ids" => a.retry_ids = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            "--failed-ids" => a.failed_ids = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--closed-id" => a.closed_ids.extend(val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
             "--docling-args" => a.docling_args = val.split_whitespace().map(String::from).collect(),
             "--relative-floor" => a.relative_floor = val.parse().ok().filter(|f: &f64| (0.0..1.0).contains(f)).unwrap_or_else(|| die("--relative-floor F (0 ≤ F < 1, 0 = off)")),
@@ -632,6 +637,9 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     if a.retry_ids.is_empty() {
         a.retry_ids = setting(cfg, "retryIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
+    if a.failed_ids.is_empty() {
+        a.failed_ids = setting(cfg, "failedIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    }
     if a.closed_ids.is_empty() {
         a.closed_ids = setting(cfg, "closedIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
@@ -730,6 +738,8 @@ fn op_mode(url: &str, a: &Args) -> ! {
     cfg.skip = open_skip(&client, &work, &cfg.filter, &a.worker, a.work_on_frozen);
     let mut ex = op::Op::new(&a.step_op);
     ex.stop = Arc::new(AtomicBool::new(false));
+    ex.failed_ids = a.failed_ids.clone();
+    ex.until = Some(run_until());
     eprintln!("i3cm-drone: job mode, filter {}, events {}, operations: step {} / fail {}", cfg.filter, cfg.events_filter, ex.step_op, cfg.fail_op);
     let (done, failed, infra) = job::run(&client, &cfg, &ex, &work, run_until(), &ex.stop);
     eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
@@ -1183,13 +1193,16 @@ mod tests {
         assert_eq!((a.mode.as_str(), a.filter.as_str()), ("job", "@massmail:readyToPrepare"));
         assert!(a.worker == op::WORKER || a.worker == format!("worker:{}", op::WORKER), "{}", a.worker);
         assert_eq!((a.step_op.as_str(), a.fail_op.as_str(), a.events_filter.as_str()), ("massmail:stepPrepare", "massmail:failPrepare", "massmail:needsPrepare"));
+        assert_eq!(a.closed_ids, ["massmail.not_preparing", "massmail.not_a_mailing"]);
+        assert_eq!(a.failed_ids, ["massmail.bad_list", "massmail.changed"]);
     }
 
     #[test]
     fn step_op_comes_from_the_command_line() {
-        let v: Vec<String> = ["--queue", "q", "--out", "o", "--worker", "op", "--step-op", "x:stepY", "--fail-op", "x:failY"].map(String::from).to_vec();
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--worker", "op", "--step-op", "x:stepY", "--fail-op", "x:failY", "--failed-ids", "x.a, x.b"].map(String::from).to_vec();
         let a = parse_argv(&v);
         assert_eq!((a.worker.as_str(), a.step_op.as_str(), a.fail_op.as_str()), ("op", "x:stepY", "x:failY"));
+        assert_eq!(a.failed_ids, ["x.a", "x.b"]);
     }
 
     #[test]

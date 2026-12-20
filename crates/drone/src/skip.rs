@@ -112,6 +112,9 @@ pub enum Reason {
     /// The module says the job is closed already while its filter may
     /// still offer it: resting, in memory only.
     Closed,
+    /// The module's step operation stayed unavailable (5xx, no answer) or
+    /// busy after all resends: resting, in memory only.
+    Unavailable,
 }
 
 impl Reason {
@@ -119,18 +122,18 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
-            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed => REST,
+            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable => REST,
         }
     }
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable)
     }
 
     /// For the log line of a halt.
@@ -151,6 +154,7 @@ impl Reason {
             Reason::LockHeld => "document locked by someone else (resting)",
             Reason::Gone => "record gone or settled (resting)",
             Reason::Closed => "job closed already by the module (resting)",
+            Reason::Unavailable => "step operation unavailable (resting)",
         }
     }
 }
