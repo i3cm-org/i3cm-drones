@@ -1015,6 +1015,7 @@ name = "i3cm-drone"
 version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "csv",
  "encoding_rs",
  "flate2",
@@ -1027,6 +1028,7 @@ dependencies = [
  "image",
  "lettre",
  "libc",
+ "mail-read",
  "png",
  "serde",
  "serde_json",
@@ -1482,6 +1484,19 @@ dependencies = [
  "hashify",
  "memchr",
  "simdutf8",
+]
+
+[[package]]
+name = "mail-read"
+version = "0.14.0"
+source = "git+https://github.com/i3cm-org/i3cm-mail.git?rev=4e2dd625ff3cd24f058cac4e266c5ff8d58283bd#4e2dd625ff3cd24f058cac4e266c5ff8d58283bd"
+dependencies = [
+ "chrono",
+ "htmd",
+ "mail-parser",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2619,6 +2634,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2719,6 +2740,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-width"
