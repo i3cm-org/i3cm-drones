@@ -81,7 +81,7 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--step-op ns:op` | none (or `stepOp` in the drone's settings) | the module's step operation, called with `{"id"}` under the drone's lock, once per portion |
+| `--step-op ns:op` | none (or `stepOp` in the drone's settings) | the module's step operation, called with `{"id"}` under the drone's lock, once per portion; the lock goes back between portions and the object is locked again |
 | `--fail-op ns:op` | none, required | the module's fail operation |
 | `--failed-ids ID,ID` | none (or `failedIds`) | refusals of the step operation reported as `failed`; all others go as `retry` |
 

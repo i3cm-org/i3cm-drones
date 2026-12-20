@@ -64,6 +64,9 @@ pub const REST: u64 = 600;
 /// The first rest of a job whose mailbox the drone's account cannot use;
 /// later ones grow (see [`SkipList::add_for`]).
 pub const MAILBOX_REST: u64 = 1800;
+/// The rest of an object someone else locked between two portions of the
+/// operations executor.
+pub const HELD_REST: u64 = 30;
 
 /// Set when a drone halts on its skip list: the process ends with [`HALTED`].
 pub static HALT: AtomicBool = AtomicBool::new(false);
@@ -122,6 +125,9 @@ pub enum Reason {
     /// The module's step operation stayed unavailable (5xx, no answer) or
     /// busy after all resends: resting, in memory only.
     Unavailable,
+    /// Someone else took the object's lock while the operations executor
+    /// let it go between two portions: a short rest, in memory only.
+    HeldBetween,
 }
 
 impl Reason {
@@ -131,17 +137,18 @@ impl Reason {
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
             Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable => REST,
             Reason::NoMailbox => MAILBOX_REST,
+            Reason::HeldBetween => HELD_REST,
         }
     }
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween)
     }
 
     /// For the log line of a halt.
@@ -164,6 +171,7 @@ impl Reason {
             Reason::Closed => "job closed already by the module (resting)",
             Reason::NoMailbox => "mailbox not usable by the drone's account (resting)",
             Reason::Unavailable => "step operation unavailable (resting)",
+            Reason::HeldBetween => "locked by someone else between two portions (resting)",
         }
     }
 }
