@@ -415,7 +415,7 @@ i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /da
 **Per mail.** The drone locks the mail, reads the input, downloads the original to its work
 directory (no larger than `--max-mail-size`, checked against the object's size first and while
 downloading) and checks its sha256 against the input's. A child process reads it (see
-[extract child](#extract-child): `--extract mail-cut`, address space twice the original plus
+[extract child](#extract-child): `--extract mail-cut`, address space three times the original plus
 256 MiB, 10 minutes of CPU and wall clock, each file at most the original or 16 MiB, whichever is
 larger, plus 1 MiB). The child
 writes every part decoded, every nested mail raw and every text into numbered files and prints one
@@ -698,7 +698,7 @@ bounded names, notes (at most 200 kept) and body (at most 2 MiB).
 | did not start | `unpack.start`: infrastructure, nothing reported |
 
 The cutting executor reads a mail the same way: `i3cm-drone --extract mail-cut IN OUT CPU_S
-MEMORY FILE RECEIVED_AT` (600 s CPU time and wall clock, address space twice the original plus
+MEMORY FILE RECEIVED_AT` (600 s CPU time and wall clock, address space three times the original plus
 256 MiB, each file the original or 16 MiB, whichever is larger, plus 1 MiB; the other limits as
 above). The file size limit holds per file, not for all of them: the child stops itself at the
 original times four plus 64 MiB in all, and the drone checks that bound again on the report. It
