@@ -325,7 +325,7 @@ mail once, when the send is released, and stores it.
   queued and the lock is released; a warning names the job and the mailbox id (never an address),
   and the job rests in memory for 30 minutes, doubled on each refusal in a row up to 8 hours.
   It counts as a refusal of rights: on 20 distinct jobs without a success between, the drone
-  stops with exit code 3.
+  stops with exit code 3. The rest outlasts a fix of the rights until it ends or the drone restarts.
 * The password is looked up in the secrets file and never leaves the process; see
   [../operator/importers.md](../operator/importers.md#secrets-files).
 * **Exactly once.** A journal entry per job (`<out>/journal/<job>.json`, mode 600) records the
