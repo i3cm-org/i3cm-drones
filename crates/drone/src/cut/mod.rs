@@ -24,6 +24,7 @@ pub mod child;
 pub mod groups;
 pub mod mailread;
 pub mod reader;
+pub mod recheck;
 
 use crate::job::{self, JobConfig, Outcome, Up};
 use crate::skip::{Reason, TICKETS};
@@ -45,7 +46,8 @@ pub const CUT_FORMAT: u32 = 1;
 pub const DEFAULT_MAX_MAIL: u64 = 512 << 20;
 
 /// Module refusals that say the mail is not waiting for a cut any more.
-const CLOSED_IDS: &[&str] = &["mail.not_waiting", "mail.cut_failed"];
+/// (`mail.recheck_failed`: a re-check that failed already.)
+const CLOSED_IDS: &[&str] = &["mail.not_waiting", "mail.cut_failed", "mail.recheck_failed"];
 /// Refusals that hold for every mail: the account lacks the profile. A
 /// refusal of rights (`rights.denied`) holds for one mail only and counts
 /// towards the drone's limit of refusals in a row.
@@ -62,6 +64,9 @@ pub enum Reading {
     /// In this process (unit tests: the test binary is no drone).
     #[cfg(test)]
     InProcess(std::sync::Arc<dyn MailReader>),
+    /// Tests: the child dies with this.
+    #[cfg(test)]
+    Crash(String),
 }
 
 /// The cutting executor's settings.
@@ -103,6 +108,8 @@ impl Cutter {
             Reading::Child => child::run(input, out, received_at, size),
             #[cfg(test)]
             Reading::InProcess(r) => child::of_report(child::read_into(r.as_ref(), input, out, received_at, &reader::Limits::DRONE), out, size),
+            #[cfg(test)]
+            Reading::Crash(m) => child::Outcome::Crashed(m.clone()),
         }
     }
 }
@@ -199,6 +206,22 @@ fn task_of(input: &Value, job: &str) -> Result<Task, End> {
     // comes again, nothing is failed.
     let round = t["round"].as_u64().filter(|r| *r >= 1).ok_or_else(|| End::Infra(format!("{job}: the task has no round")))?;
     let groups = t["groups"].as_u64().unwrap_or(0);
+    let Original { object, sha256, sha_hex } = original_of(input)?;
+    let text = |k: &str| t[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    Ok(Task { groups, round, last_key: text("lastKey"), received_at: text("receivedAt"), object, sha256, sha_hex })
+}
+
+/// The original a job names (`inputs[0]`).
+struct Original {
+    object: String,
+    /// As the input op gave it: sent back and part of the keys so.
+    sha256: String,
+    /// Bare lowercase hex, to compare with the original read.
+    sha_hex: String,
+}
+
+fn original_of(input: &Value) -> Result<Original, End> {
+    let bad = |d: &str| fail(Status::Failed, "drone.bad_input", d);
     let i = &input["inputs"][0];
     let object = i["object"].as_str().filter(|o| crate::unpack::is_id(o)).ok_or_else(|| bad("the job names no original"))?.to_string();
     let sha256 = i["sha256"].as_str().filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_graphic())).ok_or_else(|| bad("the original has no sha256"))?.to_string();
@@ -206,8 +229,7 @@ fn task_of(input: &Value, job: &str) -> Result<Task, End> {
     if sha_hex.len() != 64 || !sha_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad("the original has no sha256"));
     }
-    let text = |k: &str| t[k].as_str().filter(|s| !s.is_empty()).map(String::from);
-    Ok(Task { groups, round, last_key: text("lastKey"), received_at: text("receivedAt"), object, sha256, sha_hex })
+    Ok(Original { object, sha256, sha_hex })
 }
 
 /// The `toolVersion` a group key ends with: its last segment (a
@@ -376,7 +398,7 @@ fn cut(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, dir: &Pat
     }
     std::fs::create_dir_all(dir.join("out")).map_err(|e| End::Infra(format!("work dir: {e}")))?;
     let eml = dir.join("eml");
-    let size = download(client, cfg, &task, &eml, cutter.max_mail_size)?;
+    let size = download(client, cfg, &task.object, &task.sha256, &task.sha_hex, &eml, cutter.max_mail_size)?;
     let report = match cutter.read(&eml, &dir.join("out"), task.received_at.as_deref(), size) {
         child::Outcome::Read(r) => *r,
         child::Outcome::Mail(w) => return Err(fail(Status::Failed, &w.error_id, w.detail)),
@@ -423,18 +445,18 @@ fn too_large(size: &str, max: u64) -> End {
 }
 
 /// Downloads the original, checks its size and its sha256; its size.
-fn download(client: &Client, cfg: &JobConfig, task: &Task, to: &Path, max: u64) -> Result<u64, End> {
+fn download(client: &Client, cfg: &JobConfig, object: &str, sha256: &str, sha_hex: &str, to: &Path, max: u64) -> Result<u64, End> {
     let mut f = std::fs::File::create(to).map_err(|e| End::Infra(format!("work file: {e}")))?;
     let mut w = Capped { f: &mut f, h: Sha256::new(), n: 0, max, over: false };
-    let r = client.download(&task.object, &mut w);
+    let r = client.download(object, &mut w);
     if w.over {
         return Err(too_large(&format!("more than {max}"), max));
     }
-    r.map_err(|e| refusal(cfg, e, &format!("content of {}", task.object)))?;
+    r.map_err(|e| refusal(cfg, e, &format!("content of {object}")))?;
     let got = child::hex(&w.h.finalize());
     let n = w.n;
-    if got != task.sha_hex {
-        return Err(fail(Status::Retry, "drone.input_changed", format!("the original {} read has sha256 {got}, the job names {}", task.object, task.sha256)));
+    if got != sha_hex {
+        return Err(fail(Status::Retry, "drone.input_changed", format!("the original {object} read has sha256 {got}, the job names {sha256}")));
     }
     Ok(n)
 }

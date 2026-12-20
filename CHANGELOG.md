@@ -22,8 +22,17 @@ All notable changes to this project are documented here. The format follows
   It follows mail 0.14.1: work through `@mail:needsCut` and `@mail:readyToCut` on the part
   `mail:CutRecord`, no work room; `{"repeated": true}` counts as the group stored,
   `mail.part_mismatch` goes as `retry`.
+- **Re-checking executor `--worker mail-recheck`** (mail 0.15) for mail's `mail:recheckJob` →
+  `mail:recheckMail` / `mail:failRecheck`: a mail an earlier importer stored from a stripped copy
+  is checked once against its original. The drone reads the original in the cut's limited child
+  (`--extract mail-recheck`, no files written) with `mail-read`'s `Stored::of_streamed` and
+  compares field by field with the task's `stored` (`null` not compared, `to` as a set, `sentAt`
+  as an instant); it reports `matches` and the mail key read under the key
+  `recheck:<id>:<sha256>:<rev>`. It only reads: no uploads, no tickets. Manifest kind
+  `mail-recheck` (size L, profile `mail:cutter`, filter `mail:readyToRecheck`).
 - **The mail reader is built in:** the mail module's parsing library `mail-read`, pinned to
-  revision `4e2dd62`, read with `read_streaming` (paths, names, media types, inline flag,
+  revision `4d97833` (mail 0.15; this changes the cut's `toolVersion`, so cuts begun with the
+  earlier revision restart), read with `read_streaming` (paths, names, media types, inline flag,
   Content-IDs and key exactly as the module reads them). The manifest has the kind `mail-cut`
   (size L, profile `mail:cutter`, filter `mail:readyToCut`, at most 3 attempts).
 - **Operations executor `--worker op`** for unfinished work a module does itself, in portions:
