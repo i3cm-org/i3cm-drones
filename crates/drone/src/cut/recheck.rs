@@ -19,7 +19,7 @@
 //! two reports.
 
 use super::child::{self, Reread};
-use super::reader::MailReader;
+use super::reader::{MailReader, StoredLimits};
 use super::{download, fail, original_of, refusal, settle, too_large, End, Reading, Status, REPEAT_IDS};
 use crate::job::{self, JobConfig, Outcome};
 use crate::skip::Reason;
@@ -63,11 +63,11 @@ impl Rechecker {
         format!("{}+r{RECHECK_FORMAT}", self.revision.replace(':', "_"))
     }
 
-    fn read(&self, input: &Path, size: u64) -> Reread {
+    fn read(&self, input: &Path, size: u64, limits: StoredLimits) -> Reread {
         match &self.reading {
-            Reading::Child => child::reread(input, size),
+            Reading::Child => child::reread(input, size, limits),
             #[cfg(test)]
-            Reading::InProcess(r) => child::of_reread(child::reread_in(r.as_ref(), input)),
+            Reading::InProcess(r) => child::of_reread(child::reread_in(r.as_ref(), input, limits)),
             #[cfg(test)]
             Reading::Crash(m) => Reread::Crashed(m.clone()),
         }
@@ -111,6 +111,7 @@ struct Task {
     sha256: String,
     sha_hex: String,
     stored: Value,
+    limits: StoredLimits,
 }
 
 fn task_of(input: &Value, job: &str) -> Result<Task, End> {
@@ -127,8 +128,14 @@ fn task_of(input: &Value, job: &str) -> Result<Task, End> {
     if !stored.is_object() {
         return Err(bad("the task has no stored values"));
     }
+    // The contract names two values and no default: anything else is not
+    // guessed.
+    let limits = match t["limits"].as_str().and_then(StoredLimits::parse) {
+        Some(l) => l,
+        None => return Err(fail(Status::Failed, "drone.bad_task", format!("the task names limits {}, not \"module\" or \"cut\"", t["limits"].to_string().chars().take(40).collect::<String>()))),
+    };
     let o = original_of(input)?;
-    Ok(Task { object: o.object, sha256: o.sha256, sha_hex: o.sha_hex, stored })
+    Ok(Task { object: o.object, sha256: o.sha256, sha_hex: o.sha_hex, stored, limits })
 }
 
 fn instant(v: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -198,8 +205,10 @@ fn recheck(client: &Client, cfg: &JobConfig, rc: &Rechecker, dir: &Path, job: &G
     std::fs::create_dir_all(dir).map_err(|e| End::Infra(format!("work dir: {e}")))?;
     let eml = dir.join("eml");
     let size = download(client, cfg, &task.object, &task.sha256, &task.sha_hex, &eml, rc.max_mail_size)?;
-    let read = match rc.read(&eml, size) {
+    let read = match rc.read(&eml, size, task.limits) {
         Reread::Stored(v) => v,
+        // Over the limits or not readable: failed with the reader's id,
+        // never a verdict.
         Reread::Mail(w) => return Err(fail(Status::Failed, &w.error_id, w.detail)),
         Reread::Crashed(d) => return Err(fail(Status::Retry, "recheck.crashed", d)),
         Reread::Infra(m) => return Err(End::Infra(m)),
@@ -306,10 +315,18 @@ mod tests {
     }
 
     fn setup(stored: Value) -> Mock {
+        setup_with(stored, json!("module"), EML.as_bytes())
+    }
+
+    fn setup_with(stored: Value, limits: Value, eml: &[u8]) -> Mock {
         let m = Mock::start();
-        let input = json!({"worker": WORKER, "task": {"id": ID, "mail": "m1", "tries": 0, "stored": stored}, "inputs": [{"name": "eml", "object": "m1", "sha256": sha()}]});
+        let mut task = json!({"id": ID, "mail": "m1", "tries": 0, "stored": stored});
+        if !limits.is_null() {
+            task["limits"] = limits;
+        }
+        let input = json!({"worker": WORKER, "task": task, "inputs": [{"name": "eml", "object": "m1", "sha256": child::hex(&Sha256::digest(eml))}]});
         m.answer(JOB, 200, &input.to_string(), false);
-        m.answer_bytes("GET /v1/objects/m1/content", 200, EML.as_bytes());
+        m.answer_bytes("GET /v1/objects/m1/content", 200, eml);
         m.answer(REPORT, 200, r#"{"id": "rc1", "status": "matched", "keyMatches": true}"#, false);
         m.answer(FAIL, 200, "{}", false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
@@ -346,7 +363,7 @@ mod tests {
         assert_eq!(b["sha256"], sha());
         assert_eq!(b["idempotencyKey"], report_key(ID, &sha(), &rc.rev()));
         assert_eq!(b["key"], stored()["contentHash"]);
-        assert!(!rc.rev().contains(':') && rc.rev().starts_with("mail-read@4d97833"), "{}", rc.rev());
+        assert!(!rc.rev().contains(':') && rc.rev().starts_with("mail-read@49d2dfa"), "{}", rc.rev());
         let line = m.log().into_iter().find(|l| l.starts_with(REPORT)).unwrap();
         assert!(line.contains("release=true") && line.contains(&format!("idem={}", report_key(ID, &sha(), &rc.rev()))), "{line}");
         assert!(bodies(&m, FAIL).is_empty());
@@ -433,6 +450,39 @@ mod tests {
         let idem: BTreeSet<String> = m.log().into_iter().filter(|l| l.starts_with(REPORT)).map(|l| l.split("idem=").nth(1).unwrap().split_whitespace().next().unwrap().to_string()).collect();
         assert_eq!(idem, keys);
         assert!(bodies(&m, FAIL).is_empty());
+    }
+
+    /// A mail with more attachments than the module's limits allow.
+    fn many() -> String {
+        let mut s = String::from("From: a@example.org\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n");
+        for i in 0..=mail_read::Limits::MODULE.objects {
+            s.push_str(&format!("--b\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"f{i}.bin\"\r\n\r\nx\r\n"));
+        }
+        s.push_str("--b--\r\n");
+        s
+    }
+
+    #[test]
+    fn the_task_names_the_limits_to_read_with() {
+        let raw = many();
+        let n = mail_read::Limits::MODULE.objects + 1;
+        // "cut": read with the cut's limits
+        let m = setup_with(json!({"attachments": n}), json!("cut"), raw.as_bytes());
+        assert_eq!(run_one(&client(&m), &cfg(), &rechecker(), &work("cut"), &job()), Outcome::Done);
+        assert_eq!(bodies(&m, REPORT)[0]["matches"], true);
+        // "module": over its limits, failed with the reader's id, no verdict
+        let m = setup_with(json!({"attachments": n}), json!("module"), raw.as_bytes());
+        assert_eq!(run_one(&client(&m), &cfg(), &rechecker(), &work("module"), &job()), Outcome::Failed("mail.too_many_parts".into()));
+        let f = &bodies(&m, FAIL)[0];
+        assert_eq!((f["status"].as_str(), f["errorId"].as_str()), (Some("failed"), Some("mail.too_many_parts")));
+        assert!(bodies(&m, REPORT).is_empty(), "never matches: false");
+        // missing or unknown: failed, not guessed
+        for limits in [Value::Null, json!("drone"), json!(3)] {
+            let m = setup_with(stored(), limits.clone(), EML.as_bytes());
+            assert_eq!(run_one(&client(&m), &cfg(), &rechecker(), &work("bad"), &job()), Outcome::Failed("drone.bad_task".into()), "{limits}");
+            assert_eq!(bodies(&m, FAIL)[0]["status"], "failed");
+            assert!(bodies(&m, REPORT).is_empty() && !m.log().iter().any(|l| l.contains("/content")), "{limits}: nothing read");
+        }
     }
 
     #[test]

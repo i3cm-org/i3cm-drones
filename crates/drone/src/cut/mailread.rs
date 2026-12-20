@@ -6,13 +6,13 @@
 //! For a re-check, [`mail_read::stored::Stored::of_streamed`] gives the
 //! values the module stored, built the module's way.
 
-use super::reader::{Header, Item, Limits, MailReader, NestedItem, NestedMail, PartItem, ReadError, Texts, Top, Warning};
+use super::reader::{Header, Item, Limits, MailReader, NestedItem, NestedMail, PartItem, ReadError, StoredLimits, Texts, Top, Warning};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mail_read::parse::{self, EntryKind, StreamOptions, StreamedMail};
 
 /// The pinned revision of `mail-read` (as in `Cargo.toml`); part of the
 /// cutting drone's `toolVersion`.
-pub const REVISION: &str = "4d978338854df9d10c92abc66cf690f084e50161";
+pub const REVISION: &str = "49d2dfacb2614bd5bfd348b82d2d7a9b39a8a8a8";
 
 /// The reader over `mail-read`.
 pub struct MailRead;
@@ -29,8 +29,9 @@ impl MailReader for MailRead {
         let received = received_at.and_then(|r| DateTime::parse_from_rfc3339(r).ok()).map(|d| d.with_timezone(&Utc));
         // `level` stays the module's: it decides which nested mails become
         // mails, and with them the key.
-        let lim = mail_read::Limits { objects: limits.max_parts, embedded: limits.max_nested, ..mail_read::Limits::MODULE };
-        let r = parse::read_streaming(raw, received, lim, StreamOptions { markdown: limits.markdown }, |e, bytes| {
+        // The cutting drone's limits of the library (the same as
+        // `Limits::DRONE`, whose counts the child checks again).
+        let r = parse::read_streaming(raw, received, mail_read::Limits::CUT, StreamOptions { markdown: limits.markdown }, |e, bytes| {
             let item = match e.kind {
                 EntryKind::Part => Item::Part(PartItem { path: &e.path, filename: &e.name, media_type: &e.media_type, inline: e.inline, content_id: e.content_id.as_deref(), data: bytes }),
                 EntryKind::Mail => Item::Nested(NestedItem { path: &e.path, filename: &e.name, raw: bytes }),
@@ -50,8 +51,11 @@ impl MailReader for MailRead {
         Ok(Top { header, texts: texts(&s.mail), warnings, nested })
     }
 
-    fn stored(&self, raw: &[u8], limits: &Limits) -> Result<serde_json::Value, ReadError> {
-        let lim = mail_read::Limits { objects: limits.max_parts, embedded: limits.max_nested, ..mail_read::Limits::MODULE };
+    fn stored(&self, raw: &[u8], limits: StoredLimits) -> Result<serde_json::Value, ReadError> {
+        let lim = match limits {
+            StoredLimits::Module => mail_read::Limits::MODULE,
+            StoredLimits::Cut => mail_read::Limits::CUT,
+        };
         // The values need no Markdown and no bytes of the entries.
         let s = parse::read_streaming(raw, None, lim, StreamOptions { markdown: false }, |_, _| Ok(())).map_err(|m| ReadError::Mail(library_error(&m)))?;
         Ok(mail_read::stored::Stored::of_streamed(&s.mail).to_json())
@@ -152,14 +156,26 @@ mod tests {
 
     #[test]
     fn the_stored_values_are_those_of_the_module_reading() {
-        let s = MailRead.stored(MAIL.as_bytes(), &Limits::DRONE).expect("read");
+        let s = MailRead.stored(MAIL.as_bytes(), StoredLimits::Module).expect("read");
+        assert_eq!(MailRead.stored(MAIL.as_bytes(), StoredLimits::Cut).expect("read"), s, "within the module's limits both read alike");
         let p = parse::parse(MAIL.as_bytes(), None).expect("parse");
         assert_eq!(s, mail_read::stored::Stored::of_mail(&p.mail).to_json());
         assert_eq!(s["subject"], "Hallo");
         assert_eq!(s["sentAt"], "2026-12-01T10:00:00Z");
         assert_eq!(s["attachments"], 1, "the nested mail does not count");
         assert!(s["contentHash"].as_str().unwrap().starts_with("mailv2:"));
-        assert!(matches!(MailRead.stored(b"no headers at all", &Limits::DRONE), Err(ReadError::Mail(_))));
+        assert!(matches!(MailRead.stored(b"no headers at all", StoredLimits::Module), Err(ReadError::Mail(_))));
+        // more objects than the module's limits: refused there, read under the cut's
+        let mut many = String::from("From: a@example.org\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n");
+        for i in 0..=mail_read::Limits::MODULE.objects {
+            many.push_str(&format!("--b\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"f{i}.bin\"\r\n\r\nx\r\n"));
+        }
+        many.push_str("--b--\r\n");
+        match MailRead.stored(many.as_bytes(), StoredLimits::Module) {
+            Err(ReadError::Mail(w)) => assert_eq!(w.error_id, "mail.too_many_parts"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(MailRead.stored(many.as_bytes(), StoredLimits::Cut).expect("read")["attachments"], mail_read::Limits::MODULE.objects + 1);
     }
 
     #[test]

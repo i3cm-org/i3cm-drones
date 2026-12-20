@@ -457,7 +457,7 @@ the record.
 
 The reading is the mail module's own parsing library, `mail-read`, pinned to one revision
 (`crates/drone/src/cut/mailread.rs`): paths, file names, media types, the inline flag, Content-IDs
-and the key come out exactly as the module reads them. It reads with `read_streaming`: each part
+and the key come out exactly as the module reads them. It reads with `read_streaming` and the library's `Limits::CUT`: each part
 goes to the drone with its bytes, one after the other; the headers and texts of nested mails come
 once the whole mail is read. The nesting level stays the module's (3), since it decides which
 nested mails become mails, and with them the key.
@@ -566,17 +566,25 @@ i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /da
 
 | Operation | Request | Answer |
 |---|---|---|
-| input | `{"id": "<re-check>"}` | `{"worker": "mail-recheck", "task": {"id", "mail", "tries", "lastKey"?, "stored"}, "inputs": [{"name": "eml", "object", "sha256"}]}` |
+| input | `{"id": "<re-check>"}` | `{"worker": "mail-recheck", "task": {"id", "mail", "tries", "limits", "lastKey"?, "stored"}, "inputs": [{"name": "eml", "object", "sha256"}]}` |
 | done, once (releases the lock) | `{"id", "sha256", "idempotencyKey", "matches", "key"?}` | `{"id", "status", "replacement"?, "keyMatches"}` |
 | fail | `{"id", "status": "retry" \| "failed", "errorId", "description", "error"}` | any 2xx |
 
 **Per re-check.** The drone locks the re-check, reads the input, downloads the original (`object`,
 the mail) as the cut does (no larger than `--max-mail-size`, sha256 checked) and reads it in the
-same limited child (`--extract mail-recheck IN CPU_S MEMORY`: address space three times the
-original plus 256 MiB, 10 minutes, no file written; see [extract child](#extract-child)). The
+same limited child (`--extract mail-recheck IN CPU_S MEMORY LIMITS`: address space three times
+the original plus 256 MiB, 10 minutes, no file written; see [extract child](#extract-child)). The
 child reads with `mail-read`'s `read_streaming`, without Markdown and without keeping the bytes
 of the entries, and prints `mail_read::stored::Stored::of_streamed(…).to_json()`: the values the
 module stores of a mail, built the module's way.
+
+**Limits.** The task's `limits` names the parser limits the stored values were read with, and the
+drone reads with the same: `"module"` is `mail_read::Limits::MODULE` (100 objects, 20 nested
+mails, level 3: the module's own reading), `"cut"` is `mail_read::Limits::CUT` (10,000 objects,
+1,000 nested mails, level 3: a mail the cutting drone cut). The contract names no default: a
+missing or unknown value is reported `failed` with `drone.bad_task`, and nothing is read. A
+reading over the limits (`mail.too_many_parts`) or otherwise refused is reported `failed` with
+the reader's id, never as `matches: false`.
 
 **Comparing.** `stored` in the task has every field: `{contentHash, messageId, subject, from, to,
 sentAt, attachments, texts: {txt, html}}`. A `null` there is not compared (the module did not
@@ -594,7 +602,8 @@ under the same key and gets the same answer.
 | Situation | The drone sends | Outcome |
 |---|---|---|
 | the reading matches, or differs | the report with `matches` | done (`differs`: the module stores the original again as a new uncut mail, `replacement`, which the cutting drone then cuts) |
-| `mail.unparsable`, `mail.no_date`, over the reader's limits | `failed` with that id | failed |
+| `mail.unparsable`, `mail.no_date`, over the limits the task names (`mail.too_many_parts`) | `failed` with that id (no report) | failed |
+| `limits` missing or not `"module"` or `"cut"` | `failed`, `drone.bad_task` (nothing read) | failed |
 | original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
 | the child died (signal, memory, time) | `retry`, `recheck.crashed` | retry |
 | the original's sha256 differs from the input's | `retry`, `drone.input_changed` | retry |
