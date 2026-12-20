@@ -20,19 +20,36 @@
 //! * the content, checked against its hash and extracted in a child process
 //!   ([`crate::container`]);
 //! * parts in groups of at most 50: uploads, then the parts op
-//!   (`dms:addParts {id, parts: [{ticket, mediaType, path, size}], tool,
-//!   toolVersion, contentHash}`) with the lock held. Parts that exist already
+//!   (`dms:addParts {id, parts: [{ticket, mediaType, path, size, sha256}],
+//!   tool, toolVersion, contentHash}`) with the lock held; `sha256` is the
+//!   bare hex hash of the part's bytes, `contentHash` the archive's
+//!   `sha256:<hex>` as the object's metadata gave it (dms 0.6 requires it,
+//!   0.5 takes it as an option and ignores `sha256`). dms 0.6 keeps a part
+//!   of an earlier run with the same path and hash (`kept: true`) and
+//!   replaces one with other bytes (`replaced`); an answer `partsMore: true`
+//!   deleted parts of an earlier run and took nothing else: the same call
+//!   goes again under a new key. Parts that exist already
 //!   (`dms.duplicate_part`, 409, `params.existing`) are left out and the rest
 //!   sent again. `version.changed`, `order.retry` and `tenant.busy` are repeated under the
 //!   same lock. While the outermost archive of a nested one is still being
 //!   unpacked (`partial`, or `dms.outermost_in_progress` before any part was
 //!   sent), the lock goes back without a report;
 //! * the done op (`dms:finishUnpack {id, outcome, tool, toolVersion, total,
-//!   note?, md?, contentHash}`, never `mdplain`: dms cuts it from `md`) releases the lock. `ok`, and `skipped` after
-//!   entries were read, carry the table of contents as `md`.
+//!   note?, md?, contentHash}`, never `mdplain`: dms cuts it from `md`); dms
+//!   0.6 deletes the parts of earlier runs left over, 50 per call, and
+//!   answers `partsMore: true` until the last: the same call goes again under
+//!   a new key. The lock is held through these calls and released after the
+//!   last answer. `ok`, and `skipped` after entries were read, carry the
+//!   table of contents as `md`.
 //!
-//! A success with `done` (the archive is gone, or any other mark) and the
-//! error `dms.no_content` end the record at once: nothing more is sent.
+//! `dms.content_changed` (the archive, or the content its record is on, is
+//! not the one read) on either op: the lock goes back, nothing is reported,
+//! the new content comes again; three in a row list the record for a while.
+//!
+//! A success with `done` (the archive is gone, its contents were removed
+//! (`no_content`, dms 0.5.4), or any other mark) and the errors
+//! `dms.no_content` (before dms 0.5.4) and `dms.not_an_archive` (a repeat
+//! after `no_content`) end the record at once: nothing more is sent.
 //! `dms.unpack_stale` (old parts are still to be cleared) and `lock.held`
 //! (someone else holds the archive) let the record rest for ten minutes.
 //!
@@ -44,7 +61,7 @@
 
 use crate::container::Extractor;
 use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Keeper, Outcome, Step, DENIED, PASSING};
-use crate::record::{attr, document_id, done_mark, first_ref, Pace, Quiet, HASH_MISMATCH, MISMATCHES};
+use crate::record::{attr, document_id, done_mark, first_ref, Pace, Quiet, Streak, HASH_MISMATCH, MISMATCHES};
 use crate::skip::{Reason, SkipList, TICKETS};
 use i3cm_core_client::{idempotency_key, Error, Granted, Reply};
 use i3cm_token::Client;
@@ -268,6 +285,53 @@ fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str
     }
 }
 
+/// Most calls of one op that answers `partsMore` (each deletes up to 50
+/// parts; a tree holds at most 10,000, parts inside replaced archives count).
+const MORE_CALLS: u64 = 400;
+
+/// An op under the record's lock that dms 0.6 may answer with `partsMore:
+/// true` (it deleted parts of an earlier run and did nothing else): the same
+/// body again under a new key until an answer without it (dms 0.5 never
+/// sends it: one call). The lock stays held through the calls; with
+/// `release` it is released after a last answer that is no `done` mark
+/// (those release on their own way). The parts deleted on the way, and kept
+/// (`partsKept`), are logged.
+fn op_more(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool, record: &str) -> Result<Reply, Error> {
+    let (mut deleted, mut calls) = (0u64, 0u64);
+    loop {
+        let k = if calls == 0 { key.to_string() } else { format!("{key}-more{calls}") };
+        let res = op_locked(client, op_name, body, &k, lock, false);
+        let more = matches!(&res, Ok(r) if r.body["partsMore"].as_bool() == Some(true));
+        if let Ok(r) = &res {
+            deleted += r.body["partsDeleted"].as_u64().unwrap_or(0);
+        }
+        if more && calls < MORE_CALLS {
+            calls += 1;
+            continue;
+        }
+        if let Ok(r) = &res {
+            let kept = r.body["partsKept"].as_u64().unwrap_or(0);
+            if deleted > 0 || kept > 0 {
+                eprintln!("unpack: {record}: {op_name}: {deleted} parts of earlier content deleted in {} calls, {kept} frozen ones kept", calls + 1);
+            }
+            if more {
+                // Still more after all those calls: the lock goes back, the
+                // record comes again and goes on.
+                return Err(Error::Infra(format!("{op_name}: still partsMore after {} calls", calls + 1)));
+            }
+            if release && done_mark(&res).is_none() {
+                if let Err(e) = client.release_lock(lock) {
+                    eprintln!("unpack: {record}: lock not released: {e}", e = redact(&e.to_string()));
+                }
+            }
+        }
+        return res;
+    }
+}
+
+/// `dms.content_changed` in a row per record; the third lists it.
+static CONTENT_CHANGES: std::sync::LazyLock<Streak> = std::sync::LazyLock::new(Default::default);
+
 /// How an answer of the parts or the done op ends the record at once.
 enum Settled {
     /// `done` (any mark) or `dms.no_content`: nothing more to do. True
@@ -280,11 +344,16 @@ enum Settled {
 
 fn settled(r: &Result<Reply, Error>) -> Option<Settled> {
     if let Some(mark) = done_mark(r) {
+        // `no_content` (dms 0.5.4: the contents were removed, the unpack
+        // marks deleted) rests too, should the filter still offer it.
         let rest = mark != "document_gone";
         return Some(Settled::Gone(format!("done: {}", redact(&mark).chars().take(80).collect::<String>()), rest));
     }
     match r {
         Err(e) if e.error_id() == "dms.no_content" => Some(Settled::Gone("dms.no_content".into(), false)),
+        // dms 0.5.4: a repeat after `done: "no_content"`. Settled; it rests,
+        // so a record the filter still offers is not taken on every poll.
+        Err(e) if e.error_id() == "dms.not_an_archive" => Some(Settled::Gone("dms.not_an_archive".into(), true)),
         Err(Error::Refused { status: 409, error_id, .. }) if error_id == "dms.unpack_stale" => Some(Settled::Stale),
         _ => None,
     }
@@ -334,11 +403,23 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Re
         if ups.is_empty() {
             return Ok(Batch::Done);
         }
-        let parts: Vec<Value> = ups.iter().map(|(i, u)| json!({"ticket": u.ticket.as_str(), "mediaType": r.entries[*i].media_type, "path": r.entries[*i].name, "size": r.entries[*i].size})).collect();
+        let parts: Vec<Value> = ups
+            .iter()
+            .map(|(i, u)| {
+                let e = &r.entries[*i];
+                let mut p = json!({"ticket": u.ticket.as_str(), "mediaType": e.media_type, "path": e.name, "size": e.size});
+                // The bare hex hash the upload was checked against: dms 0.6
+                // keeps a part of an earlier run with the same bytes.
+                if let Some(h) = e.sha256.as_deref() {
+                    p["sha256"] = json!(h.to_ascii_lowercase());
+                }
+                p
+            })
+            .collect();
         let k = idempotency_key(&["unpack", &job.archive, &job.grant.lock, "parts", &n.to_string(), &round.to_string()]);
         let mut body = json!({"id": job.archive, "parts": parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION});
         body["contentHash"] = json!(hash);
-        let res = op_locked(client, &cfg.parts_op, &body, &k, &job.grant.lock, false);
+        let res = op_more(client, &cfg.parts_op, &body, &k, &job.grant.lock, false, record);
         // Settled, or resting: the tickets of the group were not taken.
         match settled(&res) {
             Some(Settled::Gone(why, rest)) => {
@@ -357,10 +438,18 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Re
         }
         match res {
             Ok(reply) => {
+                let mut kept = 0;
                 for p in reply.body["parts"].as_array().into_iter().flatten() {
                     if let (Some(path), Some(id)) = (p["path"].as_str(), p["id"].as_str()) {
                         ids.insert(path.into(), id.into());
                     }
+                    if p["kept"].as_bool() == Some(true) {
+                        kept += 1;
+                    }
+                }
+                let replaced = reply.body["replaced"].as_u64().unwrap_or(0);
+                if kept > 0 || replaced > 0 {
+                    eprintln!("unpack: {record}: {kept} parts of earlier content kept, {replaced} replaced");
                 }
                 return Ok(Batch::Done);
             }
@@ -609,7 +698,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
             eprintln!("unpack: {record}: lock not released: {e}", e = redact(&e.to_string()));
         }
     };
-    let finish = |body: &Value, try_: &str| op_locked(client, &cfg.done_op, body, &idempotency_key(&["unpack", &job.archive, &grant.lock, "finish", try_]), &grant.lock, true);
+    let finish = |body: &Value, try_: &str| op_more(client, &cfg.done_op, body, &idempotency_key(&["unpack", &job.archive, &grant.lock, "finish", try_]), &grant.lock, true, record);
     // dms: `failed` is a broken archive; one with parts that could not be
     // finished is `skipped` with the reason, which closes the attempt.
     let closing = if sent { "skipped" } else { "failed" };
@@ -653,7 +742,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         Err(End::Step(Step::Infra(m))) if m.starts_with(CONTENT_CHANGED) => {
             drop_pending(work, record);
             release();
-            return (Outcome::Infra(m), false);
+            return (content_changed(cfg, record, m), false);
         }
         Err(End::Step(Step::Infra(m))) | Err(End::Step(Step::Stop(m))) if sent => {
             eprintln!("unpack: {record}: stopped after parts were sent: {m}", m = redact(&m));
@@ -702,6 +791,13 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 10_000 } * extra.min(6)));
         res = finish(&body, &format!("x{extra}"));
     }
+    // Other content than the one read: nothing reported, the new content
+    // comes again (the parts stored stay until the next run reconciles them).
+    if matches!(&res, Err(e) if e.error_id() == CONTENT_CHANGED) {
+        drop_pending(work, record);
+        release();
+        return (content_changed(cfg, record, format!("{CONTENT_CHANGED}: {}", cfg.done_op)), false);
+    }
     // `done` comes before the outcome the body named.
     match settled(&res) {
         Some(Settled::Gone(why, rest)) => {
@@ -732,6 +828,9 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         return (Outcome::Infra(format!("{RESTING}{}: lock.held", cfg.done_op)), false);
     }
     let outcome = body["outcome"].as_str().unwrap_or("").to_string();
+    if res.is_ok() {
+        CONTENT_CHANGES.clear(record);
+    }
     let o = match res {
         Ok(_) if outcome == "failed" || body["note"].as_str().is_some_and(|n| n.starts_with("drone.")) => Outcome::Failed(body["note"].as_str().unwrap_or("").split([';', ':']).next().unwrap_or("").to_string()),
         Ok(_) => Outcome::Done,
@@ -752,8 +851,20 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     (o, false)
 }
 
-/// dms.content_changed on a parts op: the lock goes back, nothing reported.
+/// dms.content_changed on a parts or the done op: the lock goes back,
+/// nothing reported.
 const CONTENT_CHANGED: &str = "dms.content_changed";
+
+/// After `dms.content_changed` (the lock is back already): the third in a
+/// row lists the record for a while, as the renderer does.
+fn content_changed(cfg: &UnpackConfig, record: &str, m: String) -> Outcome {
+    if CONTENT_CHANGES.bump(record) >= MISMATCHES {
+        CONTENT_CHANGES.clear(record);
+        eprintln!("unpack: {record}: the archive's content changed {MISMATCHES} times in a row; left out for a while");
+        cfg.skip.add(record, Reason::ContentChanging);
+    }
+    Outcome::Infra(m)
+}
 
 /// `object.frozen` on an op: the record is listed.
 const FROZEN: &str = "object frozen";
@@ -867,8 +978,9 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
                 eprintln!("unpack: {record}: lock not released: {e}", e = redact(&e.to_string()));
             }
         };
+        let _keeper = Keeper::start(client.clone(), lock.clone(), cfg.ttl);
         let key = idempotency_key(&["unpack", &archive, &lock, "finish", "kept"]);
-        let res = op_locked(client, &cfg.done_op, &body, &key, &lock, true);
+        let res = op_more(client, &cfg.done_op, &body, &key, &lock, true, &record);
         match settled(&res) {
             Some(Settled::Gone(why, _)) => {
                 REPLAY.clear(&record);
@@ -904,7 +1016,7 @@ fn replay_pending(client: &Client, cfg: &UnpackConfig, work: &Path) {
                 eprintln!("unpack: {record}: kept finish refused ({error_id})");
                 let b = interrupted(&archive, body["contentHash"].as_str(), &format!("kept finish refused: {error_id}"));
                 let key = idempotency_key(&["unpack", &archive, &lock, "finish", "kept-failed"]);
-                if op_locked(client, &cfg.done_op, &b, &key, &lock, true).is_err() {
+                if op_more(client, &cfg.done_op, &b, &key, &lock, true, &record).is_err() {
                     release();
                 }
                 REPLAY.clear(&record);
@@ -1141,10 +1253,15 @@ mod tests {
         let md = fin[0]["md"].as_str().unwrap();
         assert!(md.contains("| \\.\\./b\\.txt (as \\_/b\\.txt) | 1 B |") && md.contains("`p3`"), "{md}");
         assert!(fin[0].get("mdplain").is_none(), "the module cuts mdplain itself");
-        // Parts op holds the lock, the finish releases it.
+        // Each part with its bare hex hash, every call with the archive's
+        // contentHash from the metadata.
+        assert_eq!(adds[0]["parts"][0]["sha256"], sha_hex(b"%PDF-1.4 a"));
+        assert!(adds.iter().chain(&fin).all(|b| b["contentHash"] == format!("sha256:{}", sha_hex(&z)).as_str()));
+        // The ops hold the lock; it is released after the finish's answer.
         let log = m.log();
-        assert!(log.iter().filter(|l| l.contains("/ops/addParts")).all(|l| l.contains("lock=lk") && l.contains("release= ")), "{log:?}");
-        assert!(log.iter().any(|l| l.contains("/ops/finishUnpack") && l.contains("release=true")), "{log:?}");
+        assert!(log.iter().filter(|l| l.contains("/ops/")).all(|l| l.contains("lock=lk") && l.contains("release= ")), "{log:?}");
+        let at = |p: &str| log.iter().position(|l| l.starts_with(p)).unwrap();
+        assert!(at("POST /v1/modules/dms/ops/finishUnpack") < at("DELETE /v1/locks/lk "), "{log:?}");
         assert!(!log.iter().any(|l| l.contains("/v1/uploads")), "{log:?}");
         assert!(!work.join("unpack-rec").exists());
         let _ = std::fs::remove_dir_all(&work);
@@ -1170,7 +1287,7 @@ mod tests {
         }
         let log = m.log();
         assert!(log.iter().any(|l| l.contains("/ops/addParts") && l.contains("lock=lku1") && l.contains("release= ")), "{log:?}");
-        assert!(log.iter().any(|l| l.contains("/ops/finishUnpack") && l.contains("lock=lku1") && l.contains("release=true")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("/ops/finishUnpack") && l.contains("lock=lku1")) && released(&m, "lku1"), "{log:?}");
         assert!(!log.iter().any(|l| l.contains("/v1/locks") && l.contains("a1")), "never a lock on the archive");
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -1487,6 +1604,15 @@ mod tests {
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty() && !kept(&work, "rec").exists());
         let _ = std::fs::remove_dir_all(&work);
+        // dms 0.5.4: done "no_content" on the parts op, and dms.not_an_archive on a repeat
+        for (status, answer) in [(200, r#"{"id":"arc","done":"no_content"}"#), (422, r#"{"error_id":"dms.not_an_archive"}"#)] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer("POST /v1/modules/dms/ops/addParts", status, answer, false);
+            assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done, "{answer}");
+            assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty() && !kept(&work, "rec").exists(), "{answer}");
+            assert_eq!((cfg.skip.reason("rec"), cfg.skip.len()), (Some(Reason::Gone), 1), "rests after {answer}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
         // and on the finish: no second finish without contents
         let (m, c, cfg, work) = setup(&z);
         taken(&m);
@@ -1986,7 +2112,10 @@ mod tests {
         m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(m.bodies("POST /v1/modules/dms/ops/addParts").len(), 2);
-        assert!(!m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/")));
+        // the lock is not given up in between: released once, after the finish
+        let log = m.log();
+        assert_eq!(log.iter().filter(|l| l.starts_with("DELETE /v1/locks/")).count(), 1, "{log:?}");
+        assert!(log.iter().position(|l| l.starts_with("DELETE /v1/locks/")) > log.iter().rposition(|l| l.contains("/ops/finishUnpack")));
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -2034,6 +2163,83 @@ mod tests {
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Failed(_)));
         let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
         assert_eq!(fin[0]["outcome"], "failed");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    fn idems(m: &Mock, op: &str) -> Vec<String> {
+        m.log().into_iter().filter(|l| l.starts_with(&format!("POST /v1/modules/dms/ops/{op}"))).map(|l| l.split("idem=").nth(1).unwrap_or("").split_whitespace().next().unwrap_or("").to_string()).collect()
+    }
+
+    #[test]
+    fn parts_more_repeats_the_parts_op_under_new_keys_and_kept_parts_count() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"id":"arc","partsDeleted":50,"partsMore":true}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"id":"arc","partsDeleted":7,"partsMore":true}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"old1","kept":true},{"path":"b.txt","id":"p2"}],"replaced":1}"#);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert_eq!(adds.len(), 3);
+        assert!(adds.iter().all(|b| *b == adds[0]), "the same call again");
+        let k = idems(&m, "addParts");
+        assert_eq!(k.iter().collect::<std::collections::BTreeSet<_>>().len(), 3, "a new key each time: {k:?}");
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert!(fin[0]["md"].as_str().unwrap().contains("`old1`"), "a kept part is a part");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn parts_more_repeats_the_finish_and_the_lock_goes_after_the_last() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        taken(&m);
+        m.queue("POST /v1/modules/dms/ops/finishUnpack", 200, r#"{"id":"arc","partsDeleted":50,"partsMore":true}"#);
+        m.queue("POST /v1/modules/dms/ops/finishUnpack", 200, r#"{"id":"arc","partsDeleted":3,"partsKept":1,"partsMore":true}"#);
+        m.queue("POST /v1/modules/dms/ops/finishUnpack", 200, r#"{"id":"arc","tries":1,"partsDeleted":0}"#);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin.len(), 3);
+        assert!(fin.iter().all(|b| *b == fin[0]));
+        assert_eq!(idems(&m, "finishUnpack").iter().collect::<std::collections::BTreeSet<_>>().len(), 3);
+        let log = m.log();
+        assert!(!log.iter().any(|l| l.contains("/ops/finishUnpack") && l.contains("release=true")), "the lock is held through the chain: {log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("DELETE /v1/locks/lk ")).count(), 1);
+        let last = log.iter().rposition(|l| l.contains("/ops/finishUnpack")).unwrap();
+        assert!(log.iter().position(|l| l.starts_with("DELETE /v1/locks/lk ")).unwrap() > last);
+        assert!(!kept(&work, "rec").exists());
+        // dms 0.5: no partsMore, one call
+        let (m, c, cfg, work2) = setup(&z);
+        taken(&m);
+        assert_eq!(run_one(&c, &cfg, &work2, &job()), Outcome::Done);
+        assert_eq!(json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack").len(), 1);
+        assert!(released(&m, "lk"));
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&work2);
+    }
+
+    #[test]
+    fn content_changed_releases_without_a_report_and_the_third_lists_the_record() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        // on the finish, after parts: no further finish, nothing kept
+        let (m, c, cfg, work) = setup(&z);
+        taken(&m);
+        m.answer("POST /v1/modules/dms/ops/finishUnpack", 409, r#"{"error_id":"dms.content_changed"}"#, false);
+        let o = run_one(&c, &cfg, &work, &job());
+        assert!(matches!(&o, Outcome::Infra(s) if s.starts_with("dms.content_changed")), "{o:?}");
+        assert_eq!(json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack").len(), 1, "no closing report");
+        assert!(released(&m, "lk") && !kept(&work, "rec").exists());
+        assert_eq!(cfg.skip.reason("rec"), None);
+        // on the parts op: no finish at all; the third in a row lists the
+        // record (a record of its own: the count is per record and process)
+        for n in 1..=3 {
+            let (m, c, _, w) = setup(&z);
+            archive(&m, "rcc", "arc", &z);
+            m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.content_changed"}"#, false);
+            assert!(matches!(run_one(&c, &cfg, &w, &grant("rcc")), Outcome::Infra(_)), "{n}");
+            assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty() && released(&m, "lk"), "{n}");
+            assert_eq!(cfg.skip.reason("rcc"), if n == 3 { Some(Reason::ContentChanging) } else { None }, "{n}");
+            let _ = std::fs::remove_dir_all(&w);
+        }
         let _ = std::fs::remove_dir_all(&work);
     }
 }

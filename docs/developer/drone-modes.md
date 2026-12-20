@@ -394,11 +394,23 @@ Per record, under its lock:
    operation (infrastructure). Three times in a row on the same record lists it for 4 hours, with
    a log line that names its size; any other ending of a job on the record starts the count again.
 3. **Parts** go in groups of at most `--batch` (default and maximum 50) through `--parts-op`
-   (default `dms:addParts`): `{id, parts: [{ticket, mediaType, path, size}], tool, toolVersion,
-   contentHash}`. Parts that exist already (`409 dms.duplicate_part`, `params.existing`) are left
+   (default `dms:addParts`): `{id, parts: [{ticket, mediaType, path, size, sha256}], tool,
+   toolVersion, contentHash}`. `contentHash` is `sha256:<lowercase hex>`, the archive's
+   `content.sha256` as the object's metadata gave it when the record was taken (dms 0.6 requires
+   it in both operations and checks it against the archive and against the content the record's
+   work is on; dms 0.5 takes it as an option). `sha256` of a part is the bare lowercase hex hash of
+   its bytes, which the upload was checked against; dms 0.5 ignores it. dms 0.6 keeps a part of an
+   earlier run (earlier content of the archive) with the same path and hash (`kept: true`, its id
+   goes into the table of contents) and replaces one with other bytes (`replaced`); both are
+   logged. An answer `{id, partsDeleted, partsMore: true}` deleted up to 50 parts of an earlier run
+   and took nothing else: the same call goes again at once, with the same tickets, under a new key,
+   until an answer without `partsMore` (at most 400 calls, then the lock goes back). A missing
+   `partsMore`, `kept` or `replaced` (dms 0.5) reads as none. Parts that exist already (`409 dms.duplicate_part`, `params.existing`) are left
    out and the rest sent again with their tickets; the tickets of the left-out parts are forgotten
    with a log line each. `version.changed`, `order.retry` and `tenant.busy` are repeated
-   under the same lock. New content (`dms.content_changed`) gives the lock back without a report.
+   under the same lock. New content (`dms.content_changed`, here or on the finish) gives the lock
+   back without a report: the new content comes again; three times in a row on the same record
+   list it for 4 hours, as for the renderers.
    An empty list of parts is never sent: an archive without files is finished as `empty`.
    `ticket.invalid` ends the attempt as infrastructure; twice in a row lists the record, on 20
    records in a row the drone stops. `object.frozen` (not given by dms 0.5) lists the record.
@@ -406,9 +418,13 @@ Per record, under its lock:
    `rights.denied` names the likely cause: the profile lacks `derive` on the archive or `write` on
    the record.
 4. **Finish** with `--done-op` (default `dms:finishUnpack`): `{id, outcome, tool, toolVersion,
-   total, note?, md?, contentHash?}`. `ok`, and `skipped` once entries were read, carry
+   total, note?, md?, contentHash}`. `ok`, and `skipped` once entries were read, carry
    the table of contents as `md`; names in it are escaped, so they never become links, images or
-   HTML. `mdplain` is never sent: dms cuts it from `md` itself.
+   HTML. `mdplain` is never sent: dms cuts it from `md` itself. dms 0.6 deletes the parts of
+   earlier runs that this run neither kept nor replaced, 50 per call, and answers `{id,
+   partsDeleted, partsKept?, partsMore: true}` until the last call: the same finish goes again
+   under a new key. The finish therefore does not release the lock itself; the drone holds it
+   through the calls and frees it after the last answer.
 
 Answers that end a record at once, on either operation:
 

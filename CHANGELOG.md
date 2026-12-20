@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/) (before 1.0, a minor version may break).
 
+## [Unreleased]
+
+### Changed
+
+- **Unpacker for dms 0.6** (v0.6.0-alpha.3), still working with dms 0.5: every part of
+  `dms:addParts` names its bytes' bare hex `sha256`, and both operations always carry
+  `contentHash` (`sha256:<hex>` from the archive's metadata; required by dms 0.6, optional in
+  0.5, which ignores `sha256`). Parts of an earlier run that dms keeps (`kept: true`) count as
+  parts; `replaced` is logged. An answer with `partsMore: true` (dms deleted parts of an earlier
+  run and took nothing else) repeats the same call under a new key, for `addParts` and for
+  `finishUnpack`; the lock is held through the calls and released after the finish's last answer,
+  so `finishUnpack` no longer releases it itself. `dms.content_changed` on the finish now also
+  gives the lock back without a report; three in a row on a record list it for 4 hours, as for
+  the renderers.
+- dms 0.5.4: `done: "no_content"` and `dms.not_an_archive` settle the record and let it rest on
+  the skip list.
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed (breaking)
