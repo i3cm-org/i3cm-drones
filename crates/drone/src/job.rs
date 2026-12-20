@@ -135,6 +135,22 @@ pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "t
 /// Prefix of an infrastructure outcome that is a refusal of rights on one job.
 pub(crate) const DENIED: &str = "rights refused: ";
 
+/// Refusals that say the drone's account may not use the job's mailbox
+/// (mail: `mail.not_a_mailbox`, 404: it lacks `read` on the mailbox): the
+/// setup's fault, not the mail's. Counted as a refusal of rights.
+const MAILBOX_DENIED: &[&str] = &["mail.not_a_mailbox"];
+/// Marks such a refusal in an infrastructure outcome (after [`DENIED`]).
+const NO_MAILBOX: &str = "mailbox not usable: ";
+
+/// Jobs refused so in a row, per job: their rest grows.
+static NO_MAILBOX_IN_A_ROW: std::sync::LazyLock<crate::record::Streak> = std::sync::LazyLock::new(Default::default);
+
+/// The rest of a job after its `n`-th refusal in a row: 30 minutes,
+/// doubled each time, at most 8 hours.
+fn mailbox_rest(n: u32) -> u64 {
+    (crate::skip::MAILBOX_REST << n.saturating_sub(1).min(4)).min(8 * 3600)
+}
+
 /// Refusals that hold for every job of this drone (core-client's `stops_all`).
 pub(crate) fn is_stop(e: &Error) -> bool {
     i3cm_core_client::stops_all(e)
@@ -148,6 +164,14 @@ pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
         Error::Auth { status, error_id, description } => Error::Auth { status, error_id, description: i3cm_tickets::redact(&description) },
         Error::Refused { status, error_id, description, params, hint } => Error::Refused { status, error_id, description: i3cm_tickets::redact(&description), params, hint: i3cm_tickets::redact(&hint) },
     };
+    if MAILBOX_DENIED.contains(&e.error_id()) {
+        // The mailbox's id, if the refusal names one; never its address.
+        let mailbox = match &e {
+            Error::Refused { params, .. } => ["mailbox", "id"].iter().find_map(|k| params[*k].as_str().filter(|m| crate::unpack::is_id(m))).map(|m| format!(" (mailbox {m})")).unwrap_or_default(),
+            _ => String::new(),
+        };
+        return Step::Infra(format!("{DENIED}{NO_MAILBOX}{what}: {}{mailbox}", e.error_id()));
+    }
     match e {
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
@@ -579,6 +603,9 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
             s.forget(&job.object);
         }
     };
+    if r.is_ok() {
+        NO_MAILBOX_IN_A_ROW.clear(&job.object);
+    }
     let r = match r {
         Ok(body) => {
             let res = report(&cfg.done_op, &body);
@@ -637,6 +664,16 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
             say(format!("job: {} closed already ({}); nothing reported", job.object, &m[CLOSED.len()..]));
             Outcome::Done
         }
+        // The account cannot use the mailbox: nothing reported, the mail
+        // stays queued; it rests, longer each time; on many jobs in a row
+        // the drone stops (refusals of rights).
+        Err(Step::Infra(m)) if m.contains(NO_MAILBOX) => {
+            let _ = client.release_lock(&job.lock);
+            let rest = mailbox_rest(NO_MAILBOX_IN_A_ROW.bump(&job.object));
+            cfg.skip.add_for(&job.object, Reason::NoMailbox, rest);
+            say(format!("job: WARNING: {}: the drone's account cannot use the job's mailbox ({}): a setup error, not the mail's; give the account read on the mailbox. Nothing reported, the mail stays queued; it rests {} minutes", job.object, &m[DENIED.len()..], rest / 60));
+            Outcome::Infra(m)
+        }
         Err(Step::Infra(m)) => {
             let _ = client.release_lock(&job.lock);
             Outcome::Infra(m)
@@ -682,7 +719,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &Executor, job: &Granted, r: R
                 }
                 Err(e) => {
                     let _ = client.release_lock(&job.lock);
-                    let denied = if i3cm_core_client::is_denied(&e) { DENIED } else { "" };
+                    let denied = if i3cm_core_client::is_denied(&e) || MAILBOX_DENIED.contains(&e.error_id()) { DENIED } else { "" };
                     Outcome::Infra(i3cm_tickets::redact(&format!("{denied}{}: {e:?}", cfg.fail_op)))
                 }
             }
@@ -915,7 +952,19 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
-            for job in take(client, cfg, free.min(8) as u32, &mut cursor, &tally, stop) {
+            // Listed jobs (their mailbox not usable) are asked for as well,
+            // so the filter hands out what lies behind them, and let go.
+            let want = free.min(8);
+            let (mut taken, mut listed) = (0usize, 0usize);
+            let grants = take(client, cfg, cfg.skip.limit(want as u32, 0), &mut cursor, &tally, stop);
+            let count = grants.len();
+            for job in grants {
+                if cfg.skip.reason(&job.object).is_some() || taken >= want {
+                    listed += usize::from(cfg.skip.reason(&job.object).is_some());
+                    let _ = client.release_lock(&job.lock);
+                    continue;
+                }
+                taken += 1;
                 let t = Instant::now();
                 if !crate::unpack::is_id(&job.object) {
                     let _ = client.release_lock(&job.lock);
@@ -990,6 +1039,11 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                     leases.remove(&q.job.lock);
                     let _ = client.release_lock(&q.job.lock);
                 }
+            }
+            // Only resting jobs offered: their own events would wake the
+            // drone at once; wait a while.
+            if count > 0 && listed == count {
+                std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 30 }).min(deadline.saturating_duration_since(Instant::now())));
             }
         }
         // Closing the queues ends each lane after what it holds; then the
@@ -1517,6 +1571,76 @@ mod tests {
         assert_eq!(fast_c.mails.lock().unwrap().len(), 2);
         assert!(t.elapsed() >= Duration::from_secs(10), "{:?}", t.elapsed());
         assert_eq!(m.bodies("POST /v1/modules/mail/ops/sent").len(), 4);
+    }
+
+    /// A send drone whose account may not read the mailbox `mb1`.
+    fn no_mailbox() -> (Mock, Client, JobConfig, std::path::PathBuf, crate::smtp::SmtpSender) {
+        let dir = std::env::temp_dir().join(format!("job-nomb-{}-{}", std::process::id(), rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = dir.join("secrets.json");
+        i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
+        let m = Mock::start();
+        m.answer("POST /v1/modules/mail/ops/sendJob", 404, r#"{"error_id": "mail.not_a_mailbox", "description": "no mailbox kasse@example.org", "params": {"mailbox": "mb1"}}"#, false);
+        m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        (m, c, cfg, dir, sender)
+    }
+
+    fn rand_suffix() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64
+    }
+
+    #[test]
+    fn a_mailbox_the_account_cannot_use_is_no_failure_of_the_mail() {
+        let (m, c, cfg, dir, sender) = no_mailbox();
+        // Its own job id: the count in a row is shared by the tests.
+        let job = || Granted { object: "jnomb".into(), lock: "L1".into(), expires_at: String::new() };
+        let (o, lines) = said(|| run_one(&c, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()));
+        assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(DENIED) && s.contains("mail.not_a_mailbox")), "{o:?}");
+        assert!(m.bodies("POST /v1/modules/mail/ops/sent").is_empty(), "nothing reported: the mail stays queued");
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "the lock goes back");
+        assert_eq!(cfg.skip.reason("jnomb"), Some(Reason::NoMailbox));
+        let warning = lines.iter().find(|l| l.contains("WARNING")).expect("a loud line");
+        assert!(warning.contains("mailbox mb1") && warning.contains("rests 30 minutes") && !warning.contains('@'), "{warning}");
+        // again: the rest grows
+        let (_, lines) = said(|| run_one(&c, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()));
+        assert!(lines.iter().any(|l| l.contains("rests 60 minutes")), "{lines:?}");
+        assert_eq!((mailbox_rest(1), mailbox_rest(2), mailbox_rest(5), mailbox_rest(9)), (1800, 3600, 8 * 3600, 8 * 3600));
+        // on the done op too (refused after the read)
+        assert!(matches!(infra_or_fail(Error::Refused { status: 404, error_id: "mail.not_a_mailbox".into(), description: String::new(), params: json!({}), hint: String::new() }, "mail:sent"), Step::Infra(ref s) if s.starts_with(DENIED)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_mailboxes_on_every_job_stop_the_drone() {
+        let tally = Tally::default();
+        let stop = AtomicBool::new(false);
+        let m = format!("{DENIED}{NO_MAILBOX}mail:sendJob: mail.not_a_mailbox");
+        for n in 0..i3cm_core_client::MAX_DENIED_IN_A_ROW {
+            assert!(!stop.load(Ordering::Relaxed), "{n}");
+            let j = Granted { object: format!("j{n}"), lock: "L".into(), expires_at: String::new() };
+            tally.note(&j, Outcome::Infra(m.clone()), Instant::now(), Instant::now(), &stop);
+        }
+        assert!(stop.load(Ordering::Relaxed), "stops: exit code 3");
+    }
+
+    #[test]
+    fn the_send_lanes_pass_over_resting_jobs() {
+        let (m, c, cfg, dir, sender) = no_mailbox();
+        cfg.skip.add_for("j1", Reason::NoMailbox, 3600);
+        m.queue("POST /v1/locks", 200, r#"{"lock":"L1","mode":"write","objects":["j1"],"expires":"t"}"#);
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        m.answer("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[]}"#, false);
+        let stop = AtomicBool::new(false);
+        run_lanes(&c, &cfg, &sender, &dir.join("work"), Instant::now() + Duration::from_secs(1), &stop, 16);
+        assert!(m.bodies("POST /v1/modules/mail/ops/sendJob").is_empty(), "{:?}", m.log());
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+        assert_eq!(cfg.skip.reason("j1"), Some(Reason::NoMailbox));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

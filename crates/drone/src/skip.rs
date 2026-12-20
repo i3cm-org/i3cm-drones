@@ -61,6 +61,9 @@ const DAY: u64 = 24 * 3600;
 const PASSING: u64 = 4 * 3600;
 /// How long a resting object is passed over.
 pub const REST: u64 = 600;
+/// The first rest of a job whose mailbox the drone's account cannot use;
+/// later ones grow (see [`SkipList::add_for`]).
+pub const MAILBOX_REST: u64 = 1800;
 
 /// Set when a drone halts on its skip list: the process ends with [`HALTED`].
 pub static HALT: AtomicBool = AtomicBool::new(false);
@@ -112,6 +115,10 @@ pub enum Reason {
     /// The module says the job is closed already while its filter may
     /// still offer it: resting, in memory only.
     Closed,
+    /// The drone's account cannot use the job's mailbox
+    /// (`mail.not_a_mailbox`): a configuration error; resting, in memory
+    /// only, for a time that grows.
+    NoMailbox,
 }
 
 impl Reason {
@@ -120,17 +127,18 @@ impl Reason {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
             Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed => REST,
+            Reason::NoMailbox => MAILBOX_REST,
         }
     }
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox)
     }
 
     /// For the log line of a halt.
@@ -151,6 +159,7 @@ impl Reason {
             Reason::LockHeld => "document locked by someone else (resting)",
             Reason::Gone => "record gone or settled (resting)",
             Reason::Closed => "job closed already by the module (resting)",
+            Reason::NoMailbox => "mailbox not usable by the drone's account (resting)",
         }
     }
 }
@@ -374,6 +383,15 @@ impl SkipList {
         eprintln!("skip list: {id} listed ({})", reason.hint());
         if !reason.in_memory() {
             self.save();
+        }
+    }
+
+    /// Lists `id` for `rest` seconds instead of its reason's time (at
+    /// least that).
+    pub fn add_for(&self, id: &str, reason: Reason, rest: u64) {
+        self.add(id, reason);
+        if let Some(e) = self.entries.lock().unwrap().get_mut(id) {
+            e.at = now() + rest.saturating_sub(reason.life());
         }
     }
 

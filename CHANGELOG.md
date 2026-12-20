@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **SMTP drone: `mail.not_a_mailbox` is a setup error, not a failed mail.** When `mail:sendJob`
+  or `mail:sent` answers 404 `mail.not_a_mailbox` (the drone's account lacks `read` on the
+  mailbox), the drone no longer reports the mail `failed`: nothing is reported, the mail stays
+  queued and the lock is released. A warning names the job and the mailbox id, and the job rests
+  for 30 minutes, doubled on each refusal in a row up to 8 hours (the send lanes now pass over
+  such resting jobs). It counts as a refusal of rights: on 20 distinct jobs without a success
+  between, the drone stops with exit code 3.
+
 - **Unpacker for dms 0.6** (v0.6.0-alpha.3), still working with dms 0.5: every part of
   `dms:addParts` names its bytes' bare hex `sha256`, and both operations always carry
   `contentHash` (`sha256:<hex>` from the archive's metadata; required by dms 0.6, optional in

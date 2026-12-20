@@ -237,11 +237,11 @@ step has an idempotency key from the job, its lock and the step.
 | failed | the worker, the executor or a module refusal (4xx) of the input or done operation failed the job | fail operation with `status: "failed"` |
 | retry | `send.transient`, an id in `--retry-ids`, a TNEF extraction that crashed, `ticket.invalid` on the done operation for the second time in a row (`drone.ticket_invalid`; the job is also listed) | fail operation with `status: "retry"`; the job stays in the filter; 10 s pause |
 | left alone | TNEF: the job's object is frozen (read before the input, or `object.frozen` on the done operation) | lock released, no extraction, no upload, no operation; the object is listed |
-| infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`, `idempotency.conflict`, `ticket.invalid`; a rights refusal on this job | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
+| infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`, `idempotency.conflict`, `ticket.invalid`; a rights refusal on this job, `mail.not_a_mailbox` included (the job also rests, 30 minutes growing to 8 hours) | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
 | stop | a refusal for every job (token, module, `mail.kernel_too_old`, `upload.kernel_too_old`, `upload.bad_address`, any refusal of the filter itself), rights refused on 20 distinct jobs without a success between, or `ticket.invalid` on 20 jobs in a row | lock released, nothing written, exit code 3 |
 
 The job mode (component and TNEF executors) passes over listed jobs as the core mode does; the
-SMTP lanes do not use the skip list. The drone's own error ids: `drone.ticket_invalid`, `drone.worker_mismatch`, `drone.bad_input` (an input without name or
+SMTP lanes use it only for jobs resting after `mail.not_a_mailbox`. The drone's own error ids: `drone.ticket_invalid`, `drone.worker_mismatch`, `drone.bad_input` (an input without name or
 object), `drone.input_changed`, `drone.inputs_too_large`, `drone.too_many_outputs` (more than one
 blob), `drone.refused` (a refusal without id), `worker.failed` (verdict `failed`), and the worker
 host's ids (see [workers.md](workers.md#limits-in-a-drone)).
@@ -319,6 +319,12 @@ mail once, when the send is released, and stores it.
   (`tls`, the default, port 465; `starttls`, port 587; `none`, port 25, only for hosts in
   `--smtp-plain-hosts`), the envelope sender `smtpAccount` (else `account`) and the credential
   reference `smtpCredentialRef` (else `credentialRef`). Problems give `send.bad_mailbox`.
+* `mail.not_a_mailbox` (404) from `mail:sendJob` or `mail:sent` means the drone's account lacks
+  `read` on the job's mailbox: a setup error, not the mail's. Nothing is reported, the mail stays
+  queued and the lock is released; a warning names the job and the mailbox id (never an address),
+  and the job rests in memory for 30 minutes, doubled on each refusal in a row up to 8 hours.
+  It counts as a refusal of rights: on 20 distinct jobs without a success between, the drone
+  stops with exit code 3.
 * The password is looked up in the secrets file and never leaves the process; see
   [../operator/importers.md](../operator/importers.md#secrets-files).
 * **Exactly once.** A journal entry per job (`<out>/journal/<job>.json`, mode 600) records the
@@ -589,7 +595,7 @@ The class is decided by `error_id` first, then by status. See
 |---|---|---|
 | infrastructure | network, 5xx, 408, 429, `server.busy`, `order.retry`, `tenant.busy`, `tenant.syncing`, `upload.too_many`, `upload.staging_full`, `ticket.too_many` | free the lock, write nothing; the attempt does not count |
 | stop for every object | 401, `auth.*`, `module.inactive`, `module.unknown_operation`, `mail.kernel_too_old`, `upload.kernel_too_old` (a core before 0.12, no upload tokens), `upload.bad_address` (an upload address that is not `/upload/<tenant>`), any refusal of the filter itself | free the lock, stop with exit code 3 |
-| rights on one object | 403, `rights.denied` (sent as 404) | leave the object; 20 distinct objects without a success between stop the drone |
+| rights on one object | 403, `rights.denied` (sent as 404), `mail.not_a_mailbox` (the drone's account cannot read the job's mailbox) | leave the object; 20 distinct objects without a success between stop the drone |
 | refusal of this request | other 4xx | core mode: free the lock and go on; job mode: the job fails |
 
 At start-up (`GET /v1/drones/me`, the worker package) the drone waits out infrastructure trouble,
