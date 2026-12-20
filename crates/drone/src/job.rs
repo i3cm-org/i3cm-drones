@@ -135,10 +135,13 @@ pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "t
 /// Prefix of an infrastructure outcome that is a refusal of rights on one job.
 pub(crate) const DENIED: &str = "rights refused: ";
 
-/// Refusals that say the drone's account may not use the job's mailbox
-/// (mail: `mail.not_a_mailbox`, 404: it lacks `read` on the mailbox): the
+/// Refusals that say the drone's account may not use the job's mailbox: the
 /// setup's fault, not the mail's. Counted as a refusal of rights.
-const MAILBOX_DENIED: &[&str] = &["mail.not_a_mailbox"];
+/// `mail.not_a_mailbox` (404) names it; `mail.no_sender` (400) is what mail
+/// 0.14 answers when the account lacks `read` on the mailbox (the core hides
+/// the reference to it). From mail 0.15 it means the mail really has no
+/// mailbox; the stop after 20 distinct jobs in a row bounds that case too.
+const MAILBOX_DENIED: &[&str] = &["mail.not_a_mailbox", "mail.no_sender"];
 /// Marks such a refusal in an infrastructure outcome (after [`DENIED`]).
 const NO_MAILBOX: &str = "mailbox not usable: ";
 
@@ -754,7 +757,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
             let _ = client.release_lock(&job.lock);
             let rest = mailbox_rest(NO_MAILBOX_IN_A_ROW.bump(&job.object));
             cfg.skip.add_for(&job.object, Reason::NoMailbox, rest);
-            say(format!("job: WARNING: {}: the drone's account cannot use the job's mailbox ({}): a setup error, not the mail's; give the account read on the mailbox. Nothing reported, the mail stays queued; it rests {} minutes", job.object, &m[DENIED.len()..], rest / 60));
+            say(format!("job: WARNING: {}: the drone's account cannot see the job's mailbox (read missing?) or the mail has none ({}): a setup error, not the mail's; give the account read on the mailbox. Nothing reported, the mail stays queued; it rests {} minutes", job.object, &m[DENIED.len()..], rest / 60));
             Outcome::Infra(m)
         }
         Err(Step::Infra(m)) => {
@@ -1695,6 +1698,21 @@ mod tests {
         assert_eq!((mailbox_rest(1), mailbox_rest(2), mailbox_rest(5), mailbox_rest(9)), (1800, 3600, 8 * 3600, 8 * 3600));
         // on the done op too (refused after the read)
         assert!(matches!(infra_or_fail(Error::Refused { status: 404, error_id: "mail.not_a_mailbox".into(), description: String::new(), params: json!({}), hint: String::new() }, "mail:sent"), Step::Infra(ref s) if s.starts_with(DENIED)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mail_no_sender_is_handled_as_a_mailbox_the_account_cannot_see() {
+        let (m, c, cfg, dir, sender) = no_mailbox();
+        m.answer("POST /v1/modules/mail/ops/sendJob", 400, r#"{"error_id": "mail.no_sender", "description": "the mail has no sender mailbox"}"#, false);
+        let job = || Granted { object: "jnosnd".into(), lock: "L1".into(), expires_at: String::new() };
+        let (o, lines) = said(|| run_one(&c, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()));
+        assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(DENIED) && s.contains("mail.no_sender")), "{o:?}");
+        assert!(m.bodies("POST /v1/modules/mail/ops/sent").is_empty(), "nothing reported: the mail stays queued");
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "the lock goes back");
+        assert_eq!(cfg.skip.reason("jnosnd"), Some(Reason::NoMailbox));
+        let warning = lines.iter().find(|l| l.contains("WARNING")).expect("a loud line");
+        assert!(warning.contains("cannot see the job's mailbox (read missing?) or the mail has none") && warning.contains("rests 30 minutes"), "{warning}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
