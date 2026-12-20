@@ -30,10 +30,16 @@ All notable changes to this project are documented here. The format follows
   the drone locks the object from `--filter` (woken by `--events-filter`), calls the module's
   `--step-op` with `{"id"}` again at once while it answers `{"more": true}`, releases the lock when
   the step is done, and reports refusals through `--fail-op` (`retry` or `failed`). Passing errors
-  and lost answers send the same portion again under the same key `op:<id>:<lock>.<n>`; a stop
-  between portions releases the lock without a report. The drone writes only through those two
-  operations. Manifest kind `massmail-prepare` (profile `massmail:preparer`,
-  `massmail:stepPrepare` / `massmail:failPrepare`).
+  and lost answers send the same portion again under the same key `op:<id>:<lock>.<n>`; a stop,
+  the end of the run time or a lost lock (also refused on a refresh) between portions releases
+  the lock without a report. A step unavailable after all resends rests on the skip list; the
+  third such run in a row reports `retry` with `drone.step_unavailable`. Refusals go as `retry`
+  (the module counts), those of `--failed-ids` (`failedIds`) as `failed`. Only a boolean
+  `more: true` goes on; a step offered again right after it was done rests. The drone writes only
+  through those two operations. Manifest kind `massmail-prepare` (profile `massmail:preparer`,
+  `massmail:stepPrepare` / `massmail:failPrepare`, closed and failed ids of massmail 0.13).
+- The job framework's lock keeper notices a lock refused on a refresh (`lock.expired`,
+  `lock.unknown`, `lock.not_in_lock`).
 - **Executors are plug-ins** behind the trait `job::Executor`: the job mode finds, locks and
   reports; an executor turns an input into the done operation's body, or (the cutter) runs the
   whole job. The drone writes to an object only through the module's operations.

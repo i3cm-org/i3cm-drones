@@ -119,6 +119,9 @@ pub enum Reason {
     /// (`mail.not_a_mailbox`): a configuration error; resting, in memory
     /// only, for a time that grows.
     NoMailbox,
+    /// The module's step operation stayed unavailable (5xx, no answer) or
+    /// busy after all resends: resting, in memory only.
+    Unavailable,
 }
 
 impl Reason {
@@ -126,19 +129,19 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
-            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed => REST,
+            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable => REST,
             Reason::NoMailbox => MAILBOX_REST,
         }
     }
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable)
     }
 
     /// For the log line of a halt.
@@ -160,6 +163,7 @@ impl Reason {
             Reason::Gone => "record gone or settled (resting)",
             Reason::Closed => "job closed already by the module (resting)",
             Reason::NoMailbox => "mailbox not usable by the drone's account (resting)",
+            Reason::Unavailable => "step operation unavailable (resting)",
         }
     }
 }

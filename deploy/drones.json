@@ -211,7 +211,15 @@
           "mode": "job",
           "eventsFilter": "massmail:needsPrepare",
           "stepOp": "massmail:stepPrepare",
-          "failOp": "massmail:failPrepare"
+          "failOp": "massmail:failPrepare",
+          "closedIds": [
+            "massmail.not_preparing",
+            "massmail.not_a_mailing"
+          ],
+          "failedIds": [
+            "massmail.bad_list",
+            "massmail.changed"
+          ]
         }
       }
     }

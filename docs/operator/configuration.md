@@ -83,6 +83,7 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 |---|---|---|
 | `--step-op ns:op` | none (or `stepOp` in the drone's settings) | the module's step operation, called with `{"id"}` under the drone's lock, once per portion |
 | `--fail-op ns:op` | none, required | the module's fail operation |
+| `--failed-ids ID,ID` | none (or `failedIds`) | refusals of the step operation reported as `failed`; all others go as `retry` |
 
 No `--input-op` or `--done-op`. `--filter` is the polled lock condition (`@ns:readyToX`),
 `--events-filter` the condition that wakes the drone (`@ns:needsX`); `--retry-ids` and
