@@ -273,9 +273,11 @@ pub fn file_limit(size: u64) -> u64 {
     size.max(TEXT_MAX as u64).saturating_add(1 << 20)
 }
 
-/// Memory of the child for an original of `size` bytes.
+/// Memory of the child for an original of `size` bytes: `mail-read` holds
+/// the message, the decoded bytes of transfer-encoded nested mails and the
+/// part being handed out, all at once.
 pub fn memory_for(size: u64) -> u64 {
-    size.saturating_mul(2).saturating_add(256 << 20)
+    size.saturating_mul(3).saturating_add(256 << 20)
 }
 
 /// Reads `input` in a child with limits; the files go to `out`.
