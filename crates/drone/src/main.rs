@@ -54,6 +54,9 @@
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min]
 //!                    [--smtp-connections 4] [--smtp-held 500])
 //!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat)
+//!                   or op (--step-op ns:stepX --fail-op ns:failX, no input op: the module works
+//!                    in portions in its own step operation, called at once again while it answers
+//!                    {"more": true}; the drone writes only through those two operations)
 //!                   or mail-cut (mail's cutJob / cutMail / failCut: a mail too large for the module,
 //!                    read in a child process and reported in groups; [--max-mail-size MiB], default 512;
 //!                    needs a build with the mail reader).
@@ -79,6 +82,7 @@ mod cut;
 mod flatten;
 mod job;
 mod images;
+mod op;
 mod queue;
 mod record;
 mod relative;
@@ -125,6 +129,8 @@ struct Args {
     parts_op: String,
     batch: usize,
     fail_op: String,
+    /// `--worker op`: the module's step operation (`ns:stepX`).
+    step_op: String,
     done_status: String,
     events_filter: String,
     attempts_attr: String,
@@ -262,6 +268,7 @@ fn defaults() -> Args {
         parts_op: String::new(),
         batch: 50,
         fail_op: String::new(),
+        step_op: String::new(),
         done_status: String::new(),
         events_filter: String::new(),
         attempts_attr: String::new(),
@@ -344,6 +351,7 @@ fn parse_argv(v: &[String]) -> Args {
             "--parts-op" => a.parts_op = val,
             "--batch" => a.batch = val.parse().ok().filter(|b| (1..=50).contains(b)).unwrap_or_else(|| die("--batch N (1 to 50)")),
             "--fail-op" => a.fail_op = val,
+            "--step-op" => a.step_op = val,
             "--done-status" => a.done_status = val,
             "--events-filter" => a.events_filter = val,
             "--attempts-attr" => a.attempts_attr = val,
@@ -627,7 +635,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     if a.closed_ids.is_empty() {
         a.closed_ids = setting(cfg, "closedIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
-    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr")] {
+    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.step_op, "stepOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr")] {
         if field.is_empty() {
             *field = text(key);
         }
@@ -707,9 +715,33 @@ fn job_config(a: &Args) -> job::JobConfig {
     }
 }
 
+/// The job mode with the operations executor: the module's step operation is
+/// called in portions under the drone's lock until the step is done.
+fn op_mode(url: &str, a: &Args) -> ! {
+    if a.filter.is_empty() || a.step_op.is_empty() || a.fail_op.is_empty() {
+        die("--worker op needs --filter, --step-op and --fail-op (or them in the drone's configuration)");
+    }
+    let client = core_client(url, a);
+    let mut cfg = job_config(a);
+    cfg.worker = op::WORKER.into();
+    cfg.done_op = a.step_op.clone();
+    let work = a.out.join("work");
+    std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
+    cfg.skip = open_skip(&client, &work, &cfg.filter, &a.worker, a.work_on_frozen);
+    let mut ex = op::Op::new(&a.step_op);
+    ex.stop = Arc::new(AtomicBool::new(false));
+    eprintln!("i3cm-drone: job mode, filter {}, events {}, operations: step {} / fail {}", cfg.filter, cfg.events_filter, ex.step_op, cfg.fail_op);
+    let (done, failed, infra) = job::run(&client, &cfg, &ex, &work, run_until(), &ex.stop);
+    eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
+    std::process::exit(exit_code(ex.stop.load(Ordering::Relaxed)))
+}
+
 /// The job mode: runs until the deadline, then ends.
 fn job_mode(a: &Args) -> ! {
     let url = a.core.as_deref().unwrap_or_else(|| die("--mode job needs --core"));
+    if a.worker == op::WORKER || a.worker == format!("worker:{}", op::WORKER) {
+        op_mode(url, a);
+    }
     if a.filter.is_empty() || a.input_op.is_empty() || a.done_op.is_empty() {
         die("--mode job needs --filter, --input-op and --done-op (or them in the drone's configuration)");
     }
@@ -1139,6 +1171,25 @@ mod tests {
         let a = parse_argv(&v);
         assert_eq!(a.closed_ids, ["a.closed", "b.gone", "c.none"]);
         assert_eq!(a.retry_ids, ["x.busy"]);
+    }
+
+    #[test]
+    fn the_manifest_sets_up_the_massmail_preparing_drone() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let d = &m["drones"]["massmail-prepare"];
+        assert_eq!(d["profiles"], json!(["massmail:preparer"]));
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"name": "prepare-1", "config": d["droneConfig"]}));
+        assert_eq!((a.mode.as_str(), a.filter.as_str()), ("job", "@massmail:readyToPrepare"));
+        assert!(a.worker == op::WORKER || a.worker == format!("worker:{}", op::WORKER), "{}", a.worker);
+        assert_eq!((a.step_op.as_str(), a.fail_op.as_str(), a.events_filter.as_str()), ("massmail:stepPrepare", "massmail:failPrepare", "massmail:needsPrepare"));
+    }
+
+    #[test]
+    fn step_op_comes_from_the_command_line() {
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--worker", "op", "--step-op", "x:stepY", "--fail-op", "x:failY"].map(String::from).to_vec();
+        let a = parse_argv(&v);
+        assert_eq!((a.worker.as_str(), a.step_op.as_str(), a.fail_op.as_str()), ("op", "x:stepY", "x:failY"));
     }
 
     #[test]

@@ -60,6 +60,7 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
 | `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiver` | filter `mail:readyToArchive`; settings for mail's archive tasks |
+| `massmail-prepare` | S | none | none | 60 | `massmail:preparer` | filter `massmail:readyToPrepare`; events `massmail:needsPrepare`; `--worker op` with `massmail:stepPrepare` / `massmail:failPrepare` |
 | `mail-cut` | L | none | 4096 | 300 | `mail:cutter` | filter `mail:readyToCut`; events `mail:needsCut`; ops `mail:cutJob` / `mail:cutMail` / `mail:failCut`; at most 3 attempts (`cutTries`) |
 
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
