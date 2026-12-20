@@ -32,7 +32,10 @@ All notable changes to this project are documented here. The format follows
   write timeouts (`--io-timeout`, default 120 s), wraps it in rustls as the imap crate does
   and logs `connecting to <host>:<port> (<mode>)` first. A stall becomes
   an error, logged and ended like any other connection failure. The certificate is checked
-  against the system's roots; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace them (documented now).
+  against the system's roots; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace them (documented now). A server that
+  does not answer is logged as `no answer from <host>:<port> within N s (greeting | STARTTLS | TLS
+  handshake)`. Before STARTTLS, responses are matched by whole word in any case (`* ok` is a
+  greeting, `a0 OKAY` no OK).
 - **i3cm-imap: IMAPS on every port.** The imap crate's default mode used implicit TLS only on
   port 993 and STARTTLS on every other port, so an IMAPS server on another port hung. Now every
   port is IMAPS (implicit TLS) except 143, which uses STARTTLS; `"starttls": true` in the mailbox
@@ -45,7 +48,8 @@ All notable changes to this project are documented here. The format follows
   mail was reported `failed`. `mail.no_sender` now gets the same handling: nothing reported, the
   mail stays queued, a warning ("the drone's account cannot see the job's mailbox (read missing?)
   or the mail has none"), a growing rest, and on 20 distinct jobs in a row exit code 3 (which
-  also bounds mails that really have no mailbox, as from mail 0.15).
+  also bounds mails that really have no mailbox, as from mail 0.15). The warning names a mailbox only
+  from `params.mailbox`, never from `params.id` (with `mail.no_sender` that is the mail's id).
 
 ## [0.3.1] - 2026-12-20
 
