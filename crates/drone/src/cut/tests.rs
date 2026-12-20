@@ -494,3 +494,41 @@ fn tickets_of_a_report_that_could_not_be_made_are_forgotten() {
     assert!(said.iter().any(|l| l.contains("the report could not be made")), "{said:?}");
     assert!(!w.join("pending.cut").join("c15.json").exists());
 }
+
+#[test]
+fn a_stop_between_groups_keeps_them_and_the_next_run_goes_on() {
+    let m = setup("c11");
+    let w = work("stop");
+    let c = Client::new(&m.base(), "t");
+    let mut first = cutter(many());
+    first.stop_after = Some(1);
+    let out = run_one(&c, &cfg(), &first, &w, &job("c11"));
+    assert!(matches!(out, Outcome::Infra(ref s) if s.contains("stops after group 1")), "{out:?}");
+    let b = bodies(&m, CUT_MAIL);
+    assert_eq!(b.len(), 1, "group 1 only");
+    assert!(bodies(&m, FAIL_CUT).is_empty(), "a stop is no failure");
+    assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "the lock is freed");
+    assert!(!w.join("cutting.json").exists(), "no mark: the next start counts no crash");
+    assert!(Pending::load(&w, "c11").is_none(), "nothing kept: group 1 was answered");
+    // The next run: the module has group 1, the drone goes on with group 2.
+    m.answer(CUT_JOB, 200, &input("c11", 1, 1, Some(&key("c11", 1, 1)), &sha(EML)), false);
+    let out = run_one(&c, &cfg(), &cutter(many()), &w, &job("c11"));
+    assert_eq!(out, Outcome::Done, "{:?}", bodies(&m, FAIL_CUT));
+    let b = bodies(&m, CUT_MAIL);
+    assert!(b.len() >= 3, "{}", b.len());
+    assert_eq!(b[1]["group"].as_u64(), Some(2), "goes on with group 2");
+    assert_eq!(b[1]["idempotencyKey"], key("c11", 1, 2));
+    assert!(bodies(&m, FAIL_CUT).is_empty());
+}
+
+#[test]
+fn a_stop_before_reading_reads_nothing() {
+    let m = setup("c12");
+    let c = cutter(Fake::new());
+    c.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let out = run_one(&Client::new(&m.base(), "t"), &cfg(), &c, &work("stop0"), &job("c12"));
+    assert!(matches!(out, Outcome::Infra(_)), "{out:?}");
+    assert!(!m.log().iter().any(|l| l.contains("/content")), "no download");
+    assert!(bodies(&m, CUT_MAIL).is_empty() && bodies(&m, FAIL_CUT).is_empty());
+    assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+}
