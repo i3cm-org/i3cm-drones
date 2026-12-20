@@ -99,6 +99,42 @@ pub struct UnpackConfig {
     /// Records passed over (document unreadable, hash differs, `ticket.invalid`
     /// twice, `object.frozen`) or resting (`dms.unpack_stale`, `lock.held`).
     pub skip: std::sync::Arc<SkipList>,
+    /// Whether the module answers queries in the parts op (dms 0.6.0-alpha.5
+    /// and later); found out with the first call, kept for the process.
+    pub asks: std::sync::Arc<Asks>,
+}
+
+/// Whether the parts op takes queries (entries without a ticket): unknown
+/// until the first answer; an older dms refuses them once.
+#[derive(Debug, Default)]
+pub struct Asks(std::sync::atomic::AtomicU8);
+
+// 0 (the default): not known yet, the next group asks.
+const ASKS_YES: u8 = 1;
+const ASKS_NO: u8 = 2;
+
+impl Asks {
+    /// Known not to take queries: every file is uploaded.
+    #[cfg(test)]
+    pub fn unsupported() -> Asks {
+        Asks(std::sync::atomic::AtomicU8::new(ASKS_NO))
+    }
+
+    fn tried(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != ASKS_NO
+    }
+
+    /// Notes what the module answered; logs the mode once.
+    fn set(&self, yes: bool) {
+        let to = if yes { ASKS_YES } else { ASKS_NO };
+        if self.0.swap(to, Ordering::Relaxed) != to {
+            if yes {
+                eprintln!("unpack: the parts op answers queries: only missing parts are uploaded");
+            } else {
+                eprintln!("unpack: the parts op takes no queries (dms before 0.6.0-alpha.5): every part is uploaded");
+            }
+        }
+    }
 }
 
 impl UnpackConfig {
@@ -119,6 +155,7 @@ impl UnpackConfig {
             tree_parts: 10_000,
             tree_bytes: 4 << 30,
             skip: Default::default(),
+            asks: Default::default(),
         }
     }
 }
@@ -394,10 +431,153 @@ struct Job<'a> {
     archive: String,
 }
 
+/// What the query of a group left to upload.
+enum Asked {
+    Upload(Vec<usize>),
+    /// The module refuses more parts (`dms.too_many_parts`).
+    Full(String),
+}
+
+/// Asks the module which files of a group it has (entries without a ticket,
+/// dms 0.6.0-alpha.5): those it has go into `ids`; the rest is to upload.
+/// An older dms refuses the query (`dms.bad_params`, `param` `ticket`,
+/// nothing written): then, and from then on, every file is uploaded.
+#[allow(clippy::too_many_arguments)]
+fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Asked, End> {
+    if !cfg.asks.tried() {
+        return Ok(Asked::Upload(which.to_vec()));
+    }
+    let record = &job.grant.object;
+    // Only a file with its hash can be asked for.
+    let (mut asking, mut upload): (Vec<usize>, Vec<usize>) = which.iter().partition(|&&i| r.entries[i].sha256.as_deref().is_some_and(|h| h.len() == 64));
+    for round in 0..3 {
+        if asking.is_empty() {
+            return Ok(Asked::Upload(upload));
+        }
+        let parts: Vec<Value> = asking
+            .iter()
+            .map(|&i| {
+                let e = &r.entries[i];
+                json!({"path": e.name, "sha256": e.sha256.as_deref().unwrap_or("").to_ascii_lowercase(), "size": e.size, "mediaType": e.media_type})
+            })
+            .collect();
+        let k = idempotency_key(&["unpack", &job.archive, &job.grant.lock, "ask", &n.to_string(), &round.to_string()]);
+        let body = json!({"id": job.archive, "parts": parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "contentHash": hash});
+        let res = op_more(client, &cfg.parts_op, &body, &k, &job.grant.lock, false, record);
+        match settled(&res) {
+            Some(Settled::Gone(why, rest)) => return Err(End::Gone(why, rest)),
+            Some(Settled::Stale) => return Err(End::Rest(Reason::Stale, format!("{}: dms.unpack_stale", cfg.parts_op))),
+            None => {}
+        }
+        if is_held(&res) {
+            return Err(End::Rest(Reason::LockHeld, format!("{}: lock.held", cfg.parts_op)));
+        }
+        match res {
+            Ok(reply) => {
+                cfg.asks.set(true);
+                let mut answered = std::collections::BTreeSet::new();
+                let mut kept = 0usize;
+                for p in reply.body["parts"].as_array().into_iter().flatten() {
+                    let Some(path) = p["path"].as_str() else { continue };
+                    if p["needsUpload"].as_bool() == Some(true) {
+                        continue;
+                    }
+                    if let Some(id) = p["id"].as_str() {
+                        ids.insert(path.into(), id.into());
+                        answered.insert(path.to_string());
+                        kept += 1;
+                    }
+                }
+                // needsUpload, and (defensively) any file the answer left out
+                upload.extend(asking.iter().filter(|&&i| !answered.contains(&r.entries[i].name)));
+                eprintln!("unpack: {record}: group {n}: {kept} parts there already, {} to upload", upload.len());
+                return Ok(Asked::Upload(upload));
+            }
+            Err(Error::Refused { status: 400, ref error_id, ref params, .. }) if error_id == "dms.bad_params" && params["param"].as_str() == Some("ticket") => {
+                cfg.asks.set(false);
+                upload.extend(asking);
+                return Ok(Asked::Upload(upload));
+            }
+            Err(Error::Refused { status: 409, ref error_id, ref params, .. }) if error_id == "dms.duplicate_part" => {
+                // Paths the archive has with other bytes in this run (or
+                // frozen): as for an upload, they are its parts already.
+                let known = existing(params, ids);
+                let (dup, rest): (Vec<usize>, Vec<usize>) = asking.into_iter().partition(|&i| known.contains(&r.entries[i].name));
+                if dup.is_empty() {
+                    return Err(Step::Fail(fail("dms.duplicate_part", "the parts op names duplicates outside this group")).into());
+                }
+                asking = rest;
+            }
+            Err(e) => {
+                return match refusal(cfg, record, e)? {
+                    Batch::Full(d) => Ok(Asked::Full(d)),
+                    Batch::Done => unreachable!("a refusal is never done"),
+                };
+            }
+        }
+    }
+    Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))).into())
+}
+
+/// The parts `dms.duplicate_part` names (`params.existing`), with their ids
+/// noted in `ids`.
+fn existing(params: &Value, ids: &mut BTreeMap<String, String>) -> std::collections::BTreeSet<String> {
+    let mut known = std::collections::BTreeSet::new();
+    for p in params["existing"].as_array().into_iter().flatten() {
+        if let Some(path) = p["path"].as_str() {
+            known.insert(path.to_string());
+            if let Some(id) = p["id"].as_str() {
+                ids.insert(path.into(), id.into());
+            }
+        }
+    }
+    known
+}
+
+/// A refusal of the parts op (no tickets left to count): how the group ends.
+fn refusal(cfg: &UnpackConfig, record: &str, e: Error) -> Result<Batch, End> {
+    if e.error_id() == "object.frozen" {
+        return Err(Step::Infra(FROZEN.into()).into());
+    }
+    if i3cm_core_client::is_ticket_invalid(&e) {
+        let t = TICKETS.invalid(record);
+        if t.twice {
+            cfg.skip.add(record, Reason::TicketInvalid);
+        }
+        if t.stop {
+            return Err(Step::Stop(format!("ticket.invalid on {} archives in a row", i3cm_core_client::MAX_DENIED_IN_A_ROW)).into());
+        }
+    }
+    if matches!(e.error_id(), "dms.outermost_in_progress" | "dms.outermost_not_unpacked" | "dms.archive_waiting" | "dms.container_in_progress") {
+        return Err(Step::Infra(format!("{}: an archive above is still being unpacked ({})", cfg.parts_op, e.error_id())).into());
+    }
+    // New content under the archive: dms dropped the parts; nothing to report.
+    if e.error_id() == "dms.content_changed" {
+        return Err(Step::Infra(format!("{CONTENT_CHANGED}: {}", cfg.parts_op)).into());
+    }
+    if e.error_id() == "dms.too_many_parts" {
+        return Ok(Batch::Full(match &e {
+            Error::Refused { description, .. } => redact(description),
+            _ => String::new(),
+        }));
+    }
+    let what = if i3cm_core_client::is_denied(&e) { format!("{} refused: the profile probably lacks derive on the archive or write on the record", cfg.parts_op) } else { cfg.parts_op.clone() };
+    Err(infra_or_fail(e, &what).into())
+}
+
 /// Sends one group of parts; fills `ids` with the parts made or found.
+/// Asks first (dms 0.6.0-alpha.5), so only the files the archive lacks are
+/// uploaded; nothing is staged before that is known.
 #[allow(clippy::too_many_arguments)]
 fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, out: &Path, which: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<Batch, End> {
-    let mut ups = crate::job::upload_entries(client, "unpack", r, out, which)?;
+    let which = match ask(client, cfg, job, hash, r, which, n, ids)? {
+        Asked::Upload(w) => w,
+        Asked::Full(d) => return Ok(Batch::Full(d)),
+    };
+    if which.is_empty() {
+        return Ok(Batch::Done);
+    }
+    let mut ups = crate::job::upload_entries(client, "unpack", r, out, &which)?;
     let record = &job.grant.object;
     for round in 0..3 {
         if ups.is_empty() {
@@ -458,15 +638,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Re
                 return Ok(Batch::Done);
             }
             Err(Error::Refused { status: 409, ref error_id, ref params, .. }) if error_id == "dms.duplicate_part" => {
-                let mut known = std::collections::BTreeSet::new();
-                for p in params["existing"].as_array().into_iter().flatten() {
-                    if let Some(path) = p["path"].as_str() {
-                        known.insert(path.to_string());
-                        if let Some(id) = p["id"].as_str() {
-                            ids.insert(path.into(), id.into());
-                        }
-                    }
-                }
+                let known = existing(params, ids);
                 let (dup, rest): (Vec<_>, Vec<_>) = ups.into_iter().partition(|(i, _)| known.contains(&r.entries[*i].name));
                 if dup.is_empty() {
                     // Nothing named that this group holds: not a state to repeat.
@@ -482,33 +654,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Re
                 if refused {
                     drop_uploads("unpack", &format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
                 }
-                if e.error_id() == "object.frozen" {
-                    return Err(Step::Infra(FROZEN.into()).into());
-                }
-                if i3cm_core_client::is_ticket_invalid(&e) {
-                    let t = TICKETS.invalid(record);
-                    if t.twice {
-                        cfg.skip.add(record, Reason::TicketInvalid);
-                    }
-                    if t.stop {
-                        return Err(Step::Stop(format!("ticket.invalid on {} archives in a row", i3cm_core_client::MAX_DENIED_IN_A_ROW)).into());
-                    }
-                }
-                if matches!(e.error_id(), "dms.outermost_in_progress" | "dms.outermost_not_unpacked" | "dms.archive_waiting" | "dms.container_in_progress") {
-                    return Err(Step::Infra(format!("{}: an archive above is still being unpacked ({})", cfg.parts_op, e.error_id())).into());
-                }
-                // New content under the archive: dms dropped the parts; nothing to report.
-                if e.error_id() == "dms.content_changed" {
-                    return Err(Step::Infra(format!("{CONTENT_CHANGED}: {}", cfg.parts_op)).into());
-                }
-                if e.error_id() == "dms.too_many_parts" {
-                    return Ok(Batch::Full(match &e {
-                        Error::Refused { description, .. } => redact(description),
-                        _ => String::new(),
-                    }));
-                }
-                let what = if i3cm_core_client::is_denied(&e) { format!("{} refused: the profile probably lacks derive on the archive or write on the record", cfg.parts_op) } else { cfg.parts_op.clone() };
-                return Err(infra_or_fail(e, &what).into());
+                return refusal(cfg, record, e);
             }
         }
     }
@@ -1194,6 +1340,9 @@ mod tests {
         let mut cfg = UnpackConfig::new("@dms:needsUnpack");
         cfg.extractor = Extractor::InProcess;
         cfg.batch = 2;
+        // the tests of every part uploaded (dms before 0.6.0-alpha.5);
+        // those of the queries set their own
+        cfg.asks = std::sync::Arc::new(Asks::unsupported());
         m.answer("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"arc","references":{}}],"missing":[]}"#, false);
         archive(&m, "rec", "arc", content);
         m.answer("POST /v1/modules/dms/ops/finishUnpack", 200, r#"{"id":"arc","tries":1}"#, false);
@@ -1803,6 +1952,131 @@ mod tests {
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert_eq!(json_bodies(&m, "POST /v1/objects/batch").len(), 2, "p0 is not followed under another name");
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// The same setup with queries on (dms 0.6.0-alpha.5).
+    fn asking(content: &[u8]) -> (Mock, Client, UnpackConfig, std::path::PathBuf) {
+        let (m, c, cfg, work) = setup(content);
+        (m, c, UnpackConfig { asks: Default::default(), ..cfg }, work)
+    }
+
+    fn has_ticket(p: &Value) -> bool {
+        p.get("ticket").is_some()
+    }
+
+    #[test]
+    fn all_parts_there_already_uploads_nothing() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = asking(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"k1","kept":true},{"path":"b.txt","id":"k2","kept":true}]}"#);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        assert_eq!(uploads(&m), 0, "no upload at all");
+        let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert_eq!(adds.len(), 1, "only the query");
+        let parts = adds[0]["parts"].as_array().unwrap();
+        assert!(parts.iter().all(|p| !has_ticket(p) && p["sha256"].as_str().unwrap().len() == 64 && p["size"].as_u64() == Some(1) && p["mediaType"].is_string()), "{parts:?}");
+        assert_eq!(parts[0]["sha256"], sha_hex(b"a"));
+        assert_eq!(adds[0]["contentHash"], format!("sha256:{}", sha_hex(&z)));
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        let md = fin[0]["md"].as_str().unwrap();
+        assert!(md.contains("`k1`") && md.contains("`k2`"), "kept parts are parts: {md}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn only_the_parts_the_query_names_are_uploaded() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"bb")]);
+        let (m, c, cfg, work) = asking(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"k1","kept":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"b.txt","id":"p2"}]}"#);
+        let (o, said) = i3cm_tickets::capture(|| run_one(&c, &cfg, &work, &job()));
+        assert_eq!(o, Outcome::Done);
+        assert!(said.is_empty(), "no ticket forgotten: {said:?}");
+        assert_eq!(uploads(&m), 1);
+        let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert_eq!(adds.len(), 2);
+        let up = adds[1]["parts"].as_array().unwrap();
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0]["path"], "b.txt");
+        assert!(up[0]["ticket"].as_str().unwrap().starts_with("tk_"));
+        let k = idems(&m, "addParts");
+        assert_ne!(k[0], k[1], "the query and the upload have their own keys");
+        let md = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack")[0]["md"].as_str().unwrap().to_string();
+        assert!(md.contains("`k1`") && md.contains("`p2`"), "{md}");
+        // all to upload
+        let (m, c, cfg, work2) = asking(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","needsUpload":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"},{"path":"b.txt","id":"p2"}]}"#);
+        assert_eq!(run_one(&c, &cfg, &work2, &job()), Outcome::Done);
+        assert_eq!(uploads(&m), 2);
+        let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert!(adds[1]["parts"].as_array().unwrap().iter().all(has_ticket));
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&work2);
+    }
+
+    #[test]
+    fn an_older_dms_refuses_the_query_once_and_every_part_is_uploaded_from_then_on() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = asking(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 400, r#"{"error_id":"dms.bad_params","description":"ticket is required","params":{"param":"ticket","hint":"upload the file"}}"#);
+        taken(&m);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        assert_eq!(uploads(&m), 2, "every part");
+        let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert_eq!(adds.len(), 2);
+        assert!(adds[1]["parts"].as_array().unwrap().iter().all(has_ticket));
+        assert!(!cfg.asks.tried(), "remembered");
+        // the next archive: no query at all
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert_eq!(adds.len(), 3);
+        assert!(adds[2]["parts"].as_array().unwrap().iter().all(has_ticket));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn duplicate_part_on_the_query_counts_the_named_parts_and_asks_for_the_rest() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = asking(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"a.txt","id":"old"}]}}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"b.txt","id":"p2"}]}"#);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert_eq!(adds.len(), 3);
+        assert_eq!(adds[1]["parts"].as_array().unwrap().len(), 1, "asked again without a.txt");
+        assert_eq!(adds[1]["parts"][0]["path"], "b.txt");
+        assert!(!has_ticket(&adds[1]["parts"][0]) && has_ticket(&adds[2]["parts"][0]));
+        assert_eq!(uploads(&m), 1);
+        let md = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack")[0]["md"].as_str().unwrap().to_string();
+        assert!(md.contains("`old`") && md.contains("`p2`"), "{md}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn content_changed_after_the_query_releases_without_a_report() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = asking(&z);
+        let cfg = UnpackConfig { skip: Default::default(), ..cfg };
+        archive(&m, "rqc", "arc", &z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"k1","kept":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.content_changed"}"#);
+        let o = run_one(&c, &cfg, &work, &grant("rqc"));
+        assert!(matches!(&o, Outcome::Infra(s) if s.starts_with("dms.content_changed")), "{o:?}");
+        assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty(), "no report");
+        assert!(released(&m, "lk") && !kept(&work, "rqc").exists());
+        // on the query itself
+        let (m, c, cfg, work2) = asking(&z);
+        let cfg = UnpackConfig { skip: Default::default(), ..cfg };
+        archive(&m, "rqd", "arc", &z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.content_changed"}"#);
+        let o = run_one(&c, &cfg, &work2, &grant("rqd"));
+        assert!(matches!(&o, Outcome::Infra(s) if s.starts_with("dms.content_changed")), "{o:?}");
+        assert_eq!(uploads(&m), 0);
+        assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&work2);
     }
 
     #[test]

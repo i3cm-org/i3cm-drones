@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Unpacker: only missing parts are uploaded** (dms 0.6.0-alpha.5). Each group of parts first
+  goes to `dms:addParts` as a query (entries with `path`, `sha256`, `size`, `mediaType` and no
+  ticket, under a key of their own); parts the archive has with the same bytes come back
+  `kept` and go into the table of contents without an upload, and only the files answered
+  `needsUpload` are uploaded and sent with their tickets. Nothing is staged before the answer.
+  An older dms (0.5.x, 0.6 before alpha.5) refuses the query with `dms.bad_params` (`param`
+  `ticket`), writing nothing: the drone then uploads every part, as before, for the rest of the
+  process, and logs once which way it works.
+
 - **Unpacker: new content is no infrastructure error.** `dms.content_changed` on `dms:addParts`
   or `dms:finishUnpack` still gives the lock back without a report, but no longer counts as
   infrastructure and no longer pauses the drone for 10 s: the record comes again with the new
