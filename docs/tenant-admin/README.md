@@ -55,7 +55,9 @@ objects the send jobs name). Without it, mail 0.14.x answers `mail:sendJob` with
 answer is `mail.not_a_mailbox`, and `mail.no_sender` then means that the mail really has no
 mailbox. The drone treats both as a setup error: nothing is reported, the mail stays queued, a
 warning names the job, and the job rests (30 minutes, growing to 8 hours); on 20 distinct jobs in
-a row without a success the drone stops with exit code 3. The importers `i3cm-scan` and `i3cm-imap` need the profiles of dms and mail that allow
+a row without a success the drone stops with exit code 3. The rest is kept in memory only and stays
+after the rights are fixed, until it runs out or the drone restarts: **after fixing the rights,
+restart the drone or wait for the rest to end.** The importers `i3cm-scan` and `i3cm-imap` need the profiles of dms and mail that allow
 `dms:import` and `mail:import`; this repository does not name them (see the modules'
 documentation).
 
