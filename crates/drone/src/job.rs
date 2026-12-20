@@ -276,25 +276,43 @@ fn fetch_inputs(client: &Client, list: &[Value], dir: &Path) -> Result<Vec<Input
 /// Keeps a lock alive at half its time while a job runs.
 pub(crate) struct Keeper {
     stop: Arc<AtomicBool>,
+    lost: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
+
+/// Refusals that say the drone's lock is gone (ran out, unknown, or the
+/// object is no longer under it).
+pub const LOCK_LOST: &[&str] = &["lock.expired", "lock.unknown", "lock.not_in_lock"];
 
 impl Keeper {
     pub(crate) fn start(client: Client, lock: String, ttl: u32) -> Keeper {
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let l = lost.clone();
         let handle = std::thread::spawn(move || {
             let every = Duration::from_secs((ttl / 2).max(1) as u64);
             let mut last = Instant::now();
             while !s.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
                 if last.elapsed() >= every {
-                    let _ = client.refresh_lock(&lock, ttl);
+                    if let Err(e) = client.refresh_lock(&lock, ttl) {
+                        if LOCK_LOST.contains(&e.error_id()) {
+                            eprintln!("job: lock lost on refresh: {}", e.error_id());
+                            l.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
                     last = Instant::now();
                 }
             }
         });
-        Keeper { stop, handle: Some(handle) }
+        Keeper { stop, lost, handle: Some(handle) }
+    }
+
+    /// The lock was refused on a refresh: whatever runs under it stops.
+    pub(crate) fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 }
 

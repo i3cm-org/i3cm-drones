@@ -412,7 +412,7 @@ i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /da
 | `@ns:needsX` | events condition on the part type: wakes the drone |
 | `@ns:readyToX` | polled lock condition (may use `now()`, for example to wait after a `retry`) |
 | profile | `write` on the part type only, so that the drone can lock |
-| `ns:stepX {"id"}` | one portion under the drone's lock. `{"more": true}`: the next portion is called at once, without a pause. Without `more` the step is done: the module took the part type off, the drone releases the lock |
+| `ns:stepX {"id"}` | one portion under the drone's lock. `{"more": true}` (the JSON boolean): the next portion is called at once, without a pause. Any other 2xx answer means the step is done: the module took the part type off, the drone releases the lock. An answer that is no object, or a `more` that is no boolean, is logged as a warning and taken as done |
 | `ns:failX {"id", "status": "retry" \| "failed", "errorId", "description", "error"}` | when `stepX` is refused with an error that does not pass; it releases the lock |
 
 **The drone writes to the object only through `stepX` and `failX`**, nothing else: no
@@ -424,17 +424,24 @@ the Idempotency-Key `op:<id>:<lock>.<n>`, where `n` counts the portions answered
 lock, from 1. A portion sent again keeps its key; after a 2xx the next portion gets a new one. The
 lock is part of the key, so a step done again later, under a new lock, never meets a key whose 2xx
 answer the core still keeps. The lock is renewed while portions run (every half of `--lock-ttl`);
-there is no time limit per object, but after 100,000 portions under one lock the lock goes back.
+a refresh refused with `lock.expired`, `lock.unknown` or `lock.not_in_lock` ends the chain. There is
+no time limit per object, but after 100,000 portions under one lock, or when the drone's run time
+(`--max-minutes`) is over, the lock goes back between portions.
+
+Passing errors are the job framework's, without `idempotency.conflict` and `ticket.invalid`: a
+portion's key taken or a ticket refused comes from a fault, and a resend would meet it again.
 
 | Situation | The drone sends | Outcome |
 |---|---|---|
 | `{"more": true}` | the next portion at once | goes on |
 | an answer without `more` | nothing; the lock is released | done |
-| `lock.held`, `version.changed`, `order.retry`, `tenant.busy`, `idempotency.in_progress` | the same portion again under the same key (up to 5 times, 2 s more each time) | then the lock goes back: infrastructure |
-| a lost answer (network, 5xx) | the same portion again under the same key | as above |
+| an answer without `more` for an object done less than 2 minutes ago and offered again | nothing; the lock is released | left alone, the object rests (10 minutes) |
+| `lock.held`, `version.changed`, `order.retry`, `tenant.busy`, `idempotency.in_progress` | the same portion again under the same key (up to 5 times, 2 s more each time) | then the lock goes back and the object rests (10 minutes): infrastructure |
+| a lost answer (network, 5xx) | the same portion again under the same key | as above; the third such run in a row on the object sends `failX` with `retry` and `drone.step_unavailable` (the module's counter decides) |
+| `lock.expired`, `lock.unknown`, `lock.not_in_lock` (from `stepX` or a refresh) | nothing; the lock is released if still possible | infrastructure |
 | a refusal named with `--closed-id` | nothing; the lock is released | done, the object rests |
-| a refusal named with `--retry-ids` | `failX` with `retry` | retry |
-| any other refusal | `failX` with `failed` (`retry` at the limit of `--attempts-attr` goes as `failed`) | failed |
+| a refusal named with `--failed-ids` | `failX` with `failed` | failed |
+| any other refusal (also `idempotency.conflict`, `ticket.invalid`) | `failX` with `retry`: the module keeps the counter and gives up at its limit (`--retry-ids` is accepted with the same meaning) | retry |
 | `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row |
 | the drone stops between portions | nothing; the lock is released | infrastructure; the step goes on in a later run |
 
