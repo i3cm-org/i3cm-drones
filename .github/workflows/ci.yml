@@ -14,7 +14,7 @@ jobs:
     uses: i3cm-org/.github/.github/workflows/push.yml@29bc570e83d6ad6dc507e58fe564dd6b85eaf7f2
     with:
       kind: rust-workspace
-      public: false
+      public: true
       rust-toolchain: stable
       # the worker-host tests build the WASM workers under workers/
       rust-targets: wasm32-wasip2
