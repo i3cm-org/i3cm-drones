@@ -10,7 +10,7 @@ All notable changes to this project are documented here. The format follows
 
 - **Cutting executor `--worker mail-cut`** in the job mode, for mail's `mail:cutJob` →
   `mail:cutMail` / `mail:failCut`: a mail the module could not read itself is read in a child
-  process with limits (twice the original plus 256 MiB of memory, 10 minutes) and reported in
+  process with limits (three times the original plus 256 MiB of memory, 10 minutes) and reported in
   groups of at most 100 parts, 20 nested mails and 32 MiB of texts as tickets, in the order of
   the MIME paths; group 1 carries `totals`, `headers`, `texts` and `warnings`; only the last
   report releases the lock. Each report has the key `cut:<id>:<sha256>:<round>:<group>:<toolVersion>`

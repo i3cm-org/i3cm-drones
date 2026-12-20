@@ -81,7 +81,7 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--max-mail-size MiB` | 512 (or `maxMailSize` in the drone's settings) | the largest original the drone reads; a larger one is reported `failed` with `cut.too_large`, and an operator with a drone of more memory opens it again in mail. The reading child may take twice the original plus 256 MiB of memory, and the work directory up to five times the original |
+| `--max-mail-size MiB` | 512 (or `maxMailSize` in the drone's settings) | the largest original the drone reads; a larger one is reported `failed` with `cut.too_large`, and an operator with a drone of more memory opens it again in mail. The reading child may take three times the original plus 256 MiB of memory, and the work directory up to five times the original |
 
 The account needs the profile `mail:cutter` of the mail module, with no room assigned; see
 [../developer/drone-modes.md](../developer/drone-modes.md#executor-mail-cut). Run one revision of
