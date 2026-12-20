@@ -13,7 +13,7 @@ Cases (file names):
   case3-winmail.eml          a winmail.dat (application/ms-tnef) attachment
   case5-many-parts.eml       120 small attachments (more than one group)
   case7a-unreadable.eml      bytes that are no mail at all
-  case7b-too-many-parts.eml  10 050 tiny parts: above the reader's object limit
+  case7b-too-many-parts.eml  10 050 tiny attachments (part-NNNNN.txt): above the reader's object limit
 Cases 4 (folder Junk), 6 (SIGTERM during a cut) and 8 (account without the
 profile) need no mail of their own: use case1 for them.
 """
@@ -123,8 +123,13 @@ def case7b(rng, _big):
             f"Subject: Too many parts\r\nDate: Tue, 01 Dec 2026 09:00:07 +0000\r\n"
             f"Message-ID: <synthetic-7b@{DOMAIN}>\r\nMIME-Version: 1.0\r\n"
             f"Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n").encode()
-    part = (f"--{boundary}\r\nContent-Type: text/plain\r\n\r\nx\r\n").encode()
-    return head + part * 10050 + f"--{boundary}--\r\n".encode()
+    # Each part an attachment with its own filename: without one, a reader
+    # takes text/plain parts as body texts and the part limit is not hit.
+    parts = b"".join(
+        (f"--{boundary}\r\nContent-Type: text/plain\r\n"
+         f"Content-Disposition: attachment; filename=part-{i:05d}.txt\r\n\r\nx\r\n").encode()
+        for i in range(10050))
+    return head + parts + f"--{boundary}--\r\n".encode()
 
 
 CASES = [
