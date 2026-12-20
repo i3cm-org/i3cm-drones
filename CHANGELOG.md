@@ -27,12 +27,14 @@ All notable changes to this project are documented here. The format follows
   is checked once against its original. The drone reads the original in the cut's limited child
   (`--extract mail-recheck`, no files written) with `mail-read`'s `Stored::of_streamed` and
   compares field by field with the task's `stored` (`null` not compared, `to` as a set, `sentAt`
-  as an instant); it reports `matches` and the mail key read under the key
-  `recheck:<id>:<sha256>:<rev>`. It only reads: no uploads, no tickets. Manifest kind
+  as an instant), reading with the limits the task names (`limits`: `"module"` →
+  `Limits::MODULE`, `"cut"` → `Limits::CUT`; another or none is `failed` with `drone.bad_task`; a
+  reading over them is `failed` with the reader's id, never a verdict); it reports `matches` and
+  the mail key read under the key `recheck:<id>:<sha256>:<rev>`. It only reads: no uploads, no tickets. Manifest kind
   `mail-recheck` (size L, profile `mail:cutter`, filter `mail:readyToRecheck`).
 - **The mail reader is built in:** the mail module's parsing library `mail-read`, pinned to
-  revision `4d97833` (mail 0.15; this changes the cut's `toolVersion`, so cuts begun with the
-  earlier revision restart), read with `read_streaming` (paths, names, media types, inline flag,
+  revision `49d2dfa` (mail 0.15; the cut reads with its `Limits::CUT`; this changes the cut's
+  `toolVersion`, so cuts begun with an earlier revision restart), read with `read_streaming` (paths, names, media types, inline flag,
   Content-IDs and key exactly as the module reads them). The manifest has the kind `mail-cut`
   (size L, profile `mail:cutter`, filter `mail:readyToCut`, at most 3 attempts).
 - **Operations executor `--worker op`** for unfinished work a module does itself, in portions:

@@ -401,8 +401,8 @@ pub enum Reread {
 }
 
 /// Reads `input` in a child with limits for a re-check; nothing is written.
-pub fn reread(input: &Path, size: u64) -> Reread {
-    let args: Vec<std::ffi::OsString> = vec![RECHECK_KIND.into(), input.into(), TIME.as_secs().to_string().into(), memory_for(size).to_string().into()];
+pub fn reread(input: &Path, size: u64, limits: super::reader::StoredLimits) -> Reread {
+    let args: Vec<std::ffi::OsString> = vec![RECHECK_KIND.into(), input.into(), TIME.as_secs().to_string().into(), memory_for(size).to_string().into(), limits.as_str().into()];
     match spawn(args) {
         Ok((ended, stdout, stderr)) => judge_reread(&ended, &stdout, &stderr),
         Err(m) => Reread::Infra(m),
@@ -442,34 +442,35 @@ pub fn of_reread(v: serde_json::Value) -> Reread {
 }
 
 /// The re-reading itself (in the child, or in process in the tests).
-pub fn reread_in(reader: &dyn MailReader, input: &Path) -> serde_json::Value {
+pub fn reread_in(reader: &dyn MailReader, input: &Path, limits: super::reader::StoredLimits) -> serde_json::Value {
     let raw = match std::fs::read(input) {
         Ok(r) => r,
         Err(e) => return serde_json::json!({"error": Warning::new("cut.write", format!("original: {e}"))}),
     };
-    match reader.stored(&raw, &Limits::DRONE) {
+    match reader.stored(&raw, limits) {
         Ok(s) => serde_json::json!({"stored": s}),
         Err(ReadError::Mail(w)) => serde_json::json!({"error": w}),
         Err(ReadError::Stopped) => serde_json::json!({"error": Warning::new("cut.stopped", "the reading stopped")}),
     }
 }
 
-/// `i3cm-drone --extract mail-recheck IN CPU_S MEMORY`: the re-reading
-/// child. Sets its limits (it writes no files), reads with the built-in
+/// `i3cm-drone --extract mail-recheck IN CPU_S MEMORY LIMITS`: the
+/// re-reading child (`LIMITS`: `module` or `cut`). Sets its limits (it writes no files), reads with the built-in
 /// reader and prints the values.
 pub fn recheck_main(args: &[String]) -> ! {
     let fail = |m: &str| -> ! {
         eprintln!("i3cm-drone --extract mail-recheck: {m}");
         std::process::exit(2)
     };
-    let [input, cpu, memory] = args else { fail("usage: --extract mail-recheck IN CPU_S MEMORY") };
+    let [input, cpu, memory, limits] = args else { fail("usage: --extract mail-recheck IN CPU_S MEMORY module|cut") };
+    let Some(limits) = super::reader::StoredLimits::parse(limits) else { fail("limits: module or cut") };
     let num = |s: &str, what: &str| -> u64 { s.parse().unwrap_or_else(|_| fail(what)) };
     let (cpu, memory) = (num(cpu, "CPU seconds"), num(memory, "memory bytes"));
     let Some(reader) = super::reader::built_in() else { fail("this build carries no mail reader") };
     if let Err(e) = crate::container::restrict_self(cpu, memory, 1 << 20) {
         fail(&format!("limits not set: {e}"));
     }
-    let v = reread_in(reader, Path::new(input));
+    let v = reread_in(reader, Path::new(input), limits);
     let mut o = std::io::stdout().lock();
     let _ = writeln!(o, "{v}");
     let _ = o.flush();

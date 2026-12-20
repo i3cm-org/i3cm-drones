@@ -28,7 +28,7 @@ libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "webp", "gif", "bmp", "tiff"] }
 tiff = "0.11"
 png = "0.18"
-mail-read = { git = "https://github.com/i3cm-org/i3cm-mail.git", rev = "4d978338854df9d10c92abc66cf690f084e50161" }
+mail-read = { git = "https://github.com/i3cm-org/i3cm-mail.git", rev = "49d2dfacb2614bd5bfd348b82d2d7a9b39a8a8a8" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
