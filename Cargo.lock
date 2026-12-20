@@ -1488,7 +1488,7 @@ dependencies = [
 [[package]]
 name = "mail-read"
 version = "0.15.0"
-source = "git+https://github.com/i3cm-org/i3cm-mail.git?rev=4d978338854df9d10c92abc66cf690f084e50161#4d978338854df9d10c92abc66cf690f084e50161"
+source = "git+https://github.com/i3cm-org/i3cm-mail.git?rev=49d2dfacb2614bd5bfd348b82d2d7a9b39a8a8a8#49d2dfacb2614bd5bfd348b82d2d7a9b39a8a8a8"
 dependencies = [
  "chrono",
  "htmd",

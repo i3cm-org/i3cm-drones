@@ -15,13 +15,41 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Parts of one mail read at most (the module's own cut takes fewer).
-pub const MAX_PARTS: usize = 10_000;
+/// Parts of one mail read at most (the module's own reading takes fewer):
+/// `mail_read::Limits::CUT`.
+pub const MAX_PARTS: usize = mail_read::Limits::CUT.objects;
 /// Nested mails of one mail read at most.
-pub const MAX_NESTED: usize = 1_000;
+pub const MAX_NESTED: usize = mail_read::Limits::CUT.embedded;
 /// Levels of nested mails; a deeper one stays a part. The module's own
 /// value: it decides which nested mails become mails, and with them the key.
-pub const MAX_LEVEL: usize = mail_read::parse::MAX_LEVEL;
+pub const MAX_LEVEL: usize = mail_read::Limits::CUT.level;
+
+/// The limits a re-check reads with: those the stored values were read
+/// with (`task.limits` of `recheckJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredLimits {
+    /// `"module"`: `mail_read::Limits::MODULE`, the module's own reading.
+    Module,
+    /// `"cut"`: `mail_read::Limits::CUT`, a mail the cutting drone cut.
+    Cut,
+}
+
+impl StoredLimits {
+    pub fn parse(s: &str) -> Option<StoredLimits> {
+        match s {
+            "module" => Some(StoredLimits::Module),
+            "cut" => Some(StoredLimits::Cut),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StoredLimits::Module => "module",
+            StoredLimits::Cut => "cut",
+        }
+    }
+}
 
 /// The limits a reader is given.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -182,7 +210,7 @@ pub trait MailReader: Send + Sync {
     /// For a re-check: the values the module keeps of the mail, as
     /// `recheckJob` names them (`{contentHash, messageId, subject, from, to,
     /// sentAt, attachments, texts: {txt, html}}`, `null` for none).
-    fn stored(&self, _raw: &[u8], _limits: &Limits) -> Result<serde_json::Value, ReadError> {
+    fn stored(&self, _raw: &[u8], _limits: StoredLimits) -> Result<serde_json::Value, ReadError> {
         Err(ReadError::Mail(Warning::new("mail.unparsable", "this reader gives no stored values")))
     }
 }
