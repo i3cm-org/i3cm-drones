@@ -400,30 +400,38 @@ i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /da
 | `@ns:needsX` | events condition on the part type: wakes the drone |
 | `@ns:readyToX` | polled lock condition (may use `now()`, for example to wait after a `retry`) |
 | profile | `write` on the part type only, so that the drone can lock |
-| `ns:stepX {"id"}` | one portion under the drone's lock. `{"more": true}` (the JSON boolean): the next portion is called at once, without a pause. Any other 2xx answer means the step is done: the module took the part type off, the drone releases the lock. An answer that is no object, or a `more` that is no boolean, is logged as a warning and taken as done |
+| `ns:stepX {"id"}` | one portion under the drone's lock. `{"more": true}` (the JSON boolean): the drone releases the lock, waits a second, locks the object again and calls the next portion under the new lock, so others (the author, a cancel) can get in between portions. Any other 2xx answer means the step is done: the module took the part type off, the drone releases the lock. An answer that is no object, or a `more` that is no boolean, is logged as a warning and taken as done |
 | `ns:failX {"id", "status": "retry" \| "failed", "errorId", "description", "error"}` | when `stepX` is refused with an error that does not pass; it releases the lock |
 
 **The drone writes to the object only through `stepX` and `failX`**, nothing else: no
 attributes, no parts, no content. Its account needs no right on the object beyond `write` on the
 part type for the lock; what the module stores, it stores as its carrier in its own operation.
 
-**Portions and keys.** Each call carries the lock in `I3cm-Lock` (never released by `stepX`) and
-the Idempotency-Key `op:<id>:<lock>.<n>`, where `n` counts the portions answered with 2xx under this
-lock, from 1. A portion sent again keeps its key; after a 2xx the next portion gets a new one. The
-lock is part of the key, so a step done again later, under a new lock, never meets a key whose 2xx
-answer the core still keeps. The lock is renewed while portions run (every half of `--lock-ttl`);
-a refresh refused with `lock.expired`, `lock.unknown` or `lock.not_in_lock` ends the chain. There is
-no time limit per object, but after 100,000 portions under one lock, or when the drone's run time
-(`--max-minutes`) is over, the lock goes back between portions.
+**Portions, locks and keys.** Between two portions the lock goes back: after a 2xx with `more` the
+drone releases it, waits one second and locks the same object again (`POST /v1/locks` with
+`{"objects": [id], "mode": "write"}`). Someone else holding it then (`lock.held`) lets the object
+rest for 30 seconds; the object gone or not granted (an empty grant, a 404) ends the run on it;
+nothing is reported in either case, and the module's conditions decide whether it comes again.
+Each call carries its lock in `I3cm-Lock` (never released by `stepX`) and the Idempotency-Key
+`op:<id>:<lock>.<n>`; `n` counts the portions answered with 2xx under this lock and, as each
+portion has its own lock, is 1. A portion sent again after a lost answer or a passing error keeps
+its key; the next portion, under its new lock, gets a new one. The lock is part of the key, so a
+step done again later never meets a key whose 2xx answer the core still keeps. The lock is renewed
+while a portion runs (every half of `--lock-ttl`); a refresh refused with `lock.expired`,
+`lock.unknown` or `lock.not_in_lock` ends the chain. There is no time limit per object, but after
+100,000 portions in one run (across its re-locks), or when the drone's run time (`--max-minutes`)
+is over, the run ends between portions without a re-lock. An object offered again after its step
+was done is worked again; only a closed id from `stepX` lets it rest.
 
 Passing errors are the job framework's, without `idempotency.conflict` and `ticket.invalid`: a
 portion's key taken or a ticket refused comes from a fault, and a resend would meet it again.
 
 | Situation | The drone sends | Outcome |
 |---|---|---|
-| `{"more": true}` | the next portion at once | goes on |
+| `{"more": true}` | the lock released; after a second the object locked again and the next portion under the new lock | goes on |
+| `lock.held` on the re-lock | nothing | left alone, the object rests (30 seconds) |
+| the object gone or not granted on the re-lock (empty grant, 404) | nothing | left alone |
 | an answer without `more` | nothing; the lock is released | done |
-| an answer without `more` for an object done less than 2 minutes ago and offered again | nothing; the lock is released | left alone, the object rests (10 minutes) |
 | `lock.held`, `version.changed`, `order.retry`, `tenant.busy`, `idempotency.in_progress` | the same portion again under the same key (up to 5 times, 2 s more each time) | then the lock goes back and the object rests (10 minutes): infrastructure |
 | a lost answer (network, 5xx) | the same portion again under the same key | as above; the third such run in a row on the object sends `failX` with `retry` and `drone.step_unavailable` (the module's counter decides) |
 | `lock.expired`, `lock.unknown`, `lock.not_in_lock` (from `stepX` or a refresh) | nothing; the lock is released if still possible | infrastructure |

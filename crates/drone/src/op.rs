@@ -9,10 +9,14 @@
 //!   condition `@ns:readyToX` (may use `now()`, e.g. to wait after a `retry`);
 //!   the drone's profile has `write` on that part type only, for the lock
 //! * `ns:stepX {id}`, under the drone's lock: one portion. `{"more": true}`:
-//!   the next portion is called at once, without a pause; without `more` the
-//!   step is done (the module took the part type off) and the drone releases
-//!   the lock. The lock is renewed while portions run; there is no time limit
-//!   per object
+//!   the drone releases the lock, waits a second and locks the same object
+//!   again (`POST /v1/locks` with its id), so others (the author, a cancel)
+//!   can get in between portions; then the next portion goes under the new
+//!   lock. Someone else holding it then (`lock.held`): the object rests 30 s;
+//!   the object gone or not granted: the drone leaves it; nothing reported in
+//!   either case. Without `more` the step is done (the module took the part
+//!   type off) and the drone releases the lock. The lock is renewed while a
+//!   portion runs; there is no time limit per object
 //! * `ns:failX {id, status: retry | failed, errorId, description}` when
 //!   `stepX` is refused with an error that does not pass; the module keeps the
 //!   counter on the part type
@@ -28,10 +32,13 @@
 //! The drone writes to the object only through `stepX` and `failX`.
 //!
 //! The key of a portion is `op:<id>:<lock>.<n>`: `n` counts the portions
-//! answered with 2xx under this lock (from 1). A portion sent again after a
-//! lost answer or a passing error keeps its key; after a 2xx the next one
-//! gets a new key. The lock is part of it, so a step done again later (under
-//! a new lock) never meets a key whose 2xx answer the core still keeps.
+//! answered with 2xx under this lock, which is always 1 now that each
+//! portion has its own lock. A portion sent again after a lost answer or a
+//! passing error keeps its key; after a 2xx the next one, under its new lock,
+//! gets a new key. The lock is part of it, so a step
+//! done again later (under a new lock) never meets a key whose 2xx answer the
+//! core still keeps. An object offered again after its step was done is
+//! worked again: only a closed id from `stepX` lets it rest.
 
 use crate::job::{self, Executor, Fail, JobConfig, Outcome, Step};
 use crate::skip::Reason;
@@ -59,10 +66,8 @@ const REPEATS: u32 = 5;
 /// counter decides.
 pub const GIVE_UPS: u32 = 3;
 pub const UNAVAILABLE: &str = "drone.step_unavailable";
-/// A step done this short a time ago and offered again: it rests.
-const AGAIN: Duration = Duration::from_secs(120);
-/// Portions of one object at most under one lock: a module that answers
-/// `more` for ever does not hold the drone for ever.
+/// Portions of one object at most in one run (across its re-locks): a
+/// module that answers `more` for ever does not hold the drone for ever.
 pub const DEFAULT_MAX_PORTIONS: u64 = 100_000;
 /// Entries of the per-object memories at most (then they start again).
 const REMEMBERED: usize = 10_000;
@@ -86,23 +91,14 @@ pub struct Op {
     pub until: Option<Instant>,
     /// Runs in a row per object that gave up with the step unavailable.
     gave_up: Mutex<HashMap<String, u32>>,
-    /// When a step was done last, per object.
-    done_at: Mutex<HashMap<String, Instant>>,
 }
 
 impl Op {
     pub fn new(step_op: &str) -> Op {
-        Op { step_op: step_op.into(), stop: Default::default(), max_portions: DEFAULT_MAX_PORTIONS, failed_ids: vec![], until: None, gave_up: Default::default(), done_at: Default::default() }
+        Op { step_op: step_op.into(), stop: Default::default(), max_portions: DEFAULT_MAX_PORTIONS, failed_ids: vec![], until: None, gave_up: Default::default() }
     }
 }
 
-fn remember<T>(m: &Mutex<HashMap<String, T>>, id: &str, v: T) {
-    let mut m = m.lock().unwrap();
-    if m.len() >= REMEMBERED {
-        m.clear();
-    }
-    m.insert(id.to_string(), v);
-}
 
 /// The key of portion `n` under `lock`.
 pub fn portion_key(id: &str, lock: &str, n: u64) -> String {
@@ -125,6 +121,28 @@ impl Executor for Op {
 
 fn release(client: &Client, job: &Granted) {
     let _ = client.release_lock(&job.lock);
+}
+
+/// Locks the object again between two portions; `Err` is how the run ends
+/// on it (nothing reported, nothing held).
+fn relock(client: &Client, cfg: &JobConfig, object: &str, portions: u64) -> Result<Granted, Outcome> {
+    let after = format!("{object}: re-lock after {portions} portions");
+    match client.lock_object(object, cfg.ttl) {
+        Ok(g) => match g.into_iter().find(|g| g.object == object) {
+            Some(g) => Ok(g),
+            None => Err(Outcome::Skipped(format!("{after}: not granted; left alone"))),
+        },
+        Err(e) if e.error_id() == "lock.held" => {
+            cfg.skip.add(object, Reason::HeldBetween);
+            Err(Outcome::Skipped(format!("{after}: locked by someone else; resting {} s", crate::skip::HELD_REST)))
+        }
+        Err(e @ Error::Refused { status: 404, .. }) => Err(Outcome::Skipped(format!("{after}: {} (gone); left alone", e.error_id()))),
+        Err(e) => Err(match job::infra_or_fail(e, &after) {
+            Step::Stop(m) => Outcome::Stop(m),
+            Step::Infra(m) => Outcome::Infra(m),
+            Step::Fail(f) => Outcome::Infra(format!("{}: {}; nothing reported", f.description, f.error_id)),
+        }),
+    }
 }
 
 /// Whether a 2xx answer asks for the next portion: only `"more": true`.
@@ -152,17 +170,13 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
         release(client, job);
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
     }
-    let last = op.done_at.lock().unwrap().remove(&job.object);
-    if let Some(t) = last.filter(|t| t.elapsed() < AGAIN) {
-        // The filter still offers a step that was done: it rests, so the
-        // drone does not loop on it.
-        release(client, job);
-        cfg.skip.add(&job.object, Reason::Closed);
-        return Outcome::Skipped(format!("done {}s ago and offered again; resting", t.elapsed().as_secs()));
-    }
     let until = op.until.unwrap_or_else(crate::run_until);
-    let keeper = job::Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
+    // The lock held now: a new one after each re-lock.
+    let mut job = job.clone();
+    let job = &mut job;
+    let mut keeper = job::Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
     let (m, name) = job::split_op(&op.step_op);
+    // `n` counts the portions of this run; each has its own lock.
     let mut n: u64 = 1;
     loop {
         let why = if keeper.lost() {
@@ -181,7 +195,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
             release(client, job);
             return Outcome::Infra(format!("{}: {why} after {} portions; the step goes on in a later run", job.object, n - 1));
         }
-        let key = portion_key(&job.object, &job.lock, n);
+        let key = portion_key(&job.object, &job.lock, 1);
         let mut tries = 0;
         let r = loop {
             let r = client.module_op(m, name, &json!({"id": job.object}), &key, Some((&job.lock, false)));
@@ -202,12 +216,35 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 job::log_warnings(&job.object, &op.step_op, &rep.body);
                 if more(&job.object, &op.step_op, &rep.body) {
                     n += 1;
+                    // Between portions the lock goes back for a moment, so
+                    // others can get in; checks first, no re-lock for nothing.
+                    let why = if keeper.lost() {
+                        Some("the lock was lost")
+                    } else if op.stop.load(Ordering::Relaxed) {
+                        Some("the drone stops")
+                    } else if Instant::now() >= until {
+                        Some("the run time is over")
+                    } else if n > op.max_portions {
+                        Some("too many portions in one run")
+                    } else {
+                        None
+                    };
+                    drop(keeper);
+                    release(client, job);
+                    if let Some(why) = why {
+                        return Outcome::Infra(format!("{}: {why} after {} portions; the step goes on in a later run", job.object, n - 1));
+                    }
+                    std::thread::sleep(Duration::from_millis(if cfg!(test) { 0 } else { 1000 }));
+                    match relock(client, cfg, &job.object, n - 1) {
+                        Ok(g) => *job = g,
+                        Err(o) => return o,
+                    }
+                    keeper = job::Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
                     continue;
                 }
                 drop(keeper);
                 release(client, job);
                 op.gave_up.lock().unwrap().remove(&job.object);
-                remember(&op.done_at, &job.object, Instant::now());
                 return Outcome::Done;
             }
             Err(e) if job::LOCK_LOST.contains(&e.error_id()) || (keeper.lost() && !matches!(e, Error::Refused { .. })) => {
@@ -220,6 +257,9 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 let msg = i3cm_tickets::redact(&format!("{what}: {e}"));
                 let runs = if matches!(e, Error::Infra(_)) {
                     let mut g = op.gave_up.lock().unwrap();
+                    if g.len() >= REMEMBERED && !g.contains_key(&job.object) {
+                        g.clear();
+                    }
                     let c = g.entry(job.object.clone()).or_insert(0);
                     *c += 1;
                     *c
@@ -309,15 +349,30 @@ mod tests {
         m.answer(FAIL, 200, "{}", false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         m.answer("POST /v1/locks/L1/refresh", 200, "{}", false);
+        // the re-lock between portions, unless a test queues its own
+        m.answer(LOCKS, 200, &grant("LR"), false);
+        m.answer("DELETE /v1/locks/LR", 200, "{}", false);
+        m.answer("POST /v1/locks/LR/refresh", 200, "{}", false);
         m
+    }
+
+    const LOCKS: &str = "POST /v1/locks";
+
+    fn grant(lock: &str) -> String {
+        json!({"lock": lock, "mode": "write", "objects": [ID], "expires": "t"}).to_string()
+    }
+
+    fn relocks(m: &Mock) -> usize {
+        m.log().iter().filter(|l| l.split_whitespace().nth(1) == Some("/v1/locks") && l.starts_with("POST")).count()
     }
 
     fn keys(m: &Mock) -> Vec<String> {
         m.log().into_iter().filter(|l| l.starts_with(STEP)).map(|l| l.split("idem=").nth(1).unwrap_or("").split_whitespace().next().unwrap_or("").to_string()).collect()
     }
 
+    /// Releases of any lock.
     fn released(m: &Mock) -> usize {
-        m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/L1")).count()
+        m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/")).count()
     }
 
     fn fails(m: &Mock) -> Vec<Value> {
@@ -325,27 +380,82 @@ mod tests {
     }
 
     #[test]
-    fn a_more_chain_runs_without_pauses_and_done_releases() {
+    fn between_portions_the_lock_goes_back_and_the_object_is_locked_again() {
         let m = mock();
-        for _ in 0..130 {
+        for n in 2..=12 {
             m.queue(STEP, 200, r#"{"more": true}"#);
+            m.queue(LOCKS, 200, &grant(&format!("L{n}")));
         }
         m.answer(STEP, 200, r#"{"done": true}"#, false);
-        let t = std::time::Instant::now();
         let out = run_one(&client(&m), &cfg(), &op(), &job());
         assert_eq!(out, Outcome::Done);
-        assert!(t.elapsed() < Duration::from_secs(10), "no pause between portions: {:?}", t.elapsed());
+        // each portion under its own lock, with a new key
         let k = keys(&m);
-        assert_eq!(k.len(), 131);
-        assert_eq!(k[0], portion_key(ID, "L1", 1));
-        assert_eq!(k[130], portion_key(ID, "L1", 131));
-        assert_eq!(released(&m), 1);
+        assert_eq!(k.len(), 12);
+        for (i, key) in k.iter().enumerate() {
+            assert_eq!(*key, portion_key(ID, &format!("L{}", i + 1), 1));
+        }
+        let lines: Vec<String> = m.log().into_iter().filter(|l| l.starts_with(STEP)).collect();
+        for (i, l) in lines.iter().enumerate() {
+            assert!(l.contains(&format!("lock=L{} ", i + 1)) && !l.contains("release=true"), "{l}");
+        }
+        // released, then locked again: step, release, lock, step, ...
+        let kinds: Vec<&str> = m.log().iter().map(|l| if l.starts_with(STEP) { "step" } else if l.starts_with("DELETE /v1/locks/") { "release" } else if l.starts_with("POST /v1/locks ") { "lock" } else { "other" }).collect::<Vec<_>>().into_iter().filter(|k| *k != "other").collect();
+        assert_eq!(&kinds[..7], ["step", "release", "lock", "step", "release", "lock", "step"]);
+        assert_eq!(kinds.last(), Some(&"release"));
+        for n in 1..=12 {
+            assert_eq!(m.log().iter().filter(|l| l.starts_with(&format!("DELETE /v1/locks/L{n} "))).count(), 1, "L{n} released once");
+        }
+        let lock_bodies: Vec<Value> = m.bodies(LOCKS).iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
+        assert_eq!(lock_bodies.len(), 11);
+        assert!(lock_bodies.iter().all(|b| *b == json!({"objects": [ID], "mode": "write", "ttl": 600})), "{:?}", lock_bodies[0]);
         assert!(fails(&m).is_empty());
         let bodies: Vec<Value> = m.bodies(STEP).iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
         assert!(bodies.iter().all(|b| *b == json!({"id": ID})), "the drone sends only the id");
-        let lines: Vec<String> = m.log().into_iter().filter(|l| l.starts_with(STEP)).collect();
-        assert!(lines.iter().all(|l| l.contains("lock=L1") && !l.contains("release=true")), "{:?}", &lines[..1]);
-        assert!(m.log().iter().all(|l| l.starts_with(STEP) || l.starts_with("DELETE /v1/locks/") || l.starts_with("POST /v1/locks/")), "nothing else written: {:?}", m.log());
+        assert!(m.log().iter().all(|l| l.starts_with(STEP) || l.starts_with("DELETE /v1/locks/") || l.starts_with("POST /v1/locks")), "nothing else written: {:?}", m.log());
+    }
+
+    #[test]
+    fn someone_else_holding_the_lock_between_portions_lets_the_object_rest_briefly() {
+        let m = mock();
+        m.answer(STEP, 200, r#"{"more": true}"#, false);
+        m.answer(LOCKS, 409, r#"{"error_id": "lock.held"}"#, false);
+        let c = cfg();
+        let out = run_one(&client(&m), &c, &op(), &job());
+        assert!(matches!(out, Outcome::Skipped(ref s) if s.contains("someone else")), "{out:?}");
+        assert_eq!(c.skip.reason(ID), Some(Reason::HeldBetween));
+        assert_eq!(crate::skip::HELD_REST, 30);
+        assert!(Reason::HeldBetween.rests() && Reason::HeldBetween.in_memory());
+        assert_eq!(keys(&m).len(), 1);
+        assert!(fails(&m).is_empty() && released(&m) == 1);
+    }
+
+    #[test]
+    fn an_object_gone_or_not_granted_at_the_re_lock_is_left_alone() {
+        for (status, answer) in [(200, r#"{"objects": []}"#), (404, r#"{"error_id": "object.not_found"}"#)] {
+            let m = mock();
+            m.answer(STEP, 200, r#"{"more": true}"#, false);
+            m.answer(LOCKS, status, answer, false);
+            let c = cfg();
+            let out = run_one(&client(&m), &c, &op(), &job());
+            assert!(matches!(out, Outcome::Skipped(_)), "{answer}: {out:?}");
+            assert_eq!(c.skip.len(), 0, "{answer}: no rest");
+            assert_eq!((keys(&m).len(), relocks(&m), released(&m)), (1, 1, 1), "{answer}");
+            assert!(fails(&m).is_empty(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_closed_id_after_the_re_lock_releases_without_a_report() {
+        let m = mock();
+        m.queue(STEP, 200, r#"{"more": true}"#);
+        m.answer(STEP, 409, r#"{"error_id": "massmail.not_preparing"}"#, false);
+        let c = cfg();
+        assert_eq!(run_one(&client(&m), &c, &op(), &job()), Outcome::Done);
+        assert_eq!(keys(&m), [portion_key(ID, "L1", 1), portion_key(ID, "LR", 1)]);
+        assert!(fails(&m).is_empty());
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/LR ")), "the new lock goes back: {:?}", m.log());
+        assert_eq!(c.skip.reason(ID), Some(Reason::Closed));
     }
 
     #[test]
@@ -387,7 +497,7 @@ mod tests {
             m.queue(STEP, 409, &format!(r#"{{"error_id": "{id}"}}"#));
             m.answer(STEP, 200, "{}", false);
             assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done, "{id}");
-            assert_eq!(keys(&m), [portion_key(ID, "L1", 1), portion_key(ID, "L1", 2), portion_key(ID, "L1", 2)], "{id}");
+            assert_eq!(keys(&m), [portion_key(ID, "L1", 1), portion_key(ID, "LR", 1), portion_key(ID, "LR", 1)], "{id}");
             assert!(fails(&m).is_empty(), "{id}: no fail op");
         }
         // passing to the last: the lock goes back, nothing reported
@@ -413,7 +523,7 @@ mod tests {
         assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done);
         let k = keys(&m);
         assert_eq!(k.first(), Some(&portion_key(ID, "L1", 1)));
-        assert!(k.len() >= 3 && k[1..].iter().all(|x| *x == portion_key(ID, "L1", 2)), "{k:?}");
+        assert!(k.len() >= 3 && k[1..].iter().all(|x| *x == portion_key(ID, "LR", 1)), "{k:?}");
         assert!(fails(&m).is_empty());
     }
 
@@ -438,7 +548,7 @@ mod tests {
         m.before(STEP, move || stop.store(true, Ordering::Relaxed));
         let out = run_one(&client(&m), &cfg(), &o, &job());
         assert!(matches!(out, Outcome::Infra(ref s) if s.contains("stops after 1 portions")), "{out:?}");
-        assert_eq!(keys(&m).len(), 1);
+        assert_eq!((keys(&m).len(), relocks(&m)), (1, 0), "no re-lock");
         assert!(fails(&m).is_empty() && released(&m) == 1);
     }
 
@@ -498,20 +608,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_boolean_more_goes_on_and_a_done_offered_again_rests() {
+    fn only_a_boolean_more_goes_on_and_a_done_offered_again_is_worked_again() {
         for body in [r#"{"more": "yes"}"#, r#"{"more": 1}"#, "[1]", "", r#""more""#] {
             let m = mock();
             m.answer(STEP, 200, body, false);
             assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done, "{body}");
             assert_eq!(keys(&m).len(), 1, "{body}");
         }
+        // a step offered again right after it was done is worked again
         let m = mock();
         m.answer(STEP, 200, "{}", false);
         let (c, o) = (cfg(), op());
         assert_eq!(run_one(&client(&m), &c, &o, &job()), Outcome::Done);
-        assert!(matches!(run_one(&client(&m), &c, &o, &job()), Outcome::Skipped(_)));
-        assert_eq!(keys(&m).len(), 1, "not called again");
-        assert_eq!(c.skip.reason(ID), Some(Reason::Closed));
+        assert_eq!(run_one(&client(&m), &c, &o, &job()), Outcome::Done);
+        assert_eq!(keys(&m).len(), 2, "called again");
+        assert_eq!(c.skip.len(), 0, "no rest");
         assert_eq!(released(&m), 2);
     }
 
@@ -523,7 +634,7 @@ mod tests {
         o.until = Some(Instant::now());
         let out = run_one(&client(&m), &cfg(), &o, &job());
         assert!(matches!(out, Outcome::Infra(ref s) if s.contains("run time")), "{out:?}");
-        assert_eq!(keys(&m).len(), 1);
+        assert_eq!((keys(&m).len(), relocks(&m)), (1, 0));
         assert!(fails(&m).is_empty() && released(&m) == 1);
     }
 
@@ -534,7 +645,8 @@ mod tests {
         let mut o = op();
         o.max_portions = 5;
         assert!(matches!(run_one(&client(&m), &cfg(), &o, &job()), Outcome::Infra(_)));
-        assert_eq!(keys(&m).len(), 5);
-        assert!(fails(&m).is_empty() && released(&m) == 1);
+        assert_eq!(keys(&m).len(), 5, "counted across the re-locks");
+        assert_eq!(relocks(&m), 4);
+        assert!(fails(&m).is_empty() && released(&m) == 5);
     }
 }
