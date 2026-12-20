@@ -1137,10 +1137,26 @@ mod tests {
     }
 
     #[test]
+    fn the_manifest_sets_up_the_cutting_drone() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let d = &m["drones"]["mail-cut"];
+        assert_eq!(d["profiles"], json!(["mail:cutter"]));
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"name": "cut-1", "config": d["droneConfig"]}));
+        assert_eq!(a.mode.as_str(), "job");
+        assert_eq!(a.filter.as_str(), "@mail:readyToCut");
+        assert!(a.worker == cut::WORKER || a.worker == format!("worker:{}", cut::WORKER), "{}", a.worker);
+        let c = job_config(&a);
+        assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str(), c.fail_op.as_str()), ("mail:needsCut", "mail:cutJob", "mail:cutMail", "mail:failCut"));
+        assert_eq!((c.attempts_attr.as_str(), c.max_attempts), ("cutTries", 3));
+        assert!(cut::reader::built_in().is_some(), "the build carries the mail reader");
+    }
+
+    #[test]
     fn the_manifest_sets_up_the_archive_pdf_drone() {
         let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
         let d = &m["drones"]["archive-pdf"];
-        assert_eq!(d["profiles"], json!(["mail:archiverRead", "mail:archiverWrite"]));
+        assert_eq!(d["profiles"], json!(["mail:archiver"]));
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"name": "archive-1", "config": d["droneConfig"]}));
         assert_eq!((a.mode.as_str(), a.filter.as_str(), a.worker.as_str()), ("job", "@mail:readyToArchive", "worker:archive-pdf"));

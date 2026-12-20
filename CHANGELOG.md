@@ -19,13 +19,24 @@ All notable changes to this project are documented here. The format follows
   instead of going on with another reading's groups; a drone that died during a cut reports the
   mail at its next start (`retry`, `cut.crashed`). New flag `--max-mail-size MiB` (default 512;
   setting `maxMailSize`); the account needs mail's profile `mail:cutter`.
-- **The build has no mail reader yet.** The reading follows the mail module's own parsing
-  library, which plugs in at one place (`crates/drone/src/cut/reader.rs`, `built_in`); until then
-  a drone started with `--worker mail-cut` ends with exit code 2, and the manifest has no kind for
-  it.
+  It follows mail 0.14.1: work through `@mail:needsCut` and `@mail:readyToCut` on the part
+  `mail:CutRecord`, no work room; `{"repeated": true}` counts as the group stored,
+  `mail.part_mismatch` goes as `retry`.
+- **The mail reader is built in:** the mail module's parsing library `mail-read`, pinned to
+  revision `4e2dd62`, read with `read_streaming` (paths, names, media types, inline flag,
+  Content-IDs and key exactly as the module reads them). The manifest has the kind `mail-cut`
+  (size L, profile `mail:cutter`, filter `mail:readyToCut`, at most 3 attempts).
+- **Executors are plug-ins** behind the trait `job::Executor`: the job mode finds, locks and
+  reports; an executor turns an input into the done operation's body, or (the cutter) runs the
+  whole job. The drone writes to an object only through the module's operations.
 
 ### Changed
 
+- **Manifest:** `archive-pdf` needs the one profile `mail:archiver` (mail 0.13.5); the profiles
+  `mail:archiverRead` and `mail:archiverWrite` never shipped.
+- **Unpack mode, dms 0.5.4:** `done: "no_content"` (the archive's contents were removed) and
+  `dms.not_an_archive` on a repeat end the record like `done`, without a rest; `dms.no_content`
+  stays as `done` for older dms.
 - **i3cm-imap sends the original alone**, whatever its size, with the `Message-ID` as
   `messageId`. The stripped copy and the parts of messages above 16 MiB are gone. A mail that
   answers `cut: "pending"` cuts the message with the cutting drone; one that answers
