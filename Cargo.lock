@@ -1055,6 +1055,7 @@ dependencies = [
  "i3cm-token",
  "imap",
  "imap-proto",
+ "rustls-connector",
  "serde",
  "serde_json",
 ]

@@ -137,6 +137,19 @@ Without a target mailbox in the core (`--room`, or a dry run without `--server` 
 
 Only IMAPS with certificate check is supported; an entry with `"tls": false` is refused.
 
+**Opening the connection.** Before it connects, the importer logs `connecting to <host>:<port>`
+(no account, no password). Port 993 is IMAPS; any other port asks for STARTTLS and refuses a server
+without it. Opening the TCP connection may take `--connect-timeout` seconds (default 30); every
+read and write on the socket afterwards, the TLS handshake and the greeting included, may stall for
+at most `--io-timeout` seconds (default 120). A stall then becomes an error, logged and ended like
+any other connection failure (exit code 2; the next timed run tries again), instead of a hang.
+
+**Certificates.** The server's certificate is checked against the system's root certificates
+(rustls with `rustls-native-certs`, not a built-in list): on Linux the usual CA bundle of the
+distribution. `SSL_CERT_FILE` (a PEM file with any number of certificates) replaces them, and
+`SSL_CERT_DIR` (an OpenSSL hashed directory) as well; use them to trust a private or test CA. A
+container image needs a CA bundle, or one of these variables, or no certificate verifies.
+
 ### What is imported
 
 * **Folders:** `--folder` (repeatable, default `INBOX`), or `--folders all`: every selectable

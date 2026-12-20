@@ -14,6 +14,9 @@ i3cm-tickets = { path = "../tickets" }
 i3cm-token = { path = "../token" }
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
 imap-proto = "0.16"
+# The TLS connector the imap crate uses itself (same version), for a socket
+# with timeouts; system roots (SSL_CERT_FILE / SSL_CERT_DIR honoured).
+rustls-connector = { version = "0.19", default-features = false, features = ["native-certs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "2fe922f54de3d4a3a858715732aa16babc340f7d" }
