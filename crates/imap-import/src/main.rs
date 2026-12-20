@@ -405,14 +405,14 @@ fn connect_imap(host: &str, port: u16, implicit_tls: bool, connect: Duration, io
     // STARTTLS by hand: the imap crate has no command before login.
     let mut tcp = tcp;
     let greeting = read_line(&mut tcp).map_err(|e| format!("greeting of {host}:{port}: {e}"))?;
-    if !greeting.starts_with("* OK") {
+    if !greeting_ok(&greeting) {
         return Err(format!("greeting of {host}:{port}: not OK"));
     }
     std::io::Write::write_all(&mut tcp, b"a0 STARTTLS\r\n").map_err(|e| format!("STARTTLS at {host}:{port}: {e}"))?;
     for _ in 0..100 {
         let line = read_line(&mut tcp).map_err(|e| format!("STARTTLS at {host}:{port}: {e}"))?;
         if let Some(rest) = line.strip_prefix("a0 ") {
-            if !rest.to_ascii_uppercase().starts_with("OK") {
+            if !status_ok(rest) {
                 return Err(format!("{host}:{port} refuses STARTTLS"));
             }
             let mut c = imap::Client::new(tls(tcp)?);
@@ -422,6 +422,23 @@ fn connect_imap(host: &str, port: u16, implicit_tls: bool, connect: Duration, io
         }
     }
     Err(format!("STARTTLS at {host}:{port}: no answer"))
+}
+
+/// The first whitespace token of `s` is `word`, in any case.
+fn first_is(s: &str, word: &str) -> bool {
+    s.split_whitespace().next().is_some_and(|t| t.eq_ignore_ascii_case(word))
+}
+
+/// A greeting that lets STARTTLS follow: `* OK …` in any case (not
+/// `* PREAUTH`, not `* BYE`).
+fn greeting_ok(line: &str) -> bool {
+    line.strip_prefix('*').is_some_and(|rest| rest.starts_with(' ') && first_is(rest, "OK"))
+}
+
+/// The status of a tagged response, after the tag: `OK` as a whole word,
+/// in any case (`OKAY` is no OK).
+fn status_ok(rest: &str) -> bool {
+    first_is(rest, "OK")
 }
 
 /// One line of the server before TLS (at most 8 KiB), read byte by byte so
@@ -1336,6 +1353,22 @@ mod tests {
         assert!(!implicit_tls(&def("imap.example.org:1993", json!({"starttls": true}))), "override: StartTls");
         let f: Vec<MailboxDef> = serde_json::from_str(r#"[{"name": "a", "server": "s", "port": 993, "account": "x", "secretRef": "r"}, {"name": "b", "server": "s", "port": 143, "account": "x", "secretRef": "r"}, {"name": "c", "server": "s", "port": 993, "account": "x", "secretRef": "r", "starttls": true}]"#).unwrap();
         assert!(implicit_tls(&f[0]) && !implicit_tls(&f[1]) && !implicit_tls(&f[2]));
+    }
+
+    #[test]
+    fn imap_responses_match_whole_words_in_any_case() {
+        for g in ["* OK ready", "* ok IMAP4rev1", "* Ok", "* OK [CAPABILITY IMAP4rev1 STARTTLS] hi"] {
+            assert!(greeting_ok(g), "{g}");
+        }
+        for g in ["* PREAUTH logged in", "* BYE go away", "* OKAY", "*OK", "OK", "", "+ OK"] {
+            assert!(!greeting_ok(g), "{g}");
+        }
+        for r in ["OK Begin TLS", "ok begin", "OK", "Ok [x]"] {
+            assert!(status_ok(r), "{r}");
+        }
+        for r in ["OKAY", "NO no TLS", "BAD", "", "OK-ish"] {
+            assert!(!status_ok(r), "{r}");
+        }
     }
 
     #[test]
