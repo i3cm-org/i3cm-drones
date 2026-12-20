@@ -145,8 +145,7 @@
       "dataMb": 1024,
       "stopGrace": 300,
       "profiles": [
-        "mail:archiverRead",
-        "mail:archiverWrite"
+        "mail:archiver"
       ],
       "droneConfig": {
         "worker": "archive-pdf",
@@ -168,6 +167,31 @@
             "mail.not_waiting",
             "mail.no_task"
           ]
+        }
+      }
+    },
+    "mail-cut": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "L",
+      "data": "required",
+      "dataMb": 4096,
+      "stopGrace": 300,
+      "profiles": [
+        "mail:cutter"
+      ],
+      "droneConfig": {
+        "worker": "mail-cut",
+        "filters": [
+          "mail:readyToCut"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsCut",
+          "inputOp": "mail:cutJob",
+          "doneOp": "mail:cutMail",
+          "failOp": "mail:failCut",
+          "attemptsAttr": "cutTries",
+          "maxAttempts": 3
         }
       }
     }
