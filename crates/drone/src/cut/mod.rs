@@ -70,16 +70,27 @@ pub struct Cutter {
     /// `<library>@<revision>` of the reader.
     pub revision: String,
     pub max_mail_size: u64,
+    /// The drone's stop: checked before reading and between groups. A cut
+    /// that stops keeps the groups stored so far and goes on at the next
+    /// group in a later run; it counts no attempt.
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Tests: set `stop` once this group was stored.
+    #[cfg(test)]
+    pub stop_after: Option<usize>,
 }
 
 impl Cutter {
     pub fn child(reader: &dyn MailReader, max_mail_size: u64) -> Cutter {
-        Cutter { reading: Reading::Child, revision: reader.revision(), max_mail_size }
+        Cutter { reading: Reading::Child, revision: reader.revision(), max_mail_size, stop: Default::default(), #[cfg(test)] stop_after: None }
     }
 
     #[cfg(test)]
     pub fn in_process(reader: std::sync::Arc<dyn MailReader>, max_mail_size: u64) -> Cutter {
-        Cutter { revision: reader.revision(), reading: Reading::InProcess(reader), max_mail_size }
+        Cutter { revision: reader.revision(), reading: Reading::InProcess(reader), max_mail_size, stop: Default::default(), stop_after: None }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `toolVersion`: the reader's revision and the drone's cutting format.
@@ -215,6 +226,29 @@ fn marker_path(work: &Path) -> PathBuf {
     work.join("cutting.json")
 }
 
+/// The mark's path as a C string, for the handler of SIGTERM and SIGINT.
+static TERM_MARK: std::sync::atomic::AtomicPtr<libc::c_char> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Lets a stop (SIGTERM, SIGINT) remove the mark of a running cut: a stop
+/// is no crash, so the next start does not count an attempt for it.
+pub fn mark_for_term(work: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(c) = std::ffi::CString::new(marker_path(work).as_os_str().as_bytes()) {
+        TERM_MARK.store(c.into_raw(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Called in the signal handler: `unlink` is async-signal-safe.
+pub fn unmark_on_term() {
+    let p = TERM_MARK.load(std::sync::atomic::Ordering::SeqCst);
+    if !p.is_null() {
+        // SAFETY: `p` is a C string leaked in `mark_for_term`, never freed.
+        unsafe {
+            libc::unlink(p);
+        }
+    }
+}
+
 /// Reports kept for a repeat after a lost answer, one file per mail (a name
 /// no object id can have).
 fn pending_path(work: &Path, id: &str) -> PathBuf {
@@ -337,6 +371,9 @@ fn cut(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, dir: &Pat
     if let Some(size) = meta.body["content"]["size"].as_u64().filter(|s| *s > cutter.max_mail_size) {
         return Err(too_large(&size.to_string(), cutter.max_mail_size));
     }
+    if cutter.stopping() {
+        return Err(End::Infra(format!("{id}: the drone stops; the cut waits for a later run")));
+    }
     std::fs::create_dir_all(dir.join("out")).map_err(|e| End::Infra(format!("work dir: {e}")))?;
     let eml = dir.join("eml");
     let size = download(client, cfg, &task, &eml, cutter.max_mail_size)?;
@@ -367,7 +404,16 @@ fn cut(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, dir: &Pat
     let out = dir.join("out");
     let ctx = Ctx { client, cfg, job, work, out: &out, task: &task, report: &report, tool_version: &tool_version, plan: &plan, total };
     for (n, range) in plan.iter().enumerate().skip(task.groups as usize) {
+        // Between groups: the groups stored stay, the next run goes on with
+        // the next one (no attempt counted, the lock freed, the mark gone).
+        if n > task.groups as usize && cutter.stopping() {
+            return Err(End::Infra(format!("{id}: the drone stops after group {n} of {total}; the next run goes on with group {}", n + 1)));
+        }
         ctx.send_group(n + 1, range.clone())?;
+        #[cfg(test)]
+        if cutter.stop_after == Some(n + 1) {
+            cutter.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     Ok(())
 }
