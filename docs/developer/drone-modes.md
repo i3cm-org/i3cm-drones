@@ -681,7 +681,8 @@ Per record, under its lock:
    out and the rest sent again with their tickets; the tickets of the left-out parts are forgotten
    with a log line each. `version.changed`, `order.retry` and `tenant.busy` are repeated
    under the same lock. New content (`dms.content_changed`, here or on the finish) gives the lock
-   back without a report: the new content comes again; three times in a row on the same record
+   back without a report and without a pause (it is no infrastructure error and not counted as
+   one): the new content comes again; three times in a row on the same record
    list it for 4 hours, as for the renderers; a settled outcome in between (done, gone, resting)
    starts the count again.
    An empty list of parts is never sent: an archive without files is finished as `empty`.

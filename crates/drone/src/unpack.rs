@@ -1130,6 +1130,11 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 eprintln!("unpack: {} stopping: {m}", job.object, m = redact(&m));
                 stop.store(true, Ordering::Relaxed);
             }
+            // New content: settled for now, no pause and no infrastructure
+            // count; the record comes again with the new content.
+            Outcome::Infra(m) if m.starts_with(CONTENT_CHANGED) => {
+                eprintln!("unpack: {} released: {m}; it comes again with the new content", job.object, m = redact(&m));
+            }
             // Resting: no pause, the filter hands out the next record.
             Outcome::Infra(m) if m.starts_with(RESTING) => {
                 infra += 1;
@@ -1482,6 +1487,25 @@ mod tests {
         run(&c, &cfg, &work, Instant::now() + Duration::from_millis(300), &stop);
         let after = m.log()[before..].to_vec();
         assert!(after.iter().all(|l| l.starts_with("POST /v1/locks") || l.starts_with("DELETE /v1/locks/lk2") || l.starts_with("GET /v1/filters")), "{after:?}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn content_changed_is_settled_without_a_pause_or_an_infra_count() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        let cfg = UnpackConfig { skip: Default::default(), ..cfg };
+        // a record of its own: the count in a row is per record and process
+        archive(&m, "rcp", "arc", &z);
+        m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"dms.content_changed"}"#, false);
+        m.queue("POST /v1/locks", 200, r#"{"lock":"lk","objects":["rcp"]}"#);
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        let stop = AtomicBool::new(false);
+        let (done, failed, infra) = run(&c, &cfg, &work, Instant::now() + Duration::from_millis(1500), &stop);
+        assert_eq!((done, failed, infra), (0, 0, 0), "no infra count");
+        assert!(m.bodies("POST /v1/locks").len() >= 2, "no pause of 10 s after new content");
+        assert!(released(&m, "lk"));
+        assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty(), "nothing reported");
         let _ = std::fs::remove_dir_all(&work);
     }
 

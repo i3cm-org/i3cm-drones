@@ -60,6 +60,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Unpacker: new content is no infrastructure error.** `dms.content_changed` on `dms:addParts`
+  or `dms:finishUnpack` still gives the lock back without a report, but no longer counts as
+  infrastructure and no longer pauses the drone for 10 s: the record comes again with the new
+  content. Three in a row on a record still list it for 4 hours. (The renderers already worked
+  so.)
+
 - **i3cm-imap: timeouts on the IMAP connection.** A stalled connect, TLS handshake or answer used
   to hang the importer (seen: 300 s with no IMAP command reaching the server). The importer now
   opens the socket itself with a connect timeout (`--connect-timeout`, default 30 s) and read and
