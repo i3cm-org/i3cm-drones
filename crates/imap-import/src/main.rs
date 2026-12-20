@@ -66,7 +66,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// mail 0.2 refuses originals above 25 MiB; mail 0.3c takes uploads. The
 /// importer holds one message in memory, so it stops somewhere.
@@ -326,6 +326,107 @@ struct Args {
     max_uploads: usize,
     dry_run: bool,
     new_only: bool,
+    /// Seconds to open the TCP connection.
+    connect_timeout: u64,
+    /// Seconds a read or write on the socket may stall (TLS handshake
+    /// included) before it fails.
+    io_timeout: u64,
+}
+
+/// Defaults of `--connect-timeout` and `--io-timeout`.
+const CONNECT_TIMEOUT: u64 = 30;
+const IO_TIMEOUT: u64 = 120;
+
+/// The TLS connector with the system's root certificates (or those of
+/// `SSL_CERT_FILE` / `SSL_CERT_DIR`), as the imap crate builds it; a store
+/// that cannot be read is an error, not a panic.
+fn tls_connector() -> Result<rustls_connector::RustlsConnector, String> {
+    use rustls_connector::rustls::{ClientConfig, RootCertStore};
+    let certs = rustls_connector::rustls_native_certs::load_native_certs().map_err(|e| format!("root certificates (system store, SSL_CERT_FILE, SSL_CERT_DIR): {e}"))?;
+    let mut roots = RootCertStore::empty();
+    for c in certs {
+        let _ = roots.add(c);
+    }
+    if roots.is_empty() {
+        return Err("no root certificates: the system store is empty; set SSL_CERT_FILE or SSL_CERT_DIR".into());
+    }
+    Ok(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth().into())
+}
+
+/// Opens the IMAP connection with timeouts: a stalled connect, TLS handshake
+/// or answer becomes an error instead of a hang. IMAPS on 993, else
+/// STARTTLS, as the imap crate's own builder does; the certificate is
+/// checked against the system's roots (`SSL_CERT_FILE` / `SSL_CERT_DIR`
+/// replace them).
+fn connect_imap(host: &str, port: u16, implicit_tls: bool, connect: Duration, io: Duration) -> Result<imap::Client<imap::Connection>, String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    eprintln!("i3cm-imap: connecting to {host}:{port}");
+    let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("resolve {host}: {e}"))?.collect();
+    let mut last = format!("resolve {host}: no address");
+    let mut tcp = None;
+    for a in &addrs {
+        match TcpStream::connect_timeout(a, connect) {
+            Ok(t) => {
+                tcp = Some(t);
+                break;
+            }
+            Err(e) => last = format!("connect {host}:{port}: {e}"),
+        }
+    }
+    let tcp = tcp.ok_or(last)?;
+    tcp.set_read_timeout(Some(io)).and_then(|_| tcp.set_write_timeout(Some(io))).map_err(|e| format!("socket timeouts: {e}"))?;
+    let tls = |tcp: TcpStream| -> Result<imap::Connection, String> {
+        let connector = tls_connector()?;
+        match connector.connect(host, tcp) {
+            Ok(s) => Ok(Box::new(s)),
+            // a read that timed out in the middle of the handshake
+            Err(rustls_connector::HandshakeError::WouldBlock(_)) => Err(format!("TLS handshake with {host}:{port}: no answer within {} s", io.as_secs())),
+            Err(rustls_connector::HandshakeError::Failure(e)) => Err(format!("TLS handshake with {host}:{port}: {e}")),
+        }
+    };
+    if implicit_tls {
+        let mut c = imap::Client::new(tls(tcp)?);
+        c.read_greeting().map_err(|e| format!("greeting of {host}:{port}: {e}"))?;
+        return Ok(c);
+    }
+    // STARTTLS by hand: the imap crate has no command before login.
+    let mut tcp = tcp;
+    let greeting = read_line(&mut tcp).map_err(|e| format!("greeting of {host}:{port}: {e}"))?;
+    if !greeting.starts_with("* OK") {
+        return Err(format!("greeting of {host}:{port}: not OK"));
+    }
+    std::io::Write::write_all(&mut tcp, b"a0 STARTTLS\r\n").map_err(|e| format!("STARTTLS at {host}:{port}: {e}"))?;
+    for _ in 0..100 {
+        let line = read_line(&mut tcp).map_err(|e| format!("STARTTLS at {host}:{port}: {e}"))?;
+        if let Some(rest) = line.strip_prefix("a0 ") {
+            if !rest.to_ascii_uppercase().starts_with("OK") {
+                return Err(format!("{host}:{port} refuses STARTTLS"));
+            }
+            let mut c = imap::Client::new(tls(tcp)?);
+            // the greeting came before the upgrade
+            c.greeting_read = true;
+            return Ok(c);
+        }
+    }
+    Err(format!("STARTTLS at {host}:{port}: no answer"))
+}
+
+/// One line of the server before TLS (at most 8 KiB), read byte by byte so
+/// nothing of the TLS stream after it is taken.
+fn read_line(s: &mut std::net::TcpStream) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while line.len() < 8192 {
+        if s.read(&mut b)? == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
+        }
+        if b[0] == b'\n' {
+            return Ok(String::from_utf8_lossy(&line).trim_end_matches('\r').to_string());
+        }
+        line.push(b[0]);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"))
 }
 
 fn die(msg: &str) -> ! {
@@ -364,6 +465,8 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         max_uploads: MAX_UPLOADS,
         dry_run: false,
         new_only: false,
+        connect_timeout: CONNECT_TIMEOUT,
+        io_timeout: IO_TIMEOUT,
     };
     let mut i = 0;
     while i < v.len() {
@@ -393,6 +496,8 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
             "--batch" => a.batch = num(&val)?.max(1) as usize,
             "--max-bytes" => a.max_bytes = num(&val)?,
             "--max-uploads" => a.max_uploads = num(&val)?.max(1) as usize,
+            "--connect-timeout" => a.connect_timeout = num(&val)?.max(1),
+            "--io-timeout" => a.io_timeout = num(&val)?.max(1),
             "--dry-run" => {
                 a.dry_run = true;
                 step = 1;
@@ -1115,10 +1220,7 @@ fn main() {
         state.target = tkey;
     }
 
-    let client_imap = imap::ClientBuilder::new(def.server.as_str(), def.port)
-        .tls_kind(imap::TlsKind::Rust)
-        .connect()
-        .unwrap_or_else(|e| die(&format!("connect {}: {e}", def.server)));
+    let client_imap = connect_imap(&def.server, def.port, def.port == 993, Duration::from_secs(a.connect_timeout), Duration::from_secs(a.io_timeout)).unwrap_or_else(|e| die(&e));
     let mut session = client_imap.login(&def.account, &password).map_err(|(e, _)| e).unwrap_or_else(|e| die(&format!("login: {e}")));
     drop(password);
 
@@ -1176,6 +1278,44 @@ mod tests {
 
     fn e(s: Status) -> Entry {
         Entry { status: s, mail: None, attachments: 0, bytes: 0, ms: 0, note: String::new(), held: None }
+    }
+
+    /// A server that accepts and never answers: each step fails within the
+    /// I/O timeout instead of hanging.
+    #[test]
+    fn a_silent_server_times_out_on_the_greeting_and_the_tls_handshake() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let held = std::thread::spawn(move || {
+            let mut keep = Vec::new();
+            for c in l.incoming().take(2) {
+                keep.push(c.unwrap());
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        for implicit in [false, true] {
+            let t = Instant::now();
+            let Err(e) = connect_imap("127.0.0.1", port, implicit, Duration::from_secs(2), Duration::from_secs(1)) else { panic!("an error, not a hang") };
+            assert!(t.elapsed() < Duration::from_secs(4), "{implicit}: {:?}", t.elapsed());
+            let want = if implicit { "TLS handshake" } else { "greeting" };
+            assert!(e.contains(want), "{implicit}: {e}");
+        }
+        held.join().unwrap();
+        // nothing listening: an error at once
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let Err(e) = connect_imap("127.0.0.1", free, true, Duration::from_secs(2), Duration::from_secs(1)) else { panic!("nothing listens") };
+        assert!(e.starts_with("connect 127.0.0.1"), "{e}");
+    }
+
+    #[test]
+    fn the_timeouts_are_flags() {
+        let base = ["--state", "s", "--secrets", "x", "--dry-run", "--mailboxes", "m", "--mailbox", "n"];
+        let a = parse_args(&base.map(String::from)).unwrap();
+        assert_eq!((a.connect_timeout, a.io_timeout), (CONNECT_TIMEOUT, IO_TIMEOUT));
+        let mut v: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+        v.extend(["--connect-timeout", "5", "--io-timeout", "60"].map(String::from));
+        let a = parse_args(&v).unwrap();
+        assert_eq!((a.connect_timeout, a.io_timeout), (5, 60));
     }
 
     #[test]

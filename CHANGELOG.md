@@ -60,6 +60,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **i3cm-imap: timeouts on the IMAP connection.** A stalled connect, TLS handshake or answer used
+  to hang the importer (seen: 300 s with no IMAP command reaching the server). The importer now
+  opens the socket itself with a connect timeout (`--connect-timeout`, default 30 s) and read and
+  write timeouts (`--io-timeout`, default 120 s), wraps it in rustls as the imap crate does
+  (IMAPS on 993, STARTTLS otherwise), and logs `connecting to <host>:<port>` first. A stall becomes
+  an error, logged and ended like any other connection failure. The certificate is checked
+  against the system's roots; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace them (documented now).
+
 - **SMTP drone: `mail.no_sender` is a setup error too.** Mail 0.14.x answers `mail:sendJob` with
   400 `mail.no_sender` when the drone's account lacks `read` on the job's mailbox (the core hides
   the reference to it), so 0.3.1's handling of `mail.not_a_mailbox` never applied there and the
