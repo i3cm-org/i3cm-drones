@@ -72,7 +72,6 @@ All notable changes to this project are documented here. The format follows
   port is IMAPS (implicit TLS) except 143, which uses STARTTLS; `"starttls": true` in the mailbox
   (the attribute in the core, or the entry in `--mailboxes`) forces STARTTLS on any port; plain
   text is never used.
-
 - **SMTP drone: `mail.no_sender` is a setup error too.** Mail 0.14.x answers `mail:sendJob` with
   400 `mail.no_sender` when the drone's account lacks `read` on the job's mailbox (the core hides
   the reference to it), so 0.3.1's handling of `mail.not_a_mailbox` never applied there and the

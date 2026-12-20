@@ -1706,7 +1706,7 @@ mod tests {
         let (m, c, cfg, dir, sender) = no_mailbox();
         m.answer("POST /v1/modules/mail/ops/sendJob", 400, r#"{"error_id": "mail.no_sender", "description": "the mail has no sender mailbox"}"#, false);
         let job = || Granted { object: "jnosnd".into(), lock: "L1".into(), expires_at: String::new() };
-        let (o, lines) = said(|| run_one(&c, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()));
+        let (o, lines) = said(|| run_one(&c, &cfg, &Smtp(&sender), &dir.join("w"), &job()));
         assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(DENIED) && s.contains("mail.no_sender")), "{o:?}");
         assert!(m.bodies("POST /v1/modules/mail/ops/sent").is_empty(), "nothing reported: the mail stays queued");
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "the lock goes back");
