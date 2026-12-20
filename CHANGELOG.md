@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-20
+
 ### Changed
 
 - **Unpacker: new content is no infrastructure error.** `dms.content_changed` on `dms:addParts`
