@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
 ### Changed
 
 - **SMTP drone: `mail.not_a_mailbox` is a setup error, not a failed mail.** When `mail:sendJob`
