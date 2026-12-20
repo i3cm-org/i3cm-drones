@@ -189,7 +189,7 @@ pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
 
 /// Prefix of an infrastructure outcome that is no trouble: the module says
 /// the job is closed already ([`JobConfig::closed_ids`]).
-const CLOSED: &str = "closed already: ";
+pub(crate) const CLOSED: &str = "closed already: ";
 
 /// The id of a refusal that says the job is closed already, if it is one.
 /// `object.not_found` counts only at the input op, only with `closed_ids`
@@ -652,6 +652,12 @@ fn execute(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Path, j
     })();
     let _ = std::fs::remove_dir_all(&dir);
     r
+}
+
+/// Reports a failure of an executor that runs the job itself (the fail op,
+/// a closed job, a stop or an infrastructure error) and frees the lock.
+pub(crate) fn report_failure(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, step: Step) -> Outcome {
+    finish(client, cfg, exec, job, Err(step), &[])
 }
 
 /// Reports a job's result (done op or fail op) and releases what is left.
