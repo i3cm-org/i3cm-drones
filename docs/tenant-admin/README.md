@@ -41,6 +41,7 @@ From `deploy/drones.json` ([../operator/manifest.md](../operator/manifest.md)):
 | `unpack` | `dms:unpacker` |
 | `tnef` | `mail:tnefReader` |
 | `mail-cut` | `mail:cutter`, no room assigned |
+| `mail-recheck` | `mail:cutter`, no room assigned |
 | `massmail-prepare` | `massmail:preparer` |
 | `smtp` | `mail:dispatcher` |
 | `archive-pdf` | `mail:archiver`, no room assigned |

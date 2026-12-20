@@ -222,6 +222,29 @@
           ]
         }
       }
+    },
+    "mail-recheck": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "L",
+      "data": "required",
+      "dataMb": 4096,
+      "stopGrace": 120,
+      "profiles": [
+        "mail:cutter"
+      ],
+      "droneConfig": {
+        "worker": "mail-recheck",
+        "filters": [
+          "mail:readyToRecheck"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsRecheck",
+          "inputOp": "mail:recheckJob",
+          "doneOp": "mail:recheckMail",
+          "failOp": "mail:failRecheck"
+        }
+      }
     }
   }
 }

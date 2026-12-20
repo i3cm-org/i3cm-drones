@@ -60,7 +60,10 @@
 //!                    go as retry, those of --failed-ids ID,ID as failed)
 //!                   or mail-cut (mail's cutJob / cutMail / failCut: a mail too large for the module,
 //!                    read in a child process and reported in groups; [--max-mail-size MiB], default 512;
-//!                    needs a build with the mail reader).
+//!                    needs a build with the mail reader)
+//!                   or mail-recheck (mail's recheckJob / recheckMail / failRecheck: a mail stored
+//!                    from a stripped copy, compared once with its original read in the same
+//!                    limited child; reads only, [--max-mail-size MiB]).
 //!        --mode unpack (with --core): unpacking records of --filter (default @dms:needsUnpack):
 //!                   the files of each record's archive become parts through --parts-op
 //!                   (dms:addParts, --batch N parts per call, at most 50), closed by --done-op
@@ -776,6 +779,16 @@ fn job_mode(a: &Args) -> ! {
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(cutter.stop.load(Ordering::Relaxed)))
     }
+    if a.worker == cut::recheck::WORKER || a.worker == format!("worker:{}", cut::recheck::WORKER) {
+        let reader = cut::reader::built_in().unwrap_or_else(|| die("--worker mail-recheck: this build carries no mail reader; the re-checking drone cannot run"));
+        let mut rc = cut::recheck::Rechecker::child(reader, a.max_mail_size.unwrap_or(cut::DEFAULT_MAX_MAIL));
+        rc.stop = Arc::new(AtomicBool::new(false));
+        cfg.worker = cut::recheck::WORKER.into();
+        eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
+        let (done, failed, infra) = job::run(&client, &cfg, &rc, &work, deadline, &rc.stop);
+        eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
+        std::process::exit(exit_code(rc.stop.load(Ordering::Relaxed)))
+    }
     if a.worker == "tnef" || a.worker == "worker:tnef" {
         cfg.worker = "tnef".into();
         eprintln!("i3cm-drone: job mode, filter {}, tnef ({} {}), ops {} / {} / {}", cfg.filter, container::TOOL, container::TOOL_VERSION, cfg.input_op, cfg.done_op, cfg.fail_op);
@@ -1219,6 +1232,19 @@ mod tests {
         assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str(), c.fail_op.as_str()), ("mail:needsCut", "mail:cutJob", "mail:cutMail", "mail:failCut"));
         assert_eq!((c.attempts_attr.as_str(), c.max_attempts), ("cutTries", 3));
         assert!(cut::reader::built_in().is_some(), "the build carries the mail reader");
+    }
+
+    #[test]
+    fn the_manifest_sets_up_the_rechecking_drone() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let d = &m["drones"]["mail-recheck"];
+        assert_eq!(d["profiles"], json!(["mail:cutter"]));
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"name": "recheck-1", "config": d["droneConfig"]}));
+        assert_eq!((a.mode.as_str(), a.filter.as_str()), ("job", "@mail:readyToRecheck"));
+        assert!(a.worker == cut::recheck::WORKER || a.worker == format!("worker:{}", cut::recheck::WORKER), "{}", a.worker);
+        let c = job_config(&a);
+        assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str(), c.fail_op.as_str()), ("mail:needsRecheck", "mail:recheckJob", "mail:recheckMail", "mail:failRecheck"));
     }
 
     #[test]

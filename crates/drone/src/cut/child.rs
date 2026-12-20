@@ -282,29 +282,28 @@ pub fn memory_for(size: u64) -> u64 {
 
 /// Reads `input` in a child with limits; the files go to `out`.
 pub fn run(input: &Path, out: &Path, received_at: Option<&str>, size: u64) -> Outcome {
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => return Outcome::Infra(format!("own executable not found: {e}")),
-    };
-    let mut c = match Command::new(exe)
+    let args: Vec<std::ffi::OsString> = vec![KIND.into(), input.into(), out.into(), TIME.as_secs().to_string().into(), memory_for(size).to_string().into(), file_limit(size).to_string().into(), received_at.unwrap_or("-").into()];
+    match spawn(args) {
+        Ok((ended, stdout, stderr)) => judge(&ended, &stdout, &stderr, out, size),
+        Err(m) => Outcome::Infra(m),
+    }
+}
+
+/// Starts the drone's own executable as `--extract ARGS…` and waits for it,
+/// at most [`TIME`]; how it ended, its first 256 MiB of stdout and its
+/// stderr (shortened).
+fn spawn(args: Vec<std::ffi::OsString>) -> Result<(Ended, String, String), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("own executable not found: {e}"))?;
+    let mut c = Command::new(exe)
         .arg(crate::container::EXTRACT_ARG)
-        .arg(KIND)
-        .arg(input)
-        .arg(out)
-        .arg(TIME.as_secs().to_string())
-        .arg(memory_for(size).to_string())
-        .arg(file_limit(size).to_string())
-        .arg(received_at.unwrap_or("-"))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
         .env(crate::container::PARENT_ENV, std::process::id().to_string())
         .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return Outcome::Infra(format!("the cutting child did not start: {e}")),
-    };
+        .map_err(|e| format!("the cutting child did not start: {e}"))?;
     let mut so = c.stdout.take();
     let mut se = c.stderr.take();
     let out_t = std::thread::spawn(move || {
@@ -341,8 +340,7 @@ pub fn run(input: &Path, out: &Path, received_at: Option<&str>, size: u64) -> Ou
         use std::os::unix::process::ExitStatusExt;
         status.and_then(|s| s.signal())
     };
-    let ended = Ended { timed_out, success: status.is_some_and(|s| s.success()), code: status.and_then(|s| s.code()), signal, awaited: status.is_some() };
-    judge(&ended, &stdout, &stderr, out, size)
+    Ok((Ended { timed_out, success: status.is_some_and(|s| s.success()), code: status.and_then(|s| s.code()), signal, awaited: status.is_some() }, stdout, stderr))
 }
 
 /// How the child ended.
@@ -357,17 +355,25 @@ pub struct Ended {
 
 /// The outcome of a child from how it ended and what it printed.
 pub fn judge(e: &Ended, stdout: &str, stderr: &str, out: &Path, size: u64) -> Outcome {
+    if let Some(o) = ended_short(e, stderr) {
+        return o;
+    }
+    let Ok(r) = serde_json::from_str::<Report>(stdout.lines().next().unwrap_or("")) else {
+        return Outcome::Crashed("no usable report from the cutting child".into());
+    };
+    of_report(r, out, size)
+}
+
+/// A child that did not end well: a crash, or one that did not start.
+fn ended_short(e: &Ended, stderr: &str) -> Option<Outcome> {
     let detail = if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) };
     if e.timed_out {
-        return Outcome::Crashed(format!("timeout: the reading took more than {} minutes", TIME.as_secs() / 60));
+        return Some(Outcome::Crashed(format!("timeout: the reading took more than {} minutes", TIME.as_secs() / 60)));
     }
     if e.success {
-        let Ok(r) = serde_json::from_str::<Report>(stdout.lines().next().unwrap_or("")) else {
-            return Outcome::Crashed("no usable report from the cutting child".into());
-        };
-        return of_report(r, out, size);
+        return None;
     }
-    match (e.signal, e.code) {
+    Some(match (e.signal, e.code) {
         (Some(24), _) => Outcome::Crashed(format!("timeout: the reading ran out of {} s of CPU time", TIME.as_secs())),
         (Some(sig), _) => Outcome::Crashed(format!("the cutting child ended on signal {sig} (out of memory or a parser fault){detail}")),
         // 2: usage or limits not set; 3: the drone was gone before the limits held.
@@ -375,7 +381,99 @@ pub fn judge(e: &Ended, stdout: &str, stderr: &str, out: &Path, size: u64) -> Ou
         (None, Some(c)) => Outcome::Crashed(format!("the cutting child ended with code {c}{detail}")),
         (None, None) if !e.awaited => Outcome::Crashed("the cutting child could not be awaited".into()),
         (None, None) => Outcome::Crashed(format!("the cutting child ended{detail}")),
+    })
+}
+
+/// The kind after `--extract` that runs [`recheck_main`].
+pub const RECHECK_KIND: &str = "mail-recheck";
+
+/// What became of a re-reading in the child.
+#[derive(Debug, PartialEq)]
+pub enum Reread {
+    /// The values of the mail as `recheckJob` names them.
+    Stored(serde_json::Value),
+    /// The original cannot be read: `failed` with this id.
+    Mail(Warning),
+    /// The child died (a signal, memory, time): `retry`.
+    Crashed(String),
+    /// The child did not start: the machine's trouble.
+    Infra(String),
+}
+
+/// Reads `input` in a child with limits for a re-check; nothing is written.
+pub fn reread(input: &Path, size: u64) -> Reread {
+    let args: Vec<std::ffi::OsString> = vec![RECHECK_KIND.into(), input.into(), TIME.as_secs().to_string().into(), memory_for(size).to_string().into()];
+    match spawn(args) {
+        Ok((ended, stdout, stderr)) => judge_reread(&ended, &stdout, &stderr),
+        Err(m) => Reread::Infra(m),
     }
+}
+
+pub fn judge_reread(e: &Ended, stdout: &str, stderr: &str) -> Reread {
+    match ended_short(e, stderr) {
+        Some(Outcome::Infra(m)) => Reread::Infra(m),
+        Some(Outcome::Crashed(m)) => Reread::Crashed(m),
+        Some(o) => Reread::Crashed(format!("{o:?}")),
+        None => match serde_json::from_str::<serde_json::Value>(stdout.lines().next().unwrap_or("")) {
+            Ok(v) => of_reread(v),
+            Err(_) => Reread::Crashed("no usable answer from the re-reading child".into()),
+        },
+    }
+}
+
+/// The child's answer: `{"stored": {…}}` or `{"error": {errorId, detail}}`.
+pub fn of_reread(v: serde_json::Value) -> Reread {
+    if let Some(e) = v.get("error") {
+        let Ok(w) = serde_json::from_value::<Warning>(e.clone()) else { return Reread::Crashed("the re-reading child's error is not usable".into()) };
+        if !plain_id(&w.error_id) {
+            return Reread::Crashed("the re-reading child's error id is not usable".into());
+        }
+        let detail: String = w.detail.chars().take(2000).collect();
+        return match w.error_id.as_str() {
+            "cut.write" => Reread::Infra(format!("the re-reading child could not read the original: {detail}")),
+            id if id.starts_with("mail.") => Reread::Mail(Warning::new(id, detail)),
+            id => Reread::Crashed(format!("{id}: {detail}")),
+        };
+    }
+    match v.get("stored") {
+        Some(s) if s.is_object() => Reread::Stored(s.clone()),
+        _ => Reread::Crashed("the re-reading child gave no values".into()),
+    }
+}
+
+/// The re-reading itself (in the child, or in process in the tests).
+pub fn reread_in(reader: &dyn MailReader, input: &Path) -> serde_json::Value {
+    let raw = match std::fs::read(input) {
+        Ok(r) => r,
+        Err(e) => return serde_json::json!({"error": Warning::new("cut.write", format!("original: {e}"))}),
+    };
+    match reader.stored(&raw, &Limits::DRONE) {
+        Ok(s) => serde_json::json!({"stored": s}),
+        Err(ReadError::Mail(w)) => serde_json::json!({"error": w}),
+        Err(ReadError::Stopped) => serde_json::json!({"error": Warning::new("cut.stopped", "the reading stopped")}),
+    }
+}
+
+/// `i3cm-drone --extract mail-recheck IN CPU_S MEMORY`: the re-reading
+/// child. Sets its limits (it writes no files), reads with the built-in
+/// reader and prints the values.
+pub fn recheck_main(args: &[String]) -> ! {
+    let fail = |m: &str| -> ! {
+        eprintln!("i3cm-drone --extract mail-recheck: {m}");
+        std::process::exit(2)
+    };
+    let [input, cpu, memory] = args else { fail("usage: --extract mail-recheck IN CPU_S MEMORY") };
+    let num = |s: &str, what: &str| -> u64 { s.parse().unwrap_or_else(|_| fail(what)) };
+    let (cpu, memory) = (num(cpu, "CPU seconds"), num(memory, "memory bytes"));
+    let Some(reader) = super::reader::built_in() else { fail("this build carries no mail reader") };
+    if let Err(e) = crate::container::restrict_self(cpu, memory, 1 << 20) {
+        fail(&format!("limits not set: {e}"));
+    }
+    let v = reread_in(reader, Path::new(input));
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{v}");
+    let _ = o.flush();
+    std::process::exit(0)
 }
 
 /// The outcome of a report, checked against the output directory and the

@@ -101,6 +101,12 @@ The account needs the profile `mail:cutter` of the mail module, with no room ass
 the cutting drone per tenant at a time: two revisions would make mail start each other's mails
 again.
 
+### Re-checking executor (`--mode job --worker mail-recheck`)
+
+`--max-mail-size MiB` as for the cutting executor. The account is the cutting drone's (profile
+`mail:cutter`); see [../developer/drone-modes.md](../developer/drone-modes.md#executor-mail-recheck).
+The re-checking drone reads only and keeps nothing but the original while it reads it.
+
 ### SMTP executor (`--mode job --worker smtp`)
 
 | Flag | Default | Meaning |

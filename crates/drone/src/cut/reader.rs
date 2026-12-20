@@ -178,6 +178,13 @@ pub trait MailReader: Send + Sync {
     fn revision(&self) -> String;
 
     fn read(&self, raw: &[u8], received_at: Option<&str>, limits: &Limits, each: &mut dyn FnMut(Item<'_>) -> Result<(), String>) -> Result<Top, ReadError>;
+
+    /// For a re-check: the values the module keeps of the mail, as
+    /// `recheckJob` names them (`{contentHash, messageId, subject, from, to,
+    /// sentAt, attachments, texts: {txt, html}}`, `null` for none).
+    fn stored(&self, _raw: &[u8], _limits: &Limits) -> Result<serde_json::Value, ReadError> {
+        Err(ReadError::Mail(Warning::new("mail.unparsable", "this reader gives no stored values")))
+    }
 }
 
 /// The reader built into this drone: the mail module's parsing library
