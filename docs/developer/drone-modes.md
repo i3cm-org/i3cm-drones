@@ -402,7 +402,18 @@ Per record, under its lock:
    a log line that names its size; any other ending of a job on the record starts the count again.
 3. **Parts** go in groups of at most `--batch` (default and maximum 50) through `--parts-op`
    (default `dms:addParts`): `{id, parts: [{ticket, mediaType, path, size, sha256}], tool,
-   toolVersion, contentHash}`. `contentHash` is `sha256:<lowercase hex>`, the archive's
+   toolVersion, contentHash}`. **Only missing parts are uploaded** (dms 0.6.0-alpha.5): each group
+   first goes as a query, entries without `ticket` (`{path, sha256, size, mediaType}`), under a
+   key of its own (`ask` instead of `parts`); a query creates and deletes nothing. The answer names
+   each path `{path, id, kept: true}` (the archive has these bytes there: the id goes into the
+   table of contents, nothing is uploaded) or `{path, needsUpload: true}`; only those files are
+   uploaded, after the answer, and go in a second call with their tickets. A path the answer
+   leaves out is uploaded too. A file without a hash is never asked for, only uploaded.
+   `dms.duplicate_part` on a query counts the named parts as there and asks for the rest. An older
+   dms refuses a query with `400 dms.bad_params`, `param` `ticket`, and writes nothing: from then
+   on, for the process's life, every file is uploaded as before; the drone logs once which way it
+   works. A part confirmed by a query counts only for this run, under this lock and this
+   `contentHash`; another drone taking the archive over asks anew. `contentHash` is `sha256:<lowercase hex>`, the archive's
    `content.sha256` as the object's metadata gave it when the record was taken (dms 0.6 requires
    it in both operations and checks it against the archive and against the content the record's
    work is on; dms 0.5 takes it as an option). `sha256` of a part is the bare lowercase hex hash of
