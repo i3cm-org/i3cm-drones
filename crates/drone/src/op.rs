@@ -12,9 +12,9 @@
 //!   the drone releases the lock, waits a second and locks the same object
 //!   again (`POST /v1/locks` with its id), so others (the author, a cancel)
 //!   can get in between portions; then the next portion goes under the new
-//!   lock. Someone else holding it then (`lock.held`): the object rests 30 s;
-//!   the object gone or not granted: the drone leaves it; nothing reported in
-//!   either case. Without `more` the step is done (the module took the part
+//!   lock. Someone else holding it then (`lock.held`), or the object gone or
+//!   not granted: the object rests 30 s; nothing reported. A stop or the end
+//!   of the run time, also during the gap, ends the run without a re-lock. Without `more` the step is done (the module took the part
 //!   type off) and the drone releases the lock. The lock is renewed while a
 //!   portion runs; there is no time limit per object
 //! * `ns:failX {id, status: retry | failed, errorId, description}` when
@@ -38,7 +38,8 @@
 //! gets a new key. The lock is part of it, so a step
 //! done again later (under a new lock) never meets a key whose 2xx answer the
 //! core still keeps. An object offered again after its step was done is
-//! worked again: only a closed id from `stepX` lets it rest.
+//! worked again; when its step is then done again within two minutes of the
+//! last done, it rests 30 s. A closed id from `stepX` lets it rest as usual.
 
 use crate::job::{self, Executor, Fail, JobConfig, Outcome, Step};
 use crate::skip::Reason;
@@ -66,6 +67,10 @@ const REPEATS: u32 = 5;
 /// counter decides.
 pub const GIVE_UPS: u32 = 3;
 pub const UNAVAILABLE: &str = "drone.step_unavailable";
+/// A step done again within this time of the last done: the object rests
+/// briefly (a module whose condition keeps offering a done object does not
+/// keep the drone busy).
+const DONE_AGAIN: Duration = Duration::from_secs(120);
 /// Portions of one object at most in one run (across its re-locks): a
 /// module that answers `more` for ever does not hold the drone for ever.
 pub const DEFAULT_MAX_PORTIONS: u64 = 100_000;
@@ -91,11 +96,13 @@ pub struct Op {
     pub until: Option<Instant>,
     /// Runs in a row per object that gave up with the step unavailable.
     gave_up: Mutex<HashMap<String, u32>>,
+    /// When a step was done last, per object.
+    done_at: Mutex<HashMap<String, Instant>>,
 }
 
 impl Op {
     pub fn new(step_op: &str) -> Op {
-        Op { step_op: step_op.into(), stop: Default::default(), max_portions: DEFAULT_MAX_PORTIONS, failed_ids: vec![], until: None, gave_up: Default::default() }
+        Op { step_op: step_op.into(), stop: Default::default(), max_portions: DEFAULT_MAX_PORTIONS, failed_ids: vec![], until: None, gave_up: Default::default(), done_at: Default::default() }
     }
 }
 
@@ -123,6 +130,16 @@ fn release(client: &Client, job: &Granted) {
     let _ = client.release_lock(&job.lock);
 }
 
+/// Notes a done step; true when the one before on the object was done less
+/// than [`DONE_AGAIN`] ago.
+fn done_again(op: &Op, object: &str) -> bool {
+    let mut m = op.done_at.lock().unwrap();
+    if m.len() >= REMEMBERED && !m.contains_key(object) {
+        m.clear();
+    }
+    m.insert(object.to_string(), Instant::now()).is_some_and(|t| t.elapsed() < DONE_AGAIN)
+}
+
 /// Locks the object again between two portions; `Err` is how the run ends
 /// on it (nothing reported, nothing held).
 fn relock(client: &Client, cfg: &JobConfig, object: &str, portions: u64) -> Result<Granted, Outcome> {
@@ -130,13 +147,19 @@ fn relock(client: &Client, cfg: &JobConfig, object: &str, portions: u64) -> Resu
     match client.lock_object(object, cfg.ttl) {
         Ok(g) => match g.into_iter().find(|g| g.object == object) {
             Some(g) => Ok(g),
-            None => Err(Outcome::Skipped(format!("{after}: not granted; left alone"))),
+            None => {
+                cfg.skip.add(object, Reason::NotRelocked);
+                Err(Outcome::Skipped(format!("{after}: not granted; resting {} s", crate::skip::HELD_REST)))
+            }
         },
         Err(e) if e.error_id() == "lock.held" => {
             cfg.skip.add(object, Reason::HeldBetween);
             Err(Outcome::Skipped(format!("{after}: locked by someone else; resting {} s", crate::skip::HELD_REST)))
         }
-        Err(e @ Error::Refused { status: 404, .. }) => Err(Outcome::Skipped(format!("{after}: {} (gone); left alone", e.error_id()))),
+        Err(e @ Error::Refused { status: 404, .. }) => {
+            cfg.skip.add(object, Reason::NotRelocked);
+            Err(Outcome::Skipped(format!("{after}: {} (gone); resting {} s", e.error_id(), crate::skip::HELD_REST)))
+        }
         Err(e) => Err(match job::infra_or_fail(e, &after) {
             Step::Stop(m) => Outcome::Stop(m),
             Step::Infra(m) => Outcome::Infra(m),
@@ -186,7 +209,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
         } else if n > 1 && Instant::now() >= until {
             Some("the run time is over")
         } else if n > op.max_portions {
-            Some("too many portions under one lock")
+            Some("too many portions in one run")
         } else {
             None
         };
@@ -230,11 +253,25 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                         None
                     };
                     drop(keeper);
-                    release(client, job);
+                    if let Err(e) = client.release_lock(&job.lock) {
+                        // The lock may then still stand: the re-lock may meet it as lock.held.
+                        eprintln!("job: {}: releasing the lock between portions failed: {}", job.object, i3cm_tickets::redact(&e.to_string()));
+                    }
                     if let Some(why) = why {
                         return Outcome::Infra(format!("{}: {why} after {} portions; the step goes on in a later run", job.object, n - 1));
                     }
                     std::thread::sleep(Duration::from_millis(if cfg!(test) { 0 } else { 1000 }));
+                    // The gap may have brought the stop or the end of the run time.
+                    let why = if op.stop.load(Ordering::Relaxed) {
+                        Some("the drone stops")
+                    } else if Instant::now() >= until {
+                        Some("the run time is over")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        return Outcome::Infra(format!("{}: {why} after {} portions; the step goes on in a later run", job.object, n - 1));
+                    }
                     match relock(client, cfg, &job.object, n - 1) {
                         Ok(g) => *job = g,
                         Err(o) => return o,
@@ -245,6 +282,10 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 drop(keeper);
                 release(client, job);
                 op.gave_up.lock().unwrap().remove(&job.object);
+                if done_again(op, &job.object) {
+                    cfg.skip.add(&job.object, Reason::DoneTwice);
+                    eprintln!("job: {}: step done twice within {} s; resting {} s", job.object, DONE_AGAIN.as_secs(), crate::skip::HELD_REST);
+                }
                 return Outcome::Done;
             }
             Err(e) if job::LOCK_LOST.contains(&e.error_id()) || (keeper.lost() && !matches!(e, Error::Refused { .. })) => {
@@ -431,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn an_object_gone_or_not_granted_at_the_re_lock_is_left_alone() {
+    fn an_object_gone_or_not_granted_at_the_re_lock_rests_briefly() {
         for (status, answer) in [(200, r#"{"objects": []}"#), (404, r#"{"error_id": "object.not_found"}"#)] {
             let m = mock();
             m.answer(STEP, 200, r#"{"more": true}"#, false);
@@ -439,7 +480,8 @@ mod tests {
             let c = cfg();
             let out = run_one(&client(&m), &c, &op(), &job());
             assert!(matches!(out, Outcome::Skipped(_)), "{answer}: {out:?}");
-            assert_eq!(c.skip.len(), 0, "{answer}: no rest");
+            assert_eq!(c.skip.reason(ID), Some(Reason::NotRelocked), "{answer}: rests 30 s");
+            assert!(Reason::NotRelocked.rests() && Reason::NotRelocked.in_memory());
             assert_eq!((keys(&m).len(), relocks(&m), released(&m)), (1, 1, 1), "{answer}");
             assert!(fails(&m).is_empty(), "{answer}");
         }
@@ -615,15 +657,38 @@ mod tests {
             assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done, "{body}");
             assert_eq!(keys(&m).len(), 1, "{body}");
         }
-        // a step offered again right after it was done is worked again
+        // a step offered again right after it was done is worked again;
+        // done again within two minutes, it rests briefly
         let m = mock();
         m.answer(STEP, 200, "{}", false);
         let (c, o) = (cfg(), op());
         assert_eq!(run_one(&client(&m), &c, &o, &job()), Outcome::Done);
+        assert_eq!(c.skip.len(), 0, "no rest after the first done");
         assert_eq!(run_one(&client(&m), &c, &o, &job()), Outcome::Done);
         assert_eq!(keys(&m).len(), 2, "called again");
-        assert_eq!(c.skip.len(), 0, "no rest");
+        assert_eq!(c.skip.reason(ID), Some(Reason::DoneTwice), "the second done within 120 s rests");
+        assert!(Reason::DoneTwice.rests() && Reason::DoneTwice.in_memory());
         assert_eq!(released(&m), 2);
+        // another object's done is its own
+        let other = Granted { object: "1a2b3c4d-0000-4000-8000-000000000001".into(), lock: "L1".into(), expires_at: String::new() };
+        assert!(!done_again(&o, &other.object));
+        // a done longer ago does not count
+        o.done_at.lock().unwrap().insert(ID.into(), Instant::now() - DONE_AGAIN - Duration::from_secs(1));
+        assert!(!done_again(&o, ID));
+    }
+
+    #[test]
+    fn a_stop_during_the_gap_ends_without_a_re_lock() {
+        let m = mock();
+        let o = op();
+        let stop = o.stop.clone();
+        m.answer(STEP, 200, r#"{"more": true}"#, false);
+        // the stop comes with the release before the gap
+        m.before("DELETE /v1/locks/L1", move || stop.store(true, Ordering::Relaxed));
+        let out = run_one(&client(&m), &cfg(), &o, &job());
+        assert!(matches!(out, Outcome::Infra(ref s) if s.contains("stops after 1 portions")), "{out:?}");
+        assert_eq!((keys(&m).len(), relocks(&m), released(&m)), (1, 0, 1), "{:?}", m.log());
+        assert!(fails(&m).is_empty());
     }
 
     #[test]
