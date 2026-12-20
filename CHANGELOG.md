@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Unpacker: the line on kept parts counts those found by asking.** "N parts of earlier content
+  kept" now includes the parts the query found there already (`(K found by asking)`), and is
+  logged also when a group needed no upload at all.
 - **Unpacker: only missing parts are uploaded** (dms 0.6.0-alpha.5). Each group of parts first
   goes to `dms:addParts` as a query (entries with `path`, `sha256`, `size`, `mediaType` and no
   ticket, under a key of their own); parts the archive has with the same bytes come back
