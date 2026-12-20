@@ -724,13 +724,15 @@ fn job_mode(a: &Args) -> ! {
     }
     if a.worker == cut::WORKER || a.worker == format!("worker:{}", cut::WORKER) {
         let reader = cut::reader::built_in().unwrap_or_else(|| die("--worker mail-cut: this build carries no mail reader; the cutting drone cannot run"));
-        let cutter = cut::Cutter::child(reader, a.max_mail_size.unwrap_or(cut::DEFAULT_MAX_MAIL));
+        let mut cutter = cut::Cutter::child(reader, a.max_mail_size.unwrap_or(cut::DEFAULT_MAX_MAIL));
+        cutter.stop = Arc::new(AtomicBool::new(false));
+        cut::mark_for_term(&work);
         cfg.worker = cut::WORKER.into();
         eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
         cut::recover(&client, &cfg, &work);
-        let (done, failed, infra) = job::run(&client, &cfg, &cutter, &work, deadline, &stop);
+        let (done, failed, infra) = job::run(&client, &cfg, &cutter, &work, deadline, &cutter.stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
-        std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
+        std::process::exit(exit_code(cutter.stop.load(Ordering::Relaxed)))
     }
     if a.worker == "tnef" || a.worker == "worker:tnef" {
         cfg.worker = "tnef".into();
@@ -817,6 +819,9 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
 }
 
 extern "C" fn on_term(sig: libc::c_int) {
+    // A stop is no crash: the cut's mark goes, so the next start does not
+    // report the mail `retry` (`cut.crashed`); stored groups stay.
+    cut::unmark_on_term();
     // SAFETY: async-signal-safe exit. The drone is built to be killed at any
     // point (journal, leases that run out, finishes kept on disk), so a stop
     // need not wait: as PID 1 in a container it would otherwise ignore SIGTERM.
