@@ -313,6 +313,16 @@ impl Ladder {
     }
 
     /// Any other end of a job on `record`: the counts of changes start again.
+    /// dms says the content changed under the call (`dms.content_changed`,
+    /// `version.changed`, or `done: "content_changed"`): no success, no
+    /// report, no pause; on the third in a row the record is listed.
+    fn content_changed(&self, record: &str, document: &str, skip: &SkipList) {
+        if self.changed(record, 1) {
+            say(format!("core: {record}: the content of {document} changed {CHANGES_IN_A_ROW} times in a row; left out for 4 hours"));
+            skip.add(record, Reason::ContentChanging);
+        }
+    }
+
     fn settled(&self, record: &str) {
         self.changes.lock().unwrap().remove(record);
     }
@@ -397,6 +407,12 @@ pub struct Round {
 }
 
 /// A stage dms does not know: a setup error; the drone stops with exit code 2.
+/// `done: "content_changed"` (dms 0.6.0-alpha.5): settled like
+/// `dms.content_changed`, not as a success.
+fn is_content_changed(body: &Value) -> bool {
+    body.get("done").and_then(Value::as_str) == Some("content_changed")
+}
+
 fn bad_stage(stage: &str, worker: &str, stop: &AtomicBool) {
     say(format!("core: dms refuses the stage {stage} of the worker {worker} (dms.bad_stage); this worker does not belong on the ladder; stopping with exit code 2"));
     BAD_SETUP.store(true, Ordering::Relaxed);
@@ -579,6 +595,12 @@ impl CoreSource {
             let key = idempotency_key(&["i3cm-drone", &document, &sha, &self.stage, &version, "skipped-size"]);
             self.held.lock().unwrap().remove(record);
             match self.client.module_op("dms", "render", &body, &key, Some((lock, true))) {
+                // dms 0.6.0-alpha.5: a record taken by the mark of new
+                // content for another tool family; as dms.content_changed.
+                Ok(rep) if is_content_changed(&rep.body) => {
+                    let _ = self.client.release_lock(lock);
+                    self.ladder.content_changed(record, &document, &skip);
+                }
                 Ok(rep) => {
                     self.ladder.success(record);
                     self.ladder.settled(record);
@@ -1409,10 +1431,7 @@ impl Sink for CoreSink {
                 "dms.content_changed" | "version.changed" => {
                     drop_uploads(&id, &mut uploaded);
                     free(&id);
-                    if self.ladder.changed(record, 1) {
-                        say(format!("core: {record}: the content of {document} changed {CHANGES_IN_A_ROW} times in a row; left out for 4 hours"));
-                        skip.add(record, Reason::ContentChanging);
-                    }
+                    self.ladder.content_changed(record, &document, &skip);
                     return Ok(());
                 }
                 // Someone else holds the document: the record rests.
@@ -1450,6 +1469,16 @@ impl Sink for CoreSink {
             }
         }
         let out = match res {
+            // dms 0.6.0-alpha.5: the record was taken by the mark of new
+            // content for a tool family that does not handle the document
+            // now; reset by dms, nothing stored. As dms.content_changed: no
+            // success, no report, no pause; three in a row list the record.
+            Ok(rep) if is_content_changed(&rep.body) => {
+                drop_uploads("done content_changed", &mut uploaded);
+                free("dms:render: done content_changed");
+                self.ladder.content_changed(record, &document, &skip);
+                return Ok(());
+            }
             Ok(rep) if rep.body.get("done").is_some() => {
                 // Settled: nothing stored, the record is gone or corrected.
                 let mark = rep.body["done"].as_str().map(String::from).unwrap_or_else(|| rep.body["done"].to_string());
@@ -1899,9 +1928,15 @@ mod tests {
 
     #[test]
     fn a_changed_content_or_record_frees_and_counts() {
-        for id in ["dms.content_changed", "version.changed"] {
+        // dms 0.6.0-alpha.5 answers a record taken by a stale mark with
+        // 2xx done content_changed: the same, not a success
+        for (status, answer, id) in [
+            (409, r#"{"error_id":"dms.content_changed"}"#, "dms.content_changed"),
+            (409, r#"{"error_id":"version.changed"}"#, "version.changed"),
+            (200, r#"{"id":"d1","done":"content_changed"}"#, "done content_changed"),
+        ] {
             let m = Mock::start();
-            m.answer(RENDER, 409, &format!(r#"{{"error_id":"{id}"}}"#), false);
+            m.answer(RENDER, status, answer, false);
             let s = sink(&m);
             for i in 0..3 {
                 let (_, said) = i3cm_tickets::capture(|| s.write(&record("r1", "l1"), &with_image()).unwrap());

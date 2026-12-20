@@ -13,6 +13,10 @@ here are described in [core-client.md](core-client.md).
 | [unpack](#unpack-mode) | `--mode unpack` | dms: `needsUnpack`, `dms:addParts`, `dms:finishUnpack` |
 | [extract child](#extract-child) | `--extract` | the parent drone only |
 
+The dms side of the core and unpack modes follows the drone contract of dms
+([`docs/drones/contract.md`](https://github.com/i3cm-org/i3cm-dms/blob/v0.6.0-alpha.5/docs/drones/contract.md)),
+checked against tag `v0.6.0-alpha.5`; dms 0.5 is still served where this page says so.
+
 ## Configuration from the core
 
 With `--core`, the drone reads its own entry (`GET /v1/drones/me`, the attached
@@ -136,8 +140,10 @@ result again without text and images, under a new key.
 * `done` in the answer (for example `document_gone`, `md_present`): settled; the lock is freed for
   safety, the image tickets are forgotten with the line `done <mark>`; it counts as a success,
   nothing rests or is listed. `409 dms.md_present` is taken the same way.
-* `dms.content_changed`, `version.changed`: the lock is freed, nothing rests; three in a row list
-  the record for 4 hours.
+* `dms.content_changed`, `version.changed`, and `done: "content_changed"` (dms 0.6.0-alpha.5: the
+  record was taken by the mark of new content for a tool family that does not handle the document
+  now): the lock is freed, nothing is reported, nothing rests, no success; three in a row list the
+  record for 4 hours.
 * `dms.bad_binding`, `dms.too_many_images`: the record is listed for 24 hours, with a line naming
   record, document and the image of the answer.
 * `lock.held`: the record rests 10 minutes, nothing is reported.
@@ -409,7 +415,8 @@ Per record, under its lock:
    (default `dms:addParts`): `{id, parts: [{ticket, mediaType, path, size, sha256}], tool,
    toolVersion, contentHash}`. **Only missing parts are uploaded** (dms 0.6.0-alpha.5): each group
    first goes as a query, entries without `ticket` (`{path, sha256, size, mediaType}`), under a
-   key of its own (`ask` instead of `parts`); a query creates and deletes nothing. The answer names
+   key of its own (`ask` instead of `parts`); a query creates and deletes no part (on a record still
+   on earlier content it resets the record and opens a new run, as an upload does). The answer names
    each path `{path, id, kept: true}` (the archive has these bytes there: the id goes into the
    table of contents, nothing is uploaded) or `{path, needsUpload: true}`; only those files are
    uploaded, after the answer, and go in a second call with their tickets. A path the answer
@@ -439,11 +446,13 @@ Per record, under its lock:
    `partsMore`, `kept` or `replaced` (dms 0.5) reads as none. Parts that exist already (`409 dms.duplicate_part`, `params.existing`) are left
    out and the rest sent again with their tickets; the tickets of the left-out parts are forgotten
    with a log line each. `version.changed`, `order.retry` and `tenant.busy` are repeated
-   under the same lock. New content (`dms.content_changed`, here or on the finish) gives the lock
+   under the same lock. New content (`dms.content_changed`, or from dms 0.6.0-alpha.5 the answer
+   `done: "content_changed"`, here or on the finish) gives the lock
    back without a report and without a pause (it is no infrastructure error and not counted as
    one): the new content comes again; three times in a row on the same record
    list it for 4 hours, as for the renderers; a settled outcome in between (done, gone, resting)
-   starts the count again.
+   starts the count again. `done: "archive_waiting"` (a stale archive inside one that is not
+   finished, reset by dms) settles like any other `done`: nothing reported, the record rests.
    An empty list of parts is never sent: an archive without files is finished as `empty`.
    `ticket.invalid` ends the attempt as infrastructure; twice in a row lists the record, on 20
    records in a row the drone stops. `object.frozen` (not given by dms 0.5) lists the record.
