@@ -59,9 +59,6 @@ All notable changes to this project are documented here. The format follows
 
 - **Manifest:** `archive-pdf` needs the one profile `mail:archiver` (mail 0.13.5); the profiles
   `mail:archiverRead` and `mail:archiverWrite` never shipped.
-- **Unpack mode, dms 0.5.4:** `done: "no_content"` (the archive's contents were removed) and
-  `dms.not_an_archive` on a repeat end the record like `done`; the record rests on the skip list,
-  should the filter still offer it. `dms.no_content` stays as `done` for older dms.
 - **i3cm-imap sends the original alone**, whatever its size, with the `Message-ID` as
   `messageId`. The stripped copy and the parts of messages above 16 MiB are gone. A mail that
   answers `cut: "pending"` cuts the message with the cutting drone; one that answers
