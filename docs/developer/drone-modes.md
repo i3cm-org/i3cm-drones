@@ -454,7 +454,9 @@ after a success.
 | over the reader's limits | `failed`, `mail.too_many_parts` | failed |
 | original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
 | the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
-| the drone died during a cut | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed` | retry |
+| the drone stops (before reading, or between groups) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
+| the drone is stopped by SIGTERM or SIGINT during a cut | nothing; the mark is removed on the signal, the lock runs out, the groups stored stay | no attempt counted |
+| the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed` | retry |
 | the original's sha256 differs | `retry`, `drone.input_changed` | retry |
 | network, uploads, staging limits | nothing | infrastructure |
 | `mail.not_waiting`, `mail.cut_failed` | nothing | closed already (rests 10 minutes) |
@@ -541,9 +543,9 @@ Answers that end a record at once, on either operation:
 
 | Answer | What the drone does |
 |---|---|
-| success with `done` (any mark, for example `document_gone`) | nothing more is sent or uploaded; a kept finish is deleted; the lock is freed (a 404 on that is only a log line); the record counts as done, also when the finish said `failed`; with a mark other than `document_gone` or `no_content` the record rests for 10 minutes in memory |
-| success with `done: "no_content"` (dms 0.5.4: the archive's contents were removed; dms deleted its unpack marks and the archive left `needsUnpack`) | as `done`, without a rest; parts uploaded before stay, and when the same contents come back, dms makes a new mark and answers their parts with `dms.duplicate_part` (left out, as always) |
-| `422 dms.not_an_archive` (a repeat after `no_content`) | as `done`, without a rest |
+| success with `done` (any mark, for example `document_gone`) | nothing more is sent or uploaded; a kept finish is deleted; the lock is freed (a 404 on that is only a log line); the record counts as done, also when the finish said `failed`; with a mark other than `document_gone` the record rests for 10 minutes in memory |
+| success with `done: "no_content"` (dms 0.5.4: the archive's contents were removed; dms deleted its unpack marks and the archive left `needsUnpack`) | as `done`, and the record rests for 10 minutes (should the filter still offer it); parts uploaded before stay, and when the same contents come back, dms makes a new mark and answers their parts with `dms.duplicate_part` (left out, as always) |
+| `422 dms.not_an_archive` (a repeat after `no_content`) | as `done`; the record rests for 10 minutes |
 | `422 dms.no_content` (dms before 0.5.4) | as `done` |
 | `409 dms.unpack_stale` (old parts of the archive are still to be cleared) | no finish, nothing kept; the lock is freed; the record rests for 10 minutes, in memory only |
 | `409 lock.held` (someone else holds the archive) | on the parts operation: the lock is freed, a finish kept after earlier parts stays for later; on the finish: repeated as any finish that does not get through, then kept; the record rests for 10 minutes, in memory only |

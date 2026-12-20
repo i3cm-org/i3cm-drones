@@ -282,15 +282,16 @@ enum Settled {
 
 fn settled(r: &Result<Reply, Error>) -> Option<Settled> {
     if let Some(mark) = done_mark(r) {
-        // The archive left the filter: no rest (`no_content`, dms 0.5.4:
-        // its contents were removed and the unpack marks deleted).
-        let rest = mark != "document_gone" && mark != "no_content";
+        // `no_content` (dms 0.5.4: the contents were removed, the unpack
+        // marks deleted) rests too, should the filter still offer it.
+        let rest = mark != "document_gone";
         return Some(Settled::Gone(format!("done: {}", redact(&mark).chars().take(80).collect::<String>()), rest));
     }
     match r {
-        // Before dms 0.5.4; from it on `done: "no_content"`, and a repeat of
-        // that op answers `dms.not_an_archive`: the archive is settled too.
-        Err(e) if e.error_id() == "dms.no_content" || e.error_id() == "dms.not_an_archive" => Some(Settled::Gone(e.error_id().into(), false)),
+        Err(e) if e.error_id() == "dms.no_content" => Some(Settled::Gone("dms.no_content".into(), false)),
+        // dms 0.5.4: a repeat after `done: "no_content"`. Settled; it rests,
+        // so a record the filter still offers is not taken on every poll.
+        Err(e) if e.error_id() == "dms.not_an_archive" => Some(Settled::Gone("dms.not_an_archive".into(), true)),
         Err(Error::Refused { status: 409, error_id, .. }) if error_id == "dms.unpack_stale" => Some(Settled::Stale),
         _ => None,
     }
@@ -1499,7 +1500,7 @@ mod tests {
             m.answer("POST /v1/modules/dms/ops/addParts", status, answer, false);
             assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done, "{answer}");
             assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty() && !kept(&work, "rec").exists(), "{answer}");
-            assert_eq!(cfg.skip.len(), 0, "no rest after {answer}");
+            assert_eq!((cfg.skip.reason("rec"), cfg.skip.len()), (Some(Reason::Gone), 1), "rests after {answer}");
             let _ = std::fs::remove_dir_all(&work);
         }
         // and on the finish: no second finish without contents
