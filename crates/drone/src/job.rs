@@ -168,9 +168,10 @@ pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
         Error::Refused { status, error_id, description, params, hint } => Error::Refused { status, error_id, description: i3cm_tickets::redact(&description), params, hint: i3cm_tickets::redact(&hint) },
     };
     if MAILBOX_DENIED.contains(&e.error_id()) {
-        // The mailbox's id, if the refusal names one; never its address.
+        // The mailbox's id, if the refusal names one (`params.mailbox`; a
+        // `params.id` may be the mail's); never an address.
         let mailbox = match &e {
-            Error::Refused { params, .. } => ["mailbox", "id"].iter().find_map(|k| params[*k].as_str().filter(|m| crate::unpack::is_id(m))).map(|m| format!(" (mailbox {m})")).unwrap_or_default(),
+            Error::Refused { params, .. } => params["mailbox"].as_str().filter(|m| crate::unpack::is_id(m)).map(|m| format!(" (mailbox {m})")).unwrap_or_default(),
             _ => String::new(),
         };
         return Step::Infra(format!("{DENIED}{NO_MAILBOX}{what}: {}{mailbox}", e.error_id()));
@@ -1621,7 +1622,7 @@ mod tests {
     #[test]
     fn mail_no_sender_is_handled_as_a_mailbox_the_account_cannot_see() {
         let (m, c, cfg, dir, sender) = no_mailbox();
-        m.answer("POST /v1/modules/mail/ops/sendJob", 400, r#"{"error_id": "mail.no_sender", "description": "the mail has no sender mailbox"}"#, false);
+        m.answer("POST /v1/modules/mail/ops/sendJob", 400, r#"{"error_id": "mail.no_sender", "description": "the mail has no sender mailbox", "params": {"id": "mailid1"}}"#, false);
         let job = || Granted { object: "jnosnd".into(), lock: "L1".into(), expires_at: String::new() };
         let (o, lines) = said(|| run_one(&c, &cfg, &Executor::Smtp(&sender), &dir.join("w"), &job()));
         assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(DENIED) && s.contains("mail.no_sender")), "{o:?}");
@@ -1630,6 +1631,7 @@ mod tests {
         assert_eq!(cfg.skip.reason("jnosnd"), Some(Reason::NoMailbox));
         let warning = lines.iter().find(|l| l.contains("WARNING")).expect("a loud line");
         assert!(warning.contains("cannot see the job's mailbox (read missing?) or the mail has none") && warning.contains("rests 30 minutes"), "{warning}");
+        assert!(!warning.contains("mailid1"), "params.id is the mail's, not a mailbox: {warning}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
