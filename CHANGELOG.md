@@ -10,6 +10,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **SMTP drone: resting jobs stay unlocked during their rest.** A round of the send lanes that
+  offered only resting jobs (after `mail.not_a_mailbox` or `mail.no_sender`) waited 30 s and
+  locked them again, every 30 s for the whole rest. Now the lanes wait for an event of the filter
+  (a job that does not rest enters it) or for the first rest to end; on a filter without events
+  they ask again after 30 s, as before.
 - **i3cm-imap: `imapSecurity` chooses the IMAP mode** (mail 0.16). The optional mailbox attribute
   `imapSecurity` (`"tls"` or `"starttls"`, as `smtpSecurity`) comes first: `"tls"` is implicit TLS
   even on port 143, `"starttls"` STARTTLS on any port. Without it `starttls` (`true` or `"true"`)

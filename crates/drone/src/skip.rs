@@ -368,6 +368,14 @@ impl SkipList {
         Some(e.reason)
     }
 
+    /// Seconds until the first of `ids` that is listed leaves the list;
+    /// none if none of them is listed.
+    pub fn rest_left(&self, ids: &[String]) -> Option<u64> {
+        let m = self.entries.lock().unwrap();
+        let t = now();
+        ids.iter().filter_map(|id| m.get(id)).map(|e| (e.at + e.reason.life()).saturating_sub(t)).min()
+    }
+
     pub fn add(&self, id: &str, reason: Reason) {
         {
             let mut m = self.entries.lock().unwrap();

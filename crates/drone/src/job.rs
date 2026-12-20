@@ -789,6 +789,48 @@ impl Tally {
 
 /// Locks up to `limit` jobs of the filter. When none is free it waits for an
 /// event (at most 55 s) and gives none; so after an error.
+/// Waits, while only resting jobs are offered, until an object that is not
+/// listed enters the filter (an event), or until `until` (the first rest
+/// ends) or the deadline; never locks. Without a cursor it takes the head
+/// of the events and returns at once, so the next round reads the filter
+/// after it (no gap). A filter without events, or an error, waits 30 s as
+/// before.
+fn wait_for_news(client: &Client, cfg: &JobConfig, cursor: &mut Option<String>, until: Instant, deadline: Instant, stop: &AtomicBool) {
+    let ev_filter = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
+    let end = until.min(deadline);
+    let fallback = |end: Instant| std::thread::sleep(Duration::from_secs(30).min(end.saturating_duration_since(Instant::now())));
+    while !stop.load(Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let first = cursor.is_none();
+        let t = Instant::now();
+        match client.wait_events(ev_filter, cursor.as_deref(), left.as_secs().clamp(1, 55) as u32) {
+            Ok(ev) => {
+                let news = ev.events.iter().any(|e| e.kind == "enter" && cfg.skip.reason(&e.object).is_none());
+                *cursor = ev.next.or(cursor.take());
+                if first || news {
+                    return;
+                }
+            }
+            Err(e) if e.error_id() == "events.gone" => {
+                *cursor = None;
+                return;
+            }
+            Err(e @ Error::Auth { .. }) => {
+                eprintln!("job: events {ev_filter}: {e}; stopping", e = i3cm_tickets::redact(&e.to_string()));
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            Err(_) => return fallback(end),
+        }
+        // A server that answers at once with nothing new is not polled
+        // faster than once a second.
+        std::thread::sleep(Duration::from_secs(1).saturating_sub(t.elapsed()).min(end.saturating_duration_since(Instant::now())));
+    }
+}
+
 fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String>, tally: &Tally, stop: &AtomicBool) -> Vec<Granted> {
     let grants = match client.lock_by_filter(&cfg.filter, limit, cfg.ttl) {
         Ok(g) => g,
@@ -959,12 +1001,14 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
             // Listed jobs (their mailbox not usable) are asked for as well,
             // so the filter hands out what lies behind them, and let go.
             let want = free.min(8);
-            let (mut taken, mut listed) = (0usize, 0usize);
+            let (mut taken, mut resting) = (0usize, Vec::new());
             let grants = take(client, cfg, cfg.skip.limit(want as u32, 0), &mut cursor, &tally, stop);
             let count = grants.len();
             for job in grants {
                 if cfg.skip.reason(&job.object).is_some() || taken >= want {
-                    listed += usize::from(cfg.skip.reason(&job.object).is_some());
+                    if cfg.skip.reason(&job.object).is_some() {
+                        resting.push(job.object.clone());
+                    }
                     let _ = client.release_lock(&job.lock);
                     continue;
                 }
@@ -1044,10 +1088,12 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                     let _ = client.release_lock(&q.job.lock);
                 }
             }
-            // Only resting jobs offered: their own events would wake the
-            // drone at once; wait a while.
-            if count > 0 && listed == count {
-                std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 30 }).min(deadline.saturating_duration_since(Instant::now())));
+            // Only resting jobs offered: they are not locked again during
+            // their rest; the lane waits for a job entering the filter, or
+            // for the first rest to end.
+            if count > 0 && resting.len() == count {
+                let left = cfg.skip.rest_left(&resting).unwrap_or(30).max(1);
+                wait_for_news(client, cfg, &mut cursor, Instant::now() + Duration::from_secs(left), deadline, stop);
             }
         }
         // Closing the queues ends each lane after what it holds; then the
@@ -1661,6 +1707,41 @@ mod tests {
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
         assert_eq!(cfg.skip.reason("j1"), Some(Reason::NoMailbox));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resting_job_is_not_locked_again_during_its_rest() {
+        let (m, c, cfg, dir, sender) = no_mailbox();
+        cfg.skip.add_for("jrest", Reason::NoMailbox, 3600);
+        // the filter offers only the resting job, every time it is asked
+        m.answer("POST /v1/locks", 200, r#"{"lock":"L1","mode":"write","objects":["jrest"],"expires":"t"}"#, true);
+        m.answer("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[],"next":"7"}"#, true);
+        let stop = AtomicBool::new(false);
+        run_lanes(&c, &cfg, &sender, &dir.join("work"), Instant::now() + Duration::from_secs(3), &stop, 16);
+        let locks = m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/L1 ")).count();
+        // locked (and let go) once to see it, once more after taking the
+        // head of the events; then not again
+        assert_eq!(locks, 2, "{:?}", m.log());
+        assert!(m.log().iter().filter(|l| l.starts_with("GET /v1/filters/mail:needsSend/events")).count() >= 2);
+        assert!(m.bodies("POST /v1/modules/mail/ops/sendJob").is_empty());
+        // a job entering the filter ends the wait at once
+        let (m, c, cfg, dir2, sender) = no_mailbox();
+        cfg.skip.add_for("jrest", Reason::NoMailbox, 3600);
+        m.answer("POST /v1/locks", 200, r#"{"lock":"L1","mode":"write","objects":["jrest"],"expires":"t"}"#, true);
+        m.queue("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[],"next":"7"}"#);
+        m.queue("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[{"seq":"8","id":"jrest","kind":"enter"}],"next":"8"}"#);
+        m.queue("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[{"seq":"9","id":"jnew","kind":"enter"}],"next":"9"}"#);
+        m.answer("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[],"next":"9"}"#, true);
+        let t = Instant::now();
+        run_lanes(&c, &cfg, &sender, &dir2.join("work"), Instant::now() + Duration::from_millis(3500), &stop, 16);
+        let log = m.log();
+        let locks = log.iter().filter(|l| l.starts_with("DELETE /v1/locks/L1 ")).count();
+        assert_eq!(locks, 3, "head, then the new job's event (not the resting one's): {log:?}");
+        assert!(t.elapsed() >= Duration::from_secs(3));
+        assert_eq!(cfg.skip.rest_left(&["jrest".into()]).map(|s| s > 3500), Some(true));
+        assert_eq!(cfg.skip.rest_left(&["jnew".into()]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
