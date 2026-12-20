@@ -164,6 +164,18 @@ fn split_error(m: &str) -> Warning {
     }
 }
 
+/// Gives every nested mail of `entries` its headers and texts, written as
+/// files; a nested mail the reader named no headers for is an error.
+fn nested_into(w: &mut Writer, nested: &[super::reader::NestedMail], entries: &mut [Desc]) -> Result<(), String> {
+    let by_path: std::collections::HashMap<&str, &super::reader::NestedMail> = nested.iter().map(|n| (n.path.as_str(), n)).collect();
+    for e in entries.iter_mut().filter(|e| e.kind == Kind::Nested) {
+        let n = by_path.get(e.path.as_str()).ok_or_else(|| format!("mail.read_inconsistent: no headers for the nested mail {}", e.path))?;
+        e.texts = w.texts(&n.texts, &format!("the nested mail {}", n.path), Some(&n.path))?;
+        e.header = Some(n.header.clone().normalized());
+    }
+    Ok(())
+}
+
 /// Reads `input` with `reader` and writes its entries to `out`; the report.
 /// Used by the child, and in process by the unit tests.
 pub fn read_into(reader: &dyn MailReader, input: &Path, out: &Path, received_at: Option<&str>, limits: &Limits) -> Report {
@@ -197,9 +209,8 @@ pub fn read_into(reader: &dyn MailReader, input: &Path, out: &Path, received_at:
                         return Err(format!("mail.too_many_parts: more than {} nested mails", limits.max_nested));
                     }
                     let file = w.file(n.raw)?;
-                    let texts = w.texts(n.texts, &format!("the nested mail {}", n.path), Some(n.path))?;
-                    let header = n.header.clone().normalized();
-                    Ok(Desc { kind: Kind::Nested, path: n.path.into(), filename: n.filename.into(), file, media_type: "message/rfc822".into(), inline: false, content_id: None, header: Some(header), texts })
+                    // Headers and texts follow once the whole mail is read.
+                    Ok(Desc { kind: Kind::Nested, path: n.path.into(), filename: n.filename.into(), file, media_type: "message/rfc822".into(), inline: false, content_id: None, header: Some(Header::default()), texts: TextFiles::default() })
                 }
             }
         })();
@@ -215,7 +226,7 @@ pub fn read_into(reader: &dyn MailReader, input: &Path, out: &Path, received_at:
         }
     });
     match r {
-        Ok(top) => match w.texts(&top.texts, "the mail", None) {
+        Ok(top) => match w.texts(&top.texts, "the mail", None).and_then(|t| nested_into(&mut w, &top.nested, &mut entries).map(|()| t)) {
             Ok(texts) => {
                 report.header = top.header.normalized();
                 report.texts = texts;

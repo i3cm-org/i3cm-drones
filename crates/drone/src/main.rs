@@ -728,7 +728,7 @@ fn job_mode(a: &Args) -> ! {
         cfg.worker = cut::WORKER.into();
         eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
         cut::recover(&client, &cfg, &work);
-        let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Cut(cutter), &work, deadline, &stop);
+        let (done, failed, infra) = job::run(&client, &cfg, &cutter, &work, deadline, &stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
     }
@@ -736,7 +736,7 @@ fn job_mode(a: &Args) -> ! {
         cfg.worker = "tnef".into();
         eprintln!("i3cm-drone: job mode, filter {}, tnef ({} {}), ops {} / {} / {}", cfg.filter, container::TOOL, container::TOOL_VERSION, cfg.input_op, cfg.done_op, cfg.fail_op);
         let ex = container::Extractor::child(i3cm_unpack::Kind::Tnef);
-        let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Tnef(ex), &work, deadline, &stop);
+        let (done, failed, infra) = job::run(&client, &cfg, &job::Tnef(ex), &work, deadline, &stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
     }
@@ -761,7 +761,7 @@ fn job_mode(a: &Args) -> ! {
     let tools = Arc::new(tools::RunnerTools::new(groups, "/work", &tmp));
     cfg.worker = worker::Worker::name(&wk).to_string();
     eprintln!("i3cm-drone: job mode, filter {}, worker {}, ops {} / {} / {}", cfg.filter, wk.name_version(), cfg.input_op, cfg.done_op, cfg.fail_op);
-    let (done, failed, infra) = job::run(&client, &cfg, &job::Executor::Wasm(&wk, tools.clone()), &work, deadline, &stop);
+    let (done, failed, infra) = job::run(&client, &cfg, &job::Wasm(&wk, tools.clone()), &work, deadline, &stop);
     tools.cleanup();
     eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} infrastructure errors");
     std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
