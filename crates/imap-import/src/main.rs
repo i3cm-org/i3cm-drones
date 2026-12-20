@@ -366,24 +366,27 @@ fn connect_imap(host: &str, port: u16, implicit_tls: bool, connect: Duration, io
         match connector.connect(host, tcp) {
             Ok(s) => Ok(Box::new(s)),
             // a read that timed out in the middle of the handshake
-            Err(rustls_connector::HandshakeError::WouldBlock(_)) => Err(format!("TLS handshake with {host}:{port}: no answer within {} s", io.as_secs())),
-            Err(rustls_connector::HandshakeError::Failure(e)) => Err(format!("TLS handshake with {host}:{port}: {e}")),
+            Err(rustls_connector::HandshakeError::WouldBlock(_)) => Err(silent(host, port, io, "TLS handshake")),
+            Err(rustls_connector::HandshakeError::Failure(e)) => Err(io_error(host, port, io, "TLS handshake", &e)),
         }
     };
     if implicit_tls {
         let mut c = imap::Client::new(tls(tcp)?);
-        c.read_greeting().map_err(|e| format!("greeting of {host}:{port}: {e}"))?;
+        c.read_greeting().map_err(|e| match e {
+            imap::Error::Io(e) => io_error(host, port, io, "greeting", &e),
+            e => format!("greeting of {host}:{port}: {e}"),
+        })?;
         return Ok(c);
     }
     // STARTTLS by hand: the imap crate has no command before login.
     let mut tcp = tcp;
-    let greeting = read_line(&mut tcp).map_err(|e| format!("greeting of {host}:{port}: {e}"))?;
+    let greeting = read_line(&mut tcp).map_err(|e| io_error(host, port, io, "greeting", &e))?;
     if !greeting_ok(&greeting) {
         return Err(format!("greeting of {host}:{port}: not OK"));
     }
-    std::io::Write::write_all(&mut tcp, b"a0 STARTTLS\r\n").map_err(|e| format!("STARTTLS at {host}:{port}: {e}"))?;
+    std::io::Write::write_all(&mut tcp, b"a0 STARTTLS\r\n").map_err(|e| io_error(host, port, io, "STARTTLS", &e))?;
     for _ in 0..100 {
-        let line = read_line(&mut tcp).map_err(|e| format!("STARTTLS at {host}:{port}: {e}"))?;
+        let line = read_line(&mut tcp).map_err(|e| io_error(host, port, io, "STARTTLS", &e))?;
         if let Some(rest) = line.strip_prefix("a0 ") {
             if !status_ok(rest) {
                 return Err(format!("{host}:{port} refuses STARTTLS"));
@@ -395,6 +398,20 @@ fn connect_imap(host: &str, port: u16, implicit_tls: bool, connect: Duration, io
         }
     }
     Err(format!("STARTTLS at {host}:{port}: no answer"))
+}
+
+/// A server that did not answer within the socket's time.
+fn silent(host: &str, port: u16, io: Duration, step: &str) -> String {
+    format!("no answer from {host}:{port} within {} s ({step})", io.as_secs())
+}
+
+/// An I/O error of one step of opening the connection; a timed-out read or
+/// write (os error 11 and the like) reads as no answer.
+fn io_error(host: &str, port: u16, io: Duration, step: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => silent(host, port, io, step),
+        _ => format!("{step} at {host}:{port}: {e}"),
+    }
 }
 
 /// The first whitespace token of `s` is `word`, in any case.
@@ -1269,8 +1286,8 @@ mod tests {
             let t = Instant::now();
             let Err(e) = connect_imap("127.0.0.1", port, implicit, Duration::from_secs(2), Duration::from_secs(1)) else { panic!("an error, not a hang") };
             assert!(t.elapsed() < Duration::from_secs(4), "{implicit}: {:?}", t.elapsed());
-            let want = if implicit { "TLS handshake" } else { "greeting" };
-            assert!(e.contains(want), "{implicit}: {e}");
+            let want = if implicit { "(TLS handshake)" } else { "(greeting)" };
+            assert!(e.starts_with(&format!("no answer from 127.0.0.1:{port} within 1 s")) && e.ends_with(want), "{implicit}: {e}");
         }
         held.join().unwrap();
         // nothing listening: an error at once
