@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **SMTP drone: `mail.no_sender` is a setup error too.** Mail 0.14.x answers `mail:sendJob` with
+  400 `mail.no_sender` when the drone's account lacks `read` on the job's mailbox (the core hides
+  the reference to it), so 0.3.1's handling of `mail.not_a_mailbox` never applied there and the
+  mail was reported `failed`. `mail.no_sender` now gets the same handling: nothing reported, the
+  mail stays queued, a warning ("the drone's account cannot see the job's mailbox (read missing?)
+  or the mail has none"), a growing rest, and on 20 distinct jobs in a row exit code 3 (which
+  also bounds mails that really have no mailbox, as from mail 0.15).
+
 ## [0.3.1] - 2026-12-20
 
 ### Changed

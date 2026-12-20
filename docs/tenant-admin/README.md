@@ -44,7 +44,15 @@ From `deploy/drones.json` ([../operator/manifest.md](../operator/manifest.md)):
 | `archive-pdf` | `mail:archiverRead`, `mail:archiverWrite` |
 
 The profiles are defined by the modules dms and mail; a profile is available when its module is
-active. The importers `i3cm-scan` and `i3cm-imap` need the profiles of dms and mail that allow
+active.
+
+**The SMTP drone's account needs `read` on every mailbox it sends from** (the `mail:Mailbox`
+objects the send jobs name). Without it, mail 0.14.x answers `mail:sendJob` with
+`mail.no_sender` (the core hides the reference to the unreadable mailbox); from mail 0.15 the
+answer is `mail.not_a_mailbox`, and `mail.no_sender` then means that the mail really has no
+mailbox. The drone treats both as a setup error: nothing is reported, the mail stays queued, a
+warning names the job, and the job rests (30 minutes, growing to 8 hours); on 20 distinct jobs in
+a row without a success the drone stops with exit code 3. The importers `i3cm-scan` and `i3cm-imap` need the profiles of dms and mail that allow
 `dms:import` and `mail:import`; this repository does not name them (see the modules'
 documentation).
 
