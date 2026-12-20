@@ -196,6 +196,35 @@ frame knows no module: filter, worker and operations come from flags (see
 [Configuration from the core](#configuration-from-the-core)). It runs one job at a time (the `smtp`
 executor runs lanes, see below).
 
+**Unfinished work, not a queue.** A module that takes something in attaches a part type to the
+object for each step that is still open, with a named condition on it. The drone finds the work
+through that condition (`--events-filter` wakes it, `--filter` is locked from), works under the
+object's lock, delivers through the module's operations, and the module detaches the part type or
+sets a failure state with a counter. Steps run one after another (the next step's condition needs
+the result of the one before, or the step before attaches the next part type) or side by side
+(several part types, each with its own condition and lock): each step is a drone line of its own;
+the frame needs nothing more for it.
+
+**The drone writes to the object only through the module's operations.** Its account needs
+`write` on the part type alone, so that it can lock; it never writes attributes, parts or content
+of the object itself. What the module stores, it stores in its own operation.
+
+**Executors.** The frame finds, locks, reads the input operation and reports through the done or
+fail operation; what turns an input into the body of the done operation is an executor, a plug-in
+behind the trait `job::Executor` (`crates/drone/src/job.rs`):
+
+| Method | Use |
+|---|---|
+| `name` | the worker name an input must name |
+| `unnamed_ok` | an input may leave the name out (`smtp`) |
+| `needs_unfrozen` | frozen objects are left alone (`tnef`) |
+| `result` | the body of the done operation from the input (`id`, `status` and `sha256` given) |
+| `run_own` | an executor with reports of its own runs the whole locked job (`mail-cut`: one report per group) |
+| `forget` | the job ended for good; state kept for it may go (`smtp`) |
+
+Built in: a worker component, `smtp`, `tnef` and `mail-cut`. A new kind of work for a module is a
+new executor; finding, locking, keys, retries and the skip list stay the frame's.
+
 | Flag | Meaning |
 |---|---|
 | `--filter` | the named filter jobs are locked from |
@@ -351,9 +380,18 @@ with its reason (for example `tnef.broken`); a crash of the child is reported as
 
 `--worker mail-cut` reads a mail the module could not read itself (mail: an original above the
 16 MiB a module may read) and reports it in groups: mail's `mail:cutJob` → `mail:cutMail`,
-failures through `mail:failCut`. **The build needs the mail reader:** the reading follows the
-mail module's own parsing library, which is not built in yet (`crates/drone/src/cut/reader.rs`,
-`built_in`). Without it, a drone started with `--worker mail-cut` ends at once with exit code 2.
+failures through `mail:failCut`. The mail module stores such a mail uncut, with the part
+`mail:CutRecord` attached; the drone follows `@mail:needsCut` and locks from `@mail:readyToCut`
+(both on `mail:CutRecord`; `readyToCut` leaves out mails waiting after a `retry`). Its account has
+the profile `mail:cutter`: `write` on `mail:CutRecord` only, for the lock. The last report detaches
+the record.
+
+The reading is the mail module's own parsing library, `mail-read`, pinned to one revision
+(`crates/drone/src/cut/mailread.rs`): paths, file names, media types, the inline flag, Content-IDs
+and the key come out exactly as the module reads them. It reads with `read_streaming`: each part
+goes to the drone with its bytes, one after the other; the headers and texts of nested mails come
+once the whole mail is read. The nesting level stays the module's (3), since it decides which
+nested mails become mails, and with them the key.
 
 ```sh
 i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /data \
@@ -424,6 +462,8 @@ after a success.
 | `mail.content_changed` | `retry` with that id (the module counts it; the third attempt ends the cut) | retry |
 | `mail.cut_too_large`, `mail.bad_params` | `failed` with that id | failed |
 | `mail.cut_incomplete` | `retry` with that id | retry |
+| `mail.part_mismatch` (an upload does not match its size and sha256) | `retry` with that id | retry |
+| `{"repeated": true}` (a group stored before, after a lost answer) | nothing more for that group | the next group, or done |
 | `ticket.invalid`, `idempotency.conflict` | as for every job (twice `ticket.invalid`: `retry`, `drone.ticket_invalid`; a conflict lists the mail for a while) | infrastructure or retry |
 | `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row that stop the drone |
 | `mail.not_cutter` | nothing | stop, exit code 3 |
@@ -501,8 +541,10 @@ Answers that end a record at once, on either operation:
 
 | Answer | What the drone does |
 |---|---|
-| success with `done` (any mark, for example `document_gone`) | nothing more is sent or uploaded; a kept finish is deleted; the lock is freed (a 404 on that is only a log line); the record counts as done, also when the finish said `failed`; with a mark other than `document_gone` the record rests for 10 minutes in memory |
-| `422 dms.no_content` | as `done` |
+| success with `done` (any mark, for example `document_gone`) | nothing more is sent or uploaded; a kept finish is deleted; the lock is freed (a 404 on that is only a log line); the record counts as done, also when the finish said `failed`; with a mark other than `document_gone` or `no_content` the record rests for 10 minutes in memory |
+| success with `done: "no_content"` (dms 0.5.4: the archive's contents were removed; dms deleted its unpack marks and the archive left `needsUnpack`) | as `done`, without a rest; parts uploaded before stay, and when the same contents come back, dms makes a new mark and answers their parts with `dms.duplicate_part` (left out, as always) |
+| `422 dms.not_an_archive` (a repeat after `no_content`) | as `done`, without a rest |
+| `422 dms.no_content` (dms before 0.5.4) | as `done` |
 | `409 dms.unpack_stale` (old parts of the archive are still to be cleared) | no finish, nothing kept; the lock is freed; the record rests for 10 minutes, in memory only |
 | `409 lock.held` (someone else holds the archive) | on the parts operation: the lock is freed, a finish kept after earlier parts stays for later; on the finish: repeated as any finish that does not get through, then kept; the record rests for 10 minutes, in memory only |
 

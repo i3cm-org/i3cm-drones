@@ -97,7 +97,10 @@ fn collect(m: &StreamedMail, out: &mut Vec<NestedMail>) {
 mod tests {
     use super::*;
 
-    fn read(raw: &str) -> (Result<Top, ReadError>, Vec<(String, String, Vec<u8>)>) {
+    /// Path, name and bytes of each entry handed out.
+    type Seen = Vec<(String, String, Vec<u8>)>;
+
+    fn read(raw: &str) -> (Result<Top, ReadError>, Seen) {
         let mut seen = Vec::new();
         let r = MailRead.read(raw.as_bytes(), Some("2026-12-02T00:00:00Z"), &Limits::DRONE, &mut |i| {
             match i {

@@ -31,8 +31,10 @@
 //!   note?, md?, contentHash}`, never `mdplain`: dms cuts it from `md`) releases the lock. `ok`, and `skipped` after
 //!   entries were read, carry the table of contents as `md`.
 //!
-//! A success with `done` (the archive is gone, or any other mark) and the
-//! error `dms.no_content` end the record at once: nothing more is sent.
+//! A success with `done` (the archive is gone, its contents were removed
+//! (`no_content`, dms 0.5.4), or any other mark) and the errors
+//! `dms.no_content` (before dms 0.5.4) and `dms.not_an_archive` (a repeat
+//! after `no_content`) end the record at once: nothing more is sent.
 //! `dms.unpack_stale` (old parts are still to be cleared) and `lock.held`
 //! (someone else holds the archive) let the record rest for ten minutes.
 //!
@@ -280,11 +282,15 @@ enum Settled {
 
 fn settled(r: &Result<Reply, Error>) -> Option<Settled> {
     if let Some(mark) = done_mark(r) {
-        let rest = mark != "document_gone";
+        // The archive left the filter: no rest (`no_content`, dms 0.5.4:
+        // its contents were removed and the unpack marks deleted).
+        let rest = mark != "document_gone" && mark != "no_content";
         return Some(Settled::Gone(format!("done: {}", redact(&mark).chars().take(80).collect::<String>()), rest));
     }
     match r {
-        Err(e) if e.error_id() == "dms.no_content" => Some(Settled::Gone("dms.no_content".into(), false)),
+        // Before dms 0.5.4; from it on `done: "no_content"`, and a repeat of
+        // that op answers `dms.not_an_archive`: the archive is settled too.
+        Err(e) if e.error_id() == "dms.no_content" || e.error_id() == "dms.not_an_archive" => Some(Settled::Gone(e.error_id().into(), false)),
         Err(Error::Refused { status: 409, error_id, .. }) if error_id == "dms.unpack_stale" => Some(Settled::Stale),
         _ => None,
     }
@@ -1487,6 +1493,15 @@ mod tests {
         assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty() && !kept(&work, "rec").exists());
         let _ = std::fs::remove_dir_all(&work);
+        // dms 0.5.4: done "no_content" on the parts op, and dms.not_an_archive on a repeat
+        for (status, answer) in [(200, r#"{"id":"arc","done":"no_content"}"#), (422, r#"{"error_id":"dms.not_an_archive"}"#)] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer("POST /v1/modules/dms/ops/addParts", status, answer, false);
+            assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done, "{answer}");
+            assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty() && !kept(&work, "rec").exists(), "{answer}");
+            assert_eq!(cfg.skip.len(), 0, "no rest after {answer}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
         // and on the finish: no second finish without contents
         let (m, c, cfg, work) = setup(&z);
         taken(&m);
