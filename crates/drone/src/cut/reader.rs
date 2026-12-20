@@ -10,12 +10,8 @@
 //! The reader must cut exactly as the mail module does when it cuts a mail
 //! itself: paths, file names (of nested mails as well), media types, the
 //! inline flag, the cleaning of the headers and the depth limit come from the
-//! module's own parsing library. That library is not built in yet: see
-//! [`built_in`], the one place where it plugs in.
-
-// The reader's types are made by the reader that plugs in (see `built_in`);
-// until then only the unit tests make them.
-#![cfg_attr(not(test), allow(dead_code))]
+//! module's own parsing library, `mail-read` (see [`super::mailread`] and
+//! [`built_in`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -23,8 +19,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_PARTS: usize = 10_000;
 /// Nested mails of one mail read at most.
 pub const MAX_NESTED: usize = 1_000;
-/// Levels of nested mails; a deeper one stays a part.
-pub const MAX_LEVEL: usize = 3;
+/// Levels of nested mails; a deeper one stays a part. The module's own
+/// value: it decides which nested mails become mails, and with them the key.
+pub const MAX_LEVEL: usize = mail_read::parse::MAX_LEVEL;
 
 /// The limits a reader is given.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -115,12 +112,23 @@ impl Warning {
 
 /// What the reader gives back once all entries went to the callback: the
 /// topmost mail's headers (`received_at` from the parameter, else the
-/// `Received` header, else the date) and texts, and its warnings.
+/// `Received` header, else the date) and texts, its warnings, and the
+/// headers and texts of every nested mail handed out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Top {
     pub header: Header,
     pub texts: Texts,
     pub warnings: Vec<Warning>,
+    pub nested: Vec<NestedMail>,
+}
+
+/// The headers and texts of one nested mail, by its MIME path; the reader
+/// knows them only once the whole message is read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NestedMail {
+    pub path: String,
+    pub header: Header,
+    pub texts: Texts,
 }
 
 /// A part of the mail or of a nested mail, decoded.
@@ -136,19 +144,14 @@ pub struct PartItem<'a> {
     pub data: &'a [u8],
 }
 
-/// A nested mail (`message/rfc822`) with its own headers and texts.
+/// A nested mail (`message/rfc822`); its headers and texts come with
+/// [`Top::nested`].
 pub struct NestedItem<'a> {
     pub path: &'a str,
     /// The name it had as a part, cleaned, else `attachment-N.eml`.
     pub filename: &'a str,
-    pub header: &'a Header,
-    pub texts: &'a Texts,
     /// Its raw bytes (for a transfer-encoded one, decoded).
     pub raw: &'a [u8],
-    /// Where `raw` lies in the original, when it lies there as it is
-    /// (for the adapter; the drone writes `raw` and needs no range).
-    #[allow(dead_code)]
-    pub range: Option<std::ops::Range<u64>>,
 }
 
 /// One entry handed to the callback.
@@ -177,15 +180,10 @@ pub trait MailReader: Send + Sync {
     fn read(&self, raw: &[u8], received_at: Option<&str>, limits: &Limits, each: &mut dyn FnMut(Item<'_>) -> Result<(), String>) -> Result<Top, ReadError>;
 }
 
-/// The reader built into this drone.
-///
-/// **The mail module's parsing library plugs in here**: an adapter that
-/// implements [`MailReader`] over its reading mode with limits as
-/// parameters and a callback per entry, pinned to a fixed revision. Until
-/// then there is none, and a drone started with `--worker mail-cut` ends at
-/// once (exit code 2).
+/// The reader built into this drone: the mail module's parsing library
+/// `mail-read`, pinned to one revision (see [`super::mailread`]).
 pub fn built_in() -> Option<&'static dyn MailReader> {
-    None
+    Some(&super::mailread::MailRead)
 }
 
 /// A reader for the unit tests: it ignores the bytes it is given and hands
@@ -212,7 +210,7 @@ pub mod fake {
     impl Fake {
         pub fn new() -> Fake {
             let header = Header { message_id: Some("m1@example.org".into()), subject: Some("Hallo".into()), from: Some("a@example.org".into()), sent_at: Some("2026-12-01T10:00:00Z".into()), received_at: Some("2026-12-01T10:00:05Z".into()), ..Header::default() };
-            Fake { top: Top { header, texts: Texts { txt: Some("Hallo Welt".into()), html: None }, warnings: vec![] }, entries: vec![], error: None, rev: "mail-logic@0000000".into() }
+            Fake { top: Top { header, texts: Texts { txt: Some("Hallo Welt".into()), html: None }, warnings: vec![], nested: vec![] }, entries: vec![], error: None, rev: "mail-logic@0000000".into() }
         }
 
         pub fn part(mut self, path: &str, data: &[u8]) -> Fake {
@@ -241,14 +239,17 @@ pub mod fake {
             if parts > limits.max_parts || nested > limits.max_nested {
                 return Err(ReadError::Mail(Warning::new("mail.too_many_parts", format!("{parts} parts, {nested} nested mails"))));
             }
+            let mut top = self.top.clone();
             for e in &self.entries {
                 let item = match e {
                     Entry::Part { path, filename, media_type, inline, content_id, data } => Item::Part(PartItem { path, filename, media_type, inline: *inline, content_id: content_id.as_deref(), data }),
-                    Entry::Nested { path, filename, header, texts, raw } => Item::Nested(NestedItem { path, filename, header, texts, raw, range: None }),
+                    Entry::Nested { path, filename, header, texts, raw } => {
+                        top.nested.push(NestedMail { path: path.clone(), header: header.clone(), texts: texts.clone() });
+                        Item::Nested(NestedItem { path, filename, raw })
+                    }
                 };
                 each(item).map_err(|_| ReadError::Stopped)?;
             }
-            let mut top = self.top.clone();
             if let Some(r) = received_at {
                 top.header.received_at = Some(r.to_string());
             }

@@ -22,6 +22,7 @@
 
 pub mod child;
 pub mod groups;
+pub mod mailread;
 pub mod reader;
 
 use crate::job::{self, JobConfig, Outcome, Up};
@@ -275,6 +276,19 @@ impl std::io::Write for Capped<'_> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.f.flush()
+    }
+}
+
+/// The cutter reports in groups, with its own keys: it runs the whole job.
+impl job::Executor for Cutter {
+    fn name(&self) -> String {
+        WORKER.into()
+    }
+    fn run_own(&self, client: &Client, cfg: &JobConfig, work: &Path, job: &Granted) -> Option<Outcome> {
+        Some(run_one(client, cfg, self, work, job))
+    }
+    fn result(&self, _: &Client, _: &JobConfig, _: &Granted, _: &Value, _: &Path, _: Map<String, Value>, _: &mut Vec<u64>) -> Result<Value, job::Step> {
+        Err(job::Step::Infra("the cutter runs on its own".into()))
     }
 }
 
@@ -579,6 +593,9 @@ impl Ctx<'_> {
             "mail.content_changed" => Err(fail(Status::Retry, &eid, format!("{what}: the module says the mail changed although the original is fixed"))),
             i if RELEASE_IDS.contains(&i) => Err(End::Released(format!("{what}: {i}"))),
             "mail.cut_incomplete" => Err(fail(Status::Retry, &eid, format!("{what}: the module misses entries of earlier groups"))),
+            // An upload whose bytes do not match the reported size and hash:
+            // the next attempt uploads anew.
+            "mail.part_mismatch" => Err(fail(Status::Retry, &eid, format!("{what}: an upload does not match its size and sha256"))),
             "mail.cut_too_large" | "mail.bad_params" => Err(fail(Status::Failed, &eid, i3cm_tickets::redact(&format!("{what}: {e}")))),
             _ => Err(refusal(self.cfg, e, &what)),
         }
