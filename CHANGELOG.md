@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **i3cm-imap: `imapSecurity` chooses the IMAP mode** (mail 0.16). The optional mailbox attribute
+  `imapSecurity` (`"tls"` or `"starttls"`, as `smtpSecurity`) comes first: `"tls"` is implicit TLS
+  even on port 143, `"starttls"` STARTTLS on any port. Without it `starttls` (`true` or `"true"`)
+  applies, and without both the port (143 STARTTLS, every other implicit TLS). Any other value
+  refuses the mailbox with a clear error, never plain text. The same holds for an entry in
+  `--mailboxes`.
 - **Unpacker: the line on kept parts counts those found by asking.** "N parts of earlier content
   kept" now includes the parts the query found there already (`(K found by asking)`), and is
   logged also when a group needed no upload at all.

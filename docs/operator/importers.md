@@ -117,8 +117,9 @@ from that `mail:Mailbox` in the core:
 
 | Attribute | Meaning |
 |---|---|
-| `server` | `host` or `host:port`; IMAPS (implicit TLS), 993 by default; port 143 uses STARTTLS; no IPv6 literals |
-| `starttls` | optional, `true`: STARTTLS on any port (a server without it is refused) |
+| `server` | `host` or `host:port`, 993 by default; no IPv6 literals |
+| `imapSecurity` | optional (mail 0.16): `"tls"` (implicit TLS) or `"starttls"`, on any port; comes first. Any other value refuses the mailbox |
+| `starttls` | optional, `true` (or `"true"`): STARTTLS on any port, if `imapSecurity` is absent (a server without STARTTLS is refused) |
 | `account` | the login |
 | `credentialRef` | the key of the password in the secrets file |
 | `access` | empty or `imap-password`; any other value is refused |
@@ -136,12 +137,20 @@ Without a target mailbox in the core (`--room`, or a dry run without `--server` 
   "account": "office@example.org", "secretRef": "office"}]
 ```
 
-Only IMAPS with certificate check is supported; an entry with `"tls": false` is refused.
+An entry may carry `"imapSecurity"` and `"starttls"` as in the core. Only TLS with certificate
+check is supported; an entry with `"tls": false` is refused.
 
 **Opening the connection.** Before it connects, the importer logs `connecting to <host>:<port>`
-(no account, no password) and the mode: IMAPS (implicit TLS); port 143 uses STARTTLS, and so does
-any port with `starttls: true` in the mailbox (the attribute in the core, or the entry in
-`--mailboxes`); plain text is never used. Opening the TCP connection may take `--connect-timeout` seconds (default 30); every
+(no account, no password) and the mode, chosen in this order (the attributes in the core, or the
+entry in `--mailboxes`):
+
+1. `imapSecurity`: `"tls"` is implicit TLS, even on port 143; `"starttls"` is STARTTLS on any
+   port. Any other value (`"none"`, `"TLS"`, `true`, …) refuses the mailbox with
+   `mailbox <id>: imapSecurity "<value>" refused` (exit code 2); an empty value counts as absent.
+2. `starttls: true`: STARTTLS on any port.
+3. The port: 143 uses STARTTLS, every other port implicit TLS.
+
+Plain text is never used. Opening the TCP connection may take `--connect-timeout` seconds (default 30); every
 read and write on the socket afterwards, the TLS handshake and the greeting included, may stall for
 at most `--io-timeout` seconds (default 120). A stall then becomes an error, logged and ended like
 any other connection failure (exit code 2; the next timed run tries again), instead of a hang.
