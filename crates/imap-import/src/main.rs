@@ -13,8 +13,11 @@
 //!
 //! The connection (IMAP server, account, credential reference) comes from the
 //! `mail:Mailbox` named by `--target-mailbox`; `server` is `host` or
-//! `host:port` (IMAPS, implicit TLS, 993 by default; port 143 uses STARTTLS,
-//! as does any port with `starttls: true`; never plain text). Without a target mailbox (mail
+//! `host:port` (993 by default). `imapSecurity` (`"tls"` or `"starttls"`,
+//! mail 0.16) chooses implicit TLS or STARTTLS on any port; without it
+//! `starttls: true` asks for STARTTLS, and otherwise port 143 uses STARTTLS
+//! and every other port implicit TLS. Any other `imapSecurity` refuses the
+//! mailbox; plain text is never used. Without a target mailbox (mail
 //! 0.2 `--room`, or a dry run without `--server` and `--token-file`) a local `--mailboxes` file with `--mailbox
 //! NAME` names it instead. The password is read from the secrets file by
 //! reference and never printed.
@@ -91,9 +94,29 @@ struct MailboxDef {
     #[serde(default = "yes")]
     tls: bool,
     /// STARTTLS instead of implicit TLS on any port (`"starttls": true`);
-    /// port 143 uses it anyway; plain text is never used.
+    /// port 143 uses it anyway; plain text is never used. `imap_security`
+    /// comes first.
     #[serde(default)]
     starttls: bool,
+    /// `"tls"` (implicit TLS) or `"starttls"`, on any port; comes before
+    /// `starttls` and the port. Any other value refuses the mailbox.
+    #[serde(rename = "imapSecurity", default, deserialize_with = "security_of")]
+    imap_security: Option<String>,
+}
+
+/// `imapSecurity` as it is written: a string (absent when empty), or the
+/// JSON of anything else, refused later as an unknown value.
+fn security_of<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(security_value(&serde_json::Value::deserialize(d)?))
+}
+
+fn security_value(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) if s.trim().is_empty() => None,
+        serde_json::Value::String(s) => Some(s.trim().to_string()),
+        other => Some(other.to_string()),
+    }
 }
 
 /// The IMAP access of a `mail:Mailbox` (attributes of its part).
@@ -121,7 +144,8 @@ fn mailbox_def_of(id: &str, a: &serde_json::Value) -> Result<MailboxDef, String>
     // The id, not the name: a rename in the core keeps the state file and
     // the keys of what was imported.
     let starttls = a["starttls"].as_bool() == Some(true) || s("starttls") == "true";
-    Ok(MailboxDef { name: id.to_string(), server: host, port, account, secret_ref, tls: true, starttls })
+    let imap_security = security_value(&a["imapSecurity"]);
+    Ok(MailboxDef { name: id.to_string(), server: host, port, account, secret_ref, tls: true, starttls, imap_security })
 }
 
 fn yes() -> bool {
@@ -316,10 +340,16 @@ struct Args {
 const CONNECT_TIMEOUT: u64 = 30;
 const IO_TIMEOUT: u64 = 120;
 
-/// Implicit TLS (IMAPS), except on port 143 (STARTTLS) or when the mailbox
-/// asks for STARTTLS (`starttls: true`, on any port).
-fn implicit_tls(def: &MailboxDef) -> bool {
-    def.port != 143 && !def.starttls
+/// Implicit TLS (IMAPS) or STARTTLS: `imapSecurity` first (`"tls"` even on
+/// port 143), then `starttls: true`, then the port (143 STARTTLS, every other
+/// implicit TLS). An unknown `imapSecurity` is an error, never plain text.
+fn implicit_tls(def: &MailboxDef) -> Result<bool, String> {
+    match def.imap_security.as_deref() {
+        Some("tls") => Ok(true),
+        Some("starttls") => Ok(false),
+        Some(x) => Err(format!("mailbox {}: imapSecurity {x:?} refused: only \"tls\" or \"starttls\" (never plain text)", def.name)),
+        None => Ok(def.port != 143 && !def.starttls),
+    }
 }
 
 /// The TLS connector with the system's root certificates (or those of
@@ -1191,6 +1221,7 @@ fn main() {
     if !def.tls {
         die("mailbox without TLS refused: only IMAPS with certificate check is supported");
     }
+    let implicit = implicit_tls(&def).unwrap_or_else(|e| die(&e));
     let secrets = i3cm_core_client::load_secrets(&a.secrets).unwrap_or_else(|e| die(&e));
     let password = i3cm_core_client::password_for(&secrets, &def.secret_ref, &def.server, a.mailboxes.as_os_str().is_empty()).unwrap_or_else(|e| die(&e));
     drop(secrets);
@@ -1209,7 +1240,7 @@ fn main() {
         state.target = tkey;
     }
 
-    let client_imap = connect_imap(&def.server, def.port, implicit_tls(&def), Duration::from_secs(a.connect_timeout), Duration::from_secs(a.io_timeout)).unwrap_or_else(|e| die(&e));
+    let client_imap = connect_imap(&def.server, def.port, implicit, Duration::from_secs(a.connect_timeout), Duration::from_secs(a.io_timeout)).unwrap_or_else(|e| die(&e));
     let mut session = client_imap.login(&def.account, &password).map_err(|(e, _)| e).unwrap_or_else(|e| die(&format!("login: {e}")));
     drop(password);
 
@@ -1305,13 +1336,53 @@ mod tests {
             }
             mailbox_def_of("m1", &a).unwrap()
         };
+        let tls = |d: &MailboxDef| implicit_tls(d).unwrap();
         for server in ["imap.example.org", "imap.example.org:993", "imap.example.org:1993"] {
-            assert!(implicit_tls(&def(server, json!({}))), "{server}: Tls");
+            assert!(tls(&def(server, json!({}))), "{server}: Tls");
         }
-        assert!(!implicit_tls(&def("imap.example.org:143", json!({}))), "143: StartTls");
-        assert!(!implicit_tls(&def("imap.example.org:1993", json!({"starttls": true}))), "override: StartTls");
+        assert!(!tls(&def("imap.example.org:143", json!({}))), "143: StartTls");
+        assert!(!tls(&def("imap.example.org:1993", json!({"starttls": true}))), "override: StartTls");
+        assert!(!tls(&def("imap.example.org:1993", json!({"starttls": "true"}))), "override as text");
         let f: Vec<MailboxDef> = serde_json::from_str(r#"[{"name": "a", "server": "s", "port": 993, "account": "x", "secretRef": "r"}, {"name": "b", "server": "s", "port": 143, "account": "x", "secretRef": "r"}, {"name": "c", "server": "s", "port": 993, "account": "x", "secretRef": "r", "starttls": true}]"#).unwrap();
-        assert!(implicit_tls(&f[0]) && !implicit_tls(&f[1]) && !implicit_tls(&f[2]));
+        assert!(tls(&f[0]) && !tls(&f[1]) && !tls(&f[2]));
+    }
+
+    #[test]
+    fn imap_security_comes_before_starttls_and_the_port() {
+        let def = |server: &str, extra: serde_json::Value| {
+            let mut a = json!({"server": server, "account": "a", "credentialRef": "r"});
+            if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            mailbox_def_of("m1", &a).unwrap()
+        };
+        // explicit tls wins even on 143 and over starttls: true
+        assert_eq!(implicit_tls(&def("h:143", json!({"imapSecurity": "tls"}))), Ok(true));
+        assert_eq!(implicit_tls(&def("h:1993", json!({"imapSecurity": "tls", "starttls": true}))), Ok(true));
+        assert_eq!(implicit_tls(&def("h:993", json!({"imapSecurity": "starttls"}))), Ok(false));
+        assert_eq!(implicit_tls(&def("h", json!({"imapSecurity": " starttls "}))), Ok(false));
+        // empty is absent: the fallbacks
+        assert_eq!(implicit_tls(&def("h:143", json!({"imapSecurity": ""}))), Ok(false));
+        assert_eq!(implicit_tls(&def("h:993", json!({"imapSecurity": null}))), Ok(true));
+        // anything else refuses the mailbox
+        for bad in [json!("none"), json!("plain"), json!("TLS"), json!("ssl"), json!(true), json!(1)] {
+            let e = implicit_tls(&def("h:993", json!({"imapSecurity": bad.clone()}))).unwrap_err();
+            assert!(e.starts_with("mailbox m1: imapSecurity ") && e.contains("refused") && e.contains("never plain text"), "{bad}: {e}");
+        }
+        // the same in a --mailboxes file
+        let f: Vec<MailboxDef> = serde_json::from_str(
+            r#"[{"name": "a", "server": "s", "port": 143, "account": "x", "secretRef": "r", "imapSecurity": "tls"},
+                {"name": "b", "server": "s", "port": 993, "account": "x", "secretRef": "r", "imapSecurity": "starttls"},
+                {"name": "c", "server": "s", "port": 993, "account": "x", "secretRef": "r", "imapSecurity": "plain", "starttls": true},
+                {"name": "d", "server": "s", "port": 143, "account": "x", "secretRef": "r", "imapSecurity": false},
+                {"name": "e", "server": "s", "port": 143, "account": "x", "secretRef": "r", "imapSecurity": ""}]"#,
+        )
+        .unwrap();
+        assert_eq!(implicit_tls(&f[0]), Ok(true));
+        assert_eq!(implicit_tls(&f[1]), Ok(false));
+        assert!(implicit_tls(&f[2]).unwrap_err().starts_with("mailbox c: imapSecurity \"plain\" refused"));
+        assert!(implicit_tls(&f[3]).unwrap_err().starts_with("mailbox d: imapSecurity \"false\" refused"));
+        assert_eq!(implicit_tls(&f[4]), Ok(false));
     }
 
     #[test]
