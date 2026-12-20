@@ -3,6 +3,8 @@
 //! callback with its bytes, and the result names the headers and texts of
 //! the mail and of each nested mail. Paths, names, media types, the inline
 //! flag, Content-IDs and the key come out exactly as the module reads them.
+//! For a re-check, [`mail_read::stored::Stored::of_streamed`] gives the
+//! values the module stored, built the module's way.
 
 use super::reader::{Header, Item, Limits, MailReader, NestedItem, NestedMail, PartItem, ReadError, Texts, Top, Warning};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -10,7 +12,7 @@ use mail_read::parse::{self, EntryKind, StreamOptions, StreamedMail};
 
 /// The pinned revision of `mail-read` (as in `Cargo.toml`); part of the
 /// cutting drone's `toolVersion`.
-pub const REVISION: &str = "4e2dd625ff3cd24f058cac4e266c5ff8d58283bd";
+pub const REVISION: &str = "4d978338854df9d10c92abc66cf690f084e50161";
 
 /// The reader over `mail-read`.
 pub struct MailRead;
@@ -46,6 +48,13 @@ impl MailReader for MailRead {
         collect(&s.mail, &mut nested);
         let warnings = s.warnings.iter().map(|w| Warning::new(w.id, w.detail.clone())).collect();
         Ok(Top { header, texts: texts(&s.mail), warnings, nested })
+    }
+
+    fn stored(&self, raw: &[u8], limits: &Limits) -> Result<serde_json::Value, ReadError> {
+        let lim = mail_read::Limits { objects: limits.max_parts, embedded: limits.max_nested, ..mail_read::Limits::MODULE };
+        // The values need no Markdown and no bytes of the entries.
+        let s = parse::read_streaming(raw, None, lim, StreamOptions { markdown: false }, |_, _| Ok(())).map_err(|m| ReadError::Mail(library_error(&m)))?;
+        Ok(mail_read::stored::Stored::of_streamed(&s.mail).to_json())
     }
 }
 
@@ -139,6 +148,18 @@ mod tests {
             Err(ReadError::Mail(w)) => assert!(w.error_id.starts_with("mail."), "{w:?}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_stored_values_are_those_of_the_module_reading() {
+        let s = MailRead.stored(MAIL.as_bytes(), &Limits::DRONE).expect("read");
+        let p = parse::parse(MAIL.as_bytes(), None).expect("parse");
+        assert_eq!(s, mail_read::stored::Stored::of_mail(&p.mail).to_json());
+        assert_eq!(s["subject"], "Hallo");
+        assert_eq!(s["sentAt"], "2026-12-01T10:00:00Z");
+        assert_eq!(s["attachments"], 1, "the nested mail does not count");
+        assert!(s["contentHash"].as_str().unwrap().starts_with("mailv2:"));
+        assert!(matches!(MailRead.stored(b"no headers at all", &Limits::DRONE), Err(ReadError::Mail(_))));
     }
 
     #[test]

@@ -225,10 +225,10 @@ behind the trait `job::Executor` (`crates/drone/src/job.rs`):
 | `unnamed_ok` | an input may leave the name out (`smtp`) |
 | `needs_unfrozen` | frozen objects are left alone (`tnef`) |
 | `result` | the body of the done operation from the input (`id`, `status` and `sha256` given) |
-| `run_own` | an executor with reports of its own runs the whole locked job (`mail-cut`: one report per group; `op`: one call per portion) |
+| `run_own` | an executor with reports of its own runs the whole locked job (`mail-cut`: one report per group; `mail-recheck`: one report; `op`: one call per portion) |
 | `forget` | the job ended for good; state kept for it may go (`smtp`) |
 
-Built in: a worker component, `smtp`, `tnef`, `mail-cut` and `op`. A new kind of work for a module is a
+Built in: a worker component, `smtp`, `tnef`, `mail-cut`, `mail-recheck` and `op`. A new kind of work for a module is a
 new executor; finding, locking, keys, retries and the skip list stay the frame's.
 
 | Flag | Meaning |
@@ -544,6 +544,70 @@ after a success.
 `retry` at the limit of `--attempts-attr`/`--max-attempts` goes as `failed`; `restart` never
 counts. The module counts the attempts itself as well. A mail reported `failed`, or found closed,
 drops the report kept for it (its tickets logged as forgotten).
+
+### Executor: `mail-recheck`
+
+`--worker mail-recheck` checks once, against its real original, a mail that an earlier importer
+stored from a stripped copy (the original without the bodies of its large parts): does reading the
+original give what the module stored? Mail's `mail:recheckJob` → `mail:recheckMail`, failures
+through `mail:failRecheck`. The state lies in a `mail:Recheck` beside the mail, not on the frozen
+mail; the drone follows `@mail:needsRecheck` and locks the re-check from `@mail:readyToRecheck`
+(it uses `now()`: polled). The account is the cutting drone's: profile `mail:cutter`, which holds
+`read` and `write` on `mail:Recheck`, `write` only for the lock.
+
+**The drone only reads.** No uploads, no tickets; it writes nothing but its one report or the fail
+report.
+
+```sh
+i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /data \
+  --mode job --worker mail-recheck --filter @mail:readyToRecheck --events-filter @mail:needsRecheck \
+  --input-op mail:recheckJob --done-op mail:recheckMail --fail-op mail:failRecheck [--max-mail-size 512]
+```
+
+| Operation | Request | Answer |
+|---|---|---|
+| input | `{"id": "<re-check>"}` | `{"worker": "mail-recheck", "task": {"id", "mail", "tries", "lastKey"?, "stored"}, "inputs": [{"name": "eml", "object", "sha256"}]}` |
+| done, once (releases the lock) | `{"id", "sha256", "idempotencyKey", "matches", "key"?}` | `{"id", "status", "replacement"?, "keyMatches"}` |
+| fail | `{"id", "status": "retry" \| "failed", "errorId", "description", "error"}` | any 2xx |
+
+**Per re-check.** The drone locks the re-check, reads the input, downloads the original (`object`,
+the mail) as the cut does (no larger than `--max-mail-size`, sha256 checked) and reads it in the
+same limited child (`--extract mail-recheck IN CPU_S MEMORY`: address space three times the
+original plus 256 MiB, 10 minutes, no file written; see [extract child](#extract-child)). The
+child reads with `mail-read`'s `read_streaming`, without Markdown and without keeping the bytes
+of the entries, and prints `mail_read::stored::Stored::of_streamed(…).to_json()`: the values the
+module stores of a mail, built the module's way.
+
+**Comparing.** `stored` in the task has every field: `{contentHash, messageId, subject, from, to,
+sentAt, attachments, texts: {txt, html}}`. A `null` there is not compared (the module did not
+store it; an empty `to` is `null` as well); each of `texts.txt` and `texts.html` on its own. `to`
+is compared as a set (order and repeats do not count), `sentAt` as an instant (an offset other
+than `Z` is the same time if it is the same instant); all others as they are. `matches` is true
+when no compared field differs; the fields that differ go to the log. `key` is the mail key the
+drone read (`contentHash`), information only: the answer's `keyMatches` compares it.
+
+**Key.** `idempotencyKey` is `recheck:<id>:<sha256>:<rev>`, with `sha256` as the input gave it and
+`<rev>` = `<reader>@<revision>+r<format>` (no colon; the format counts changes to the comparing).
+It is also the report's idempotency key at the core, so a report whose answer was lost goes again
+under the same key and gets the same answer.
+
+| Situation | The drone sends | Outcome |
+|---|---|---|
+| the reading matches, or differs | the report with `matches` | done (`differs`: the module stores the original again as a new uncut mail, `replacement`, which the cutting drone then cuts) |
+| `mail.unparsable`, `mail.no_date`, over the reader's limits | `failed` with that id | failed |
+| original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
+| the child died (signal, memory, time) | `retry`, `recheck.crashed` | retry |
+| the original's sha256 differs from the input's | `retry`, `drone.input_changed` | retry |
+| `mail.content_changed` on the report | `retry` with that id (the next job names the current original) | retry |
+| a lost answer (network, 5xx, `idempotency.in_progress`, `tenant.busy`); `lock.held`, `order.retry`, `version.changed` (each first sent once more at once) | nothing more now; the next run sends the same report under the same key | infrastructure |
+| `mail.not_waiting`, `mail.recheck_failed` | nothing | closed already (rests 10 minutes) |
+| `idempotency.conflict` | nothing; the re-check is listed for a while | infrastructure |
+| `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row |
+| `mail.not_cutter` | nothing | stop, exit code 3 |
+| the drone stops before reading | nothing, the lock freed | infrastructure |
+
+The module counts the tries (`retry` waits 1 minute after the first, 5 after the second; the third
+makes the re-check `failed`); there is no `retryRecheck`.
 
 ## Unpack mode
 
