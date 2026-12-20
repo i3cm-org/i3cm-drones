@@ -409,9 +409,10 @@ part type for the lock; what the module stores, it stores as its carrier in its 
 
 **Portions, locks and keys.** Between two portions the lock goes back: after a 2xx with `more` the
 drone releases it, waits one second and locks the same object again (`POST /v1/locks` with
-`{"objects": [id], "mode": "write"}`). Someone else holding it then (`lock.held`) lets the object
-rest for 30 seconds; the object gone or not granted (an empty grant, a 404) ends the run on it;
-nothing is reported in either case, and the module's conditions decide whether it comes again.
+`{"objects": [id], "mode": "write"}`). Someone else holding it then (`lock.held`), or the object gone
+or not granted (an empty grant, a 404), lets the object rest for 30 seconds; nothing is reported.
+A stop or the end of the run time, also one that comes during the gap, ends the run without a
+re-lock. A release that fails is logged (the re-lock may then meet the old lock as `lock.held`).
 Each call carries its lock in `I3cm-Lock` (never released by `stepX`) and the Idempotency-Key
 `op:<id>:<lock>.<n>`; `n` counts the portions answered with 2xx under this lock and, as each
 portion has its own lock, is 1. A portion sent again after a lost answer or a passing error keeps
@@ -421,7 +422,8 @@ while a portion runs (every half of `--lock-ttl`); a refresh refused with `lock.
 `lock.unknown` or `lock.not_in_lock` ends the chain. There is no time limit per object, but after
 100,000 portions in one run (across its re-locks), or when the drone's run time (`--max-minutes`)
 is over, the run ends between portions without a re-lock. An object offered again after its step
-was done is worked again; only a closed id from `stepX` lets it rest.
+was done is worked again at once; when its step is then done again within two minutes of the last
+done, it rests for 30 seconds (logged). A closed id from `stepX` lets it rest as usual.
 
 Passing errors are the job framework's, without `idempotency.conflict` and `ticket.invalid`: a
 portion's key taken or a ticket refused comes from a fault, and a resend would meet it again.
@@ -430,8 +432,9 @@ portion's key taken or a ticket refused comes from a fault, and a resend would m
 |---|---|---|
 | `{"more": true}` | the lock released; after a second the object locked again and the next portion under the new lock | goes on |
 | `lock.held` on the re-lock | nothing | left alone, the object rests (30 seconds) |
-| the object gone or not granted on the re-lock (empty grant, 404) | nothing | left alone |
+| the object gone or not granted on the re-lock (empty grant, 404) | nothing | left alone, the object rests (30 seconds) |
 | an answer without `more` | nothing; the lock is released | done |
+| an answer without `more`, the step done before less than 2 minutes ago | nothing; the lock is released | done, the object rests (30 seconds) |
 | `lock.held`, `version.changed`, `order.retry`, `tenant.busy`, `idempotency.in_progress` | the same portion again under the same key (up to 5 times, 2 s more each time) | then the lock goes back and the object rests (10 minutes): infrastructure |
 | a lost answer (network, 5xx) | the same portion again under the same key | as above; the third such run in a row on the object sends `failX` with `retry` and `drone.step_unavailable` (the module's counter decides) |
 | `lock.expired`, `lock.unknown`, `lock.not_in_lock` (from `stepX` or a refresh) | nothing; the lock is released if still possible | infrastructure |
