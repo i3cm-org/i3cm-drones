@@ -194,6 +194,26 @@
           "maxAttempts": 3
         }
       }
+    },
+    "massmail-prepare": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "S",
+      "stopGrace": 60,
+      "profiles": [
+        "massmail:preparer"
+      ],
+      "droneConfig": {
+        "worker": "op",
+        "filters": [
+          "massmail:readyToPrepare"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "massmail:needsPrepare",
+          "stepOp": "massmail:stepPrepare",
+          "failOp": "massmail:failPrepare"
+        }
+      }
     }
   }
 }

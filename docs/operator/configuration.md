@@ -77,6 +77,18 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 | `--closed-id ID` | — (repeatable; or `closedIds` in the drone's settings) | module refusals that say the job is closed already: no report, the lock freed, the job done; with one set, `object.not_found` naming the job itself at the input operation too; the job then rests for 10 minutes. The setting is read only when the drone reads its entry (not when flags give filter, worker, operations and mode) |
 | `--echo-sha256` | off | send the first input's `sha256` back with the done operation |
 
+### Operations executor (`--mode job --worker op`)
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--step-op ns:op` | none (or `stepOp` in the drone's settings) | the module's step operation, called with `{"id"}` under the drone's lock, once per portion |
+| `--fail-op ns:op` | none, required | the module's fail operation |
+
+No `--input-op` or `--done-op`. `--filter` is the polled lock condition (`@ns:readyToX`),
+`--events-filter` the condition that wakes the drone (`@ns:needsX`); `--retry-ids` and
+`--closed-id` work as for every job. The account needs the module's profile with `write` on the
+part type only; see [../developer/drone-modes.md](../developer/drone-modes.md#executor-op).
+
 ### Cutting executor (`--mode job --worker mail-cut`)
 
 | Flag | Default | Meaning |

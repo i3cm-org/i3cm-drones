@@ -26,6 +26,14 @@ All notable changes to this project are documented here. The format follows
   revision `4e2dd62`, read with `read_streaming` (paths, names, media types, inline flag,
   Content-IDs and key exactly as the module reads them). The manifest has the kind `mail-cut`
   (size L, profile `mail:cutter`, filter `mail:readyToCut`, at most 3 attempts).
+- **Operations executor `--worker op`** for unfinished work a module does itself, in portions:
+  the drone locks the object from `--filter` (woken by `--events-filter`), calls the module's
+  `--step-op` with `{"id"}` again at once while it answers `{"more": true}`, releases the lock when
+  the step is done, and reports refusals through `--fail-op` (`retry` or `failed`). Passing errors
+  and lost answers send the same portion again under the same key `op:<id>:<lock>.<n>`; a stop
+  between portions releases the lock without a report. The drone writes only through those two
+  operations. Manifest kind `massmail-prepare` (profile `massmail:preparer`,
+  `massmail:stepPrepare` / `massmail:failPrepare`).
 - **Executors are plug-ins** behind the trait `job::Executor`: the job mode finds, locks and
   reports; an executor turns an input into the done operation's body, or (the cutter) runs the
   whole job. The drone writes to an object only through the module's operations.

@@ -225,10 +225,10 @@ behind the trait `job::Executor` (`crates/drone/src/job.rs`):
 | `unnamed_ok` | an input may leave the name out (`smtp`) |
 | `needs_unfrozen` | frozen objects are left alone (`tnef`) |
 | `result` | the body of the done operation from the input (`id`, `status` and `sha256` given) |
-| `run_own` | an executor with reports of its own runs the whole locked job (`mail-cut`: one report per group) |
+| `run_own` | an executor with reports of its own runs the whole locked job (`mail-cut`: one report per group; `op`: one call per portion) |
 | `forget` | the job ended for good; state kept for it may go (`smtp`) |
 
-Built in: a worker component, `smtp`, `tnef` and `mail-cut`. A new kind of work for a module is a
+Built in: a worker component, `smtp`, `tnef`, `mail-cut` and `op`. A new kind of work for a module is a
 new executor; finding, locking, keys, retries and the skip list stay the frame's.
 
 | Flag | Meaning |
@@ -393,6 +393,50 @@ The done operation carries `sha256` (of the TNEF input), `outcome` (`ok`, `parti
 `application/vnd.ms-tnef`), `body` (`{"md": …}`: the compressed RTF, encapsulated HTML or text
 body as Markdown), `note` and `toolVersion` (`i3cm-unpack <version>`). A broken file is `failed`
 with its reason (for example `tnef.broken`); a crash of the child is reported as `retry`.
+
+### Executor: `op`
+
+`--worker op` serves unfinished work that a module does itself, in its own operation, in
+portions: the drone finds it, holds the lock and calls the operation until the step is done. There
+is no input operation and no worker; one drone line per process.
+
+```sh
+i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /data \
+  --mode job --worker op --filter @massmail:readyToPrepare --events-filter @massmail:needsPrepare \
+  --step-op massmail:stepPrepare --fail-op massmail:failPrepare
+```
+
+| Piece | Contract |
+|---|---|
+| part type | attached by the module for the open step; it keeps the failure counter and the last error |
+| `@ns:needsX` | events condition on the part type: wakes the drone |
+| `@ns:readyToX` | polled lock condition (may use `now()`, for example to wait after a `retry`) |
+| profile | `write` on the part type only, so that the drone can lock |
+| `ns:stepX {"id"}` | one portion under the drone's lock. `{"more": true}`: the next portion is called at once, without a pause. Without `more` the step is done: the module took the part type off, the drone releases the lock |
+| `ns:failX {"id", "status": "retry" \| "failed", "errorId", "description", "error"}` | when `stepX` is refused with an error that does not pass; it releases the lock |
+
+**The drone writes to the object only through `stepX` and `failX`**, nothing else: no
+attributes, no parts, no content. Its account needs no right on the object beyond `write` on the
+part type for the lock; what the module stores, it stores as its carrier in its own operation.
+
+**Portions and keys.** Each call carries the lock in `I3cm-Lock` (never released by `stepX`) and
+the Idempotency-Key `op:<id>:<lock>.<n>`, where `n` counts the portions answered with 2xx under this
+lock, from 1. A portion sent again keeps its key; after a 2xx the next portion gets a new one. The
+lock is part of the key, so a step done again later, under a new lock, never meets a key whose 2xx
+answer the core still keeps. The lock is renewed while portions run (every half of `--lock-ttl`);
+there is no time limit per object, but after 100,000 portions under one lock the lock goes back.
+
+| Situation | The drone sends | Outcome |
+|---|---|---|
+| `{"more": true}` | the next portion at once | goes on |
+| an answer without `more` | nothing; the lock is released | done |
+| `lock.held`, `version.changed`, `order.retry`, `tenant.busy`, `idempotency.in_progress` | the same portion again under the same key (up to 5 times, 2 s more each time) | then the lock goes back: infrastructure |
+| a lost answer (network, 5xx) | the same portion again under the same key | as above |
+| a refusal named with `--closed-id` | nothing; the lock is released | done, the object rests |
+| a refusal named with `--retry-ids` | `failX` with `retry` | retry |
+| any other refusal | `failX` with `failed` (`retry` at the limit of `--attempts-attr` goes as `failed`) | failed |
+| `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row |
+| the drone stops between portions | nothing; the lock is released | infrastructure; the step goes on in a later run |
 
 ### Executor: `mail-cut`
 
