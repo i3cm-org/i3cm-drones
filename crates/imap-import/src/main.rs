@@ -13,7 +13,8 @@
 //!
 //! The connection (IMAP server, account, credential reference) comes from the
 //! `mail:Mailbox` named by `--target-mailbox`; `server` is `host` or
-//! `host:port` (IMAPS, port 993 by default). Without a target mailbox (mail
+//! `host:port` (IMAPS, implicit TLS, 993 by default; port 143 uses STARTTLS,
+//! as does any port with `starttls: true`; never plain text). Without a target mailbox (mail
 //! 0.2 `--room`, or a dry run without `--server` and `--token-file`) a local `--mailboxes` file with `--mailbox
 //! NAME` names it instead. The password is read from the secrets file by
 //! reference and never printed.
@@ -89,6 +90,10 @@ struct MailboxDef {
     /// IMAPS only; a definition with `"tls": false` is refused.
     #[serde(default = "yes")]
     tls: bool,
+    /// STARTTLS instead of implicit TLS on any port (`"starttls": true`);
+    /// port 143 uses it anyway; plain text is never used.
+    #[serde(default)]
+    starttls: bool,
 }
 
 /// The IMAP access of a `mail:Mailbox` (attributes of its part).
@@ -115,7 +120,8 @@ fn mailbox_def_of(id: &str, a: &serde_json::Value) -> Result<MailboxDef, String>
     }
     // The id, not the name: a rename in the core keeps the state file and
     // the keys of what was imported.
-    Ok(MailboxDef { name: id.to_string(), server: host, port, account, secret_ref, tls: true })
+    let starttls = a["starttls"].as_bool() == Some(true) || s("starttls") == "true";
+    Ok(MailboxDef { name: id.to_string(), server: host, port, account, secret_ref, tls: true, starttls })
 }
 
 fn yes() -> bool {
@@ -310,6 +316,12 @@ struct Args {
 const CONNECT_TIMEOUT: u64 = 30;
 const IO_TIMEOUT: u64 = 120;
 
+/// Implicit TLS (IMAPS), except on port 143 (STARTTLS) or when the mailbox
+/// asks for STARTTLS (`starttls: true`, on any port).
+fn implicit_tls(def: &MailboxDef) -> bool {
+    def.port != 143 && !def.starttls
+}
+
 /// The TLS connector with the system's root certificates (or those of
 /// `SSL_CERT_FILE` / `SSL_CERT_DIR`), as the imap crate builds it; a store
 /// that cannot be read is an error, not a panic.
@@ -327,13 +339,14 @@ fn tls_connector() -> Result<rustls_connector::RustlsConnector, String> {
 }
 
 /// Opens the IMAP connection with timeouts: a stalled connect, TLS handshake
-/// or answer becomes an error instead of a hang. IMAPS on 993, else
-/// STARTTLS, as the imap crate's own builder does; the certificate is
+/// or answer becomes an error instead of a hang. Implicit TLS, STARTTLS on
+/// port 143 or when the mailbox asks for it ([`implicit_tls`]); never plain
+/// text; the certificate is
 /// checked against the system's roots (`SSL_CERT_FILE` / `SSL_CERT_DIR`
 /// replace them).
 fn connect_imap(host: &str, port: u16, implicit_tls: bool, connect: Duration, io: Duration) -> Result<imap::Client<imap::Connection>, String> {
     use std::net::{TcpStream, ToSocketAddrs};
-    eprintln!("i3cm-imap: connecting to {host}:{port}");
+    eprintln!("i3cm-imap: connecting to {host}:{port} ({})", if implicit_tls { "IMAPS" } else { "STARTTLS" });
     let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("resolve {host}: {e}"))?.collect();
     let mut last = format!("resolve {host}: no address");
     let mut tcp = None;
@@ -1162,7 +1175,7 @@ fn main() {
         state.target = tkey;
     }
 
-    let client_imap = connect_imap(&def.server, def.port, def.port == 993, Duration::from_secs(a.connect_timeout), Duration::from_secs(a.io_timeout)).unwrap_or_else(|e| die(&e));
+    let client_imap = connect_imap(&def.server, def.port, implicit_tls(&def), Duration::from_secs(a.connect_timeout), Duration::from_secs(a.io_timeout)).unwrap_or_else(|e| die(&e));
     let mut session = client_imap.login(&def.account, &password).map_err(|(e, _)| e).unwrap_or_else(|e| die(&format!("login: {e}")));
     drop(password);
 
@@ -1247,6 +1260,24 @@ mod tests {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let Err(e) = connect_imap("127.0.0.1", free, true, Duration::from_secs(2), Duration::from_secs(1)) else { panic!("nothing listens") };
         assert!(e.starts_with("connect 127.0.0.1"), "{e}");
+    }
+
+    #[test]
+    fn implicit_tls_except_port_143_or_when_starttls_is_asked_for() {
+        let def = |server: &str, extra: serde_json::Value| {
+            let mut a = json!({"server": server, "account": "a", "credentialRef": "r"});
+            if let (Some(o), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            mailbox_def_of("m1", &a).unwrap()
+        };
+        for server in ["imap.example.org", "imap.example.org:993", "imap.example.org:1993"] {
+            assert!(implicit_tls(&def(server, json!({}))), "{server}: Tls");
+        }
+        assert!(!implicit_tls(&def("imap.example.org:143", json!({}))), "143: StartTls");
+        assert!(!implicit_tls(&def("imap.example.org:1993", json!({"starttls": true}))), "override: StartTls");
+        let f: Vec<MailboxDef> = serde_json::from_str(r#"[{"name": "a", "server": "s", "port": 993, "account": "x", "secretRef": "r"}, {"name": "b", "server": "s", "port": 143, "account": "x", "secretRef": "r"}, {"name": "c", "server": "s", "port": 993, "account": "x", "secretRef": "r", "starttls": true}]"#).unwrap();
+        assert!(implicit_tls(&f[0]) && !implicit_tls(&f[1]) && !implicit_tls(&f[2]));
     }
 
     #[test]

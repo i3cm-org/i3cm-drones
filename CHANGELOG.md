@@ -12,9 +12,14 @@ All notable changes to this project are documented here. The format follows
   to hang the importer (seen: 300 s with no IMAP command reaching the server). The importer now
   opens the socket itself with a connect timeout (`--connect-timeout`, default 30 s) and read and
   write timeouts (`--io-timeout`, default 120 s), wraps it in rustls as the imap crate does
-  (IMAPS on 993, STARTTLS otherwise), and logs `connecting to <host>:<port>` first. A stall becomes
+  and logs `connecting to <host>:<port> (<mode>)` first. A stall becomes
   an error, logged and ended like any other connection failure. The certificate is checked
   against the system's roots; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace them (documented now).
+- **i3cm-imap: IMAPS on every port.** The imap crate's default mode used implicit TLS only on
+  port 993 and STARTTLS on every other port, so an IMAPS server on another port hung. Now every
+  port is IMAPS (implicit TLS) except 143, which uses STARTTLS; `"starttls": true` in the mailbox
+  (the attribute in the core, or the entry in `--mailboxes`) forces STARTTLS on any port; plain
+  text is never used.
 
 - **SMTP drone: `mail.no_sender` is a setup error too.** Mail 0.14.x answers `mail:sendJob` with
   400 `mail.no_sender` when the drone's account lacks `read` on the job's mailbox (the core hides
