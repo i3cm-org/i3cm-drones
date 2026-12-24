@@ -508,53 +508,71 @@ above):
    `attempt` or without a mailbox object comes from a module of the earlier contract: the drone
    stops (exit code 3) instead of guessing.
 2. `beginAttempt {id, attempt}` before the SMTP dialogue (after the checks that need no server:
-   the password, plain SMTP allowed, the envelope).
+   the mailbox's settings, the password, the envelope).
 3. The mail goes out unchanged to `rcpt`.
 4. `recordAttempt {id, attempt, result, …}`:
 
 | What happened | Report | Then |
 |---|---|---|
-| the server took the mail | `sent`, `serverAnswer`, `at`, `sentCopy` (`ok`, `failed`, `skipped`) | done; the lock goes with the report |
-| 4xx, no connection, a refused SMTP login | `retry`, `errorId` (`send.transient`, `send.login`), `serverAnswer` | the kernel's `fail` on `mail:SendOrder` without `final` (message `send.transient: SMTP 451`), then the lock goes; the kernel lets the order wait and attaches `mail:SendOrderFailure` after its last retry |
+| the server took the mail | `sent`, `serverAnswer`, `at` (when the server took it, from the journal), `sentCopy` (`ok`, `failed`, `skipped`) | done; the lock goes with the report |
+| 4xx, no connection | `retry`, `errorId` `send.transient`, `serverAnswer` | the kernel's `fail` on `mail:SendOrder` without `final` (message `send.transient: SMTP 451`), then the lock goes; the kernel lets the order wait and attaches `mail:SendOrderFailure` after its last retry. A `fail` whose outcome is unknown is not sent again; the order rests |
 | 5xx | `failed`, `final: true`, `errorId` `send.rejected`, `serverAnswer` | the module ends the order (answer `state: "failed"`): no `fail` to the kernel. When the module only recorded it (another `state`), the kernel's `fail` with `final: true` |
-| a job the drone cannot send (no `eml`, `rcpt` or Message-ID, a `Bcc` header, an unusable mailbox, plain SMTP not allowed) | `failed`, `final: true` with `send.bad_job`, `send.bcc_header`, `send.bad_mailbox` or `send.rejected` in `errorId` and the reason in `message`; nothing begun | as for 5xx |
-| `started` in the job and no journal entry here that tells the outcome of that attempt | `unclear` (`errorId` `send.unclear`) | the module answers `resend: true` and a new `attempt` (the order's `resendIfUnclear`): begun and sent under that number; otherwise the order waits for a person, the lock goes, nothing is sent |
+| the connection broke without an answer (after the data, too) | `unclear` (`errorId` `send.unclear`, `serverAnswer`) | as below for `started` |
+| a mail the drone cannot send (no `eml`, `rcpt` or Message-ID, a recipient that is no address, a `Bcc` header) | `failed`, `final: true` with `send.bad_job`, `send.bad_recipient` or `send.bcc_header` in `errorId` and the reason in `message`; nothing begun. With `started` in the job and no journal entry that settles it, `unclear` first | as for 5xx |
+| `started` in the job and no journal entry here that tells the outcome of that attempt | `unclear` (`errorId` `send.unclear`) | the module answers `resend: true` and a new `attempt` (the order's `resendIfUnclear`): begun and sent under that number (at most three sends per lock); otherwise the order waits for a person, the lock goes, nothing is sent |
+| a fault of the mailbox's setup: `setup.config` (no or a bad `smtpServer` or `smtpSecurity`, plain SMTP to a host not in `--smtp-plain-hosts`, a sender that is no address, no `account` or `secretRef`), `setup.secret` (no password for `secretRef`, or one not bound to the host where bound passwords are required), `setup.login` (the server refuses the login: 530, 534, 535) | nothing, to the module or the kernel | the lock goes and the mailbox's lane pauses: 10 minutes, doubled on each fault in a row up to 2 hours; a line `lane: WARNING: mailbox <id> paused: <reason>; next try at <time> (in <n> minutes)` per pause. Its mails wait without a try until then; the first mail sent ends the faults in a row. A refused login comes after `beginAttempt`: the journal notes the attempt `begun` again, so this drone sends it under the same number later |
 
 * **Exactly once.** The journal entry of the order (`<out>/journal/<id>.json`, keyed by the
   Message-ID) notes `begun` with the attempt's number before `beginAttempt`, `taken` before the
-  SMTP dialogue, then `accepted`, `retry` or `failed` with the server's answer, and the outcome of
-  the copy. When the job names `started`: `begun` for that number (no server was asked) sends
-  under the same number (`beginAttempt` answers `repeated`); `retry` or `failed` reports that
-  again; `taken` or no entry is `unclear`. A mail the journal knows as accepted is never sent
-  again, whatever the job says: it is reported `sent` under the number the module hands out. The
-  entry goes once the order is reported or closed.
+  SMTP dialogue, then `accepted` (with the server's time), `retry` or `failed` with the server's
+  answer, and the outcome of the copy. When `begun` or `taken` cannot be written (a full or broken
+  journal volume), nothing is sent: the lock goes, a WARNING is logged and the order rests for 10
+  minutes. When `accepted` cannot be written, a WARNING is logged and the mail is reported sent
+  from the running process. When the job names `started`: `begun` for that number (no server was
+  asked) sends under the same number (`beginAttempt` answers `repeated`); `retry` or `failed`
+  reports that again; `taken` or no entry is `unclear`. A mail the journal knows as accepted is
+  never sent again, whatever the job says: it is reported `sent` under the number the module hands
+  out. The entry goes once the order is reported or closed.
 * **A report again.** A report the module answers with `repeated: true` counts as the first.
   `mail.stale_attempt` (409) from `beginAttempt` or `recordAttempt`: `sendJob` is asked again
   (under a new key) and the round starts over, at most three rounds per lock; then the lock goes
-  and the order rests for 10 minutes. `mail.not_waiting` (the mail carries no order: taken back,
-  or reported already) closes it: the lock goes, nothing is reported, the journal entry goes, the
-  order rests. Any other refusal of `recordAttempt`, or a network error, releases the lock and
-  keeps the journal entry, so the next holder of this drone reports what happened instead of
-  sending again.
+  and the order rests for 10 minutes. `mail.not_waiting` from `beginAttempt` or `recordAttempt`
+  (the mail carries no order: taken back, or reported already) closes it: the lock goes, nothing
+  is reported, the journal entry goes, the order rests; for a `sent` report it logs a WARNING (the
+  mail went out, the module keeps no order for it). Any other refusal of `recordAttempt`, or a
+  network error, releases the lock and keeps the journal entry, so the next holder of this drone
+  reports what happened instead of sending again.
 * **Refusals of `sendJob`.** `mail.campaign_paused`, `mail.campaign_cancelled` and
   `mail.mailbox_retired`: the lock goes, nothing is reported to the module or the kernel, the
   order rests for 10 minutes (the module takes it out of the send window meanwhile). An answer
   `{send: false}` (the module found the mail reported sent and closed the order itself): the lock
-  goes, nothing is sent or reported. `mail.not_waiting` closes it as above. Any other refusal
-  takes the job mode's way (a refusal of rights, the mailbox not usable, the kernel's `fail`).
-* **The copy in the sent folder** (`sentCopy.wanted`). After the send and before the report, the
-  mail is appended unchanged, flagged `\Seen`, to `sentCopy.folder`, or without one to the folder
-  the IMAP server marks `\Sent` (RFC 6154), else one called `Sent`, `Sent Items`, `Sent Messages`
-  or `Sent Mail`; no folder is created. The IMAP access comes from the `mail:Mailbox` (`server`,
+  goes, nothing is sent or reported. `mail.not_waiting` (the order is gone, or waits for a
+  person): when the journal knows the mail as accepted, it is first reported `sent` under the
+  journal's number (the module takes that while the order waits for a person); the entry goes
+  when the module took it or answers `mail.not_waiting` again, and stays on any other refusal.
+  Without such an entry the order is closed as above. A refusal with `params.final: true` and
+  `params.attempt`: `recordAttempt` `failed` with `final: true` under that number, nothing begun,
+  no `fail` to the kernel. Any other refusal of the mail: the lock goes, nothing is reported, the
+  order rests for 10 minutes. Refusals of rights, of the mailbox's use and those that hold for
+  every job take the job mode's way.
+* **The copy in the sent folder** (`sentCopy.wanted`; `sentCopy.folder` is null for now). After
+  the send and before the report, the mail is appended unchanged, flagged `\Seen`, to
+  `sentCopy.folder`, or without one to the folder the IMAP server marks `\Sent` (RFC 6154), else
+  one with a usual name (`Sent`, `Sent Items`, `Sent Messages`, `Sent Mail`, `Gesendet`,
+  `Gesendete Elemente`, `Gesendete Objekte`), a top-level one first; never a folder marked
+  `\Noselect`, and no folder is created. The IMAP access comes from the `mail:Mailbox` (`server`,
   `host` or `host:port`, 993 by default; `account`; `credentialRef`, looked up in the same secrets
-  file as for SMTP); port 143 uses STARTTLS, every other port implicit TLS, `imapSecurity` `tls`
-  or `starttls` chooses on any port, `none` only for hosts in `--smtp-plain-hosts`; the
-  certificate is checked against the system's roots and `--smtp-ca`. The report says `ok`;
-  `failed` with the reason in `message` when the copy failed (the mail is sent all the same, and
-  it is not tried again); `skipped` when no copy was wanted, or the mailbox is reached otherwise
-  than over IMAP with a password (`access` `graph`, `davmail`, `client`). The journal keeps the
-  outcome, so a report repeated after a lost answer appends nothing twice. Egress to the IMAP
-  server's port (993) must be granted besides the SMTP port.
+  file as for SMTP). The port decides: 143 uses STARTTLS, every other port implicit TLS. mail has
+  no `imapSecurity` yet; should it add one, `tls` and `starttls` choose on any port and `none`
+  (plain text) is allowed only for hosts in `--smtp-plain-hosts`. The certificate is checked
+  against the system's roots and `--smtp-ca`. The journal notes `trying` before the `APPEND`. The
+  report says `ok`; `failed` with the reason in `message` when the copy failed, or when the drone
+  stopped while it appended (it is not tried again; the mail is sent all the same); `skipped` when
+  no copy was wanted, or the mailbox is reached otherwise than over IMAP with a password (`access`
+  `imap-oauth`, `graph`, `davmail`, `client`). The journal keeps the outcome, so a report repeated
+  after a lost answer appends nothing twice. Egress to the IMAP server's port (993) must be granted
+  besides the SMTP port.
+* `--send-contract order` with another worker than `smtp` is ignored with a WARNING.
 
 ### Executor: `tnef`
 

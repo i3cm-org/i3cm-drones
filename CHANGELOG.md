@@ -54,14 +54,23 @@ All notable changes to this project are documented here. The format follows
   again (three rounds per lock), `mail.not_waiting` and `{send: false}` close the order,
   `mail.campaign_paused`, `mail.campaign_cancelled` and `mail.mailbox_retired` release it without
   a report; `repeated` answers count as the first. The envelope sender is the job's `sendFrom`.
+  Faults of a mailbox's setup (`setup.config`, `setup.secret`, `setup.login`) report nothing and
+  pause the mailbox's lane (10 minutes, doubled up to 2 hours, a WARNING line per pause). A
+  connection broken without an answer is reported `unclear`. A `sendJob` refusal with
+  `params.final` and `params.attempt` is recorded `failed` with `final`; other refusals of the mail
+  report nothing. `mail.not_waiting` with a journal that knows the mail as sent reports `sent`
+  under the journal's number first. Nothing is sent when the journal cannot note `begun` or
+  `taken`; `at` is the server's time of acceptance.
   It needs `--fail-with kernel`; the default stays `--send-contract mail`, the earlier contract,
   for one release. New manifest kind `smtp-order` (profile `mail-smtp:dispatcher`, egress 465 and
   993).
 - **Copy in the sent folder** (order contract, `sentCopy.wanted`): after the send the mail is
   appended unchanged, `\Seen`, to the job's folder or the IMAP server's `\Sent` folder (else
   `Sent`, `Sent Items`, `Sent Messages`, `Sent Mail`), over the mailbox's `server`, `account` and
-  `credentialRef` with the SMTP secrets file; reported as `sentCopy` `ok`, `failed` (reason in
-  `message`; the mail stays sent) or `skipped`, once per mail.
+  `credentialRef` with the SMTP secrets file (port 143 STARTTLS, else implicit TLS; folders marked
+  `\Noselect` left out, the usual names in English and German, a top-level one first); reported
+  as `sentCopy` `ok`, `failed` (reason in `message`; the mail stays sent; also after a stop while
+  it appended) or `skipped`, once per mail.
 
 ### Changed
 
@@ -70,6 +79,8 @@ All notable changes to this project are documented here. The format follows
 - The kernel's `fail` message of `smtp` finds the status code in the SMTP client's own error text
   as well (`send.transient: SMTP 451` instead of `no SMTP status code`); a refusal of the module
   (not `send.*`) keeps its description there.
+- The SMTP journal must note `taken` before a send: when it cannot (a full volume), the earlier
+  contract does not send either and treats it as an infrastructure error.
 - Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's
   fields `kind` and `error: {id, message}` (and `tx`) instead of `status`, `errorId`,
   `description` and `error` as one line; on the default path nothing changes.
