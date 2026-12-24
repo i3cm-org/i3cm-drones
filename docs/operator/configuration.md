@@ -28,7 +28,7 @@ status, attempts) from the account's free settings (see
 | `--out DIR` | required | work directory and results; `<out>/work` holds downloads, `<out>/journal` the SMTP journal |
 | `--token-file FILE` | — | the drone's token; mode 600 or 400 (group and others no access) |
 | `--filter @ns:name` | `filters` in `base:DroneConfig` (read only when a flag is missing): the core mode takes the whole list, the job and unpack modes the first; `@dms:needsUnpack` in unpack mode | repeatable: the named filters to lock from, in their order of priority (core mode; each at most once); the job and unpack modes take the first |
-| `--worker W` | `worker` in `base:DroneConfig` (read only when a flag is missing); `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `mail-cut`, `wasm:PKG.tar.gz`, `worker:NAME` |
+| `--worker W` | `worker` in `base:DroneConfig` (read only when a flag is missing); `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `mail-cut`, `mail-recheck`, `op`, `wasm:PKG.tar.gz`, `worker:NAME` |
 | `--runner HOST:PORT,HOST:PORT` | — (repeatable) | port A and port B of one runner; one thread per runner. Required for workers that run tools |
 | `--max-minutes N` | unlimited | run time from the start of the process, start-up included; `N ≥ 0` |
 | `--lock-ttl SECONDS` | 600 | lock time, refreshed at half; clamped to 10–3600 in the core mode |

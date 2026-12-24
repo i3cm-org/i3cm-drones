@@ -532,3 +532,17 @@ fn a_stop_before_reading_reads_nothing() {
     assert!(bodies(&m, CUT_MAIL).is_empty() && bodies(&m, FAIL_CUT).is_empty());
     assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
 }
+
+#[test]
+fn work_dirs_of_earlier_runs_go_at_start() {
+    let w = std::env::temp_dir().join(format!("cut-clear-{}", std::process::id()));
+    for d in ["cut-m1", "recheck-m2", "unpack-r3"] {
+        std::fs::create_dir_all(w.join(d)).unwrap();
+        std::fs::write(w.join(d).join("x"), b"x").unwrap();
+    }
+    std::fs::write(w.join("cut-file"), b"not a dir").unwrap();
+    clear_work(&w);
+    assert!(!w.join("cut-m1").exists() && !w.join("recheck-m2").exists());
+    assert!(w.join("unpack-r3").exists() && w.join("cut-file").exists(), "only cut and recheck dirs");
+    let _ = std::fs::remove_dir_all(&w);
+}

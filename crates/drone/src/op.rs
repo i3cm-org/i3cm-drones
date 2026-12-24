@@ -156,7 +156,10 @@ fn relock(client: &Client, cfg: &JobConfig, object: &str, portions: u64) -> Resu
             cfg.skip.add(object, Reason::HeldBetween);
             Err(Outcome::Skipped(format!("{after}: locked by someone else; resting {} s", crate::skip::HELD_REST)))
         }
-        Err(e @ Error::Refused { status: 404, .. }) => {
+        // The core answers a lock on an object that is gone or no longer
+        // lockable for this account with 404 rights.denied (an Auth error
+        // in the client): gone, not a refusal of the drone's rights.
+        Err(e @ (Error::Refused { status: 404, .. } | Error::Auth { status: 404, .. })) => {
             cfg.skip.add(object, Reason::NotRelocked);
             Err(Outcome::Skipped(format!("{after}: {} (gone); resting {} s", e.error_id(), crate::skip::HELD_REST)))
         }
@@ -296,7 +299,10 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
             Err(e) if matches!(e, Error::Infra(_)) || passing(e.error_id()) => {
                 drop(keeper);
                 let msg = i3cm_tickets::redact(&format!("{what}: {e}"));
-                let runs = if matches!(e, Error::Infra(_)) {
+                // A busy core or tenant says nothing about the step: rest
+                // without counting towards giving up.
+                let busy = ["tenant.busy", "server.busy", "order.retry"].contains(&e.error_id());
+                let runs = if matches!(e, Error::Infra(_)) && !busy {
                     let mut g = op.gave_up.lock().unwrap();
                     if g.len() >= REMEMBERED && !g.contains_key(&job.object) {
                         g.clear();
@@ -473,7 +479,7 @@ mod tests {
 
     #[test]
     fn an_object_gone_or_not_granted_at_the_re_lock_rests_briefly() {
-        for (status, answer) in [(200, r#"{"objects": []}"#), (404, r#"{"error_id": "object.not_found"}"#)] {
+        for (status, answer) in [(200, r#"{"objects": []}"#), (404, r#"{"error_id": "object.not_found"}"#), (404, r#"{"error_id": "rights.denied"}"#)] {
             let m = mock();
             m.answer(STEP, 200, r#"{"more": true}"#, false);
             m.answer(LOCKS, status, answer, false);

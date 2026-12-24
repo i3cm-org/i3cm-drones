@@ -36,7 +36,7 @@ flowchart LR
 * **Worker:** task in, rendition out. A worker knows its tool's command line and judges the
   result. Workers come in two forms (see [The worker host](#the-worker-host)):
   * built-in native workers of the frame for the ladder of renditions: `ocrmypdf`, `textlayer`,
-    `docling`, `convert`, `text`; and the built-in executors `smtp`, `tnef` and `mail-cut` of the job mode;
+    `docling`, `convert`, `text`; and the built-in executors `smtp`, `tnef`, `mail-cut`, `mail-recheck` and `op` of the job mode;
   * worker components: WebAssembly components of the WIT world `i3cm:worker`, signed packages
     such as `mdplain` and `archive-pdf` in `workers/`.
 * **Drone:** `i3cm-drone`, a frame outside the core that finds work through a named filter, feeds

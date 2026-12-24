@@ -753,6 +753,7 @@ fn report_fail(client: &Client, cfg: &JobConfig, work: &Path, job: &Granted, mut
 /// locked by its id and reported as `retry` with `cut.crashed`; the module
 /// counts the attempt. Kept when the core cannot be reached.
 pub fn recover(client: &Client, cfg: &JobConfig, work: &Path) {
+    clear_work(work);
     let p = marker_path(work);
     let Ok(b) = std::fs::read(&p) else { return };
     let id = serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["id"].as_str().map(String::from)).filter(|i| crate::unpack::is_id(i));
@@ -775,6 +776,21 @@ pub fn recover(client: &Client, cfg: &JobConfig, work: &Path) {
         Err(e) => job::say(format!("cut: {id} was being cut when the drone ended; not locked ({}), left alone", e.error_id())),
     }
     let _ = std::fs::remove_file(&p);
+}
+
+/// At start no mail is being cut or re-checked by this drone: what earlier
+/// runs left (a killed drone, a mail that went elsewhere) goes.
+pub fn clear_work(work: &Path) {
+    let Ok(rd) = std::fs::read_dir(work) else { return };
+    for f in rd.flatten() {
+        let name = f.file_name();
+        let name = name.to_string_lossy();
+        if (name.starts_with("cut-") || name.starts_with("recheck-")) && f.path().is_dir() {
+            if let Err(e) = std::fs::remove_dir_all(f.path()) {
+                job::say(format!("cut: {name} from an earlier run not removed: {e}"));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

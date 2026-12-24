@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 ### Added
 
 - **Cutting executor `--worker mail-cut`** in the job mode, for mail's `mail:cutJob` →

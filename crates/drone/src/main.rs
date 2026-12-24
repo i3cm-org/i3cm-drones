@@ -55,8 +55,9 @@
 //!                    [--smtp-connections 4] [--smtp-held 500])
 //!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat)
 //!                   or op (--step-op ns:stepX --fail-op ns:failX, no input op: the module works
-//!                    in portions in its own step operation, called at once again while it answers
-//!                    {"more": true}; the drone writes only through those two operations; refusals
+//!                    in portions in its own step operation, called again while it answers
+//!                    {"more": true} (the lock released between portions, the object locked
+//!                    again after a second); the drone writes only through those two operations; refusals
 //!                    go as retry, those of --failed-ids ID,ID as failed)
 //!                   or mail-cut (mail's cutJob / cutMail / failCut: a mail too large for the module,
 //!                    read in a child process and reported in groups; [--max-mail-size MiB], default 512;
@@ -783,6 +784,7 @@ fn job_mode(a: &Args) -> ! {
         let reader = cut::reader::built_in().unwrap_or_else(|| die("--worker mail-recheck: this build carries no mail reader; the re-checking drone cannot run"));
         let mut rc = cut::recheck::Rechecker::child(reader, a.max_mail_size.unwrap_or(cut::DEFAULT_MAX_MAIL));
         rc.stop = Arc::new(AtomicBool::new(false));
+        cut::clear_work(&work);
         cfg.worker = cut::recheck::WORKER.into();
         eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
         let (done, failed, infra) = job::run(&client, &cfg, &rc, &work, deadline, &rc.stop);
@@ -878,7 +880,7 @@ extern "C" fn on_term(sig: libc::c_int) {
     // report the mail `retry` (`cut.crashed`); stored groups stay.
     cut::unmark_on_term();
     // SAFETY: async-signal-safe exit. The drone is built to be killed at any
-    // point (journal, leases that run out, finishes kept on disk), so a stop
+    // point (journal, leases that run out, unpack redo markers on disk), so a stop
     // need not wait: as PID 1 in a container it would otherwise ignore SIGTERM.
     unsafe { libc::_exit(128 + sig) }
 }

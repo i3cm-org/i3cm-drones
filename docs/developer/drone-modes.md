@@ -275,7 +275,7 @@ step has an idempotency key from the job, its lock and the step.
 | infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`, `idempotency.conflict`, `ticket.invalid`; a rights refusal on this job, `mail.not_a_mailbox` and `mail.no_sender` included (the job also rests, 30 minutes growing to 8 hours) | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
 | stop | a refusal for every job (token, module, `mail.kernel_too_old`, `upload.kernel_too_old`, `upload.bad_address`, any refusal of the filter itself), rights refused on 20 distinct jobs without a success between, or `ticket.invalid` on 20 jobs in a row | lock released, nothing written, exit code 3 |
 
-The job mode (component, TNEF and mail-cut executors) passes over listed jobs as the core mode does; the
+The job mode (component, TNEF, mail-cut, mail-recheck and op executors) passes over listed jobs as the core mode does; the
 SMTP lanes use it only for jobs resting after `mail.not_a_mailbox` or `mail.no_sender`. The drone's own error ids: `drone.ticket_invalid`, `drone.worker_mismatch`, `drone.bad_input` (an input without name or
 object), `drone.input_changed`, `drone.inputs_too_large`, `drone.too_many_outputs` (more than one
 blob), `drone.refused` (a refusal without id), `worker.failed` (verdict `failed`), and the worker
@@ -444,17 +444,18 @@ portion's key taken or a ticket refused comes from a fault, and a resend would m
 |---|---|---|
 | `{"more": true}` | the lock released; after a second the object locked again and the next portion under the new lock | goes on |
 | `lock.held` on the re-lock | nothing | left alone, the object rests (30 seconds) |
-| the object gone or not granted on the re-lock (empty grant, 404) | nothing | left alone, the object rests (30 seconds) |
+| the object gone or not granted on the re-lock (empty grant, 404, also `404 rights.denied`, which the core answers for an object that is gone or no longer lockable) | nothing | left alone, the object rests (30 seconds) |
 | an answer without `more` | nothing; the lock is released | done |
 | an answer without `more`, the step done before less than 2 minutes ago | nothing; the lock is released | done, the object rests (30 seconds) |
 | `lock.held`, `version.changed`, `order.retry`, `tenant.busy`, `idempotency.in_progress` | the same portion again under the same key (up to 5 times, 2 s more each time) | then the lock goes back and the object rests (10 minutes): infrastructure |
-| a lost answer (network, 5xx) | the same portion again under the same key | as above; the third such run in a row on the object sends `failX` with `retry` and `drone.step_unavailable` (the module's counter decides) |
+| a lost answer (network, 5xx) | the same portion again under the same key | as above; a busy core or tenant (`tenant.busy`, `server.busy`, `order.retry`) only rests, otherwise the third such run in a row on the object sends `failX` with `retry` and `drone.step_unavailable` (the module's counter decides) |
 | `lock.expired`, `lock.unknown`, `lock.not_in_lock` (from `stepX` or a refresh) | nothing; the lock is released if still possible | infrastructure |
 | a refusal named with `--closed-id` | nothing; the lock is released | done, the object rests |
 | a refusal named with `--failed-ids` | `failX` with `failed` | failed |
 | any other refusal (also `idempotency.conflict`, `ticket.invalid`) | `failX` with `retry`: the module keeps the counter and gives up at its limit (`--retry-ids` is accepted with the same meaning) | retry |
 | `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row |
-| the drone stops between portions | nothing; the lock is released | infrastructure; the step goes on in a later run |
+| the drone reaches the end of its runtime between portions | nothing; the lock is released | infrastructure; the step goes on in a later run |
+| SIGTERM or SIGINT | the process ends at once (ADR 0010) | the lock stays until it expires (`--lock-ttl`, 600 s by default); then the step goes on in a later run |
 
 ### Executor: `mail-cut`
 
@@ -534,7 +535,7 @@ after a success.
 | over the reader's limits | `failed`, `mail.too_many_parts` | failed |
 | original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
 | the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
-| the drone stops (before reading, or between groups) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
+| the end of the runtime or an internal stop (before reading, or between groups; SIGTERM ends the process at once and leaves the lock to expire) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
 | the drone is stopped by SIGTERM or SIGINT during a cut | nothing; the mark is removed on the signal, the lock runs out, the groups stored stay | no attempt counted |
 | the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed` | retry |
 | the original's sha256 differs | `retry`, `drone.input_changed` | retry |

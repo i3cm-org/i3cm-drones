@@ -61,7 +61,7 @@ token from their file while they run (see
   token that was deleted meanwhile; the starter sees "token rejected"). Other `auth.*` ids stop at
   once as well.
 * **End.** When no token is accepted after the wait, the program ends with **exit code 4** and a
-  log line with the error id. Locks expire on their own, finishes kept in the work directory stay
+  log line with the error id. Locks expire on their own, unpack redo markers in the work directory stay
   there, and the importers save their state first.
 * **Importers** acknowledge their token with their first request of a run
   (`GET /v1/drones/me`); `i3cm-scan --watch` decides a pending change at the start of every round.
