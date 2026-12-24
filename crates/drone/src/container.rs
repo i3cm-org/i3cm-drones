@@ -79,10 +79,11 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
     // Read both pipes aside, so a chatty child never blocks on a full pipe.
     let mut so = c.stdout.take();
     let mut se = c.stderr.take();
+    let cap = report_cap(&limits);
     let out_t = std::thread::spawn(move || {
         let mut s = String::new();
         if let Some(o) = so.as_mut() {
-            let _ = o.take(64 << 20).read_to_string(&mut s);
+            let _ = o.take(cap).read_to_string(&mut s);
         }
         s
     });
@@ -160,6 +161,13 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
         (Some(s), None) => Report::failed(fam, "unpack.crashed", format!("the extraction ended with {s}{detail}")),
         (None, None) => Report::failed(fam, "unpack.crashed", "the extraction could not be awaited"),
     }
+}
+
+/// Bytes of the child's report read at most: 64 MiB, more for limits that
+/// allow more entries (an entry takes up to about 2.5 KiB with both its
+/// paths at their longest), at most 1 GiB.
+pub fn report_cap(limits: &Limits) -> u64 {
+    limits.max_headers.saturating_mul(2600).clamp(64 << 20, 1 << 30)
 }
 
 /// The child's report is checked before anything in it is used: files only

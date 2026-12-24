@@ -95,11 +95,21 @@
       "image": "ghcr.io/i3cm-org/i3cm-drone",
       "size": "L",
       "data": "required",
-      "dataMb": 8192,
+      "dataMb": 61440,
       "stopGrace": 120,
       "profiles": [
         "dms:unpacker"
-      ]
+      ],
+      "droneConfig": {
+        "worker": "unpack",
+        "filters": [
+          "dms:unpack"
+        ],
+        "settings": {
+          "mode": "unpack",
+          "unpackContract": "part"
+        }
+      }
     },
     "tnef": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",

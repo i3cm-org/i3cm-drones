@@ -72,6 +72,15 @@
 //!                   the files of each record's archive become parts through --parts-op
 //!                   (dms:addParts, --batch N parts per call, at most 50), closed by --done-op
 //!                   (dms:finishUnpack); the record is locked, the ops name the archive.
+//!                   --unpack-contract part (setting unpackContract; dms 0.7.0 and later, kernel
+//!                   0.13.0 and later): archives of --filter (default @dms:unpack) carry the work
+//!                   type dms:UnpackPending and are locked themselves; the whole package is read
+//!                   and checked before anything is stored, a package that cannot be unpacked goes
+//!                   to the kernel's POST /v1/objects/{id}/fail (type dms:UnpackPending, final);
+//!                   limits per package: --unpack-disk-gib 50, --unpack-files 100000,
+//!                   --unpack-memory-mib 4096, --unpack-cpu-minutes 60 (settings unpackDiskGiB,
+//!                   unpackFiles, unpackMemoryMiB, unpackCpuMinutes). Default --unpack-contract
+//!                   record (dms 0.5 and 0.6, unpacking records).
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
 //!                   that makes objects of their own for them); no effect in the core and unpack
@@ -102,6 +111,7 @@ mod skip;
 mod smtp;
 mod tools;
 mod unpack;
+mod unpack_part;
 mod wasm;
 mod worker;
 
@@ -189,10 +199,43 @@ struct Args {
     /// `--config-minutes N`: the drone's entry read again every N minutes
     /// (0: only to notice a pause); `None`: the setting, else 5.
     config_minutes: Option<u64>,
+    /// `--unpack-contract part|record` (empty: the setting, else `record`).
+    unpack_contract: String,
+    /// The operator's limits per package (`part` only); `None`: the
+    /// setting, else the default.
+    unpack_disk_gib: Option<u64>,
+    unpack_files: Option<u64>,
+    unpack_memory_mib: Option<u64>,
+    unpack_cpu_minutes: Option<u64>,
 }
 
 /// Largest `--max-mail-size` in MiB (1 TiB).
 const MAX_MAIL_MIB: u64 = 1 << 20;
+
+/// Bounds of the operator's limits per package in the unpack mode.
+const MAX_UNPACK_GIB: u64 = 1 << 16;
+const MAX_UNPACK_FILES: u64 = 10_000_000;
+const MAX_UNPACK_MEMORY_MIB: u64 = 1 << 20;
+const MAX_UNPACK_CPU_MINUTES: u64 = 7 * 24 * 60;
+
+/// The unpacking contract named: `part` (dms 0.7.0 and later, the work
+/// type at the archive) or `record` (dms 0.5 and 0.6, unpacking records).
+fn unpack_contract(s: &str) -> Option<&'static str> {
+    match s {
+        "part" => Some("part"),
+        "record" => Some("record"),
+        _ => None,
+    }
+}
+
+/// The default filter of the unpack mode for a contract.
+fn unpack_filter(contract: &str) -> &'static str {
+    if contract == "part" {
+        unpack_part::FILTER
+    } else {
+        "@dms:needsUnpack"
+    }
+}
 
 /// Where a starter puts the keys of trusted worker packages.
 const DEFAULT_TRUSTED_FILE: &str = "/run/secrets/trusted-keys";
@@ -324,6 +367,11 @@ fn defaults() -> Args {
         fail_with: String::new(),
         fail_type: String::new(),
         config_minutes: None,
+        unpack_contract: String::new(),
+        unpack_disk_gib: None,
+        unpack_files: None,
+        unpack_memory_mib: None,
+        unpack_cpu_minutes: None,
     }
 }
 
@@ -378,6 +426,11 @@ fn parse_argv(v: &[String]) -> Args {
             "--step-op" => a.step_op = val,
             "--fail-with" => a.fail_with = job::FailWith::parse(&val).map(|_| val.clone()).unwrap_or_else(|| die("--fail-with module|kernel")),
             "--fail-type" => a.fail_type = val,
+            "--unpack-contract" => a.unpack_contract = unpack_contract(&val).map(String::from).unwrap_or_else(|| die("--unpack-contract part|record")),
+            "--unpack-disk-gib" => a.unpack_disk_gib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_GIB).contains(n)).unwrap_or_else(|| die("--unpack-disk-gib N (1 to 65536)"))),
+            "--unpack-files" => a.unpack_files = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_FILES).contains(n)).unwrap_or_else(|| die("--unpack-files N (1 to 10000000)"))),
+            "--unpack-memory-mib" => a.unpack_memory_mib = Some(val.parse().ok().filter(|n| (256..=MAX_UNPACK_MEMORY_MIB).contains(n)).unwrap_or_else(|| die("--unpack-memory-mib N (256 to 1048576)"))),
+            "--unpack-cpu-minutes" => a.unpack_cpu_minutes = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_CPU_MINUTES).contains(n)).unwrap_or_else(|| die("--unpack-cpu-minutes N (1 to 10080)"))),
             "--config-minutes" => a.config_minutes = Some(val.parse().ok().filter(|m| *m <= 1440).unwrap_or_else(|| die("--config-minutes N (0 to 1440)"))),
             "--done-status" => a.done_status = val,
             "--events-filter" => a.events_filter = val,
@@ -657,6 +710,20 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     if a.config_minutes.is_none() {
         a.config_minutes = setting(cfg, "configMinutes").as_u64().filter(|m| *m <= 1440);
     }
+    if a.unpack_contract.is_empty() {
+        let c = text("unpackContract");
+        if !c.is_empty() {
+            a.unpack_contract = unpack_contract(&c).map(String::from).unwrap_or_else(|| die(&format!("unpackContract {c:?}: part or record")));
+        }
+    }
+    for (field, key, range) in [(&mut a.unpack_disk_gib, "unpackDiskGiB", 1..=MAX_UNPACK_GIB), (&mut a.unpack_files, "unpackFiles", 1..=MAX_UNPACK_FILES), (&mut a.unpack_memory_mib, "unpackMemoryMiB", 256..=MAX_UNPACK_MEMORY_MIB), (&mut a.unpack_cpu_minutes, "unpackCpuMinutes", 1..=MAX_UNPACK_CPU_MINUTES)] {
+        if field.is_none() {
+            let v = setting(cfg, key);
+            if !v.is_null() {
+                *field = Some(v.as_u64().filter(|n| range.contains(n)).unwrap_or_else(|| die(&format!("{key} {v}: {} to {}", range.start(), range.end()))));
+            }
+        }
+    }
     if a.max_mail_size.is_none() {
         a.max_mail_size = setting(cfg, "maxMailSize").as_u64().filter(|n| (1..=MAX_MAIL_MIB).contains(n)).map(|n| n << 20);
     }
@@ -679,7 +746,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
             a.worker = "unpack".into();
         }
         if a.filter.is_empty() && cfg["filters"].as_array().is_none_or(|f| f.is_empty()) {
-            a.filter = "@dms:needsUnpack".into();
+            a.filter = unpack_filter(&a.unpack_contract).into();
         }
     }
     if a.filter.is_empty() {
@@ -906,9 +973,71 @@ fn job_mode(a: &Args) -> ! {
     std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
 }
 
+/// The operator's limits per package from the flags (and the settings).
+fn package_limits(a: &Args) -> unpack_part::PackageLimits {
+    let mut l = unpack_part::PackageLimits::default();
+    if let Some(g) = a.unpack_disk_gib {
+        l.disk = g << 30;
+    }
+    if let Some(n) = a.unpack_files {
+        l.files = n;
+    }
+    if let Some(m) = a.unpack_memory_mib {
+        l.memory = m << 20;
+    }
+    if let Some(m) = a.unpack_cpu_minutes {
+        l.cpu = Duration::from_secs(m * 60);
+    }
+    l
+}
+
+/// The unpack mode on the archive itself (dms 0.7.0 and later): failures
+/// to the kernel, the operator's limits per package.
+fn unpack_part_mode(url: &str, a: &Args) -> ! {
+    let client = core_client(url, a);
+    let mut cfg = unpack_part::PartConfig::new(&a.filter);
+    cfg.events_filter = a.events_filter.clone();
+    cfg.ttl = a.lock_ttl;
+    cfg.batch = a.batch;
+    cfg.limits = package_limits(a);
+    cfg.extractor = cfg.limits.extractor();
+    if !a.parts_op.is_empty() {
+        cfg.parts_op = a.parts_op.clone();
+    }
+    if !a.done_op.is_empty() {
+        cfg.done_op = a.done_op.clone();
+    }
+    if !a.fail_type.is_empty() && a.fail_type != unpack_part::PENDING {
+        eprintln!("i3cm-drone: --fail-type {} for the unpacker (the contract names {})", a.fail_type, unpack_part::PENDING);
+        cfg.fail.fail_type = a.fail_type.clone();
+    }
+    if !a.fail_with.is_empty() && a.fail_with != "kernel" {
+        die("--unpack-contract part reports failures to the kernel: --fail-with module is not for it");
+    }
+    // The kernel must take `fail` (0.13.0 or later), else exit code 3.
+    kernel_route(url, a, &client, &mut cfg.fail);
+    let work = a.out.join("work");
+    std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
+    if let Some(note) = frozen_switch_note(&a.mode, a.work_on_frozen) {
+        eprintln!("{note}");
+    }
+    cfg.set_skip(open_skip(&client, &work, &cfg.filter, "unpack-part", false));
+    let stop = AtomicBool::new(false);
+    eprintln!("i3cm-drone: unpack mode (contract part), filter {}, ops {} / {}, failures to the kernel (type {}), {} {}; limits: {}", cfg.filter, cfg.parts_op, cfg.done_op, cfg.fail.fail_type, container::TOOL, container::TOOL_VERSION, cfg.limits.line());
+    let (done, failed, infra) = unpack_part::run(&client, &cfg, &work, run_until(), &stop);
+    eprintln!("i3cm-drone: unpack mode done: {done} done, {failed} failed, {infra} infrastructure errors");
+    std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
+}
+
 /// The unpack mode: archives become parts; runs until the deadline.
 fn unpack_mode(a: &Args) -> ! {
     let url = a.core.as_deref().unwrap_or_else(|| die("--mode unpack needs --core"));
+    if a.unpack_contract == "part" {
+        unpack_part_mode(url, a);
+    }
+    if a.unpack_disk_gib.is_some() || a.unpack_files.is_some() || a.unpack_memory_mib.is_some() || a.unpack_cpu_minutes.is_some() {
+        eprintln!("i3cm-drone: the limits per package (--unpack-disk-gib, --unpack-files, --unpack-memory-mib, --unpack-cpu-minutes) apply to --unpack-contract part only; the record contract keeps its fixed limits");
+    }
     let client = core_client(url, a);
     let mut cfg = unpack::UnpackConfig::new(&a.filter);
     cfg.events_filter = a.events_filter.clone();
@@ -981,7 +1110,7 @@ fn main() {
             a.worker = "unpack".into();
         }
         if a.filter.is_empty() {
-            a.filter = "@dms:needsUnpack".into();
+            a.filter = unpack_filter(&a.unpack_contract).into();
         }
     }
     if !a.mode.is_empty() && a.filters.len() > 1 {
@@ -1281,6 +1410,29 @@ mod tests {
     }
 
     #[test]
+    fn the_unpack_contract_and_the_limits_per_package_come_from_flags_or_settings() {
+        // from the settings: the contract decides the default filter
+        let me = json!({"config": {"settings": {"mode": "unpack", "unpackContract": "part", "unpackDiskGiB": 20, "unpackFiles": 500, "unpackMemoryMiB": 1024, "unpackCpuMinutes": 5}}});
+        let mut a = defaults();
+        apply_drone_config(&mut a, &me);
+        assert_eq!((a.mode.as_str(), a.unpack_contract.as_str(), a.filter.as_str(), a.worker.as_str()), ("unpack", "part", "@dms:unpack", "unpack"));
+        let l = package_limits(&a);
+        assert_eq!((l.disk, l.files, l.memory, l.cpu), (20 << 30, 500, 1 << 30, Duration::from_secs(300)));
+        // without one: the record contract, its filter, the default limits
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));
+        assert_eq!((a.unpack_contract.as_str(), a.filter.as_str()), ("", "@dms:needsUnpack"));
+        assert_eq!(package_limits(&a), unpack_part::PackageLimits::default());
+        // flags win over settings
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--mode", "unpack", "--unpack-contract", "part", "--unpack-disk-gib", "7"].map(String::from).to_vec();
+        let mut a = parse_argv(&v);
+        apply_drone_config(&mut a, &me);
+        assert_eq!((a.unpack_contract.as_str(), a.unpack_disk_gib, a.unpack_files), ("part", Some(7), Some(500)));
+        assert_eq!(unpack_contract("parts"), None);
+        assert_eq!((unpack_filter("part"), unpack_filter("record"), unpack_filter("")), ("@dms:unpack", "@dms:needsUnpack", "@dms:needsUnpack"));
+    }
+
+    #[test]
     fn closed_ids_repeat_and_split_at_commas() {
         let v: Vec<String> = ["--queue", "q", "--out", "o", "--closed-id", "a.closed", "--closed-id", "b.gone, c.none,", "--retry-ids", "x.busy"].map(String::from).to_vec();
         let a = parse_argv(&v);
@@ -1331,6 +1483,19 @@ mod tests {
         a.fail_with = "module".into();
         apply_drone_config(&mut a, &me);
         assert_eq!(job_config(&a).fail_with, job::FailWith::Module);
+    }
+
+    #[test]
+    fn the_manifest_sets_up_the_unpacker_for_the_part_contract() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let d = &m["drones"]["unpack"];
+        assert_eq!(d["profiles"], json!(["dms:unpacker"]));
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"name": "unpack-1", "config": d["droneConfig"]}));
+        assert_eq!((a.mode.as_str(), a.unpack_contract.as_str(), a.filter.as_str()), ("unpack", "part", "@dms:unpack"));
+        assert!(a.worker == "unpack" || a.worker == "worker:unpack", "{}", a.worker);
+        // the data volume holds the default disk limit per package
+        assert!(d["dataMb"].as_u64().unwrap() << 20 > package_limits(&a).disk);
     }
 
     #[test]
