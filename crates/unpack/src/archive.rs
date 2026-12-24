@@ -1,7 +1,9 @@
-//! Archives: ZIP (with ZIP64, deflate and deflate64), tar, tar.gz, and gzip
-//! as one packed file. 7z and RAR are recognised and skipped
-//! (`archive.unsupported`). ZIPs that are documents (OOXML, ODF, EPUB) or
-//! programs (JAR) are skipped as such: they belong to the renderers.
+//! Archives: ZIP (with ZIP64, deflate and deflate64), 7z (LZMA, LZMA2,
+//! copy, and the BCJ and delta filters), tar, tar.gz, and gzip as one packed
+//! file. RAR is recognised and skipped (`archive.unsupported`). ZIPs that are
+//! documents (OOXML, ODF, EPUB) or programs (JAR) are skipped as such: they
+//! belong to the renderers. An encrypted 7z (content or header) is skipped
+//! as a whole (`archive.encrypted`): nothing of it is taken out.
 
 use crate::{paths, sniff, Entry, EntryStatus, Limits, Out, Outcome, Report, Stop};
 use std::fs::File;
@@ -37,7 +39,7 @@ pub fn extract(input: &Path, out: &Path, limits: Limits) -> Report {
             Ok(f) => tar(BufReader::new(f), "tar", out, limits),
             Err(e) => Report::failed("tar", "unpack.read", format!("input not readable: {e}")),
         },
-        Some("application/x-7z-compressed") => Report::skipped("7z", "archive.unsupported", "7z is not unpacked"),
+        Some("application/x-7z-compressed") => sevenz(input, out, limits),
         Some("application/vnd.rar") => Report::skipped("rar", "archive.unsupported", "RAR is not unpacked"),
         Some(other) => Report::skipped("other", "archive.unsupported", format!("the content is {other}, not an archive")),
         None if head.starts_with(b"BZh") || head.starts_with(b"\xfd7zXZ\0") => Report::skipped("compressed", "archive.unsupported", "bzip2 and xz are not unpacked"),
@@ -382,6 +384,232 @@ fn gzip(input: &Path, out: &Path, limits: Limits) -> Report {
     run.finish()
 }
 
+/// Memory one 7z decoder may take for its dictionary or model, and the
+/// header with its entries, in KiB. 7-Zip's strongest preset uses 64 MiB;
+/// the child process has 2 GiB of address space in all.
+const SEVENZ_MEMORY_KB: usize = 256 * 1024;
+
+/// Whether a 7z error means encryption: the reader has no AES, so an
+/// encrypted header shows as an unsupported method.
+fn sevenz_encrypted(e: &sevenz_rust2::Error) -> bool {
+    use sevenz_rust2::Error as E;
+    match e {
+        E::PasswordRequired | E::MaybeBadPassword(_) => true,
+        E::UnsupportedCompressionMethod(m) => m == sevenz_rust2::EncoderMethod::AES256_SHA256.name(),
+        _ => false,
+    }
+}
+
+/// An error's text for a note, at most 300 characters.
+fn short(e: &dyn std::fmt::Display) -> String {
+    e.to_string().chars().take(300).collect()
+}
+
+/// `YYYY-MM-DDTHH:MM:SS` of a 7z time (100 ns since 1601, UTC).
+fn nt_time(t: sevenz_rust2::NtTime) -> Option<String> {
+    (u64::from(t) / 10_000_000).checked_sub(11_644_473_600).and_then(unix_time)
+}
+
+/// How a 7z block goes on after an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// On to the next entry.
+    Next,
+    /// Nothing more of this block is read (the run stopped at a limit, or
+    /// the rest of the block holds no data).
+    Done,
+    /// The block's stream cannot be trusted any more: its remaining
+    /// entries are broken.
+    Lost,
+}
+
+fn sevenz(input: &Path, out: &Path, limits: Limits) -> Report {
+    use sevenz_rust2::{Archive, EncoderMethod, Password};
+    let mut src = match File::open(input) {
+        Ok(f) => BufReader::new(f),
+        Err(e) => return Report::failed("7z", "unpack.read", format!("input not readable: {e}")),
+    };
+    let pw = Password::empty();
+    // The header's sizes and counts are not believed: they only bound what
+    // is allocated; the limits count what the decoder hands out.
+    let a = match Archive::read_with_memory_limit(&mut src, &pw, SEVENZ_MEMORY_KB) {
+        Ok(a) => a,
+        Err(e) if sevenz_encrypted(&e) => return Report::skipped("7z", "archive.encrypted", "the header is encrypted; nothing taken out"),
+        Err(sevenz_rust2::Error::MaxMemLimited { actaul_kb, .. }) => {
+            return Report::skipped("7z", "archive.limit", format!("the header needs {actaul_kb} KiB, at most {SEVENZ_MEMORY_KB} KiB are allowed"))
+        }
+        Err(e) => return Report::failed("7z", "archive.broken", format!("not a readable 7z: {}", short(&e))),
+    };
+    if a.files.len() as u64 > limits.max_headers {
+        return Report::skipped("7z", "archive.limit", format!("{} entries, at most {} are read", a.files.len(), limits.max_headers));
+    }
+    let mut run = Run::new("7z", out, limits);
+    // Encrypted content anywhere: the whole archive is refused, nothing is
+    // taken out; the encrypted files are listed.
+    let aes = |b: usize| a.blocks.get(b).is_some_and(|b| b.coders.iter().any(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256));
+    if (0..a.blocks.len()).any(aes) {
+        let mut n = 0;
+        for (i, f) in a.files.iter().enumerate() {
+            if !f.is_directory() && a.stream_map.file_block_index.get(i).copied().flatten().is_some_and(aes) {
+                n += 1;
+                let e = run.entry(f.name(), None, EntryStatus::Encrypted);
+                run.push(e);
+            }
+        }
+        run.r.outcome = Outcome::Skipped;
+        run.r.reason = Some("archive.encrypted".into());
+        run.r.notes.push(format!("{n} of {} entries are encrypted; nothing taken out", a.files.len()));
+        return run.r;
+    }
+    let n = a.files.len();
+    let mut seen = vec![false; n];
+    let mut block_done = vec![false; a.blocks.len()];
+    for i in 0..n {
+        if run.stopped {
+            break;
+        }
+        if seen[i] {
+            continue;
+        }
+        match a.stream_map.file_block_index.get(i).copied().flatten() {
+            Some(b) if b < block_done.len() && !block_done[b] => {
+                block_done[b] = true;
+                sevenz_block(&mut run, &a, b, &pw, &mut src, &mut seen);
+            }
+            _ => {
+                seen[i] = true;
+                let f = &a.files[i];
+                if f.has_stream() {
+                    // Data in no block it could be read from.
+                    if run.o.header() {
+                        let e = run.entry(f.name(), None, EntryStatus::Broken);
+                        run.push(e);
+                    } else {
+                        run.limit("too many entries");
+                    }
+                } else {
+                    // No data: a directory, an anti-item or an empty file.
+                    sevenz_entry(&mut run, f, &mut std::io::empty(), true);
+                }
+            }
+        }
+    }
+    run.finish()
+}
+
+/// Reads one block of a 7z, entry by entry; marks its entries as seen.
+fn sevenz_block<R: Read + std::io::Seek>(run: &mut Run<'_>, a: &sevenz_rust2::Archive, b: usize, pw: &sevenz_rust2::Password, src: &mut R, seen: &mut [bool]) {
+    // One thread: the child process may not start any.
+    let dec = sevenz_rust2::BlockDecoder::new_with_memory_limit(1, SEVENZ_MEMORY_KB, b, a, pw, src);
+    let first = a.stream_map.block_first_file_index.get(b).copied().unwrap_or(usize::MAX);
+    let end = first.saturating_add(dec.entry_count()).min(a.files.len());
+    if first >= end {
+        return;
+    }
+    let last = (first..end).rev().find(|&i| a.files[i].has_stream());
+    let mut next = first;
+    let mut flow = Flow::Next;
+    let res = dec.for_each_entries(&mut |file, data| {
+        let i = next;
+        next += 1;
+        flow = sevenz_entry(run, file, data, Some(i) == last);
+        Ok(flow == Flow::Next)
+    });
+    for s in &mut seen[first..end] {
+        *s = true;
+    }
+    if run.stopped {
+        return;
+    }
+    if let Err(e) = &res {
+        if run.r.notes.len() < 20 {
+            run.r.notes.push(format!("block {}: {}", b + 1, short(e)));
+        }
+        flow = Flow::Lost;
+    }
+    // Entries not reached: unreadable with the block, or without data after
+    // the last one that had some.
+    let status = match &res {
+        Err(e) if next == first && sevenz_encrypted(e) => EntryStatus::Encrypted,
+        Err(sevenz_rust2::Error::UnsupportedCompressionMethod(_) | sevenz_rust2::Error::Unsupported(_) | sevenz_rust2::Error::MaxMemLimited { .. }) if next == first => EntryStatus::Unsupported,
+        _ => EntryStatus::Broken,
+    };
+    for f in &a.files[next..end] {
+        if run.stopped {
+            return;
+        }
+        if flow == Flow::Lost || f.has_stream() {
+            if f.is_directory() || f.is_anti_item() {
+                continue;
+            }
+            if !run.o.header() {
+                run.limit("too many entries");
+                return;
+            }
+            let modified = if f.has_last_modified_date { nt_time(f.last_modified_date()) } else { None };
+            let e = run.entry(f.name(), modified, status);
+            run.push(e);
+        } else {
+            sevenz_entry(run, f, &mut std::io::empty(), true);
+        }
+    }
+}
+
+/// Takes out one 7z entry; `last` when no entry after it in its block has data.
+fn sevenz_entry(run: &mut Run<'_>, f: &sevenz_rust2::ArchiveEntry, data: &mut dyn Read, last: bool) -> Flow {
+    if !run.o.header() {
+        run.limit("too many entries");
+        return Flow::Done;
+    }
+    if f.is_directory() || f.is_anti_item() {
+        return if f.has_stream() { skip(run, data, last) } else { Flow::Next };
+    }
+    let modified = if f.has_last_modified_date { nt_time(f.last_modified_date()) } else { None };
+    let status = if f.size() > run.o.limits.max_entry { EntryStatus::TooLarge } else { EntryStatus::Ok };
+    let e = run.entry(f.name(), modified, status);
+    if status != EntryStatus::Ok {
+        run.push(e);
+        return skip(run, data, last);
+    }
+    if !run.write(e, data) {
+        return Flow::Done;
+    }
+    match run.r.entries.last().map(|e| e.status) {
+        Some(EntryStatus::Broken) => Flow::Lost,
+        Some(EntryStatus::TooLarge) => skip(run, data, last),
+        _ => Flow::Next,
+    }
+}
+
+/// Reads past the rest of an entry not taken out (a solid block goes on
+/// behind it), counting its bytes against the total; nothing to read when
+/// it is the block's last entry with data.
+fn skip(run: &mut Run<'_>, data: &mut dyn Read, last: bool) -> Flow {
+    if last {
+        return Flow::Done;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match data.read(&mut buf) {
+            Ok(0) => return Flow::Next,
+            Ok(k) => {
+                run.o.consume(k as u64);
+                if run.o.written >= run.o.limits.max_total {
+                    run.limit("too many bytes");
+                    return Flow::Done;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                if run.r.notes.len() < 20 {
+                    run.r.notes.push(short(&e));
+                }
+                return Flow::Lost;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,8 +806,8 @@ mod tests {
         let (r, d) = run("pdf", b"%PDF-1.4", Limits::ARCHIVE);
         assert_eq!(r.reason.as_deref(), Some("archive.unsupported"));
         let _ = std::fs::remove_dir_all(&d);
-        let (r, d) = run("7z", b"7z\xbc\xaf\x27\x1c\0\x04", Limits::ARCHIVE);
-        assert_eq!((r.format.as_str(), r.reason.as_deref()), ("7z", Some("archive.unsupported")));
+        let (r, d) = run("rar", b"Rar!\x1a\x07\x01\0", Limits::ARCHIVE);
+        assert_eq!((r.format.as_str(), r.reason.as_deref()), ("rar", Some("archive.unsupported")));
         let _ = std::fs::remove_dir_all(&d);
         // Corrupted bytes in every place: a report, never a panic.
         let z = zip_of(&[("a.txt", b"hello hello hello"), ("b/c.txt", b"more")]);
@@ -659,6 +887,188 @@ mod tests {
         let (r, d) = run("padded", &gz, Limits::ARCHIVE);
         assert_eq!((r.entries[0].size, r.outcome), (12, Outcome::Ok), "{r:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    use crate::testdata::{sevenz_content_encrypted, sevenz_header_encrypted, sevenz_of};
+
+    fn out_files(d: &std::path::Path) -> Vec<String> {
+        let mut files: Vec<_> = std::fs::read_dir(d.join("out")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn sevenz_with_dirs_files_and_hostile_names() {
+        let files: &[(&str, &[u8])] = &[
+            ("docs/", b""),
+            ("docs/a.pdf", b"%PDF-1.4 x"),
+            ("docs/empty.txt", b""),
+            ("../../etc/passwd", b"root"),
+            ("/abs/b.txt", b"b"),
+            ("C:\\win\\evil.txt", b"evil"),
+            ("docs/A.pdf", b"%PDF-1.4 y"),
+            ("noext", b"\x89PNG\r\n\x1a\nxx"),
+        ];
+        for solid in [false, true] {
+            let (r, d) = run(&format!("7z-{solid}"), &sevenz_of(files, solid), Limits::ARCHIVE);
+            assert_eq!((r.format.as_str(), r.outcome, r.reason.as_deref()), ("7z", Outcome::Ok, None), "{r:?}");
+            let mut got: Vec<_> = r.entries.iter().map(|e| (e.path.as_str(), e.name.as_str(), e.media_type.as_str(), e.size, e.status)).collect();
+            got.sort_by_key(|g| g.0);
+            assert_eq!(
+                got,
+                [
+                    ("../../etc/passwd", "_/_/etc/passwd", "application/octet-stream", 4, EntryStatus::Ok),
+                    ("/abs/b.txt", "abs/b.txt", "text/plain", 1, EntryStatus::Ok),
+                    ("C:\\win\\evil.txt", "win/evil.txt", "text/plain", 4, EntryStatus::Ok),
+                    ("docs/A.pdf", "docs/A (2).pdf", "application/pdf", 10, EntryStatus::Ok),
+                    ("docs/a.pdf", "docs/a.pdf", "application/pdf", 10, EntryStatus::Ok),
+                    ("docs/empty.txt", "docs/empty.txt", "text/plain", 0, EntryStatus::Ok),
+                    ("noext", "noext", "image/png", 10, EntryStatus::Ok),
+                ],
+                "solid {solid}"
+            );
+            assert_eq!(r.bytes, 10 + 4 + 1 + 4 + 10 + 10, "solid {solid}");
+            // Each file under its running number, with what the archive holds.
+            assert_eq!(out_files(&d), (1..=7).map(|i| format!("e-{i:06}")).collect::<Vec<_>>());
+            for e in &r.entries {
+                let want = files.iter().find(|(n, _)| *n == e.path).unwrap().1;
+                assert_eq!(std::fs::read(d.join("out").join(e.file.as_ref().unwrap())).unwrap(), want, "{}", e.path);
+            }
+            assert!(!d.join("etc").exists() && !d.join("out").join("docs").exists() && !std::path::Path::new("/abs/b.txt").exists());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn sevenz_empty_and_nested() {
+        // Directories only: a valid archive without files.
+        let (r, d) = run("7z-dirs", &sevenz_of(&[("a/", b""), ("a/b/", b"")], false), Limits::ARCHIVE);
+        assert_eq!((r.outcome, r.entries.len()), (Outcome::Empty, 0), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        // One empty file: taken out with no bytes.
+        let (r, d) = run("7z-empty", &sevenz_of(&[("e.txt", b"")], false), Limits::ARCHIVE);
+        assert_eq!((r.outcome, r.files(), r.entries[0].size), (Outcome::Ok, 1, 0), "{r:?}");
+        assert_eq!(r.entries[0].sha256.as_deref(), Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        let _ = std::fs::remove_dir_all(&d);
+        // A ZIP in a 7z and a 7z in a ZIP are parts like any other, typed
+        // for the next level (also a 7z without a telling name).
+        let inner_zip = zip_of(&[("x.txt", b"x")]);
+        let inner_7z = sevenz_of(&[("y.txt", b"y")], false);
+        let (r, d) = run("7z-nested", &sevenz_of(&[("in.zip", &inner_zip), ("in.7z", &inner_7z), ("blob", &inner_7z)], true), Limits::ARCHIVE);
+        let types: Vec<_> = r.entries.iter().map(|e| (e.name.as_str(), e.media_type.as_str())).collect();
+        assert_eq!(types, [("in.zip", "application/zip"), ("in.7z", "application/x-7z-compressed"), ("blob", "application/x-7z-compressed")], "{r:?}");
+        let inner = d.join("out").join(r.entries[1].file.as_ref().unwrap());
+        let o2 = d.join("out2");
+        std::fs::create_dir_all(&o2).unwrap();
+        let r2 = extract(&inner, &o2, Limits::ARCHIVE);
+        assert_eq!((r2.format.as_str(), r2.outcome, r2.entries[0].name.as_str()), ("7z", Outcome::Ok, "y.txt"), "{r2:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        let (r, d) = run("zip-7z", &zip_of(&[("in.7z", &inner_7z)]), Limits::ARCHIVE);
+        assert_eq!(r.entries[0].media_type, "application/x-7z-compressed", "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sevenz_magic_is_checked() {
+        // Whatever the name or media type said: content that is not a 7z
+        // is a format not supported.
+        let (r, d) = run("7z-pdf", b"%PDF-1.4 not a 7z", Limits::ARCHIVE);
+        assert_eq!((r.outcome, r.reason.as_deref()), (Outcome::Skipped, Some("archive.unsupported")), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        let mut z = sevenz_of(&[("a.txt", b"a")], false);
+        z[5] ^= 0xff;
+        let (r, d) = run("7z-magic", &z, Limits::ARCHIVE);
+        assert_eq!((r.outcome, r.reason.as_deref()), (Outcome::Skipped, Some("archive.unsupported")), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        // The magic, then nothing readable: broken.
+        let (r, d) = run("7z-cut", b"7z\xbc\xaf\x27\x1c\0\x04", Limits::ARCHIVE);
+        assert_eq!((r.format.as_str(), r.outcome, r.reason.as_deref()), ("7z", Outcome::Failed, Some("archive.broken")), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn encrypted_sevenz_is_refused_whole() {
+        let (r, d) = run("7z-enc", &sevenz_content_encrypted(), Limits::ARCHIVE);
+        assert_eq!((r.format.as_str(), r.outcome, r.reason.as_deref()), ("7z", Outcome::Skipped, Some("archive.encrypted")), "{r:?}");
+        assert_eq!(r.entries.iter().map(|e| (e.name.as_str(), e.status)).collect::<Vec<_>>(), [("secret.txt", EntryStatus::Encrypted)]);
+        assert_eq!((r.files(), r.bytes), (0, 0));
+        assert!(out_files(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+        let (r, d) = run("7z-henc", &sevenz_header_encrypted(), Limits::ARCHIVE);
+        assert_eq!((r.format.as_str(), r.outcome, r.reason.as_deref()), ("7z", Outcome::Skipped, Some("archive.encrypted")), "{r:?}");
+        assert!(r.entries.is_empty() && out_files(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sevenz_bombs_hit_the_limits() {
+        // 2 MiB of zeros pack to a few hundred bytes.
+        let zeros = vec![0u8; 2 << 20];
+        for solid in [false, true] {
+            // All together over the total: stopped while decoding.
+            let z = sevenz_of(&[("a.bin", &zeros), ("b.bin", &zeros), ("c.bin", &zeros)], solid);
+            assert!(z.len() < 20_000, "{}", z.len());
+            let lim = Limits { max_entries: 100, max_headers: 1000, max_total: 3 << 20, max_entry: 3 << 20 };
+            let (r, d) = run(&format!("7z-bomb-{solid}"), &z, lim);
+            assert_eq!((r.outcome, r.reason.as_deref()), (Outcome::Skipped, Some("archive.limit")), "{r:?}");
+            assert_eq!((r.files(), r.bytes), (1, 2 << 20));
+            assert_eq!(out_files(&d).len(), 1);
+            let _ = std::fs::remove_dir_all(&d);
+            // One entry over the entry limit is listed, not taken; the rest goes on.
+            let z = sevenz_of(&[("big.bin", &zeros), ("small.txt", b"ok")], solid);
+            let (r, d) = run(&format!("7z-big-{solid}"), &z, Limits { max_entry: 1 << 20, ..Limits::ARCHIVE });
+            assert_eq!(r.outcome, Outcome::Partial, "{r:?}");
+            assert_eq!(r.entries.iter().map(|e| (e.name.as_str(), e.status)).collect::<Vec<_>>(), [("big.bin", EntryStatus::TooLarge), ("small.txt", EntryStatus::Ok)]);
+            assert_eq!(std::fs::read(d.join("out/e-000001")).unwrap(), b"ok");
+            let _ = std::fs::remove_dir_all(&d);
+            // Too many files, too many entries.
+            let many: Vec<(String, Vec<u8>)> = (0..30).map(|i| (format!("f{i}.txt"), vec![b'x'])).collect();
+            let refs: Vec<(&str, &[u8])> = many.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+            let z = sevenz_of(&refs, solid);
+            let (r, d) = run(&format!("7z-many-{solid}"), &z, Limits { max_entries: 10, ..Limits::ARCHIVE });
+            assert_eq!((r.reason.as_deref(), r.files()), (Some("archive.limit"), 10), "{r:?}");
+            let _ = std::fs::remove_dir_all(&d);
+            let (r, d) = run(&format!("7z-headers-{solid}"), &z, Limits { max_headers: 20, ..Limits::ARCHIVE });
+            assert_eq!((r.reason.as_deref(), r.files()), (Some("archive.limit"), 0), "{r:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // In a solid block an entry too large is still decoded to reach the
+        // ones behind it: those bytes count, a bomb ends at the total.
+        let z = sevenz_of(&[("big.bin", &zeros), ("small.txt", b"ok")], true);
+        let (r, d) = run("7z-skipbomb", &z, Limits { max_entry: 1 << 20, max_total: 3 << 19, ..Limits::ARCHIVE });
+        assert_eq!((r.outcome, r.reason.as_deref(), r.files()), (Outcome::Skipped, Some("archive.limit"), 0), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broken_sevenz_is_a_report() {
+        // The first block damaged (the size in its LZMA2 chunk header): its
+        // entry is broken, the next block is read; the archive is partial.
+        let mut z = sevenz_of(&[("a.txt", b"hello hello hello"), ("b.txt", b"more data here")], false);
+        z[34] ^= 0x0f;
+        let (r, d) = run("7z-lost", &z, Limits::ARCHIVE);
+        assert_eq!(r.outcome, Outcome::Partial, "{r:?}");
+        assert_eq!(r.entries.iter().map(|e| (e.name.as_str(), e.status)).collect::<Vec<_>>(), [("a.txt", EntryStatus::Broken), ("b.txt", EntryStatus::Ok)]);
+        let _ = std::fs::remove_dir_all(&d);
+        // In a solid block, what follows a broken entry is broken too.
+        let mut z = sevenz_of(&[("a.txt", b"hello hello hello"), ("b.txt", b"more data here")], true);
+        z[34] ^= 0x0f;
+        let (r, d) = run("7z-lost-solid", &z, Limits::ARCHIVE);
+        assert_eq!((r.outcome, r.entries.len()), (Outcome::Partial, 2), "{r:?}");
+        let at = r.entries.iter().position(|e| e.status == EntryStatus::Broken).unwrap();
+        assert!(r.entries[at..].iter().all(|e| e.status == EntryStatus::Broken), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        // Corrupted bytes in every place: a report, never a panic.
+        for solid in [false, true] {
+            let z = sevenz_of(&[("a.txt", b"hello hello hello"), ("d/", b""), ("d/c.txt", b"more"), ("e", b"")], solid);
+            for i in (8..z.len()).step_by(3) {
+                let mut m = z.clone();
+                m[i] ^= 0x5a;
+                let (r, d) = run(&format!("7zf{solid}{i}"), &m, Limits::ARCHIVE);
+                assert!(r.files() <= 3, "{r:?}");
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
     }
 
     #[test]

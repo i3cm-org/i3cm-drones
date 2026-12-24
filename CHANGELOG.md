@@ -10,6 +10,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Unpacker: 7z.** Archives whose content starts with the 7z signature are unpacked like ZIPs
+  (pure-Rust reader `sevenz-rust2`, without its default features: LZMA, LZMA2, copy, and the
+  BCJ and delta filters). The media type `application/x-7z-compressed` alone is not believed: a
+  file without the signature is `skipped` (`archive.unsupported`). An encrypted 7z (content or
+  header) is `skipped` (`archive.encrypted`) as a whole, nothing of it is taken out. The limits
+  (files, headers, bytes per entry and in all, the tree's) count the bytes as they are decoded,
+  in solid blocks also those of entries not taken out; a decoder may take at most 256 MiB for
+  its dictionary, and it runs in one thread. An unreadable entry is `broken` (in a solid block
+  with the rest of the block), the next block is read. Inner 7z archives are parts like inner
+  ZIPs and are unpacked as the next level. RAR stays `archive.unsupported`.
 - **Cutting executor `--worker mail-cut`** in the job mode, for mail's `mail:cutJob` →
   `mail:cutMail` / `mail:failCut`: a mail the module could not read itself is read in a child
   process with limits (three times the original plus 256 MiB of memory, 10 minutes) and reported in

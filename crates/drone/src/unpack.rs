@@ -1419,12 +1419,20 @@ mod tests {
 
     /// The record `rec` for the archive `arc` with this content.
     fn archive(m: &Mock, rec: &str, arc: &str, content: &[u8]) {
+        archive_as(m, rec, arc, content, "application/zip");
+    }
+
+    fn archive_as(m: &Mock, rec: &str, arc: &str, content: &[u8], media_type: &str) {
         m.answer(&format!("GET /v1/objects/{rec}"), 200, &rec_body(rec, arc), false);
-        m.answer(&format!("GET /v1/objects/{arc}"), 200, &format!(r#"{{"id":"{arc}","content":{{"size":{},"mediaType":"application/zip","sha256":"{}"}}}}"#, content.len(), sha_hex(content)), false);
+        m.answer(&format!("GET /v1/objects/{arc}"), 200, &format!(r#"{{"id":"{arc}","content":{{"size":{},"mediaType":"{media_type}","sha256":"{}"}}}}"#, content.len(), sha_hex(content)), false);
         m.answer_bytes(&format!("GET /v1/objects/{arc}/content"), 200, content);
     }
 
     fn setup(content: &[u8]) -> (Mock, Client, UnpackConfig, std::path::PathBuf) {
+        setup_as(content, "application/zip")
+    }
+
+    fn setup_as(content: &[u8], media_type: &str) -> (Mock, Client, UnpackConfig, std::path::PathBuf) {
         let m = Mock::start();
         let mut c = Client::new(&m.base(), "tok");
         c.backoff = Duration::ZERO;
@@ -1435,7 +1443,7 @@ mod tests {
         // those of the queries set their own
         cfg.asks = std::sync::Arc::new(Asks::unsupported());
         m.answer("POST /v1/objects/batch", 200, r#"{"objects":[{"id":"arc","references":{}}],"missing":[]}"#, false);
-        archive(&m, "rec", "arc", content);
+        archive_as(&m, "rec", "arc", content, media_type);
         m.answer("POST /v1/modules/dms/ops/finishUnpack", 200, r#"{"id":"arc","tries":1}"#, false);
         let work = std::env::temp_dir().join(format!("i3cm-unpack-mode-{}-{}", std::process::id(), m.base().rsplit(':').next().unwrap()));
         std::fs::create_dir_all(&work).unwrap();
@@ -2466,6 +2474,41 @@ mod tests {
         assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.office"));
         assert!(m.bodies("POST /v1/modules/dms/ops/addParts").is_empty());
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn sevenz_is_unpacked_when_its_content_is_one() {
+        const SEVENZ: &str = "application/x-7z-compressed";
+        let z = i3cm_unpack::testdata::sevenz_of(&[("d/", b""), ("a.txt", b"a"), ("d/../b.txt", b"b")], true);
+        let (m, c, cfg, work) = setup_as(&z, SEVENZ);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","id":"p1"},{"path":"d/_/b.txt","id":"p2"}]}"#);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let adds = json_bodies(&m, "POST /v1/modules/dms/ops/addParts");
+        assert_eq!(adds[0]["parts"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect::<Vec<_>>(), ["a.txt", "d/_/b.txt"]);
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!((fin[0]["outcome"].as_str(), fin[0]["total"].as_u64()), (Some("ok"), Some(2)), "{fin:?}");
+        assert!(fin[0]["md"].as_str().unwrap().contains("(7z)"), "{fin:?}");
+        let _ = std::fs::remove_dir_all(&work);
+
+        // The media type says 7z, the content does not: not supported.
+        let (m, c, cfg, work) = setup_as(b"%PDF-1.4 not a 7z", SEVENZ);
+        assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+        assert_eq!(fin[0]["outcome"], "skipped");
+        assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.unsupported"), "{fin:?}");
+        assert!(m.bodies("POST /v1/modules/dms/ops/addParts").is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+
+        // Encrypted, content or header: refused whole, no parts.
+        for enc in [i3cm_unpack::testdata::sevenz_content_encrypted(), i3cm_unpack::testdata::sevenz_header_encrypted()] {
+            let (m, c, cfg, work) = setup_as(&enc, SEVENZ);
+            assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+            let fin = json_bodies(&m, "POST /v1/modules/dms/ops/finishUnpack");
+            assert_eq!(fin[0]["outcome"], "skipped");
+            assert!(fin[0]["note"].as_str().unwrap().starts_with("archive.encrypted"), "{fin:?}");
+            assert!(m.bodies("POST /v1/modules/dms/ops/addParts").is_empty());
+            let _ = std::fs::remove_dir_all(&work);
+        }
     }
 
     #[test]

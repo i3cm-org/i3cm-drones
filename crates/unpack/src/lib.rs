@@ -1,4 +1,4 @@
-//! i3cm-unpack: reads containers (TNEF, ZIP, tar, gzip) entry by entry,
+//! i3cm-unpack: reads containers (TNEF, ZIP, 7z, tar, gzip) entry by entry,
 //! within limits counted while reading.
 //!
 //! No path from a container ever reaches the file system: every entry is
@@ -109,7 +109,7 @@ pub enum Body {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
-    /// `zip`, `tar`, `tar.gz`, `gzip`, `tnef`, or what was recognised instead.
+    /// `zip`, `7z`, `tar`, `tar.gz`, `gzip`, `tnef`, or what was recognised instead.
     pub format: String,
     pub outcome: Outcome,
     /// Error id for `skipped`, `failed` and `partial` (`archive.limit`, …).

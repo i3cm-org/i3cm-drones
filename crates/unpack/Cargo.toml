@@ -1,6 +1,6 @@
 [package]
 name = "i3cm-unpack"
-description = "Reads containers (TNEF, ZIP, tar, gzip) entry by entry within limits"
+description = "Reads containers (TNEF, ZIP, 7z, tar, gzip) entry by entry within limits"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,9 +12,13 @@ encoding_rs = "0.8"
 flate2 = "1"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate", "deflate64"] }
+# 7z: LZMA, LZMA2, copy and the filters only; no AES (encrypted archives are refused).
+sevenz-rust2 = { version = "0.30", default-features = false }
 
 [features]
-testdata = []
+# Test archives for other crates; writing 7z needs the encoder.
+testdata = ["sevenz-rust2/compress"]
 
 [dev-dependencies]
 serde_json = "1"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }

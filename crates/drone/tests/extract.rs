@@ -62,6 +62,24 @@ fn a_bomb_ends_at_the_limit() {
 }
 
 #[test]
+fn sevenz_in_the_child() {
+    // The child may start no thread and has limited memory: a solid 7z is
+    // read all the same, and its bomb ends at the limit.
+    let d = dir("7z");
+    let zeros = vec![0u8; 8 << 20];
+    std::fs::write(d.join("in"), i3cm_unpack::testdata::sevenz_of(&[("../a.txt", b"a"), ("z1", &zeros), ("z2", &zeros), ("z3", &zeros)], true)).unwrap();
+    let lim = r#"{"max_entries":1000,"max_headers":10000,"max_total":12582912,"max_entry":536870912}"#;
+    let o = extract("archive", &d, lim, 60, 1 << 30);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((r["format"].as_str(), r["outcome"].as_str(), r["reason"].as_str()), (Some("7z"), Some("skipped"), Some("archive.limit")), "{r}");
+    assert_eq!(r["entries"][0]["name"], "_/a.txt");
+    let written: u64 = std::fs::read_dir(d.join("out")).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+    assert_eq!(written, 1 + (8 << 20));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn too_little_memory_ends_the_child_not_the_caller() {
     let d = dir("mem");
     // A TNEF is read into memory whole: 96 MiB against 64 MiB of address space.
