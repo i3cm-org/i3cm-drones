@@ -11,8 +11,8 @@ Both share these rules:
 * **Read-only towards the source, today.** The scan importer does not change the folder unless
   told to move files to a receipt folder; the IMAP importer opens folders with `EXAMINE` and
   fetches with `BODY.PEEK[]`, so no flag is set and nothing is moved or deleted. This describes
-  the current state; what an importer's account may do in the core is given by the module's
-  profile for it.
+  the current state, not a rule. (What the importer's account may do in the core is a separate
+  matter: the module's profile gives it.)
 * **A state file** (mode 600, written atomically through a temporary file with the extension
   `.tmp`) records what was handled. A lock file next to it keeps a second importer off the same
   state file: the state file's extension is replaced by `.lock` (`scan.json` → `scan.lock`), and

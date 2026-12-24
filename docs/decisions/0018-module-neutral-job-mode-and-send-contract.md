@@ -26,10 +26,10 @@ Note (2026-12-24): the "named filter of job objects" is described today as a nam
 on a part type. A module marks an object by attaching a part type for an open step (the mark is
 the order); an events condition (`@ns:needsX`, `--events-filter`) wakes the drone, a lock
 condition (`@ns:readyToX`, `--filter`) is polled and locked from; the module takes the part type
-off when the step is done (the acceptance). The job mode is in this sense a part-type mode; its
-flags keep their names. Today the module keeps the failure state and its counter itself and is
-told of failures through the fail operation (`--fail-op`); a failure state kept by the core is not
-built. See [../developer/drone-modes.md](../developer/drone-modes.md#job-mode).
+off (or removes the job object) when the step is done (the acceptance). The job mode
+(`--mode job`, the name it has today) is in this sense a part-type mode; its flags keep their
+names. Today the module keeps the failure state and its counter itself and is told of failures
+through the fail operation (`--fail-op`); a failure state kept by the core is not built. See [../developer/drone-modes.md](../developer/drone-modes.md#job-mode).
 
 ## Alternatives considered
 

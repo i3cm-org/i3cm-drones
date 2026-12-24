@@ -197,16 +197,16 @@ the core's objects.
 
 ## Job mode
 
-The job mode is, in today's name, a part-type mode: it serves any module that offers its
-operations and a named condition pair on a part type. The frame knows no module: conditions,
-worker and operations come from flags (see
+The job mode (`--mode job`, the name it has today) is a part-type mode: it serves any module that
+offers its operations and a named condition on its open steps, as a rule a condition pair on a
+part type. The frame knows no module: conditions, worker and operations come from flags (see
 [Configuration from the core](#configuration-from-the-core)). It runs one job at a time (the `smtp`
-executor runs lanes, see below). The flag `--mode job` and the word "job" in flags and settings
-stay as they are.
+executor runs lanes, see below). The word "job" in flags and settings stays as it is. A named
+condition is what the core's API and the flags call a filter.
 
 **Unfinished work, not a queue.** A module that takes something in marks the object: it attaches a
-part type for each step that is still open. That mark is the order. The module names a condition
-pair on the part type: an events condition (`@ns:needsX`, given with `--events-filter`) that wakes
+part type for each step that is still open. That mark is the order. The module names conditions
+on the part type, as a rule a pair: an events condition (`@ns:needsX`, given with `--events-filter`) that wakes
 the drone, and a lock condition (`@ns:readyToX`, given with `--filter`) that the drone polls and
 locks from; the lock condition may use `now()`, for example to wait after a `retry`, and then gives
 no events of its own. The drone works under the object's lock and delivers through the module's
@@ -214,6 +214,10 @@ operations. When the step is done, the module takes the part type off again: tha
 acceptance. The mail-cut and op executors work this way today (`mail:CutRecord`, the module's
 part type for `op`); mail-recheck works through the same kind of pair on `mail:Recheck`, and the
 worker component for mail's archive PDFs through `mail:needsArchivePdf` and `mail:readyToArchive`.
+There the order is an object of its own (`mail:Recheck`, `mail:ArchiveTask`) that the module
+removes when the step is accepted. The `smtp` and `tnef` executors are found the same way through
+the conditions their module names (for mail's sends `@mail:readyToSend` and `@mail:needsSend`).
+The frame does not need a pair: without `--events-filter` the lock condition also wakes the drone.
 Steps run one after another (the next step's condition needs the result of the one before, or the
 step before attaches the next part type) or side by side (several part types, each with its own
 condition and lock): each step is a drone line of its own; the frame needs nothing more for it.
@@ -224,9 +228,10 @@ type or beside it; `--attempts-attr` and `--max-attempts` let the drone read tha
 report a `retry` at the limit as `failed`. A failure state kept by the core is not built yet.
 
 **What the drone may write is given by the module's profile.** Its account gets the profile the
-module offers for the drone account; today the profiles of the modules served here give `write` on
-the part type alone, so that the drone can lock. With them the drone writes no attributes, parts
-or content of the object itself; what the module stores, it stores in its own operation.
+module offers for the drone account. For the op and mail-cut executors that profile gives, as the
+only right to write, `write` on the part type, so that the drone can lock; the drone writes no
+attributes, parts or content of the object itself, and what the module stores, it stores in its
+own operation.
 
 **Executors.** The frame finds, locks, reads the input operation and reports through the done or
 fail operation; what turns an input into the body of the done operation is an executor, a plug-in

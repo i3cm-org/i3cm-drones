@@ -12,8 +12,13 @@ All notable changes to this project are documented here. The format follows
   developer docs and ADR 0018 (dated note) describe the job mode's work as a named condition pair
   on a part type: an events condition (`@ns:needsX`, `--events-filter`) that wakes the drone and a
   lock condition (`@ns:readyToX`, `--filter`) that is polled; the module's attached part type is
-  the order, taking it off is the acceptance. Failure counting in the module and `--fail-op` are
-  described as today's state. Flags and settings are unchanged.
+  the order, taking it off (or removing the job object) is the acceptance. Failure counting in the
+  module and `--fail-op` are described as today's state. Flags and settings are unchanged.
+- **Docs: frozen objects and built-in executors corrected.** The architecture page, ADR 0016's
+  note and `--work-on-frozen` now say that today a frozen document gets its texts and images like
+  any other and the unpacker unpacks frozen archives; only the TNEF executor leaves them, and
+  `--work-on-frozen` acts on TNEF only. The job mode's built-in executors are listed in full
+  (`smtp`, `tnef`, `mail-cut`, `mail-recheck`, `op`).
 - **Docs: prohibitions as today's state.** ADRs 0007, 0016 and 0017 (dated notes), the README,
   architecture, importer and drone-mode docs describe what importers and drones do not do (change
   the IMAP source, do more than send and report, work on frozen objects) as the current state;

@@ -35,7 +35,7 @@ status, attempts) from the account's free settings (see
 | `--objects ID,ID` | — | core mode: work on these objects only (locked by id), then end; `--filter` is then only shown |
 | `--mode job\|unpack` | core or files | any other value silently means core (or files) mode; see [../developer/drone-modes.md](../developer/drone-modes.md) |
 | `--events-filter @ns:name` | `--filter` | job and unpack mode: the filter whose events wake the drone |
-| `--work-on-frozen` | off (or `workOnFrozen` in the drone's settings) | images, archive parts and TNEF parts go to frozen objects as to any other; only for a module that makes objects of their own for them |
+| `--work-on-frozen` | off (or `workOnFrozen` in the drone's settings) | TNEF parts go to frozen objects as to any other; only for a module that makes objects of their own for them; no effect in the core and unpack modes |
 
 ### Workers of the ladder
 
@@ -65,7 +65,7 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 
 ### Job mode
 
-The job mode is the part-type mode: `--filter` names the lock condition (`@ns:readyToX`) on the
+The job mode (`--mode job`, the name it has today) is a part-type mode: `--filter` names the lock condition (`@ns:readyToX`) on the
 part type a module attaches for an open step, `--events-filter` the events condition
 (`@ns:needsX`) that wakes the drone; see
 [../developer/drone-modes.md](../developer/drone-modes.md#job-mode).
