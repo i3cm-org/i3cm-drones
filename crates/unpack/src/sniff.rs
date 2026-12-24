@@ -91,7 +91,9 @@ pub fn by_content(head: &[u8]) -> Option<&'static str> {
 }
 
 /// Whether `head` starts with a tar header: a block whose checksum holds
-/// (v7, GNU, ustar and pax alike), not all zero.
+/// (v7, GNU, ustar and pax alike), not all zero. The signed sum of old
+/// writers is accepted here, but the tar reader takes only the unsigned
+/// one: such an archive is sniffed as tar and then ends as damaged.
 pub fn is_tar(head: &[u8]) -> bool {
     let Some(b) = head.get(..512) else { return false };
     if b.iter().all(|&x| x == 0) {
@@ -148,6 +150,10 @@ mod tests {
             bad[0] ^= 1;
             assert_eq!(by_content(&bad), None);
         }
+        // a text block with octal digits where the checksum stands, but the wrong sum
+        let mut text = vec![b'a'; 512];
+        text[148..156].copy_from_slice(b"0001234\0");
+        assert!(!is_tar(&text));
         assert!(is_empty_tar(&[0u8; 1024]) && !is_empty_tar(&[0u8; 512]) && !is_tar(&[0u8; 512]));
         assert_eq!(media_type(Some("Application/PDF; name=x"), "a.bin", b""), "application/pdf");
         assert_eq!(media_type(Some("application/octet-stream"), "a.bin", b"\x89PNG\r\n\x1a\n"), "image/png");

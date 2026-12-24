@@ -688,14 +688,16 @@ fn precheck(client: &Client, cfg: &PartConfig, a: &Archive, dir: &Path) -> Resul
 fn exceeded(r: &Report, pf: &i3cm_unpack::PackageFailure, lim: &PackageLimits, size: u64) -> String {
     let ex = lim.extraction(size);
     let has = |s: &str| pf.detail.iter().any(|n| n.contains(s));
+    let bytes = |b: u64| if b < 1 << 20 { format!("{b} bytes") } else { format!("{} MiB", b >> 20) };
+    let n_of = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let what = if r.entries.iter().any(|e| e.status == EntryStatus::TooLarge) || has("packed file is too large") || has("file size limit") {
-        format!("a file is larger than {} MiB (one file at most)", ex.max_entry >> 20)
+        format!("a file is larger than {} (one file at most)", bytes(ex.max_entry))
     } else if has("too many files") {
-        format!("more than {} files", ex.max_entries)
+        format!("more than {}", n_of(ex.max_entries, "file", "files"))
     } else if has("too many entries") {
-        format!("more than {} entries (files, folders and links)", ex.max_headers)
+        format!("more than {} (files, folders and links)", n_of(ex.max_headers, "entry", "entries"))
     } else if has("too many bytes") {
-        format!("more than {} MiB unpacked (the disk limit of {} MiB less the archive)", ex.max_total >> 20, lim.disk >> 20)
+        format!("more than {} unpacked (the disk limit of {} less the archive)", bytes(ex.max_total), bytes(lim.disk))
     } else if has("ran out of time") || has("CPU time") {
         format!("the reading needs more than {} s of CPU time", lim.cpu.as_secs())
     } else {
@@ -749,6 +751,10 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
     }
     let a = Archive { id: id.clone(), hash: job.hash.clone() };
     let r = precheck(client, cfg, &a, dir)?;
+    if !r.notes.is_empty() {
+        let n: Vec<String> = r.notes.iter().take(20).map(|x| redact(x)).collect();
+        eprintln!("unpack: {id}: read with notes: {}", n.join("; "));
+    }
     let out = dir.join("out");
     let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
     let mut ids = BTreeMap::new();
@@ -1217,8 +1223,7 @@ mod tests {
         // more files than the operator allows
         let k = fails_final(&two(), "archive.too_large", |c| c.limits.files = 1);
         let msg = k["message"].as_str().unwrap();
-        assert!(msg.contains("too large for this unpacker: more than 1 files"), "{k}");
-        assert!(!msg.contains("MiB") && !msg.contains("CPU"), "only the limit exceeded: {msg}");
+        assert_eq!(msg, "archive.too_large: too large for this unpacker: more than 1 file");
     }
 
     #[test]
@@ -1244,8 +1249,7 @@ mod tests {
         fails_final(&big, "archive.too_large", |c| c.limits.disk = big.len() as u64 + 100);
         // one file larger than the operator allows
         let k = fails_final(&big, "archive.too_large", |c| c.limits.max_entry = 1000);
-        let msg = k["message"].as_str().unwrap();
-        assert!(msg.contains("one file at most") && !msg.contains("files,"), "{msg}");
+        assert_eq!(k["message"], "archive.too_large: too large for this unpacker: a file is larger than 1000 bytes (one file at most)");
     }
 
     #[test]
@@ -1262,6 +1266,21 @@ mod tests {
         // the child's abort on its address space, as Rust prints it
         assert!(crate::container::out_of_memory("memory allocation of 4294967296 bytes failed\n"));
         assert!(!crate::container::out_of_memory("thread 'main' panicked"));
+    }
+
+    #[test]
+    fn the_message_names_only_the_limit_exceeded() {
+        let lim = PackageLimits { disk: 10 << 30, files: 3000, ..PackageLimits::default() };
+        let msg = |note: &str| {
+            let r = Report::skipped("zip", "archive.limit", note);
+            exceeded(&r, &r.package_failure().unwrap(), &lim, 1 << 30)
+        };
+        assert_eq!(msg("too many files; 3000 files taken out"), "too large for this unpacker: more than 3000 files");
+        assert_eq!(msg("too many entries; 10 files taken out"), "too large for this unpacker: more than 12000 entries (files, folders and links)");
+        assert_eq!(msg("too many bytes; 2 files taken out"), "too large for this unpacker: more than 9216 MiB unpacked (the disk limit of 10240 MiB less the archive)");
+        assert_eq!(msg("the extraction ran out of CPU time"), format!("too large for this unpacker: the reading needs more than {} s of CPU time", lim.cpu.as_secs()));
+        assert_eq!(msg("an entry exceeded the file size limit"), "too large for this unpacker: a file is larger than 8192 MiB (one file at most)");
+        assert_eq!(msg("something else"), "too large for this unpacker: a limit of the package was reached");
     }
 
     #[test]

@@ -43,7 +43,7 @@ pub fn extract(input: &Path, out: &Path, limits: Limits) -> Report {
         Some("application/vnd.rar") => Report::skipped("rar", "archive.unsupported", "RAR is not unpacked"),
         Some(other) => Report::skipped("other", "archive.unsupported", format!("the content is {other}, not an archive")),
         None if sniff::is_empty_tar(head) && File::open(input).is_ok_and(only_zero_blocks) => match File::open(input) {
-            Ok(f) => tar(BufReader::new(f), "tar", out, limits),
+            Ok(f) => zero_tar(tar(BufReader::new(f), "tar", out, limits)),
             Err(e) => Report::failed("tar", "unpack.read", format!("input not readable: {e}")),
         },
         None if head.starts_with(b"BZh") || head.starts_with(b"\xfd7zXZ\0") => Report::skipped("compressed", "archive.unsupported", "bzip2 and xz are not unpacked"),
@@ -353,6 +353,12 @@ impl<R: std::io::BufRead + std::io::Seek> Read for Members<R> {
     }
 }
 
+/// A report of an input read as an empty tar says so.
+fn zero_tar(mut r: Report) -> Report {
+    r.notes.push("only zero blocks, read as an empty tar".into());
+    r
+}
+
 /// An empty tar: zero blocks only (the end of the archive and its padding
 /// to a record), at most 1 MiB. Larger runs of zeros are a file of zeros.
 fn only_zero_blocks<R: Read>(r: R) -> bool {
@@ -384,8 +390,10 @@ fn gzip(input: &Path, out: &Path, limits: Limits) -> Report {
         Ok(k) => k,
         Err(e) => return Report::failed("gzip", "archive.broken", format!("not readable gzip: {e}")),
     };
-    if sniff::is_tar(&head[..k]) || (sniff::is_empty_tar(&head[..k]) && open().is_ok_and(only_zero_blocks)) {
+    let zeros = !sniff::is_tar(&head[..k]) && sniff::is_empty_tar(&head[..k]) && open().is_ok_and(only_zero_blocks);
+    if sniff::is_tar(&head[..k]) || zeros {
         return match open() {
+            Ok(d) if zeros => zero_tar(tar(d, "tar.gz", out, limits)),
             Ok(d) => tar(d, "tar.gz", out, limits),
             Err(e) => Report::failed("tar.gz", "unpack.read", format!("input not readable: {e}")),
         };
@@ -834,35 +842,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(data).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn one_file_tar(mut h: tar::Header) -> Vec<u8> {
+        h.set_path("a.txt").unwrap();
+        h.set_size(2);
+        h.set_mode(0o644);
+        h.set_cksum();
+        let mut b = tar::Builder::new(Vec::new());
+        b.append(&h, &b"hi"[..]).unwrap();
+        b.into_inner().unwrap()
+    }
+
     #[test]
     fn tar_by_its_checksum_and_empty_tars() {
-        // v7 (no magic) and GNU headers
-        for (name, mut h) in [("v7", tar::Header::new_old()), ("gnu", tar::Header::new_gnu())] {
-            h.set_path("a.txt").unwrap();
-            h.set_size(2);
-            h.set_mode(0o644);
-            h.set_cksum();
-            let mut b = tar::Builder::new(Vec::new());
-            b.append(&h, &b"hi"[..]).unwrap();
-            let t = b.into_inner().unwrap();
-            let (r, d) = run(name, &t, Limits::ARCHIVE);
-            assert_eq!((r.format.as_str(), r.outcome, r.files()), ("tar", Outcome::Ok, 1), "{name}: {r:?}");
+        // v7 (no magic) and GNU headers, plain and inside gzip
+        for (name, h) in [("v7", tar::Header::new_old()), ("gnu", tar::Header::new_gnu())] {
+            let t = one_file_tar(h);
+            for (fmt, data) in [("tar", t.clone()), ("tar.gz", gz(&t))] {
+                let (r, d) = run(&format!("{name}-{fmt}"), &data, Limits::ARCHIVE);
+                assert_eq!((r.format.as_str(), r.outcome, r.files()), (fmt, Outcome::Ok, 1), "{name} {fmt}: {r:?}");
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+        // a pax header and a GNU long name start the archive
+        let mut b = tar::Builder::new(Vec::new());
+        let rec = b"13 comment=x\n";
+        let mut x = tar::Header::new_ustar();
+        x.set_entry_type(tar::EntryType::XHeader);
+        x.set_path("PaxHeader/p.txt").unwrap();
+        x.set_size(rec.len() as u64);
+        x.set_cksum();
+        b.append(&x, &rec[..]).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_size(2);
+        h.set_cksum();
+        b.append_data(&mut h, "p.txt", &b"hi"[..]).unwrap();
+        let long = format!("{}/l.txt", "d".repeat(120));
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2);
+        h.set_cksum();
+        b.append_data(&mut h, &long, &b"hi"[..]).unwrap();
+        let t = b.into_inner().unwrap();
+        let (r, d) = run("pax", &t, Limits::ARCHIVE);
+        assert_eq!((r.format.as_str(), r.files()), ("tar", 2), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2);
+        h.set_cksum();
+        b.append_data(&mut h, &long, &b"hi"[..]).unwrap();
+        let t = b.into_inner().unwrap();
+        assert!(t[156] == b'L', "starts with a GNU LongLink");
+        let (r, d) = run("longlink", &t, Limits::ARCHIVE);
+        assert_eq!((r.format.as_str(), r.files()), ("tar", 1), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        // zeros only: an empty tar from 1 KiB to 1 MiB, with a note
+        for n in [1024usize, 10240, 1 << 20] {
+            for (fmt, data) in [("tar", vec![0u8; n]), ("tar.gz", gz(&vec![0u8; n]))] {
+                let (r, d) = run(&format!("zeros{n}{fmt}"), &data, Limits::ARCHIVE);
+                assert_eq!((r.format.as_str(), r.outcome, r.entries.len()), (fmt, Outcome::Empty, 0), "{n} {fmt}: {r:?}");
+                assert!(r.notes.iter().any(|x| x == "only zero blocks, read as an empty tar"), "{r:?}");
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+        // zeros that are no tar: one block, an odd length, more than 1 MiB
+        for n in [512usize, 1025, (1 << 20) + 512] {
+            let (r, d) = run(&format!("zeros{n}"), &vec![0u8; n], Limits::ARCHIVE);
+            assert_eq!(r.reason.as_deref(), Some("archive.unsupported"), "{n}");
             let _ = std::fs::remove_dir_all(&d);
         }
-        // an empty tar (as GNU tar writes it: one record of zeros), plain and gzipped
-        let empty = tar::Builder::new(Vec::new()).into_inner().unwrap();
-        let empty = if empty.len() < 1024 { vec![0u8; 10240] } else { empty };
-        let (r, d) = run("emptytar", &empty, Limits::ARCHIVE);
-        assert_eq!((r.format.as_str(), r.outcome, r.entries.len()), ("tar", Outcome::Empty, 0), "{r:?}");
-        let _ = std::fs::remove_dir_all(&d);
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(&vec![0u8; 10240]).unwrap();
-        let (r, d) = run("emptytgz", &gz.finish().unwrap(), Limits::ARCHIVE);
-        assert_eq!((r.format.as_str(), r.outcome, r.entries.len()), ("tar.gz", Outcome::Empty, 0), "{r:?}");
-        let _ = std::fs::remove_dir_all(&d);
-        // zeros that are no tar: a single zero block, or more than a tar pads
-        let (r, d) = run("zero512", &[0u8; 512], Limits::ARCHIVE);
-        assert_eq!(r.reason.as_deref(), Some("archive.unsupported"));
+        // gzipped, more than 1 MiB of zeros is one file (here over its limit)
+        let (r, d) = run("zerosgz", &gz(&vec![0u8; (1 << 20) + 512]), Limits { max_entry: 1 << 20, ..Limits::ARCHIVE });
+        assert_eq!((r.format.as_str(), r.reason.as_deref()), ("gzip", Some("archive.limit")));
         let _ = std::fs::remove_dir_all(&d);
     }
 
