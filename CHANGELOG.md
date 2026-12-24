@@ -23,8 +23,8 @@ All notable changes to this project are documented here. The format follows
   `unpackGroupMiB` bytes; each group is first a query, and only files answered `needsUpload` are
   uploaded, so parts of an earlier attempt are never sent again. Tickets no operation took are
   given back (`POST /v1/tickets/release`). `dms.duplicate_part` (the whole call refused): the
-  named parts are taken with their ids, a note `part.kept_other_bytes` each in the finish, the rest
-  is sent again. `finishUnpack` takes `ok` (with the table of contents) or `empty`, links go as
+  named parts are taken with their ids and the rest is sent again; on a query each also gets a
+  note `part.kept_other_bytes` in the finish. `finishUnpack` takes `ok` (with the table of contents) or `empty`, links go as
   notes `link.skipped`, beyond 100 notes one `link.skipped.more` with a `count`. A work type
   without content gets one `finishUnpack`, which dms answers `done: "no_content"`. After the first
   call to dms only passing failures can come; they go to the kernel without `final`, which counts
@@ -38,6 +38,9 @@ All notable changes to this project are documented here. The format follows
   file and are unpacked as their own archives later. The drone clears old `unpack-*` work
   directories at its start; its own trouble before the first call to dms lets the archive rest,
   longer each time.
+- The contract `part` needs dms 0.7.0-alpha.1 or later: an older pre-release refuses the note
+  `link.skipped.more` with its `count`. A full staging space three times in a row for one archive
+  is reported to the kernel without `final` (`upload.staging_full`).
 - **Upgrade order:** the manifest now proposes `unpackContract: "part"` for the `unpack` kind.
   Upgrade dms to 0.7.0 first, pause the unpacker while `dms:upgradeStock` runs, then let it take
   the new configuration. Against dms 0.6 set `unpackContract: "record"` and the filter
@@ -53,7 +56,9 @@ All notable changes to this project are documented here. The format follows
   `archive.unsupported`, `archive.document`) for callers that store all or nothing, with a summary
   of fixed text and the report's notes apart (`detail`); the outcomes `partial` and `skipped` stay
   for the `record` contract. `Limits::documents_as_archives` unpacks documents and programs in
-  ZIP form instead of skipping them.
+  ZIP form instead of skipping them. Cleaned paths cut at their length limit never end in a `.`
+  or `..` segment any more (or an empty name: `_`); this also changes names of the `record`
+  contract and of TNEF parts whose cut ended so.
 - Manifest: the `unpack` kind suggests `droneConfig` for the contract `part` (filter
   `dms:unpack`) and a data volume of 60 GiB.
 

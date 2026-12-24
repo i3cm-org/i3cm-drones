@@ -130,7 +130,7 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 |---|---|---|
 | `--parts-op ns:op` | `dms:addParts` | the operation that takes a group of parts |
 | `--batch N` | 50 | parts per call, 1 to 50 |
-| `--unpack-contract part\|record` | setting `unpackContract`, else `record` | `part`: dms 0.7.0 and later (the work type `dms:UnpackPending` at the archive, default filter `@dms:unpack`, failures to the kernel, kernel 0.13.0 or later); `record`: dms 0.5 and 0.6 (unpacking records, default filter `@dms:needsUnpack`) |
+| `--unpack-contract part\|record` | setting `unpackContract`, else `record` | `part`: dms 0.7.0-alpha.1 or later (the work type `dms:UnpackPending` at the archive, default filter `@dms:unpack`, failures to the kernel, kernel 0.13.0 or later); `record`: dms 0.5 and 0.6 (unpacking records, default filter `@dms:needsUnpack`) |
 | `--unpack-disk-gib N` | setting `unpackDiskGiB`, else 50 | `part` only: bytes in the work directory per package (the archive and what it unpacks to), 1 to 65536 |
 | `--unpack-files N` | setting `unpackFiles`, else 100000 | `part` only: files per package, 1 to 10000000 |
 | `--unpack-memory-mib N` | setting `unpackMemoryMiB`, else 4096 | `part` only: address space of the reading child (the virtual memory it may map, not what it uses), 256 to 1048576 |

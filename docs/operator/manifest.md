@@ -56,7 +56,7 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `docling` | S | docling (L) | 1024 | 600 | `dms:renderer` | filters `dms:needsMdDocling`, `dms:needsMdDoclingAfter`, `dms:needsMdDoclingBacklog` |
 | `convert` | S | soffice (L) | 1024 | 300 | `dms:renderer` | filter `dms:needsMdConvert` |
 | `text` | M | none | 512 | 60 | `dms:renderer` | filter `dms:needsMdText` |
-| `unpack` | L | none | 61440 | 120 | `dms:unpacker` | filter `dms:unpack`; settings `mode: unpack`, `unpackContract: part` (dms 0.7.0 and later) |
+| `unpack` | L | none | 61440 | 120 | `dms:unpacker` | filter `dms:unpack`; settings `mode: unpack`, `unpackContract: part` (dms 0.7.0-alpha.1 or later) |
 | `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
 | `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiver` | filter `mail:readyToArchive`; settings for mail's archive tasks |
@@ -65,7 +65,7 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `mail-recheck` | L | none | 4096 | 120 | `mail:cutter` | filter `mail:readyToRecheck`; events `mail:needsRecheck`; ops `mail:recheckJob` / `mail:recheckMail` / `mail:failRecheck`; reads only; the module counts the tries |
 
 The `unpack` drone reads every archive in a child process. With the contract `part` (the
-manifest's suggestion, for dms 0.7.0 and later) the operator sets the limits per package
+manifest's suggestion, for dms 0.7.0-alpha.1 or later) the operator sets the limits per package
 (`unpackDiskGiB` 50, `unpackFiles` 100000, `unpackMemoryMiB` 4096, `unpackCpuMinutes` 60,
 `unpackMaxEntryGiB` 8, `unpackGroupMiB` 2048 by default, see [configuration.md](configuration.md#unpack-mode)): the data volume of 60 GiB holds
 the default disk limit of 50 GiB; `unpackMemoryMiB` limits the

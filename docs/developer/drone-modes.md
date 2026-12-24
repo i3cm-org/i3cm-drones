@@ -940,7 +940,9 @@ so that it is empty; for files left there, a clerk clears the archive with `dms:
 
 ### Contract `part` (dms 0.7.0 and later)
 
-`--unpack-contract part`: the state of the unpacking lies at the archive. dms attaches the work
+`--unpack-contract part` (dms 0.7.0-alpha.1 or later: the `count` of the note
+`link.skipped.more` arrives with it, and an older pre-release refuses that note): the state of
+the unpacking lies at the archive. dms attaches the work
 type `dms:UnpackPending {sha256}` to an archive that is to be unpacked; the named filter
 `@dms:unpack` (default with this contract) hands out the archives themselves, locked through the
 work type: there is no record to read. A failed attempt goes to the kernel, which counts the
@@ -963,8 +965,11 @@ checks the whole package before it stores anything. Per archive, under its lock:
 1. **Read** `GET /v1/objects/{id}`: the `sha256` of the part type `dms:UnpackPending` must equal
    `content.sha256`; `sha256:<lowercase hex>` of it is the `contentHash` of every call. No work
    type (unpacked meanwhile, a filter that lags behind): nothing is sent, the archive rests for
-   10 minutes. A work type without content: one `finishUnpack` (`outcome: "empty"`), which dms
-   answers `done: "no_content"`, detaching the work type itself. A work type on other content
+   10 minutes. A work type without content: one `finishUnpack` (`outcome: "empty"`, no `md`), which
+   dms answers `done: "no_content"`, detaching the work type itself. While a failure is open dms
+   keeps the work type and answers otherwise (`dms.failure_open`): the archive rests; any other
+   answer is logged as unexpected and the archive is left alone for 24 hours. Content whose
+   `sha256` is malformed is a failure without `final` (`unpack.bad_work`). A work type on other content
    than the archive has: new content, handled as `dms.content_changed` below. A read refused
    (other than 404) is a failure without `final` (`unpack.read_refused`).
 2. **Pre-check** in the work directory, before any call to dms. The download stops at the disk
@@ -1002,8 +1007,10 @@ checks the whole package before it stores anything. Per archive, under its lock:
    mediaType}`); only the files answered `needsUpload` are uploaded and go in a second call with
    their tickets (`{ticket, mediaType, path, size, sha256}`). A part kept from an earlier attempt
    (`kept: true`) is never uploaded again. `dms.duplicate_part` refuses the whole call: the named
-   parts are taken as stored with their ids, each with a note `{code: "part.kept_other_bytes",
-   path, id}` in the finish and a warning in the log, and the rest is sent again. Tickets no
+   parts are taken as stored with their ids and the rest is sent again. On a query (a part with
+   other bytes dms keeps, such as a frozen one) each named path also gets a note `{code:
+   "part.kept_other_bytes", path, id}` in the finish and a warning in the log; on an upload (a
+   part of this run already there) only the warning. Tickets no
    operation took (a refusal, a kept part, an upload that failed in the group) are given back
    (`POST /v1/tickets/release`). `partsMore` repeats the call under a new key. An archive among
    the files is a part like any other file: dms gives it a work type of its own, and it is
@@ -1037,7 +1044,7 @@ Answers on either operation:
 | `409 dms.unpack_closed`, `409 dms.failure_open` | nothing more is sent; done; the archive rests for 10 minutes |
 | `409 lock.held` (another holder write-locks a whole above, an outer archive being written) | not counted: the lock is freed without a report, the archive rests until that lock expires (`params.expires`, 1 to 60 minutes) |
 | `lock.expired`, `lock.unknown`, a refresh refused | nothing is reported (the kernel counts an expired lock) |
-| `409 upload.staging_full`, `ticket.too_many` on an upload | not counted: tickets of the group given back, the lock freed, the archive rests 30 minutes |
+| `409 upload.staging_full`, `ticket.too_many` on an upload | not counted: tickets of the group given back, the lock freed, the archive rests 30 minutes; the third time in a row for the same archive it is reported without `final` (`upload.staging_full`) |
 | `422 dms.not_an_archive` | left alone; listed for 24 hours |
 | `422 dms.too_deep`, `422 dms.container_chain`, `413 upload.too_large` | a final failure to the kernel |
 | `403 rights.denied` | the drone stops (exit code 3): the account lacks the profile |
