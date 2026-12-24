@@ -55,7 +55,9 @@
 //!                   0.13.0 or later; default --fail-with module); the worker
 //!                   is a component (worker:/wasm:)
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min]
-//!                    [--smtp-connections 4] [--smtp-held 500])
+//!                    [--smtp-connections 4] [--smtp-held 500]; --send-contract order [--begin-op ns:beginAttempt]:
+//!                    the order contract (input op sendJob, done op recordAttempt, the kernel's fail
+//!                    after a retry; needs --fail-with kernel), default --send-contract mail)
 //!                   or tnef (mail's tnefJob / addTnefParts / failTnef: the parts of a winmail.dat)
 //!                   or op (--step-op ns:stepX --fail-op ns:failX, no input op: the module works
 //!                    in portions in its own step operation, called again while it answers
@@ -99,6 +101,8 @@ mod record;
 mod relative;
 mod runner;
 mod skip;
+mod sendorder;
+mod sentcopy;
 mod smtp;
 mod tools;
 mod unpack;
@@ -186,6 +190,11 @@ struct Args {
     fail_with: String,
     /// `--fail-type ns:Type`: the processing type of the kernel's `fail`.
     fail_type: String,
+    /// `--send-contract mail|order` (empty: the setting, else `mail`).
+    send_contract: String,
+    /// `--begin-op ns:op`: the order contract's begin operation (empty:
+    /// the setting, else `beginAttempt` of the input op's module).
+    begin_op: String,
     /// `--config-minutes N`: the drone's entry read again every N minutes
     /// (0: only to notice a pause); `None`: the setting, else 5.
     config_minutes: Option<u64>,
@@ -322,6 +331,8 @@ fn defaults() -> Args {
         work_on_frozen: false,
         max_mail_size: None,
         fail_with: String::new(),
+        send_contract: String::new(),
+        begin_op: String::new(),
         fail_type: String::new(),
         config_minutes: None,
     }
@@ -378,6 +389,8 @@ fn parse_argv(v: &[String]) -> Args {
             "--step-op" => a.step_op = val,
             "--fail-with" => a.fail_with = job::FailWith::parse(&val).map(|_| val.clone()).unwrap_or_else(|| die("--fail-with module|kernel")),
             "--fail-type" => a.fail_type = val,
+            "--send-contract" => a.send_contract = sendorder::Contract::parse(&val).map(|_| val.clone()).unwrap_or_else(|| die("--send-contract mail|order")),
+            "--begin-op" => a.begin_op = val,
             "--config-minutes" => a.config_minutes = Some(val.parse().ok().filter(|m| *m <= 1440).unwrap_or_else(|| die("--config-minutes N (0 to 1440)"))),
             "--done-status" => a.done_status = val,
             "--events-filter" => a.events_filter = val,
@@ -669,7 +682,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     if a.closed_ids.is_empty() {
         a.closed_ids = setting(cfg, "closedIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
-    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.step_op, "stepOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr"), (&mut a.fail_with, "failWith"), (&mut a.fail_type, "failType")] {
+    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.step_op, "stepOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr"), (&mut a.fail_with, "failWith"), (&mut a.fail_type, "failType"), (&mut a.send_contract, "sendContract"), (&mut a.begin_op, "beginOp")] {
         if field.is_empty() {
             *field = text(key);
         }
@@ -795,6 +808,29 @@ fn job_config(a: &Args) -> job::JobConfig {
     }
 }
 
+/// The send contract of the `smtp` executor: `None` for the earlier one
+/// (`sendJob` → the done op with a status), the order contract's
+/// operations otherwise. The order contract needs the kernel's failure path.
+fn send_ops(a: &Args, cfg: &job::JobConfig) -> Option<sendorder::Ops> {
+    let c = if a.send_contract.is_empty() { sendorder::Contract::Mail } else { sendorder::Contract::parse(&a.send_contract).unwrap_or_else(|| die(&format!("sendContract {:?}: mail or order", a.send_contract))) };
+    if c == sendorder::Contract::Mail {
+        return None;
+    }
+    if cfg.fail_with != job::FailWith::Kernel {
+        die("--send-contract order needs --fail-with kernel --fail-type ns:Type (failWith, failType): a failed attempt goes to the kernel, which counts");
+    }
+    let begin_op = if a.begin_op.is_empty() {
+        let (m, _) = job::split_op(&cfg.input_op);
+        if m.is_empty() {
+            die("--send-contract order needs --begin-op ns:op (or an --input-op ns:op whose module has beginAttempt)");
+        }
+        format!("{m}:beginAttempt")
+    } else {
+        a.begin_op.clone()
+    };
+    Some(sendorder::Ops { begin_op })
+}
+
 /// The job mode with the operations executor: the module's step operation is
 /// called in portions under the drone's lock until the step is done.
 fn op_mode(url: &str, a: &Args) -> ! {
@@ -885,8 +921,12 @@ fn job_mode(a: &Args) -> ! {
         }
         let sender = smtp::SmtpSender::new(&a.secrets, &a.out.join("journal"), a.smtp_plain_hosts.clone(), a.smtp_rate, a.smtp_rate_max, a.smtp_ca.as_deref()).unwrap_or_else(|e| die(&format!("smtp: {e}"))).with_connections(a.smtp_connections);
         cfg.worker = "smtp".into();
-        eprintln!("i3cm-drone: job mode, filter {}, smtp, ops {} / {} / {}", cfg.filter, cfg.input_op, cfg.done_op, cfg.fail_op);
-        let (done, failed, infra) = job::run_lanes(&client, &cfg, &sender, &work, deadline, &stop, a.smtp_held);
+        let order = send_ops(a, &cfg);
+        match &order {
+            Some(o) => eprintln!("i3cm-drone: job mode, filter {}, smtp, order contract: ops {} / {} / {}, failures to the kernel ({})", cfg.filter, cfg.input_op, o.begin_op, cfg.done_op, cfg.fail_type),
+            None => eprintln!("i3cm-drone: job mode, filter {}, smtp, ops {} / {} / {}", cfg.filter, cfg.input_op, cfg.done_op, cfg.fail_op),
+        }
+        let (done, failed, infra) = job::run_lanes(&client, &cfg, &sender, &work, deadline, &stop, a.smtp_held, order.as_ref());
         eprintln!("i3cm-drone: job mode done: {done} sent, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
     }
@@ -1331,6 +1371,32 @@ mod tests {
         a.fail_with = "module".into();
         apply_drone_config(&mut a, &me);
         assert_eq!(job_config(&a).fail_with, job::FailWith::Module);
+    }
+
+    #[test]
+    fn the_manifest_sets_up_the_order_sending_drone() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let d = &m["drones"]["smtp-order"];
+        assert_eq!(d["profiles"], json!(["mail-smtp:dispatcher"]));
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"name": "send-1", "config": d["droneConfig"]}));
+        assert_eq!((a.mode.as_str(), a.filter.as_str(), a.worker.as_str()), ("job", "@mail:readyToSend", "worker:smtp"));
+        let c = job_config(&a);
+        assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str()), ("mail:needsSend", "mail:sendJob", "mail:recordAttempt"));
+        assert_eq!((c.fail_with, c.fail_type.as_str()), (job::FailWith::Kernel, "mail:SendOrder"));
+        assert_eq!(send_ops(&a, &c).map(|o| o.begin_op), Some("mail:beginAttempt".to_string()));
+        // without the setting the begin op follows the input op's module
+        a.begin_op.clear();
+        assert_eq!(send_ops(&a, &c).map(|o| o.begin_op), Some("mail:beginAttempt".to_string()));
+        // the earlier contract stays the default
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"config": {"filters": ["mail:readyToSend"], "worker": "smtp", "settings": {"mode": "job", "inputOp": "mail:sendJob", "doneOp": "mail:sent"}}}));
+        assert!(send_ops(&a, &job_config(&a)).is_none());
+        // a flag wins over the setting
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--send-contract", "mail"].map(String::from).to_vec();
+        let mut a = parse_argv(&v);
+        apply_drone_config(&mut a, &json!({"config": d["droneConfig"]}));
+        assert!(send_ops(&a, &job_config(&a)).is_none());
     }
 
     #[test]

@@ -37,11 +37,55 @@ pub struct Mailbox {
     pub host: String,
     pub port: u16,
     pub security: Security,
+    /// The SMTP login.
     pub account: String,
+    /// The envelope sender: the login for mail's `mail:sendJob` before the
+    /// order contract, the job's `sendFrom` with it.
+    pub from: String,
     pub credential_ref: String,
     /// Mails per minute through this mailbox (`sendRate`), if it sets one;
     /// otherwise the drone's `--smtp-rate` applies.
     pub rate: Option<f64>,
+}
+
+impl Mailbox {
+    /// A mailbox's SMTP access from its settings: `server` is `host` or
+    /// `host:port`, `security` `tls` (the default), `starttls` or `none`.
+    pub(crate) fn build(id: &str, server: &str, security: &str, account: String, from: String, credential_ref: String, rate: Option<f64>) -> Result<Mailbox, String> {
+        if server.is_empty() {
+            return Err(format!("mailbox {id} has no smtpServer"));
+        }
+        let security = match security {
+            "starttls" => Security::StartTls,
+            "tls" | "" => Security::Tls,
+            "none" => Security::None,
+            x => return Err(format!("smtpSecurity {x:?}")),
+        };
+        let (host, port) = split_server(server, match security {
+            Security::Tls => 465,
+            Security::StartTls => 587,
+            Security::None => 25,
+        })
+        .ok_or_else(|| format!("smtpServer {server:?} (host or host:port; IPv6 literals are not supported)"))?;
+        Ok(Mailbox { id: id.into(), host, port, security, account, from, credential_ref, rate })
+    }
+
+    /// The mailbox as the order contract's `mail:sendJob` names it: `{id,
+    /// smtpServer, smtpSecurity, account, secretRef, sendFrom, rate}`; the
+    /// envelope sender is `sendFrom`, else the login.
+    pub(crate) fn from_job(m: &serde_json::Value) -> Result<Mailbox, String> {
+        let s = |k: &str| m[k].as_str().unwrap_or("").trim().to_string();
+        let id = s("id");
+        if id.is_empty() {
+            return Err("the job's mailbox has no id".into());
+        }
+        let account = s("account");
+        let from = if s("sendFrom").is_empty() { account.clone() } else { s("sendFrom") };
+        if account.is_empty() || s("secretRef").is_empty() {
+            return Err(format!("mailbox {id}: the job names no account or secretRef"));
+        }
+        Mailbox::build(&id, &s("smtpServer"), &s("smtpSecurity"), account, from, s("secretRef"), rate(&m["rate"]))
+    }
 }
 
 pub enum MailboxError {
@@ -60,12 +104,21 @@ pub enum Sent {
     Login(String),
 }
 
-#[derive(Serialize, Deserialize)]
-struct Entry {
-    message_id: String,
-    state: String,
+/// A journal entry of one job: the Message-ID, its state (`begun`: the
+/// attempt was noted, nothing talked to a server yet; `taken`: the SMTP
+/// dialogue started; `accepted`: the server took the mail), the server's
+/// answer, and with the order contract the attempt's number and the outcome
+/// of the copy into the sent folder.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    pub(crate) message_id: String,
+    pub(crate) state: String,
     #[serde(default)]
-    response: String,
+    pub(crate) response: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) copy: Option<String>,
 }
 
 pub struct SmtpSender {
@@ -206,24 +259,9 @@ impl SmtpSender {
         let parts = o.body["parts"].as_array().cloned().unwrap_or_default();
         let a = parts.iter().find(|p| p["type"] == "mail:Mailbox").map(|p| p["attributes"].clone()).ok_or_else(|| MailboxError::Bad(format!("{id} is no mail:Mailbox")))?;
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
-        let server = s("smtpServer");
-        if server.is_empty() {
-            return Err(MailboxError::Bad(format!("mailbox {id} has no smtpServer")));
-        }
-        let security = match s("smtpSecurity").as_str() {
-            "starttls" => Security::StartTls,
-            "tls" | "" => Security::Tls,
-            "none" => Security::None,
-            x => return Err(MailboxError::Bad(format!("smtpSecurity {x:?}"))),
-        };
-        let (host, port) = split_server(&server, match security {
-            Security::Tls => 465,
-            Security::StartTls => 587,
-            Security::None => 25,
-        })
-        .ok_or_else(|| MailboxError::Bad(format!("smtpServer {server:?} (host or host:port; IPv6 literals are not supported)")))?;
         let pick = |a: String, b: String| if a.is_empty() { b } else { a };
-        Ok(Mailbox { id: id.into(), host, port, security, account: pick(s("smtpAccount"), s("account")), credential_ref: pick(s("smtpCredentialRef"), s("credentialRef")), rate: rate(&a["sendRate"]) })
+        let account = pick(s("smtpAccount"), s("account"));
+        Mailbox::build(id, &s("smtpServer"), &s("smtpSecurity"), account.clone(), account, pick(s("smtpCredentialRef"), s("credentialRef")), rate(&a["sendRate"])).map_err(MailboxError::Bad)
     }
 
     fn entry_path(&self, job: &str) -> PathBuf {
@@ -234,34 +272,68 @@ impl SmtpSender {
         let _ = i3cm_core_client::write_private(&self.entry_path(job), &serde_json::to_vec(e).unwrap_or_default());
     }
 
+    /// The job's journal entry, if it has one that can be read.
+    pub(crate) fn noted(&self, job: &str) -> Option<Entry> {
+        std::fs::read(self.entry_path(job)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    /// Writes the job's journal entry.
+    pub(crate) fn note(&self, job: &str, e: &Entry) {
+        self.write_entry(job, e);
+    }
+
+    /// The password of a credential reference for a host the core named.
+    pub(crate) fn password(&self, reference: &str, host: &str) -> Result<String, String> {
+        i3cm_core_client::password_for(&self.secrets, reference, host, true)
+    }
+
+    /// Whether plain text is allowed to this host (`--smtp-plain-hosts`).
+    pub(crate) fn plain_allowed(&self, host: &str) -> bool {
+        self.plain_hosts.iter().any(|h| h == host)
+    }
+
+    /// The further root certificate (PEM), if one is set.
+    pub(crate) fn ca(&self) -> Option<&[u8]> {
+        self.ca.as_deref()
+    }
+
+    /// What a send needs before any server is asked: plain text allowed,
+    /// the password, the envelope. `Login` without a usable password,
+    /// `Permanent` for the rest.
+    pub(crate) fn prepare(&self, mb: &Mailbox, rcpt: &[String]) -> Result<(String, Envelope), Sent> {
+        if mb.security == Security::None && !self.plain_allowed(&mb.host) {
+            return Err(Sent::Permanent(format!("plain SMTP to {} is not allowed (only --smtp-plain-hosts)", mb.host)));
+        }
+        let password = self.password(&mb.credential_ref, &mb.host).map_err(Sent::Login)?;
+        let from: Option<Address> = mb.from.parse().ok();
+        let to: Result<Vec<Address>, _> = rcpt.iter().map(|r| r.parse::<Address>()).collect();
+        let envelope = match (from, to) {
+            (Some(f), Ok(t)) => Envelope::new(Some(f), t).map_err(|e| Sent::Permanent(format!("envelope: {e}")))?,
+            _ => return Err(Sent::Permanent("sender or recipient is no address".into())),
+        };
+        Ok((password, envelope))
+    }
+
     /// Removes the journal entry once the job is reported.
     pub fn forget(&self, job: &str) {
         let _ = std::fs::remove_file(self.entry_path(job));
     }
 
     pub fn send(&self, job: &str, mb: &Mailbox, rcpt: &[String], eml: &[u8], message_id: &str) -> Sent {
-        if let Ok(b) = std::fs::read(self.entry_path(job)) {
-            if let Ok(e) = serde_json::from_slice::<Entry>(&b) {
-                if e.state == "accepted" && e.message_id == message_id {
-                    return Sent::Accepted(e.response);
-                }
+        self.send_attempt(job, mb, rcpt, eml, message_id, None)
+    }
+
+    /// [`SmtpSender::send`], the journal entry carrying the attempt's
+    /// number (order contract).
+    pub(crate) fn send_attempt(&self, job: &str, mb: &Mailbox, rcpt: &[String], eml: &[u8], message_id: &str, attempt: Option<i64>) -> Sent {
+        if let Some(e) = self.noted(job) {
+            if e.state == "accepted" && e.message_id == message_id {
+                return Sent::Accepted(e.response);
             }
         }
-        if mb.security == Security::None && !self.plain_hosts.iter().any(|h| h == &mb.host) {
-            return Sent::Permanent(format!("plain SMTP to {} is not allowed (only --smtp-plain-hosts)", mb.host));
-        }
-        let password = match i3cm_core_client::password_for(&self.secrets, &mb.credential_ref, &mb.host, true) {
+        let (password, envelope) = match self.prepare(mb, rcpt) {
             Ok(p) => p,
-            Err(e) => return Sent::Login(e),
-        };
-        let from: Option<Address> = mb.account.parse().ok();
-        let to: Result<Vec<Address>, _> = rcpt.iter().map(|r| r.parse::<Address>()).collect();
-        let envelope = match (from, to) {
-            (Some(f), Ok(t)) => match Envelope::new(Some(f), t) {
-                Ok(e) => e,
-                Err(e) => return Sent::Permanent(format!("envelope: {e}")),
-            },
-            _ => return Sent::Permanent("sender or recipient is no address".into()),
+            Err(s) => return s,
         };
         // Pace per mailbox: its own rate (at most --smtp-rate-max), else the
         // drone's. The slot is taken under the lock, the wait is outside it,
@@ -311,11 +383,11 @@ impl SmtpSender {
             Security::None => SmtpTransport::builder_dangerous(&mb.host),
         };
         let transport = builder.port(mb.port).credentials(Credentials::new(mb.account.clone(), password.clone())).timeout(Some(Duration::from_secs(60))).build();
-        self.write_entry(job, &Entry { message_id: message_id.into(), state: "taken".into(), response: String::new() });
+        self.write_entry(job, &Entry { message_id: message_id.into(), state: "taken".into(), attempt, ..Default::default() });
         match transport.send_raw(&envelope, eml) {
             Ok(r) => {
                 let response = format!("{} {}", r.code(), r.message().collect::<Vec<_>>().join(" "));
-                self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone() });
+                self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone(), attempt, copy: None });
                 // Test hook for the acceptance test "crash between SMTP and the report".
                 if std::env::var_os("I3CM_DRONE_TEST_ABORT_AFTER_SMTP").is_some() {
                     eprintln!("smtp: test hook: aborting after the server accepted {message_id}");
@@ -422,7 +494,7 @@ pub(crate) mod tests {
     }
 
     fn mb(port: u16) -> Mailbox {
-        Mailbox { id: "m1".into(), host: "127.0.0.1".into(), port, security: Security::None, account: "kasse@example.org".into(), credential_ref: "mb-1".into(), rate: None }
+        Mailbox { id: "m1".into(), host: "127.0.0.1".into(), port, security: Security::None, account: "kasse@example.org".into(), from: "kasse@example.org".into(), credential_ref: "mb-1".into(), rate: None }
     }
 
     const EML: &[u8] = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <m1@example.org>\r\nSubject: Test\r\n\r\nHallo\r\n";
