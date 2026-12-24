@@ -9,20 +9,26 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - **Failures to the kernel** (`--fail-with kernel --fail-type ns:Type`, settings `failWith`,
-  `failType`; kernel 0.13.0 or later). The job mode can report a failed attempt to the kernel's
+  `failType`; kernel 0.13.0 or later, checked at start with `GET /v1/version`, an older kernel
+  ends the drone with exit code 3). The job mode can report a failed attempt to the kernel's
   `POST /v1/objects/{id}/fail` instead of the module's fail operation: `type`, a one-line
-  `message` `<error_id>: <description>` of at most 1000 characters, `final`, `tool`,
-  `toolVersion` and a `log` of technical details only, sent after the drone dropped its own work
-  and while it still holds the lock, which goes afterwards. The kernel counts the attempts;
-  `--attempts-attr` and `--max-attempts` are ignored with a warning. `final` follows the drone's
-  own classification for worker and executor failures and `params.final: true` for refusals;
-  `--retry-ids` keeps an attempt open. `failure.open`, `failure.not_attached` and
-  `failure.not_processing` let the object rest, `failure.bad_message` and
-  `failure.log_too_large` send once more shortened, `lock.held` passes, and a 404 of the route
-  itself stops the drone with exit code 3 (kernel too old). The default stays `module`, so
-  today's modules keep working. tpl 0.5's renderers (`tpl:Rendering`) need it.
+  `message` `<error_id>: <description>` of at most 1000 characters (for `smtp` only the id and the
+  SMTP status code), `final`, `tool`, `toolVersion` (each at most 200 characters) and a `log` of
+  technical details only, tickets redacted; sent after the drone dropped its own work and while it
+  still holds the lock, which goes afterwards. `fail` is sent once: again only when it provably did
+  not arrive (no connection, `server.busy`, `tenant.busy`, `order.retry`); after an unknown
+  outcome the object rests and nothing is sent again, so no attempt is counted twice. The kernel
+  counts the attempts; `--attempts-attr` and `--max-attempts` are ignored with a warning.
+  `final` follows the drone's own classification for worker and executor failures and
+  `params.final: true` for refusals; `--retry-ids` keeps an attempt open. `failure.open`,
+  `failure.not_attached` and any other refusal let the object rest, `failure.bad_message` and
+  `failure.log_too_large` send once more shortened, `lock.held` passes, `failure.not_processing`
+  (a wrong `--fail-type`) stops the drone with exit code 3. `mail-cut` and `mail-recheck` refuse
+  the setting. The default stays `module`, so today's modules keep working. tpl 0.5's renderers
+  (`tpl:Rendering`) need it.
 - **Operations contract** in the `op` executor with `--fail-with kernel`: `stepX {id, tx?,
-  portion}`, the answer's `tx` carried to the next portion, keys `op:<id>:<tx>:<portion>`,
+  portion}`, the answer's `tx` carried to the next portion, numbered after the `portion` the
+  answer names (a resumed transaction goes on from the module's count), keys `op:<id>:<tx>:<portion>`,
   `op:<id>:<lock>:<portion>` without a `tx` and `op:<id>:new:<lock>` for a new start; a refusal
   with `params.final: true` (or in `--failed-ids`) goes to `failX` with `kind: "failed"` and then
   to the kernel with `final`, any other one to `failX` with `kind: "retry"` and the kernel
@@ -32,8 +38,10 @@ All notable changes to this project are documented here. The format follows
 - **Configuration read while running.** The drone's entry (`base:DroneConfig`) is read again every
   `--config-minutes` (setting `configMinutes`, default 5) and after a lock by filter that found
   nothing. While it says `paused`, the core, job and unpack modes take no new work, log "paused"
-  once and wait without locking or waiting for events; "resumed" when lifted. `retryIds` and
-  `closedIds` take effect while running; other changes are logged and wait for the next start.
+  once (also at a paused start) and wait without locking or waiting for events; "resumed" when
+  lifted. `retryIds` and `closedIds` take effect while running in the job mode (not in the smtp
+  lanes, not when a flag gave them, not for a drone started from flags alone); other changes are
+  logged and wait for the next start.
 
 ### Changed
 

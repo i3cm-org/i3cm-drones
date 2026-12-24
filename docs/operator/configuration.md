@@ -71,8 +71,8 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 | `--input-op ns:op` | required | the module's input operation |
 | `--done-op ns:op` | required (job); `dms:finishUnpack` (unpack) | the done operation |
 | `--fail-op ns:op` | the done operation | the fail operation (not called with `--fail-with kernel`, except by `op` as a clean-up) |
-| `--fail-with module\|kernel` | `module` (or `failWith`) | where a failed attempt goes: the module's fail operation, or the kernel's `POST /v1/objects/{id}/fail` (kernel 0.13.0 or later), which counts the attempts |
-| `--fail-type ns:Type` | — (or `failType`); required with `--fail-with kernel` | the processing type the kernel counts the attempts of (`tpl:Rendering`) |
+| `--fail-with module\|kernel` | `module` (or `failWith`) | where a failed attempt goes: the module's fail operation, or the kernel's `POST /v1/objects/{id}/fail` (kernel 0.13.0 or later, checked at start with `GET /v1/version`: an older kernel ends the drone with exit code 3), which counts the attempts. Not for `mail-cut` and `mail-recheck` (exit code 2) |
+| `--fail-type ns:Type` | — (or `failType`); required with `--fail-with kernel` | the processing type the kernel counts the attempts of: the processing type of the drone's filter (`tpl:Rendering`); a type without `@retries` ends the drone with exit code 3 |
 | `--done-status WORD` | `done` | status of success in the done operation |
 | `--attempts-attr A` | — | the job's attribute that counts its reports; ignored with a warning with `--fail-with kernel` |
 | `--max-attempts N` | 0 (no limit) | with `--attempts-attr`: a `retry` that would reach N is `failed`; ignored with a warning with `--fail-with kernel` |
@@ -147,7 +147,7 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 |---|---|
 | 0 | normal end (queue done, `--objects` done, `--max-minutes` passed) |
 | 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline; a filter named twice; in the core mode a stage dms refuses (`dms.bad_stage`) |
-| 3 | stopped on a refusal that holds for every object (token, module, filter), on a kernel without `POST /v1/objects/{id}/fail` with `--fail-with kernel` (kernel too old), on rights refused for 20 distinct objects (`mail.not_a_mailbox` and `mail.no_sender` on send jobs included: give the drone's account `read` on the mailboxes), on `ticket.invalid` on 20 objects in a row, or because results could not be written |
+| 3 | stopped on a refusal that holds for every object (token, module, filter), with `--fail-with kernel` on a kernel before 0.13.0 (kernel too old, checked at start) or a `--fail-type` that is no processing type, on rights refused for 20 distinct objects (`mail.not_a_mailbox` and `mail.no_sender` on send jobs included: give the drone's account `read` on the mailboxes), on `ticket.invalid` on 20 objects in a row, or because results could not be written |
 | 4 | no token is accepted any more: neither the current one, nor the previous one, nor a new one from the token file within `I3CM_TOKEN_WAIT`; write a new token file before restarting (see [tokens.md](tokens.md)) |
 | 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>-<hash>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
