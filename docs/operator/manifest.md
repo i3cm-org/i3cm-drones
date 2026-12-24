@@ -66,13 +66,16 @@ The manifest names no digests. A starter takes digests from its own signed list.
 
 The `unpack` drone reads every archive in a child process. With the contract `part` (the
 manifest's suggestion, for dms 0.7.0 and later) the operator sets the limits per package
-(`unpackDiskGiB` 50, `unpackFiles` 100000, `unpackMemoryMiB` 4096, `unpackCpuMinutes` 60 by
-default, see [configuration.md](configuration.md#unpack-mode)): the data volume of 60 GiB holds
-the default disk limit of 50 GiB; give the container at least the memory limit of the child
-(4 GiB) besides what the drone itself uses. Against dms 0.6 set `unpackContract: record` and the
+(`unpackDiskGiB` 50, `unpackFiles` 100000, `unpackMemoryMiB` 4096, `unpackCpuMinutes` 60,
+`unpackMaxEntryGiB` 8, `unpackGroupMiB` 2048 by default, see [configuration.md](configuration.md#unpack-mode)): the data volume of 60 GiB holds
+the default disk limit of 50 GiB; `unpackMemoryMiB` limits the
+child's address space (what it may map, more than it uses); give the container memory for what
+the child really uses besides the drone itself (an OOM kill of the child counts as an attempt
+without `final`). Against dms 0.6 set `unpackContract: record` and the
 filter `dms:needsUnpack`: then the child is limited to 2 GiB of address space (a 7z may take up to
 about 1.3 GiB: the four decoders of one block, each with a dictionary of up to 256 MiB plus its
-buffers, and the header). Pause the unpacker while `dms:upgradeStock` runs.
+buffers, and the header). Upgrade dms to 0.7.0 before the drone takes this manifest's
+suggestion, and pause the unpacker while `dms:upgradeStock` runs.
 
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see
