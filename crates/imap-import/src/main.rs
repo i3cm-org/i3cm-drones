@@ -96,12 +96,20 @@ struct MailboxDef {
     /// STARTTLS instead of implicit TLS on any port (`"starttls": true`);
     /// port 143 uses it anyway; plain text is never used. `imap_security`
     /// comes first.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flag_of")]
     starttls: bool,
     /// `"tls"` (implicit TLS) or `"starttls"`, on any port; comes before
     /// `starttls` and the port. Any other value refuses the mailbox.
     #[serde(rename = "imapSecurity", default, deserialize_with = "security_of")]
     imap_security: Option<String>,
+}
+
+/// `starttls` as it is written: `true` or `"true"` ask for STARTTLS;
+/// anything else (absent, `false`, other text) does not, and never makes the
+/// whole file unreadable.
+fn flag_of<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_bool() == Some(true) || v.as_str().map(str::trim) == Some("true"))
 }
 
 /// `imapSecurity` as it is written: a string (absent when empty), or the
@@ -1383,6 +1391,16 @@ mod tests {
         assert!(implicit_tls(&f[2]).unwrap_err().starts_with("mailbox c: imapSecurity \"plain\" refused"));
         assert!(implicit_tls(&f[3]).unwrap_err().starts_with("mailbox d: imapSecurity \"false\" refused"));
         assert_eq!(implicit_tls(&f[4]), Ok(false));
+        // `starttls` as text in a --mailboxes file: read, not a broken file
+        let g: Vec<MailboxDef> = serde_json::from_str(
+            r#"[{"name": "a", "server": "s", "port": 1993, "account": "x", "secretRef": "r", "starttls": "true"},
+                {"name": "b", "server": "s", "port": 1993, "account": "x", "secretRef": "r", "starttls": "no"},
+                {"name": "c", "server": "s", "port": 1993, "account": "x", "secretRef": "r", "starttls": true}]"#,
+        )
+        .unwrap();
+        assert_eq!(g.iter().map(|d| d.starttls).collect::<Vec<_>>(), [true, false, true]);
+        assert_eq!(implicit_tls(&g[0]), Ok(false));
+        assert_eq!(implicit_tls(&g[1]), Ok(true));
     }
 
     #[test]

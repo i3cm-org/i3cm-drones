@@ -428,11 +428,8 @@ Per record, under its lock:
    on, for the process's life, every file is uploaded as before; the drone logs once which way it
    works. That choice holds until the drone restarts: **restart the unpacker after an upgrade of
    dms** to use the queries. A part confirmed by a query counts only under the lock of its query
-   and this `contentHash`; another drone taking the archive over asks anew. A finish kept for later
-   (`<out>/work/pending.unpack-rec/`, below) names the parts its queries confirmed; before it goes under a new lock, those
-   parts are asked for again (writing nothing). If one of them is now to upload, or the content
-   changed, or the query is refused, the kept finish is dropped and the record is unpacked again;
-   passing trouble leaves it kept for a later try. `contentHash` is `sha256:<lowercase hex>`, the archive's
+   and this `contentHash`; another drone taking the archive over asks anew. A record unpacked again after an
+   interruption (below) asks anew too. `contentHash` is `sha256:<lowercase hex>`, the archive's
    `content.sha256` as the object's metadata gave it when the record was taken (dms 0.6 requires
    it in both operations and checks it against the archive and against the content the record's
    work is on; dms 0.5 takes it as an option). `sha256` of a part is the bare lowercase hex hash of
@@ -491,18 +488,24 @@ only its lock is freed.
 | nesting | at most two archives above |
 | child process | 600 s CPU time, 2 GiB address space |
 
-**Once an archive has parts, it always gets its finish.** dms no longer offers an archive with
-parts, so every way out ends with the done operation. A failure after the first part ends as
-`skipped` (`drone.interrupted`; `failed` is for a broken archive). A finish that does not get
-through is repeated for some minutes, then kept in `<out>/work/pending.unpack-rec/<record>.json`
-(named after the record, its body naming the archive, never a ticket) and sent under a new lock on
-the record at the start of every round until it does. When the record is gone (404 on its lock), the
-file is deleted. After a try that did not get through, the file is tried again a minute later at
-the earliest; failures to lock the record write at most one line per file in 10 minutes. From the first part on, a
-`skipped` finish is kept there in advance, so even a killed drone sends it on its next start. A
-finish refused for good goes once more without the table of contents, then as a minimal finish
-with the note `drone.finish_refused: <reason>` and the outcome `failed` (`skipped` once the
-archive has parts).
+**An interrupted run is never closed.** Once a run has made or confirmed its first part, the drone
+keeps a redo marker in `<out>/work/redo.unpack-rec/<record>.json` (named after the record, its
+body naming the archive and the content hash, never a ticket); the finish removes it. A run that
+ends before its finish (stop, end of runtime, a crash, trouble that passes) sends no finish at
+all: a close would delete the parts of earlier content that the run did not reach (dms 0.6). Its
+lock is released and the marker stays. Before new work, each round locks every marked record by
+id and unpacks its archive again in full: the queries come first, so parts already there are not
+uploaded again; then the finish. `lock.held` on that lock (someone else unpacks it) or a gone
+record (404) drops the marker, as does any settled end (done, new content, a closed run); after
+passing trouble the marker is tried again a minute later at the earliest, and failures to lock
+the record write at most one line per file in 10 minutes. A finish that does not get through is
+repeated for some minutes; then the marker stays. A drone's own trouble after parts closes the
+run as `failed`, which deletes nothing (`failed` is also a broken archive). A finish refused for
+good goes once more without the table of contents, then as a minimal finish with the note
+`drone.finish_refused: <reason>` and the outcome `failed`.
+
+Builds 0.3.1 and 0.3.2 kept finishes in `<out>/work/pending.unpack-rec/`. They are never sent:
+at start each becomes a redo marker and the file is deleted.
 
 Builds before records kept finishes in `<out>/work/pending.unpack/`, named after the archive. The
 drone no longer touches that directory: it locks nothing for those files, sends nothing and deletes
