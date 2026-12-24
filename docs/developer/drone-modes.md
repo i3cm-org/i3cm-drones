@@ -982,7 +982,7 @@ checks the whole package before it stores anything. Per archive, under its lock:
 
    | Code (the message starts with it) | Cause |
    |---|---|
-   | `archive.too_large` | "too large for this unpacker": over an operator limit (disk, files, one file, CPU time, memory: the message names which), or one file the core refuses (`upload.too_large`) |
+   | `archive.too_large` | "too large for this unpacker": over an operator limit (disk, files, entries, one file, CPU time, memory: the message names only the one exceeded), or one file the core refuses (`upload.too_large`) |
    | `archive.encrypted` | an encrypted entry, or an encrypted 7z |
    | `archive.unknown_method` | an entry packed with a method this unpacker does not read (PPMd, BZip2, …) |
    | `archive.damaged` | a damaged entry (its checksum, a broken block) or a damaged archive |

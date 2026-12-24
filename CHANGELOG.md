@@ -107,6 +107,13 @@ All notable changes to this project are documented here. The format follows
   fields `kind` and `error: {id, message}` (and `tx`) instead of `status`, `errorId`,
   `description` and `error` as one line; on the default path nothing changes.
 
+### Fixed
+
+- `i3cm-unpack`: a tar is recognised by a valid header checksum (v7, GNU, ustar), not by the
+  `ustar` magic only, also inside gzip. An empty tar (zero blocks only, at most 1 MiB) is
+  `empty`, plain or gzipped, instead of `archive.unsupported` or one part of zeros.
+- Contract `part`: the message of `archive.too_large` names only the limit exceeded.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
