@@ -102,6 +102,11 @@ pub enum Sent {
     Permanent(String),
     /// Login refused: stop for this mailbox, the job stays.
     Login(String),
+    /// The journal could not note the send: nothing was sent.
+    Journal(String),
+    /// The connection broke in the dialogue without an answer (after the
+    /// data, too): whether the server took the mail is not known.
+    Unclear(String),
 }
 
 /// A journal entry of one job: the Message-ID, its state (`begun`: the
@@ -119,6 +124,9 @@ pub(crate) struct Entry {
     pub(crate) attempt: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) copy: Option<String>,
+    /// When the server took the mail (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) at: Option<String>,
 }
 
 pub struct SmtpSender {
@@ -268,8 +276,8 @@ impl SmtpSender {
         self.journal.join(format!("{}.json", job.replace(['/', '.'], "_")))
     }
 
-    fn write_entry(&self, job: &str, e: &Entry) {
-        let _ = i3cm_core_client::write_private(&self.entry_path(job), &serde_json::to_vec(e).unwrap_or_default());
+    fn write_entry(&self, job: &str, e: &Entry) -> Result<(), String> {
+        i3cm_core_client::write_private(&self.entry_path(job), &serde_json::to_vec(e).unwrap_or_default()).map_err(|err| format!("journal {}: {err}", self.entry_path(job).display()))
     }
 
     /// The job's journal entry, if it has one that can be read.
@@ -278,8 +286,8 @@ impl SmtpSender {
     }
 
     /// Writes the job's journal entry.
-    pub(crate) fn note(&self, job: &str, e: &Entry) {
-        self.write_entry(job, e);
+    pub(crate) fn note(&self, job: &str, e: &Entry) -> Result<(), String> {
+        self.write_entry(job, e)
     }
 
     /// The password of a credential reference for a host the core named.
@@ -383,11 +391,17 @@ impl SmtpSender {
             Security::None => SmtpTransport::builder_dangerous(&mb.host),
         };
         let transport = builder.port(mb.port).credentials(Credentials::new(mb.account.clone(), password.clone())).timeout(Some(Duration::from_secs(60))).build();
-        self.write_entry(job, &Entry { message_id: message_id.into(), state: "taken".into(), attempt, ..Default::default() });
+        // Without a note of the send it does not go: a later holder could
+        // not tell it went.
+        if let Err(e) = self.write_entry(job, &Entry { message_id: message_id.into(), state: "taken".into(), attempt, ..Default::default() }) {
+            return Sent::Journal(e);
+        }
         match transport.send_raw(&envelope, eml) {
             Ok(r) => {
                 let response = format!("{} {}", r.code(), r.message().collect::<Vec<_>>().join(" "));
-                self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone(), attempt, copy: None });
+                if let Err(e) = self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone(), attempt, copy: None, at: Some(now_rfc3339()) }) {
+                    eprintln!("smtp: WARNING: {job}: the server took {message_id}, but the journal could not note it ({e}); reported from this process only");
+                }
                 // Test hook for the acceptance test "crash between SMTP and the report".
                 if std::env::var_os("I3CM_DRONE_TEST_ABORT_AFTER_SMTP").is_some() {
                     eprintln!("smtp: test hook: aborting after the server accepted {message_id}");
@@ -400,6 +414,10 @@ impl SmtpSender {
                 let code = e.status().map(|c| c.to_string()).unwrap_or_default();
                 if code.starts_with("535") || code.starts_with("534") || code.starts_with("530") {
                     Sent::Login(d)
+                } else if code.is_empty() && (e.is_response() || d.starts_with("network error")) {
+                    // connected, then broken or garbled without a status:
+                    // the data may have gone through
+                    Sent::Unclear(d)
                 } else if e.is_permanent() {
                     Sent::Permanent(d)
                 } else {
@@ -421,7 +439,8 @@ pub(crate) mod tests {
     pub type Caught = Arc<Mutex<Vec<(String, Vec<String>, Vec<u8>)>>>;
 
     /// A tiny SMTP catcher: AUTH PLAIN accepted, DATA stored; `reject` gives
-    /// this code to RCPT TO.
+    /// this code to RCPT TO (`535`: to AUTH; `drop`: the connection breaks
+    /// after the data, before its answer).
     pub struct Catcher {
         pub port: u16,
         pub mails: Caught,
@@ -447,12 +466,16 @@ pub(crate) mod tests {
                     if up.starts_with("EHLO") {
                         let _ = write!(w, "250-catcher\r\n250 AUTH PLAIN LOGIN\r\n");
                     } else if up.starts_with("AUTH") {
-                        let _ = write!(w, "235 ok\r\n");
+                        if reject == Some("535") {
+                            let _ = write!(w, "535 5.7.8 authentication failed\r\n");
+                        } else {
+                            let _ = write!(w, "235 ok\r\n");
+                        }
                     } else if up.starts_with("MAIL FROM") {
                         from = line[10..].trim().to_string();
                         let _ = write!(w, "250 ok\r\n");
                     } else if up.starts_with("RCPT TO") {
-                        match reject {
+                        match reject.filter(|c| *c != "535" && *c != "drop") {
                             Some(code) => {
                                 let _ = write!(w, "{code} no\r\n");
                             }
@@ -473,6 +496,10 @@ pub(crate) mod tests {
                             data.extend_from_slice(l.as_bytes());
                         }
                         m.lock().unwrap().push((from.clone(), to.clone(), data));
+                        if reject == Some("drop") {
+                            // the connection breaks before the answer to the data
+                            break;
+                        }
                         let _ = write!(w, "250 queued as Q1\r\n");
                     } else if up.starts_with("QUIT") {
                         let _ = write!(w, "221 bye\r\n");

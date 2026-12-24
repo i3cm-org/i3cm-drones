@@ -571,9 +571,11 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
             body.insert("at".into(), json!(crate::smtp::now_rfc3339()));
             Ok(Value::Object(body))
         }
-        Sent::Transient(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true, refusal_final: None })),
+        // a broken connection without an answer stays a retry here, as before
+        Sent::Transient(d) | Sent::Unclear(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true, refusal_final: None })),
         Sent::Permanent(d) => Err(Step::Fail(fail("send.rejected", d))),
         Sent::Login(d) => Err(Step::Infra(format!("SMTP login for mailbox {mailbox}: {d}"))),
+        Sent::Journal(d) => Err(Step::Infra(format!("not sent: {d}"))),
     }
 }
 
@@ -1566,7 +1568,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use i3cm_core_client::mock::Mock;
     use i3cm_worker_host::NoTools;
@@ -2491,7 +2493,7 @@ mod tests {
     }
 
     /// The lines [`say`] wrote on this thread while `f` ran.
-    fn said<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    pub(crate) fn said<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
         SAID.with(|c| c.replace(Some(Vec::new())));
         let r = f();
         (r, SAID.with(|c| c.take()).unwrap_or_default())

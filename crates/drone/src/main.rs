@@ -577,7 +577,12 @@ fn exit_code(stopped: bool) -> i32 {
 
 /// UTC timestamp, RFC 3339, seconds.
 fn now_utc() -> String {
-    let s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    utc_in(std::time::Duration::ZERO)
+}
+
+/// The UTC time `d` from now, RFC 3339 to the second.
+pub(crate) fn utc_in(d: std::time::Duration) -> String {
+    let s = (SystemTime::now() + d).duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
     // Civil from days (Howard Hinnant).
     let z = days + 719468;
@@ -828,7 +833,7 @@ fn send_ops(a: &Args, cfg: &job::JobConfig) -> Option<sendorder::Ops> {
     } else {
         a.begin_op.clone()
     };
-    Some(sendorder::Ops { begin_op })
+    Some(sendorder::Ops::new(begin_op))
 }
 
 /// The job mode with the operations executor: the module's step operation is
@@ -876,6 +881,9 @@ fn job_mode(a: &Args) -> ! {
     let deadline = run_until();
     let stop = AtomicBool::new(false);
     if a.worker != "smtp" && a.worker != "worker:smtp" {
+        if !a.send_contract.is_empty() && a.send_contract != "mail" {
+            eprintln!("i3cm-drone: WARNING: --send-contract {} is only for --worker smtp; ignored for {}", a.send_contract, a.worker);
+        }
         cfg.skip = open_skip(&client, &work, &cfg.filter, &a.worker, a.work_on_frozen);
     }
     if a.worker == cut::WORKER || a.worker == format!("worker:{}", cut::WORKER) {

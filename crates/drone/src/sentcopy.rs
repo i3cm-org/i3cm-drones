@@ -4,16 +4,19 @@
 //!
 //! The IMAP access comes from the `mail:Mailbox`: `server` (`host` or
 //! `host:port`, 993 by default), `account`, `credentialRef`. Port 143 uses
-//! STARTTLS, every other port implicit TLS; `imapSecurity` (`tls`,
-//! `starttls`) chooses on any port, `none` (plain text) is allowed only for
-//! hosts in `--smtp-plain-hosts`. A mailbox reached otherwise (`access`
-//! other than `imap-password`) gets no copy. The password is looked up in
+//! STARTTLS, every other port implicit TLS. mail has no `imapSecurity`
+//! yet; should it add one, `tls` and `starttls` choose on any port and
+//! `none` (plain text) is allowed only for hosts in `--smtp-plain-hosts`.
+//! A mailbox reached otherwise (`access` other than `imap-password`) gets no
+//! copy. The password is looked up in
 //! the drone's secrets file as for SMTP and never leaves the process; the
 //! certificate is checked against the system's roots and `--smtp-ca`.
 //!
 //! The folder is the one the job names; without one the folder the server
-//! marks `\Sent` (RFC 6154), else one called `Sent`, `Sent Items`,
-//! `Sent Messages` or `Sent Mail`. No folder is created.
+//! marks `\Sent` (RFC 6154), else one with a usual name (`Sent`, `Sent
+//! Items`, `Sent Messages`, `Sent Mail`, `Gesendet`, `Gesendete Elemente`,
+//! `Gesendete Objekte`), a top-level one first; never a `\Noselect` one.
+//! No folder is created.
 
 use crate::smtp::SmtpSender;
 use i3cm_token::Client;
@@ -25,7 +28,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Folder names taken as the sent folder when none is marked `\Sent`.
-const SENT_NAMES: &[&str] = &["sent", "sent items", "sent messages", "sent mail"];
+const SENT_NAMES: &[&str] = &["sent", "sent items", "sent messages", "sent mail", "gesendet", "gesendete elemente", "gesendete objekte"];
 
 /// How the IMAP server of a mailbox is reached.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,22 +97,31 @@ fn plain_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
 }
 
+/// A folder of the server: its name, whether it is marked `\Sent`,
+/// whether it can be selected, its delimiter.
+pub(crate) struct Folder {
+    pub name: String,
+    pub sent: bool,
+    pub selectable: bool,
+    pub delimiter: Option<String>,
+}
+
 /// The sent folder among the server's folders: the one marked `\Sent`,
-/// else the first with a usual name.
-fn sent_folder(names: &[(String, bool, Option<String>)]) -> Option<String> {
-    if let Some((n, _, _)) = names.iter().find(|(_, sent, _)| *sent) {
-        return Some(n.clone());
+/// else one with a usual name, a top-level one first; never one that
+/// cannot be selected (`\Noselect`).
+fn sent_folder(names: &[Folder]) -> Option<String> {
+    let usable: Vec<&Folder> = names.iter().filter(|f| f.selectable).collect();
+    if let Some(f) = usable.iter().find(|f| f.sent) {
+        return Some(f.name.clone());
     }
-    names
-        .iter()
-        .find(|(n, _, delim)| {
-            let last = match delim {
-                Some(d) if !d.is_empty() => n.rsplit(d.as_str()).next().unwrap_or(n),
-                _ => n,
-            };
-            SENT_NAMES.contains(&last.to_ascii_lowercase().as_str())
-        })
-        .map(|(n, _, _)| n.clone())
+    let last = |f: &Folder| -> String {
+        match &f.delimiter {
+            Some(d) if !d.is_empty() => f.name.rsplit(d.as_str()).next().unwrap_or(&f.name).to_string(),
+            _ => f.name.clone(),
+        }
+    };
+    let named: Vec<&&Folder> = usable.iter().filter(|f| SENT_NAMES.contains(&last(f).to_lowercase().as_str())).collect();
+    named.iter().find(|f| last(f) == f.name).or(named.first()).map(|f| f.name.clone())
 }
 
 /// Appends `eml` to `folder` (none: the server's sent folder). Gives the
@@ -123,8 +135,15 @@ pub(crate) fn append(sender: &SmtpSender, acc: &Access, folder: Option<&str>, em
             Some(f) => f.to_string(),
             None => {
                 let names = session.list(Some(""), Some("*")).map_err(|e| format!("LIST: {}", one_line(&e.to_string())))?;
-                let names: Vec<(String, bool, Option<String>)> =
-                    names.iter().map(|n| (n.name().to_string(), n.attributes().iter().any(|a| matches!(a, imap_proto::NameAttribute::Sent)), n.delimiter().map(String::from))).collect();
+                let names: Vec<Folder> = names
+                    .iter()
+                    .map(|n| Folder {
+                        name: n.name().to_string(),
+                        sent: n.attributes().iter().any(|a| matches!(a, imap_proto::NameAttribute::Sent)),
+                        selectable: !n.attributes().iter().any(|a| matches!(a, imap_proto::NameAttribute::NoSelect)),
+                        delimiter: n.delimiter().map(String::from),
+                    })
+                    .collect();
                 sent_folder(&names).ok_or_else(|| "the server has no folder of sent mails (none marked \\Sent, none called Sent)".to_string())?
             }
         };
@@ -354,10 +373,14 @@ pub(crate) mod tests {
 
     #[test]
     fn the_sent_folder_is_the_marked_one_else_a_usual_name() {
-        let n = |v: &[(&str, bool)]| v.iter().map(|(n, s)| (n.to_string(), *s, Some("/".to_string()))).collect::<Vec<_>>();
-        assert_eq!(sent_folder(&n(&[("INBOX", false), ("Sent", false), ("Gesendet", true)])), Some("Gesendet".into()));
-        assert_eq!(sent_folder(&n(&[("INBOX", false), ("INBOX/Sent Items", false)])), Some("INBOX/Sent Items".into()));
-        assert_eq!(sent_folder(&n(&[("INBOX", false), ("Archive", false)])), None);
+        let n = |v: &[(&str, bool, bool)]| v.iter().map(|(n, s, sel)| Folder { name: n.to_string(), sent: *s, selectable: *sel, delimiter: Some("/".to_string()) }).collect::<Vec<_>>();
+        assert_eq!(sent_folder(&n(&[("INBOX", false, true), ("Sent", false, true), ("Outbox", true, true)])), Some("Outbox".into()));
+        assert_eq!(sent_folder(&n(&[("INBOX", false, true), ("INBOX/Sent Items", false, true)])), Some("INBOX/Sent Items".into()));
+        assert_eq!(sent_folder(&n(&[("INBOX", false, true), ("Archive", false, true)])), None);
+        // a top-level one first, never one that cannot be selected
+        assert_eq!(sent_folder(&n(&[("INBOX/Sent", false, true), ("Sent", false, true)])), Some("Sent".into()));
+        assert_eq!(sent_folder(&n(&[("Sent", true, false), ("Gesendete Elemente", false, true)])), Some("Gesendete Elemente".into()));
+        assert_eq!(sent_folder(&n(&[("Gesendet", false, false)])), None);
         assert!(plain_name("Sent Items") && !plain_name("a\"b") && !plain_name("Gesendete Elemente\u{e4}") && !plain_name(""));
     }
 
