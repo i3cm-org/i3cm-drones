@@ -791,6 +791,16 @@ fn kernel_note(cfg: &job::JobConfig) -> String {
     }
 }
 
+/// The fail operation for the start line: `-` on the kernel's path, where
+/// the job mode calls none (the cutter's restarts aside).
+fn fail_op_shown(cfg: &job::JobConfig) -> String {
+    if cfg.fail_with == job::FailWith::Kernel {
+        "-".to_string()
+    } else {
+        cfg.fail_op.clone()
+    }
+}
+
 /// The job mode's settings from the flags (and the drone's configuration).
 fn job_config(a: &Args) -> job::JobConfig {
     let fail_with = fail_with(a);
@@ -916,15 +926,14 @@ fn job_mode(a: &Args) -> ! {
         rc.stop = Arc::new(AtomicBool::new(false));
         cut::clear_work(&work);
         cfg.worker = cut::recheck::WORKER.into();
-        let fail_op = if cfg.fail_with == job::FailWith::Kernel { "-".to_string() } else { cfg.fail_op.clone() };
-        eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {fail_op}{}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, kernel_note(&cfg));
+        eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {}{}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, fail_op_shown(&cfg), kernel_note(&cfg));
         let (done, failed, infra) = job::run(&client, &cfg, &rc, &work, deadline, &rc.stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(rc.stop.load(Ordering::Relaxed)))
     }
     if a.worker == "tnef" || a.worker == "worker:tnef" {
         cfg.worker = "tnef".into();
-        eprintln!("i3cm-drone: job mode, filter {}, tnef ({} {}), ops {} / {} / {}", cfg.filter, container::TOOL, container::TOOL_VERSION, cfg.input_op, cfg.done_op, cfg.fail_op);
+        eprintln!("i3cm-drone: job mode, filter {}, tnef ({} {}), ops {} / {} / {}{}", cfg.filter, container::TOOL, container::TOOL_VERSION, cfg.input_op, cfg.done_op, fail_op_shown(&cfg), kernel_note(&cfg));
         let ex = container::Extractor::child(i3cm_unpack::Kind::Tnef);
         let (done, failed, infra) = job::run(&client, &cfg, &job::Tnef(ex), &work, deadline, &stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
@@ -954,7 +963,7 @@ fn job_mode(a: &Args) -> ! {
     let tmp = std::env::temp_dir();
     let tools = Arc::new(tools::RunnerTools::new(groups, "/work", &tmp));
     cfg.worker = worker::Worker::name(&wk).to_string();
-    eprintln!("i3cm-drone: job mode, filter {}, worker {}, ops {} / {} / {}", cfg.filter, wk.name_version(), cfg.input_op, cfg.done_op, cfg.fail_op);
+    eprintln!("i3cm-drone: job mode, filter {}, worker {}, ops {} / {} / {}{}", cfg.filter, wk.name_version(), cfg.input_op, cfg.done_op, fail_op_shown(&cfg), kernel_note(&cfg));
     let (done, failed, infra) = job::run(&client, &cfg, &job::Wasm(&wk, tools.clone()), &work, deadline, &stop);
     tools.cleanup();
     eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} infrastructure errors");
@@ -1046,13 +1055,13 @@ fn main() {
     if let Some(url) = &a.core {
         let client = core_client(url, &a);
         // Settings a flag gave stay as they are when the entry changes.
-        let flagged: Vec<&str> = [("retryIds", !a.retry_ids.is_empty()), ("closedIds", !a.closed_ids.is_empty())].into_iter().filter(|(_, f)| *f).map(|(k, _)| k).collect();
+        let flagged: Vec<&str> = [("retryIds", !a.retry_ids.is_empty()), ("closedIds", !a.closed_ids.is_empty()), ("failedIds", !a.failed_ids.is_empty())].into_iter().filter(|(_, f)| *f).map(|(k, _)| k).collect();
         // The entry also gives the account's profiles for the skip list's
         // fingerprint; read once more when the flags needed nothing from it.
         let applied = apply_config(&mut a, &client);
         // Settings change while running only for a drone that took them
         // from its entry at start; one started from flags alone keeps them.
-        let flagged = if applied.is_some() { flagged } else { vec!["retryIds", "closedIds"] };
+        let flagged = if applied.is_some() { flagged } else { vec!["retryIds", "closedIds", "failedIds"] };
         let me = applied.or_else(|| client.drone_me().ok());
         // Read again while running: a pause, and settings that may change.
         if a.objects.is_empty() {
@@ -1495,6 +1504,9 @@ mod tests {
             assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str()), (events, input, done), "{kind}");
             assert_eq!((c.attempts_attr.as_str(), c.max_attempts), ("", 0), "{kind}: the kernel counts");
             assert_eq!(c.failed_ids, failed, "{kind}");
+            // the module's own answers: a changed original passes, a closed order is done
+            let (retry, closed): (&[&str], &[&str]) = if kind.starts_with("tnef") || kind.starts_with("archive") { (&["mail.content_changed"], &["mail.not_waiting"]) } else { (&[], &[]) };
+            assert_eq!((c.retry_ids.clone(), c.closed_ids.clone()), (retry.iter().map(|s| s.to_string()).collect::<Vec<_>>(), closed.iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{kind}");
             // the earlier kind stays as it was
             let old = kind.trim_end_matches("-order").trim_end_matches("-stock");
             assert!(m["drones"][old]["droneConfig"]["settings"]["failWith"].is_null(), "{old}");

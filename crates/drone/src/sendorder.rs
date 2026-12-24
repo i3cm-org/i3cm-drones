@@ -731,7 +731,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sendorder-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sender = crate::sentcopy::tests::sender(&dir);
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RELEASE, 200, "{}", false);
         let mut c = Client::new(&m.base(), "t");
         c.backoff = Duration::ZERO;

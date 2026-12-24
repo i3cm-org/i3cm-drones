@@ -56,7 +56,7 @@ effect while running:
 | Change | Effect |
 |---|---|
 | `paused` | at once, as above |
-| `retryIds`, `closedIds` (job mode) | at the next job, unless a flag gave them, and only when the drone applied its entry at start (a drone started from flags alone keeps them); a key taken out of the entry goes back to the value at start. The `smtp` lanes keep the values of the start |
+| `retryIds`, `closedIds`, `failedIds` (job mode; `failedIds` only with `failWith: kernel`) | at the next job, unless a flag gave them, and only when the drone applied its entry at start (a drone started from flags alone keeps them); a key taken out of the entry goes back to the value at start. The `smtp` lanes keep the values of the start |
 | anything else (`filters`, `worker`, `mode`, operations, …) | logged once ("takes effect at the next start"); the drone goes on as started |
 
 A read that fails keeps what was read before; a refusal is logged once. `--objects` runs read
@@ -368,7 +368,9 @@ POST /v1/objects/{id}/fail
   (setting `failedIds`, read only on this path). `--retry-ids` keeps an attempt open, and so does
   `drone.input_changed` (the next job names the current input).
 * **A lost lock** (`lock.expired`, `lock.unknown`, `lock.not_in_lock` on an operation) is not
-  reported: another drone may hold the object now. The lock is released, nothing is counted.
+  reported: another drone may hold the object now. The lock is released, nothing is counted, and
+  the object rests on the skip list (`lock_held`), so a lock lost every time does not repeat the
+  whole work at once.
 
 | Answer of `fail` | Outcome |
 |---|---|
@@ -434,12 +436,15 @@ processing type. Each profile holds `write` on the order types only, for the loc
 * **Cut.** See [the cut's outcomes](#executor-mail-cut): `failed` becomes the kernel's `fail`
   with `final`, `retry` the kernel's `fail` without; `restart` stays with `mail:failCut`. A
   restart the module refuses (`mail.too_many_restarts`, `mail.report_to_kernel`) goes to the
-  kernel without `final`. The mark of a cut that died goes to the kernel at the next start
+  kernel without `final`; a restart refused because the lock is gone is reported nowhere and the
+  mail rests. On the earlier contract (without `--fail-with kernel`) these two refusals stop the
+  drone (exit code 3): the module speaks the order contract, use the kind `mail-cut-order`. The mark of a cut that died goes to the kernel at the next start
   (`cut.crashed`, not final). A refusal of a report that is not one of the cut's own ids follows
   the frame's rule (`params.final`, `failedIds`).
 * **Re-check.** No fail operation. `failed` and `retry` as for the cut; `failedIds`
   `mail.no_content`. A job whose `task.id` names another re-check than the object locked (the one
-  the module made for a frozen mail) is released unread; it comes from `mail:needsRecheckStock`.
+  the module made for a frozen mail) is released unread and rests; it comes from
+  `mail:needsRecheckStock`.
 
 ### Executor: worker component
 

@@ -32,7 +32,7 @@ const EMPTY_REREAD: Duration = Duration::from_secs(60);
 /// While paused, the entry is read again this often.
 const PAUSE_WAIT: Duration = Duration::from_secs(60);
 /// Keys whose change takes effect while running.
-const LIVE: &[&str] = &["paused", "retryIds", "closedIds"];
+const LIVE: &[&str] = &["paused", "retryIds", "closedIds", "failedIds"];
 
 /// The process's watch, when the drone runs against a core and read its entry.
 static WATCH: OnceLock<Watch> = OnceLock::new();
@@ -86,6 +86,8 @@ pub fn noticed_empty() -> bool {
 pub struct Live {
     pub retry_ids: Option<Vec<String>>,
     pub closed_ids: Option<Vec<String>>,
+    /// `failedIds`: taken over only on the kernel's failure path.
+    pub failed_ids: Option<Vec<String>>,
 }
 
 pub struct Watch {
@@ -266,7 +268,7 @@ impl Watch {
     pub fn live(&self) -> Live {
         let st = self.st.lock().unwrap();
         let take = |k: &str| if self.flagged.contains(k) { None } else { list(setting(&st.config, k)) };
-        Live { retry_ids: take("retryIds"), closed_ids: take("closedIds") }
+        Live { retry_ids: take("retryIds"), closed_ids: take("closedIds"), failed_ids: take("failedIds") }
     }
 }
 
@@ -295,7 +297,7 @@ mod tests {
 
     #[test]
     fn an_empty_lock_reads_the_entry_again_and_a_pause_holds_the_drone() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(ME, 200, &me(true, "tpl:toRender", &["a.x"]), false);
         let w = watch(&m, 5, &[]);
         assert!(!w.paused());
@@ -328,7 +330,7 @@ mod tests {
 
     #[test]
     fn the_entry_is_read_again_every_n_minutes_and_safe_settings_go_live() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(ME, 200, &me(false, "tpl:toRenderOffice", &["b.y"]), false);
         let w = watch(&m, 5, &[]);
         w.tick();
@@ -337,7 +339,7 @@ mod tests {
         w.st.lock().unwrap().read_at = None;
         w.tick();
         assert_eq!(reads(&m), 1);
-        assert_eq!(w.live(), Live { retry_ids: Some(vec!["b.y".into()]), closed_ids: None }, "retryIds live");
+        assert_eq!(w.live(), Live { retry_ids: Some(vec!["b.y".into()]), closed_ids: None, failed_ids: None }, "retryIds live");
         // the filter changed: waits for a restart, logged once
         assert_eq!(w.st.lock().unwrap().said, BTreeSet::from(["filters".to_string()]));
         // a flag wins over the entry
@@ -363,7 +365,7 @@ mod tests {
 
     #[test]
     fn a_failed_read_keeps_what_was_read() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(ME, 404, r#"{"error_id": "drone.not_a_drone"}"#, false);
         let w = watch(&m, 5, &[]);
         w.st.lock().unwrap().read_at = None;

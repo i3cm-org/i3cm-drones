@@ -1745,7 +1745,7 @@ mod tests {
     #[test]
     fn priority_fall_back_and_return() {
         // the current list has work: the backlog is never asked
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         pdf_job(&m, "r1", "d1");
         grant(&m, "r1");
@@ -1755,7 +1755,7 @@ mod tests {
         assert_eq!(lock_filters(&m), [AFTER, AFTER], "the batch of two from the first filter, the backlog not asked");
         assert!(said.is_empty(), "no line for the first filter: {said:?}");
         // the current list is empty: the same request asks the backlog, for one lock
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         pdf_job(&m, "r2", "d2");
         pdf_job(&m, "r3", "d3");
@@ -1787,7 +1787,7 @@ mod tests {
 
     #[test]
     fn an_error_is_not_empty() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(LOCKS, 500, r#"{"error_id":"server.error"}"#, false);
         let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
         assert!(src.take_more().is_err());
@@ -1804,7 +1804,7 @@ mod tests {
     #[test]
     fn resting_and_listed_records_count_as_empty() {
         for listed in [false, true] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             nothing(&m);
             pdf_job(&m, "r5", "d5");
             let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
@@ -1829,7 +1829,7 @@ mod tests {
 
     #[test]
     fn the_record_is_locked_and_the_document_rendered() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         pdf_job(&m, "r1", "d1");
         // the end `document` names another object: never read
@@ -1872,7 +1872,7 @@ mod tests {
             ("in_artifacts/d.png".into(), png(2000, 1000)),
         ];
         let run = |orig: &[u8], ext: &str| {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
             let p = dir.join(format!("r.{ext}"));
             std::fs::write(&p, orig).unwrap();
@@ -1906,7 +1906,7 @@ mod tests {
 
     #[test]
     fn a_content_that_differs_from_its_hash_is_not_run() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         pdf_job(&m, "r1", "d1");
         m.answer("GET /v1/objects/d1", 200, &json!({"id": "d1", "content": {"sha256": hex(b"other"), "mediaType": "application/pdf", "size": 10, "filename": "a.pdf"}}).to_string(), false);
@@ -1946,7 +1946,7 @@ mod tests {
             (409, r#"{"error_id":"version.changed"}"#, "version.changed"),
             (200, r#"{"id":"d1","done":"content_changed"}"#, "done content_changed"),
         ] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer(RENDER, status, answer, false);
             let s = sink(&m);
             for i in 0..3 {
@@ -1963,7 +1963,7 @@ mod tests {
 
     #[test]
     fn no_mdplain_in_any_body() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let s = sink(&m);
         for worker in ["docling", "ocrmypdf", "textlayer", "convert", "text"] {
@@ -1983,7 +1983,7 @@ mod tests {
         assert!(poor_carries_text("text", false) && poor_carries_text("text", true) && poor_carries_text("convert", true));
         assert!(poor_carries_text("docling", false) && !poor_carries_text("docling", true));
         assert!(!poor_carries_text("ocr", false) && !poor_carries_text("ocr", true));
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let s = sink(&m);
         // the pass after an earlier stage: poor, empty, skipped carry nothing
@@ -2024,7 +2024,7 @@ mod tests {
 
     #[test]
     fn failed_rests_and_others_do_not() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let s = sink(&m);
         s.write(&record("o1", "l1"), &rendition(RenditionOutcome::Poor, "")).unwrap();
@@ -2038,7 +2038,7 @@ mod tests {
 
     #[test]
     fn a_failed_record_is_left_alone_for_a_while() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer(RENDER, 200, r#"{"id":"o1","tries":1}"#, false);
         let src = source(&m, &[FIRST], "docling", 1);
@@ -2058,7 +2058,7 @@ mod tests {
     #[test]
     fn done_settles_without_a_second_call() {
         for (i, mark) in ["\"document_gone\"", "\"md_present\"", "\"something_new\"", "\"no_content\""].iter().enumerate() {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             nothing(&m);
             m.answer(RENDER, 200, &format!(r#"{{"id":"d1","done":{mark}}}"#), false);
             pdf_job(&m, "r1", "d1");
@@ -2078,7 +2078,7 @@ mod tests {
 
     #[test]
     fn done_counts_as_a_success_but_not_for_the_brake() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 404, r#"{"error_id":"rights.denied"}"#, false);
         let s = sink(&m);
         for i in 0..i3cm_core_client::MAX_DENIED_IN_A_ROW - 1 {
@@ -2105,7 +2105,7 @@ mod tests {
     fn a_document_not_readable_is_listed() {
         // gone, and without a valid hash (none, 40 characters)
         for view in [None, Some(json!({"id": "d1", "content": {"mediaType": "application/pdf", "size": 3}})), Some(json!({"id": "d1", "content": {"sha256": "a".repeat(40), "size": 3}}))] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             nothing(&m);
             pdf_job(&m, "r1", "d1");
             match &view {
@@ -2135,7 +2135,7 @@ mod tests {
     #[test]
     fn refused_reads_count_in_a_row() {
         // rights on the document: no entry, counted; at the limit the drone stops
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let src = source(&m, &[FIRST], "docling", 1);
         for i in 0..i3cm_core_client::MAX_DENIED_IN_A_ROW {
@@ -2149,7 +2149,7 @@ mod tests {
         assert_eq!(src.ladder().skip(0).len(), 0);
         assert!(!m.log().iter().any(|l| l.contains("/content")) && m.bodies(RENDER).is_empty());
         // the record gone: freed, no document read; refused: counted
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer("GET /v1/objects/r1", 404, r#"{"error_id":"object.not_found"}"#, false);
         let src = source(&m, &[FIRST], "docling", 1);
@@ -2167,7 +2167,7 @@ mod tests {
     #[test]
     fn frozen_documents_get_their_images_as_any_other() {
         for answer in [r#"{"id":"d1","tries":1}"#, r#"{"id":"d1","tries":1,"imagesKept":1}"#, r#"{"id":"d1","tries":1,"imagesOmitted":2}"#] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             nothing(&m);
             pdf_job(&m, "r1", "d1");
             m.answer("GET /v1/objects/d1", 200, &json!({"id": "d1", "frozen": true, "content": {"sha256": hex(PDF), "mediaType": "application/pdf", "size": 10, "filename": "a.pdf"}}).to_string(), false);
@@ -2193,7 +2193,7 @@ mod tests {
 
     #[test]
     fn the_key_follows_the_record_version() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let s = sink(&m);
         let mut rec = record("o1", "l");
@@ -2211,7 +2211,7 @@ mod tests {
     #[test]
     fn a_conflict_with_the_same_version_goes_once_under_the_second_key() {
         for (second, listed) in [((200, r#"{"id":"c1","tries":1}"#), false), ((409, r#"{"error_id":"idempotency.conflict"}"#), true)] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.queue(RENDER, 409, r#"{"error_id":"idempotency.conflict"}"#);
             m.queue(RENDER, second.0, second.1);
             let skip = Arc::new(SkipList::in_memory());
@@ -2236,7 +2236,7 @@ mod tests {
             }
         }
         // a higher version of the record: done meanwhile
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 409, r#"{"error_id":"idempotency.conflict"}"#, false);
         m.answer("GET /v1/objects/c2", 200, r#"{"id":"c2","_version":2}"#, false);
         let s = sink(&m);
@@ -2248,7 +2248,7 @@ mod tests {
 
     #[test]
     fn frozen_between_read_and_render_goes_once_more_without_images() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.queue(RENDER, 400, r#"{"error_id":"object.frozen","params":{"id":"d-f2"}}"#);
         m.answer(RENDER, 200, r#"{"id":"d-f2","tries":1}"#, false);
         let (_, said) = i3cm_tickets::capture(|| sink(&m).write(&record("f2", "lck_g"), &with_image()).unwrap());
@@ -2262,7 +2262,7 @@ mod tests {
 
     #[test]
     fn rights_refused_on_render_name_derive_and_write() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 404, r#"{"error_id":"rights.denied"}"#, false);
         let s = sink(&m);
         let (_, said) = capture(|| s.write(&record("r1", "l1"), &with_image()).unwrap());
@@ -2277,7 +2277,7 @@ mod tests {
 
     #[test]
     fn ticket_invalid_twice_on_a_record_lists_it() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 409, r#"{"error_id":"ticket.invalid"}"#, false);
         let s = sink(&m);
         s.write(&record("ti1", "lck_t"), &with_image()).unwrap();
@@ -2290,7 +2290,7 @@ mod tests {
 
     #[test]
     fn an_old_kernel_stops_the_drone() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/upload-tokens", 404, r#"{"error_id":"route.not_found"}"#, false);
         let s = sink(&m);
         let e = s.write(&record("k1", "lck_k"), &with_image()).unwrap_err();
@@ -2305,7 +2305,7 @@ mod tests {
         let ids = |p: &str, n: usize| -> Vec<String> { (0..n).map(|i| format!("{p}{i}")).collect() };
         let list = |src: &CoreSource, lane: usize, ids: &[String]| ids.iter().for_each(|id| src.ladder().skip(lane).add(id, Reason::KeyTaken));
         // the first filter, 50 listed three times: halt
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
         let w = ids("w", 50);
@@ -2318,7 +2318,7 @@ mod tests {
         crate::skip::HALT.store(false, Ordering::Relaxed);
         // the backlog gives them, the first filter is empty: no halt, a pause of the backlog
         for resting in [0, 20] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             nothing(&m);
             let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
             let b = ids("b", 50);
@@ -2342,7 +2342,7 @@ mod tests {
             assert_eq!(lock_filters(&m)[before..], [AFTER], "the backlog is not asked meanwhile, the first filter is");
         }
         // the same 30 listed and 20 resting in the first filter: no halt
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
         let b = ids("b", 50);
@@ -2357,7 +2357,7 @@ mod tests {
         }
         assert!(!src.stop.load(Ordering::Relaxed) && !crate::skip::HALT.load(Ordering::Relaxed));
         // two full windows, then one to work on: the count starts again
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         pdf_job(&m, "new", "dn");
         let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
@@ -2378,7 +2378,7 @@ mod tests {
         }
         assert!(!src.ladder().quiet(1), "two full windows after the one with work");
         // pause after pause for long: one line
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let t = Timing { full_pause: Duration::ZERO, long_quiet: Duration::from_millis(1500), ..quick() };
         let src = source_t(&m, &[AFTER, BACKLOG], "docling", 1, t);
@@ -2396,7 +2396,7 @@ mod tests {
         }
         assert_eq!(said.iter().filter(|l| l.contains("without work for")).count(), 1, "{said:?}");
         // three filters: the second pauses for its full window, the third is asked in the same request
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let src = source(&m, &[FIRST, AFTER, BACKLOG], "docling", 1);
         src.ladder().lanes[1].st.lock().unwrap().quiet_until = Some(Instant::now() + Duration::from_secs(60));
@@ -2409,7 +2409,7 @@ mod tests {
         let manifest: Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
         let filters: Vec<String> = manifest["drones"]["docling"]["droneConfig"]["filters"].as_array().unwrap().iter().map(|f| format!("@{}", f.as_str().unwrap())).collect();
         assert_eq!(filters, [FIRST, AFTER, BACKLOG]);
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let src = CoreSource::with_timing(client(&m), &filters, "docling", 600, 1, work_dir("manifest"), Instant::now() + Duration::from_secs(5), Arc::new(AtomicBool::new(false)), quick()).unwrap();
         src.take_more().unwrap();
@@ -2419,7 +2419,7 @@ mod tests {
     #[test]
     fn a_record_without_a_document_id() {
         // from a filter of dms: freed first, then the drone stops (exit code 3)
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer("GET /v1/objects/o1", 200, r#"{"id":"o1","_version":1,"content":{"sha256":"x"}}"#, false);
         grant(&m, "o1");
@@ -2430,7 +2430,7 @@ mod tests {
         assert!(said[0].contains("older than 0.5.0") && said[0].contains("read right"), "{said:?}");
         assert_eq!(lock_filters(&m).len(), 1, "nothing asked after it");
         // from a filter of another module: freed, listed, no stop
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer("GET /v1/objects/o1", 200, r#"{"id":"o1","_version":1}"#, false);
         grant(&m, "o1");
@@ -2450,7 +2450,7 @@ mod tests {
     #[test]
     fn content_hash_on_the_side_ways() {
         // too large: skipped without download, with the hash and the limit
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         pdf_job(&m, "r9", "d9");
         m.answer("GET /v1/objects/d9", 200, &json!({"id": "d9", "content": {"sha256": SHA, "mediaType": "application/pdf", "size": 99999999999u64, "filename": "x.pdf"}}).to_string(), false);
@@ -2466,7 +2466,7 @@ mod tests {
         assert!(m.log().iter().any(|l| l.contains("/ops/render") && l.contains("lock=lck_r9")));
         // poor with text refused by an older dms: once more without text, the same hash
         for id in ["dms.poor_not_final", "dms.bad_params", "dms.bad_param", "dms.render_payload_without_ok"] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.queue(RENDER, 400, &format!(r#"{{"error_id":"{id}"}}"#));
             m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
             sink(&m).write(&record_of("o1", "l1", "textlayer", false, "/nonexistent/x.pdf"), &rendition(RenditionOutcome::Poor, "weak text")).unwrap();
@@ -2478,14 +2478,14 @@ mod tests {
             assert_ne!(k[0], k[1], "a new key for the request without text");
         }
         // against dms 0.5 the text layer's poor goes once, with its text
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         sink(&m).write(&record_of("o1", "l1", "textlayer", false, "/nonexistent/x.pdf"), &rendition(RenditionOutcome::Poor, "weak text")).unwrap();
         let b = bodies(&m);
         assert_eq!(b.len(), 1);
         assert_eq!((b[0]["md"].as_str(), b[0].get("mdplain")), (Some("weak text"), None));
         // ok is never sent again
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 400, r#"{"error_id":"dms.bad_params"}"#, false);
         sink(&m).write(&record("o1", "l1"), &rendition(RenditionOutcome::Ok, "text")).unwrap();
         assert_eq!(m.bodies(RENDER).len(), 1);
@@ -2493,7 +2493,7 @@ mod tests {
 
     #[test]
     fn the_text_layer_sends_empty_without_text() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let mut r = rendition(RenditionOutcome::Empty, "");
         r.tool = "pdfminer".into();
@@ -2507,7 +2507,7 @@ mod tests {
     fn one_file_per_filter_without_tickets() {
         let dir = work_dir("files");
         std::fs::create_dir_all(&dir).unwrap();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 409, r#"{"error_id":"dms.bad_binding","params":{"id":"i7"}}"#, false);
         let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
         src.use_skips(vec![Arc::new(SkipList::open(&dir, AFTER, "docling", Some("fp"))), Arc::new(SkipList::open(&dir, BACKLOG, "docling", Some("fp")))]);
@@ -2541,7 +2541,7 @@ mod tests {
             x.tags.insert("lane".into(), json!(lane));
             x
         };
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
@@ -2568,7 +2568,7 @@ mod tests {
         assert_eq!(lock_filters(&m)[before..], [AFTER], "the first filter goes on");
         assert_eq!(uploads(&m), 0, "no upload without ok");
         // three filters: the second pauses, the third with it
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let src = source(&m, &[FIRST, AFTER, BACKLOG], "docling", 1);
@@ -2579,7 +2579,7 @@ mod tests {
         src.take_more().unwrap();
         assert_eq!(lock_filters(&m), [FIRST]);
         // the first filter never pauses: twelve failed give one line an hour
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let src = source(&m, &[FIRST, AFTER], "docling", 1);
@@ -2597,7 +2597,7 @@ mod tests {
 
     #[test]
     fn errors_at_a_later_filter_pause_it() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(LOCKS, 500, r#"{"error_id":"server.error"}"#, false);
         let src = source(&m, &[AFTER, BACKLOG], "docling", 1);
         // the first filter answers empty, the second fails
@@ -2626,7 +2626,7 @@ mod tests {
         src.take_more().unwrap();
         assert_eq!(lock_filters(&m)[before..], [AFTER], "the first filter is asked on");
         // three filters: while the second pauses, the third is not asked
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let src = source(&m, &[FIRST, AFTER, BACKLOG], "docling", 1);
         src.ladder().lanes[1].st.lock().unwrap().blocked_until = Some(Instant::now() + Duration::from_secs(60));
@@ -2637,7 +2637,7 @@ mod tests {
     #[test]
     fn waits() {
         // all empty: one wait on the first filter's events, then all again
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer("GET /v1/filters/dms:needsMdDoclingAfter/events", 200, r#"{"events":[],"next":"5"}"#, false);
         let src = CoreSource::with_timing(client(&m), &[AFTER.into(), BACKLOG.into()], "docling", 600, 1, work_dir("wait"), Instant::now() + Duration::from_millis(1500), Arc::new(AtomicBool::new(false)), quick()).unwrap();
@@ -2649,7 +2649,7 @@ mod tests {
         assert_eq!(order[..4], ["lock", "lock", "events", "lock"]);
         assert!(!log.iter().any(|l| l.contains("needsMdDoclingBacklog/events")));
         // only resting work in the first filter: a pause, no events
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let src = CoreSource::with_timing(client(&m), &[AFTER.into(), BACKLOG.into()], "docling", 600, 1, work_dir("wait2"), Instant::now() + Duration::from_millis(300), Arc::new(AtomicBool::new(false)), quick()).unwrap();
         src.cooling().lock().unwrap().insert("rq".into(), Instant::now());
@@ -2657,7 +2657,7 @@ mod tests {
         assert!(src.next().is_none());
         assert!(!m.log().iter().any(|l| l.contains("/events")));
         // after the account's limits: no lock request while it holds
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let t = Timing { lasting: Duration::from_secs(60), ..quick() };
         let src = CoreSource::with_timing(client(&m), &[AFTER.into()], "docling", 600, 1, work_dir("wait3"), Instant::now() + Duration::from_millis(200), Arc::new(AtomicBool::new(false)), t).unwrap();
@@ -2680,7 +2680,7 @@ mod tests {
 
     #[test]
     fn a_stage_dms_refuses_ends_the_drone() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer(RENDER, 422, r#"{"error_id":"dms.bad_stage"}"#, false);
         pdf_job(&m, "r1", "d1");
@@ -2703,7 +2703,7 @@ mod tests {
     fn a_lost_run_rests() {
         // the account's limits refuse the upload: no op, rest, and no new work a while
         for id in ["ticket.too_many", "upload.staging_full"] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer("POST /upload/t1", 409, &format!(r#"{{"error_id":"{id}"}}"#), false);
             let s = sink(&m);
             s.write(&record("r1", "l1"), &with_image()).unwrap();
@@ -2714,7 +2714,7 @@ mod tests {
             assert_eq!(s.ladder.lanes[0].st.lock().unwrap().failed, 0);
         }
         // the upload went, the render is not reachable: rest, no hold, the ticket's line
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 503, "", false);
         let s = sink(&m);
         let (_, lines) = i3cm_tickets::capture(|| s.write(&record("r1", "l1"), &with_image()).unwrap());
@@ -2726,7 +2726,7 @@ mod tests {
 
     #[test]
     fn lock_held_rests_without_failed() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 409, r#"{"error_id":"lock.held"}"#, false);
         let s = sink(&m);
         let (_, lines) = i3cm_tickets::capture(|| s.write(&record("r1", "l1"), &with_image()).unwrap());
@@ -2735,7 +2735,7 @@ mod tests {
         assert!(s.ladder.cooling().lock().unwrap().contains_key("r1") && s.ladder.skip(0).len() == 0);
         assert_eq!(lines, ["core: ticket forgotten: lock.held; 10 bytes"]);
         // 50 resting records in the first filter three times: no halt
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         let src = source(&m, &[FIRST], "docling", 1);
         let ids: Vec<String> = (0..50).map(|i| format!("h{i}")).collect();
@@ -2753,7 +2753,7 @@ mod tests {
     #[test]
     fn earlier_images_that_cannot_be_replaced_list_the_record() {
         for (status, id, reason, n) in [(409, "dms.bad_binding", Reason::BindingTwice, 1), (422, "dms.too_many_images", Reason::TooManyImages, 2)] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             nothing(&m);
             m.answer(RENDER, status, &format!(r#"{{"error_id":"{id}","params":{{"id":"i7"}}}}"#), false);
             pdf_job(&m, "r1", "d1");
@@ -2783,7 +2783,7 @@ mod tests {
 
     #[test]
     fn md_present_at_the_pass_after_settles() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 409, r#"{"error_id":"dms.md_present"}"#, false);
         let s = sink(&m);
         let (_, lines) = i3cm_tickets::capture(|| s.write(&record_of("r1", "l1", "docling", true, "/nonexistent/x.pdf"), &with_image()).unwrap());
@@ -2796,7 +2796,7 @@ mod tests {
 
     #[test]
     fn named_records_are_locked_by_id_and_the_source_ends() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         pdf_job(&m, "r1", "d1");
         pdf_job(&m, "r2", "d2");
         m.queue(LOCKS, 200, r#"{"lock":"lck_r1","mode":"write","objects":["r1"],"expires":"t"}"#);
@@ -2836,7 +2836,7 @@ mod tests {
     fn unassigned_image_tickets_are_not_sent_back() {
         // forgotten with a line when surely not taken; nothing said while it may run
         for (st, id, lines) in [(200, "", 0), (409, "dms.render_mail", 1), (422, "dms.poor_not_final", 1), (409, "idempotency.in_progress", 0)] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer(RENDER, st, &format!(r#"{{"error_id":"{id}","id":"o1","tries":1}}"#), false);
             let (_, said) = i3cm_tickets::capture(|| sink(&m).write(&record("o1", "l1"), &with_image()).unwrap());
             assert!(!m.log().iter().any(|l| l.contains("/v1/uploads")), "{id}: no way back for a ticket");
@@ -2850,7 +2850,7 @@ mod tests {
 
     #[test]
     fn each_try_uploads_its_images_anew() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 409, r#"{"error_id":"dms.md_present"}"#, false);
         let s = sink(&m);
         s.write(&record("o1", "l1"), &with_image()).unwrap();
@@ -2863,7 +2863,7 @@ mod tests {
     #[test]
     fn a_refusal_without_a_way_of_its_own_rests_and_lists_at_three() {
         for id in ["dms.stage_mismatch", "lock.expired", "dms.render_ok_without_texts"] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer(RENDER, 409, &format!(r#"{{"error_id":"{id}"}}"#), false);
             let s = sink(&m);
             for i in 0..3 {
@@ -2877,7 +2877,7 @@ mod tests {
             assert_eq!(s.ladder.skip(0).reason("r1"), Some(Reason::Refused));
         }
         // another end between starts the count again
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 409, r#"{"error_id":"dms.stage_mismatch"}"#, false);
         let s = sink(&m);
         for _ in 0..2 {
@@ -2899,7 +2899,7 @@ mod tests {
             grant(m, "r9");
         };
         // refused: the record rests, freed
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         big(&m);
         m.answer(RENDER, 409, r#"{"error_id":"dms.stage_mismatch"}"#, false);
         let src = source(&m, &[FIRST], "docling", 1);
@@ -2907,7 +2907,7 @@ mod tests {
         assert!(src.cooling().lock().unwrap().contains_key("r9"));
         assert_eq!(freed(&m, "lck_r9"), 1);
         // dms.bad_stage: as on the main way
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         big(&m);
         m.answer(RENDER, 422, r#"{"error_id":"dms.bad_stage"}"#, false);
         let src = source(&m, &[FIRST], "ocrmypdf", 1);
@@ -2915,7 +2915,7 @@ mod tests {
         assert!(BAD_SETUP.load(Ordering::Relaxed) && src.stop.load(Ordering::Relaxed));
         BAD_SETUP.store(false, Ordering::Relaxed);
         // taken: counts as an outcome, the failed streak of a later filter starts again
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.queue(LOCKS, 200, r#"{"objects":[]}"#);
         pdf_job(&m, "r9", "d9");
@@ -2930,7 +2930,7 @@ mod tests {
 
     #[test]
     fn a_record_without_a_version_rests() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         m.answer("GET /v1/objects/r1", 200, r#"{"id":"r1","parts":[{"type":"dms:RenderRecord","attributes":{"documentId":"d1","hasMd":false}}]}"#, false);
         grant(&m, "r1");
@@ -2945,7 +2945,7 @@ mod tests {
 
     #[test]
     fn poor_with_text_goes_without_images() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 200, r#"{"id":"d","tries":1}"#, false);
         let mut r = with_image_as(RenditionOutcome::Poor);
         r.md = "weak text ![p](in_artifacts/image_0.png)".into();
@@ -2960,7 +2960,7 @@ mod tests {
     #[test]
     fn a_record_of_the_old_ocr_stage_from_the_pass_after() {
         for (outcome, md) in [(RenditionOutcome::Poor, false), (RenditionOutcome::Ok, true)] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             nothing(&m);
             pdf_job(&m, "r1", "d1");
             m.answer("GET /v1/objects/r1", 200, &json!({"id": "r1", "_version": 2, "parts": [{"type": "dms:RenderRecord", "attributes": {"documentId": "d1", "hasMd": true, "mdStage": "ocr"}}]}).to_string(), false);
@@ -2977,7 +2977,7 @@ mod tests {
 
     #[test]
     fn a_given_up_item_and_the_end_free_their_locks() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         nothing(&m);
         pdf_job(&m, "r1", "d1");
         pdf_job(&m, "r2", "d2");
@@ -3004,7 +3004,7 @@ mod tests {
 
     #[test]
     fn a_token_refused_stops_the_drone() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(RENDER, 401, r#"{"error_id":"auth.invalid_token"}"#, false);
         let s = sink(&m);
         assert!(s.write(&record("o3", "lck_3"), &rendition(RenditionOutcome::Poor, "")).is_err());

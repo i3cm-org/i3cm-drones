@@ -156,6 +156,9 @@ enum End {
     Released(String),
     /// The module says the mail no longer waits: nothing, the lock freed.
     Closed(String),
+    /// Nothing written; the lock is freed; the object rests for a while
+    /// (a lost lock, work that belongs to another object).
+    Rests(Reason, String),
     /// The drone has to stop (exit code 3).
     Stop(String),
 }
@@ -169,7 +172,7 @@ fn of_step(cfg: &JobConfig, s: job::Step) -> End {
         // On the kernel's path a lost lock counts no attempt, and a refusal
         // is final only as the frame decides it (`params.final`,
         // `failedIds`; never one of `retryIds`).
-        job::Step::Fail(f) if kernel(cfg) && job::LOCK_LOST.contains(&f.error_id.as_str()) => End::Infra(format!("lock lost: {}", f.error_id)),
+        job::Step::Fail(f) if kernel(cfg) && job::LOCK_LOST.contains(&f.error_id.as_str()) => End::Rests(Reason::LockHeld, format!("lock lost: {}", f.error_id)),
         job::Step::Fail(f) if kernel(cfg) => {
             let fin = !cfg.retry_ids.contains(&f.error_id) && (job::kernel_final(&f) || cfg.failed_ids.contains(&f.error_id));
             End::Fail(if fin { Status::Failed } else { Status::Retry }, f.error_id, f.description)
@@ -720,6 +723,12 @@ fn settle(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work: &Pat
             release();
             Outcome::Stop(m)
         }
+        Err(End::Rests(reason, m)) => {
+            release();
+            cfg.skip.add(&job.object, reason);
+            job::say(format!("job: {} {m}; nothing reported, it rests", job.object));
+            Outcome::Infra(m)
+        }
         Err(End::Fail(status, id, description)) => report_fail(client, cfg, exec, work, job, status, &id, &description),
     }
 }
@@ -769,6 +778,21 @@ fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work:
                 }
                 Status::Retry | Status::Restart => Outcome::Retry(id.into()),
             }
+        }
+        // The lock is gone (on the kernel's path): nothing reported, the
+        // mail rests.
+        Err(ref e) if kernel(cfg) && job::LOCK_LOST.contains(&e.error_id()) => {
+            let _ = client.release_lock(&job.lock);
+            cfg.skip.add(&job.object, Reason::LockHeld);
+            let m = format!("lock lost: {} on {}", e.error_id(), cfg.fail_op);
+            job::say(format!("job: {} {m}; nothing reported, it rests", job.object));
+            Outcome::Infra(m)
+        }
+        // The earlier contract against a module that speaks the order
+        // contract: every report would be refused so, for every mail.
+        Err(ref e) if !kernel(cfg) && KERNEL_IDS.contains(&e.error_id()) => {
+            let _ = client.release_lock(&job.lock);
+            Outcome::Stop(format!("{}: {}: the module speaks the order contract (failures to the kernel); use the kind mail-cut-order (--fail-with kernel --fail-type mail:CutRecord)", cfg.fail_op, e.error_id()))
         }
         // A restart the module no longer takes: the attempt goes to the
         // kernel instead, which counts it.

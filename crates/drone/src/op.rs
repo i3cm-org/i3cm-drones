@@ -491,7 +491,7 @@ mod tests {
     }
 
     fn mock() -> Mock {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(FAIL, 200, "{}", false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         m.answer("POST /v1/locks/L1/refresh", 200, "{}", false);
