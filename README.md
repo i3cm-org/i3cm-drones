@@ -22,7 +22,7 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 
 Helpers for i3cm: a static runner that drives unmodified official tool images, a generic drone frame, and workers for tools such as OCRmyPDF and docling.
 
-Status: 0.2.0. Licensed under Apache-2.0. Works with kernel 0.12 or later and hands over files as pickup tickets only; kernel 0.11 is served by the 0.1.x releases.
+Status: 0.4.0. Licensed under Apache-2.0. Works with kernel 0.13.0 or later (the pre-release 0.13.0-alpha.1 included) and hands over files as pickup tickets only; kernel 0.11 is served by the 0.1.x releases.
 
 **Documentation:** [docs/](docs/README.md) holds the reference: architecture, operator and tenant administrator guides, developer references and the design decisions. Where this README and `docs/` differ, `docs/` is the more precise.
 

@@ -17,7 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["json"] }
 sha2 = "0.10"
-i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "2fe922f54de3d4a3a858715732aa16babc340f7d" }
+i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "8276f943036c3db706296c1d771c0ed01db08d52" }
 i3cm-worker-host = { path = "../worker-host" }
 csv = "1"
 encoding_rs = "0.8"
@@ -35,5 +35,5 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"
 flate2 = "1"
-i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "2fe922f54de3d4a3a858715732aa16babc340f7d", features = ["mock"] }
+i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "8276f943036c3db706296c1d771c0ed01db08d52", features = ["mock"] }
 i3cm-unpack = { path = "../unpack", features = ["testdata"] }

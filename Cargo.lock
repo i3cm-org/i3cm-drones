@@ -1000,8 +1000,8 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "i3cm-core-client"
-version = "0.11.3"
-source = "git+https://github.com/i3cm-org/i3cm-base.git?rev=2fe922f54de3d4a3a858715732aa16babc340f7d#2fe922f54de3d4a3a858715732aa16babc340f7d"
+version = "0.13.0-alpha.1"
+source = "git+https://github.com/i3cm-org/i3cm-base.git?rev=8276f943036c3db706296c1d771c0ed01db08d52#8276f943036c3db706296c1d771c0ed01db08d52"
 dependencies = [
  "libc",
  "serde",
