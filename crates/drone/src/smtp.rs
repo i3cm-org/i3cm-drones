@@ -104,11 +104,16 @@ pub enum Sent {
     Transient(String),
     /// 5xx: the server will not take this mail.
     Permanent(String),
-    /// Login refused: stop for this mailbox, the job stays.
+    /// The server refused the login (AUTH, or a 530/534/535 before the
+    /// message), or offers none: stop for this mailbox, the job stays.
     Login(String),
-    /// The envelope has addresses beyond ASCII and the server offers no
-    /// SMTPUTF8: this server cannot take the mail (`send.no_smtputf8`).
-    NoSmtpUtf8(String),
+    /// No usable password for the mailbox (missing, or not bound to the
+    /// host): nothing was asked of the server.
+    Secret(String),
+    /// This server cannot take the mail as it is, before MAIL: the error id
+    /// (`send.no_smtputf8`: addresses beyond ASCII, no SMTPUTF8 offered;
+    /// `send.no_8bitmime`: 8-bit content, no 8BITMIME offered) and why.
+    Unsendable(&'static str, String),
     /// No usable connection to the server (connect, DNS, TLS or STARTTLS,
     /// the greeting and EHLO): it says nothing about the mail.
     Connect(String),
@@ -137,6 +142,10 @@ pub(crate) struct Entry {
     /// When the server took the mail (RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) at: Option<String>,
+    /// Why the drone itself found the mail unsendable (`failed` without a
+    /// server's refusal), e.g. `send.no_smtputf8`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error_id: Option<String>,
 }
 
 pub struct SmtpSender {
@@ -316,13 +325,13 @@ impl SmtpSender {
     }
 
     /// What a send needs before any server is asked: plain text allowed,
-    /// the password, the envelope. `Login` without a usable password,
+    /// the password, the envelope. `Secret` without a usable password,
     /// `Permanent` for the rest.
     pub(crate) fn prepare(&self, mb: &Mailbox, rcpt: &[String]) -> Result<(String, Envelope), Sent> {
         if mb.security == Security::None && !self.plain_allowed(&mb.host) {
             return Err(Sent::Permanent(format!("plain SMTP to {} is not allowed (only --smtp-plain-hosts)", mb.host)));
         }
-        let password = self.password(&mb.credential_ref, &mb.host).map_err(Sent::Login)?;
+        let password = self.password(&mb.credential_ref, &mb.host).map_err(Sent::Secret)?;
         let from: Option<Address> = mb.from.parse().ok();
         let to: Result<Vec<Address>, _> = rcpt.iter().map(|r| r.parse::<Address>()).collect();
         let envelope = match (from, to) {
@@ -407,7 +416,7 @@ impl SmtpSender {
         match dialogue(mb, tls.as_ref(), &password, &envelope, &crlf(eml)) {
             Ok(r) => {
                 let response = format!("{} {}", r.code(), r.message().collect::<Vec<_>>().join(" "));
-                if let Err(e) = self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone(), attempt, copy: None, at: Some(now_rfc3339()) }) {
+                if let Err(e) = self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone(), attempt, copy: None, at: Some(now_rfc3339()), error_id: None }) {
                     eprintln!("smtp: WARNING: {job}: the server took {message_id}, but the journal could not note it ({e}); reported from this process only");
                 }
                 // Test hook for the acceptance test "crash between SMTP and the report".
@@ -475,26 +484,33 @@ struct Fault {
     permanent: bool,
     /// The client's own error (no AUTH offered, no common mechanism).
     client: bool,
-    /// Addresses beyond ASCII, no SMTPUTF8 offered.
-    no_smtputf8: bool,
+    /// This server cannot take the mail as it is: the error id.
+    unsendable: Option<&'static str>,
 }
 
 impl Fault {
     fn at(phase: Phase) -> impl Fn(lettre::transport::smtp::Error) -> Fault + Copy {
-        move |e| Fault { phase, text: e.to_string(), code: e.status().map(|c| c.to_string()), permanent: e.is_permanent(), client: e.is_client(), no_smtputf8: false }
+        move |e| Fault { phase, text: e.to_string(), code: e.status().map(|c| c.to_string()), permanent: e.is_permanent(), client: e.is_client(), unsendable: None }
     }
 
     /// A positive answer of the wrong kind: out of step with the server.
     fn unexpected(phase: Phase, r: &Response) -> Fault {
-        Fault { phase, text: format!("unexpected reply code {}", r.code()), code: None, permanent: false, client: false, no_smtputf8: false }
+        Fault { phase, text: format!("unexpected reply code {}", r.code()), code: None, permanent: false, client: false, unsendable: None }
+    }
+
+    /// The server cannot take the mail as it is (found before MAIL).
+    fn unsendable(id: &'static str, text: &str) -> Fault {
+        Fault { phase: Phase::Envelope, text: text.into(), code: None, permanent: true, client: true, unsendable: Some(id) }
     }
 
     fn sent(self) -> Sent {
         match self.phase {
-            _ if self.no_smtputf8 => Sent::NoSmtpUtf8(self.text),
+            _ if self.unsendable.is_some() => Sent::Unsendable(self.unsendable.unwrap_or("send.rejected"), self.text),
             // refused for good at the login, or no login possible (no AUTH
             // offered, no common mechanism): the mailbox's setup
             Phase::Auth if self.permanent || self.client => Sent::Login(self.text),
+            // authentication or STARTTLS asked for at MAIL or RCPT: the login's
+            Phase::Envelope if matches!(self.code.as_deref(), Some("530" | "534" | "535")) => Sent::Login(self.text),
             // no usable connection (a 4xx greeting stays a retry)
             Phase::Connect if !self.code.as_deref().is_some_and(|c| c.starts_with('4')) => Sent::Connect(self.text),
             // the message went over the wire, no status came back: the
@@ -517,26 +533,23 @@ fn dialogue(mb: &Mailbox, tls: Option<&TlsParameters>, password: &str, envelope:
     let mut conn = SmtpConnection::connect((mb.host.as_str(), mb.port), timeout, &hello, wrapper, None).map_err(Fault::at(Phase::Connect))?;
     let r = (|| {
         if mb.security == Security::StartTls {
-            if let Some(p) = tls {
-                conn.starttls(p, &hello).map_err(Fault::at(Phase::Connect))?;
-            }
+            let Some(p) = tls else {
+                return Err(Fault { phase: Phase::Connect, text: "STARTTLS required, but no TLS parameters".into(), code: None, permanent: false, client: true, unsendable: None });
+            };
+            conn.starttls(p, &hello).map_err(Fault::at(Phase::Connect))?;
         }
         conn.auth(DEFAULT_MECHANISMS, &Credentials::new(mb.account.clone(), password.to_string())).map_err(Fault::at(Phase::Auth))?;
         let mut options = vec![];
         if envelope.from().into_iter().chain(envelope.to()).any(|a| !AsRef::<str>::as_ref(a).is_ascii()) {
             if !conn.server_info().supports_feature(Extension::SmtpUtfEight) {
-                return Err(Fault {
-                    phase: Phase::Envelope,
-                    text: "the envelope has addresses beyond ASCII, and the server offers no SMTPUTF8".into(),
-                    code: None,
-                    permanent: true,
-                    client: true,
-                    no_smtputf8: true,
-                });
+                return Err(Fault::unsendable("send.no_smtputf8", "the envelope has addresses beyond ASCII, and the server offers no SMTPUTF8"));
             }
             options.push(MailParameter::SmtpUtfEight);
         }
-        if !eml.is_ascii() && conn.server_info().supports_feature(Extension::EightBitMime) {
+        if !eml.is_ascii() {
+            if !conn.server_info().supports_feature(Extension::EightBitMime) {
+                return Err(Fault::unsendable("send.no_8bitmime", "the mail has 8-bit content, and the server offers no 8BITMIME"));
+            }
             options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
         }
         let env = Fault::at(Phase::Envelope);
@@ -617,10 +630,13 @@ pub(crate) mod tests {
                                 let _ = write!(w, "250 catcher\r\n");
                             }
                             Some("no-utf8" | "drop-auth") => {
-                                let _ = write!(w, "250-catcher\r\n250 AUTH PLAIN LOGIN\r\n");
+                                let _ = write!(w, "250-catcher\r\n250-8BITMIME\r\n250 AUTH PLAIN LOGIN\r\n");
+                            }
+                            Some("no-8bit") => {
+                                let _ = write!(w, "250-catcher\r\n250-SMTPUTF8\r\n250 AUTH PLAIN LOGIN\r\n");
                             }
                             _ => {
-                                let _ = write!(w, "250-catcher\r\n250-SMTPUTF8\r\n250 AUTH PLAIN LOGIN\r\n");
+                                let _ = write!(w, "250-catcher\r\n250-SMTPUTF8\r\n250-8BITMIME\r\n250 AUTH PLAIN LOGIN\r\n");
                             }
                         }
                     } else if up.starts_with("AUTH") {
@@ -632,6 +648,8 @@ pub(crate) mod tests {
                         } else {
                             let _ = write!(w, "235 ok\r\n");
                         }
+                    } else if up.starts_with("MAIL FROM") && reject == Some("530-mail") {
+                        let _ = write!(w, "530 5.7.0 authentication required\r\n");
                     } else if up.starts_with("MAIL FROM") {
                         from = line[10..].trim().to_string();
                         let _ = write!(w, "250 ok\r\n");
@@ -812,7 +830,7 @@ pub(crate) mod tests {
         assert!(matches!(s.send("j4", &other, &rcpt, EML, "<m4@x>"), Sent::Permanent(ref d) if d.contains("plain")), "plain only for named hosts");
         let mut nocred = mb(catcher(None).port);
         nocred.credential_ref = "missing".into();
-        assert!(matches!(s.send("j5", &nocred, &rcpt, EML, "<m5@x>"), Sent::Login(_)));
+        assert!(matches!(s.send("j5", &nocred, &rcpt, EML, "<m5@x>"), Sent::Secret(_)));
     }
 
     #[test]
@@ -843,15 +861,23 @@ pub(crate) mod tests {
         assert!(matches!(s.send("j8", &mb(offered.port), &utf8, EML, "<m8@x>"), Sent::Accepted(_)));
         assert_eq!(offered.mails.lock().unwrap().len(), 1);
         let none = catcher(Some("no-utf8"));
-        assert!(matches!(s.send("j9", &mb(none.port), &utf8, EML, "<m9@x>"), Sent::NoSmtpUtf8(_)));
+        assert!(matches!(s.send("j9", &mb(none.port), &utf8, EML, "<m9@x>"), Sent::Unsendable("send.no_smtputf8", _)));
         assert!(none.mails.lock().unwrap().is_empty());
+        // 8-bit content: BODY=8BITMIME when offered, else refused before MAIL
+        let eight = b"From: kasse@example.org\r\nMessage-ID: <e@x>\r\n\r\nGr\xc3\xbc\xc3\x9fe\r\n";
+        assert!(matches!(s.send("j10", &mb(offered.port), &rcpt, eight, "<e@x>"), Sent::Accepted(_)));
+        let no8 = catcher(Some("no-8bit"));
+        assert!(matches!(s.send("j11", &mb(no8.port), &rcpt, eight, "<e2@x>"), Sent::Unsendable("send.no_8bitmime", _)));
+        assert!(no8.mails.lock().unwrap().is_empty());
+        // authentication asked for at MAIL: the login's
+        assert!(matches!(s.send("j12", &mb(catcher(Some("530-mail")).port), &rcpt, EML, "<m12@x>"), Sent::Login(ref d) if d.contains("530")));
         // a server without STARTTLS when it is required: the connection's
         let plain = catcher(None);
         let mut starttls = mb(plain.port);
         starttls.security = Security::StartTls;
         match s.send("j5", &starttls, &rcpt, EML, "<m5@x>") {
             Sent::Connect(d) => assert!(d.contains("STARTTLS"), "{d}"),
-            Sent::Transient(d) | Sent::Permanent(d) | Sent::Login(d) | Sent::Unclear(d) | Sent::Journal(d) | Sent::Accepted(d) | Sent::NoSmtpUtf8(d) => panic!("not the connection's: {d}"),
+            Sent::Transient(d) | Sent::Permanent(d) | Sent::Login(d) | Sent::Unclear(d) | Sent::Journal(d) | Sent::Accepted(d) | Sent::Secret(d) | Sent::Unsendable(_, d) => panic!("not the connection's: {d}"),
         }
     }
 

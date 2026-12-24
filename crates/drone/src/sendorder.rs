@@ -439,9 +439,11 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
         return report_sent(client, cfg, sender, job, attempt, e, j.copy);
     }
     let ours = j.started.and_then(|s| noted.as_ref().filter(|e| e.attempt == Some(s)));
-    match ours.map(|e| (e.state.as_str(), e.response.clone())) {
-        Some(("retry", d)) => return report_retry(client, cfg, sender, job, attempt, "send.transient", &d),
-        Some(("failed", d)) => return report_failed(client, cfg, sender, job, attempt, "send.rejected", &d, true),
+    match ours.map(|e| (e.state.as_str(), e.response.clone(), e.error_id.clone())) {
+        Some(("retry", d, _)) => return report_retry(client, cfg, sender, job, attempt, "send.transient", &d),
+        // refused by the server, or found unsendable by the drone itself
+        Some(("failed", d, Some(id))) => return report_failed(client, cfg, sender, job, attempt, &id, &d, false),
+        Some(("failed", d, None)) => return report_failed(client, cfg, sender, job, attempt, "send.rejected", &d, true),
         _ => {}
     }
     if let Some(left) = ops.pauses.left(&lane) {
@@ -485,7 +487,7 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
                 ops.pauses.clear(&lane);
                 // The entry the sender wrote (with the server's time), or,
                 // when it could not write it, what this process knows.
-                let e = sender.noted(&job.object).filter(|e| e.state == "accepted" && e.message_id == j.message_id).unwrap_or_else(|| Entry { message_id: j.message_id.clone(), state: "accepted".into(), response: r, attempt: Some(attempt), copy: None, at: Some(crate::smtp::now_rfc3339()) });
+                let e = sender.noted(&job.object).filter(|e| e.state == "accepted" && e.message_id == j.message_id).unwrap_or_else(|| Entry { message_id: j.message_id.clone(), state: "accepted".into(), response: r, attempt: Some(attempt), copy: None, at: Some(crate::smtp::now_rfc3339()), error_id: None });
                 return report_sent(client, cfg, sender, job, attempt, e, j.copy);
             }
             Sent::Journal(d) => return Next::Over(not_noted(client, cfg, job, &d)),
@@ -495,7 +497,13 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
             }
             Sent::Login(d) => return Next::Over(not_sent(client, cfg, ops, sender, job, &lane, attempt, &begun, "setup.login", &d)),
             Sent::Connect(d) => return Next::Over(not_sent(client, cfg, ops, sender, job, &lane, attempt, &begun, "setup.connect", &d)),
-            Sent::NoSmtpUtf8(d) => return report_failed(client, cfg, sender, job, attempt, "send.no_smtputf8", &d, false),
+            // the password went meanwhile (it was there before the begin op)
+            Sent::Secret(d) => return Next::Over(not_sent(client, cfg, ops, sender, job, &lane, attempt, &begun, "setup.secret", &d)),
+            Sent::Unsendable(id, d) => {
+                // noted first: a lost report is reported again, not unclear
+                warn_unnoted(job, sender.note(&job.object, &Entry { message_id: j.message_id.clone(), state: "failed".into(), response: cut(&d, MAX_TEXT), attempt: Some(attempt), error_id: Some(id.into()), ..Default::default() }));
+                return report_failed(client, cfg, sender, job, attempt, id, &d, false);
+            }
             Sent::Permanent(d) => {
                 noted("failed", &d);
                 return report_failed(client, cfg, sender, job, attempt, "send.rejected", &d, true);
@@ -538,8 +546,29 @@ fn not_sent(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &Sm
             say(format!("job: {} {} not_sent: {NOT_WAITING}", job.object, cfg.done_op));
         }
         Err(e) => {
+            // not taken, or not known whether: begun again, so this drone
+            // sends under the same number should the module keep it
             say(format!("job: {} {} not_sent: {}; the attempt stays begun", job.object, cfg.done_op, cut(&e.to_string(), 300)));
             warn_unnoted(job, sender.note(&job.object, begun));
+            let m = i3cm_tickets::redact(&format!("{} not_sent: {e}", cfg.done_op));
+            match &e {
+                e if is_stop(e) => {
+                    release(client, job);
+                    return Outcome::Stop(m);
+                }
+                Error::Auth { .. } => {
+                    release(client, job);
+                    return Outcome::Infra(format!("{DENIED}{m}"));
+                }
+                // a module that does not know not_sent (mail.bad_params):
+                // the earlier handling, the lane pauses
+                Error::Refused { .. } => {}
+                _ => {
+                    release(client, job);
+                    cfg.skip.add(&job.object, Reason::Unavailable);
+                    return Outcome::Infra(m);
+                }
+            }
         }
     }
     setup_fault(client, cfg, ops, job, lane, id, d)
@@ -967,7 +996,7 @@ mod tests {
         assert_eq!(s.mails.lock().unwrap().len(), 1);
         // refused by the server before, the report lost: reported again, not sent
         let e = env("retry-noted");
-        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "retry".into(), response: "451 later".into(), attempt: Some(2), copy: None, at: None }).unwrap();
+        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "retry".into(), response: "451 later".into(), attempt: Some(2), copy: None, at: None, error_id: None }).unwrap();
         e.m.answer(JOB, 200, &j.to_string(), false);
         e.m.answer(RECORD, 200, r#"{"state": "waiting"}"#, false);
         e.m.answer(KFAIL, 200, &kernel_answer(false), false);
@@ -1001,7 +1030,7 @@ mod tests {
         // the order waits for a person meanwhile (sendJob: mail.not_waiting):
         // reported sent under the journal's number, with the server's time
         let e = env("lost-closed");
-        let accepted = Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(4), copy: Some("skipped".into()), at: Some("2026-12-24T10:00:00Z".into()) };
+        let accepted = Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(4), copy: Some("skipped".into()), at: Some("2026-12-24T10:00:00Z".into()), error_id: None };
         e.sender.note("o1", &accepted).unwrap();
         e.m.answer(JOB, 409, r#"{"error_id": "mail.not_waiting", "description": "no order"}"#, false);
         e.m.answer(RECORD, 200, r#"{"state": "sent"}"#, false);
@@ -1123,7 +1152,7 @@ mod tests {
         assert_eq!(bodies(&e.m, RECORD)[0]["sentCopy"], "skipped");
         // a report repeated after a lost answer does not copy twice
         let e = env("copy-once");
-        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(1), copy: Some("ok".into()), at: None }).unwrap();
+        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(1), copy: Some("ok".into()), at: None, error_id: None }).unwrap();
         e.m.answer(JOB, 200, &j.to_string(), false);
         e.m.answer(RECORD, 200, r#"{"state": "sent", "repeated": true}"#, false);
         assert_eq!(go(&e), Outcome::Done);
@@ -1275,6 +1304,53 @@ mod tests {
     }
 
     #[test]
+    fn not_sent_refused_for_rights_or_lost_is_no_lane_pause() {
+        let refusing = catcher(Some("535"));
+        // rights: denied, the attempt stays begun
+        let e = env("ns-denied");
+        let ops = ops();
+        e.m.answer(JOB, 200, &send_job_answer(1, refusing.port).to_string(), false);
+        e.m.answer(BEGIN, 200, "{}", false);
+        e.m.answer(RECORD, 403, r#"{"error_id": "rights.denied", "description": "no"}"#, false);
+        assert!(matches!(go_with(&e, &ops), Outcome::Infra(m) if m.starts_with(DENIED)));
+        assert_eq!(e.sender.noted("o1").map(|n| n.state), Some("begun".to_string()));
+        assert!(ops.pauses.left("mb1").is_none() && released(&e.m) && e.m.bodies(KFAIL).is_empty());
+        // the answer lost: the same, it rests
+        let e = env("ns-lost");
+        e.m.answer(JOB, 200, &send_job_answer(1, refusing.port).to_string(), false);
+        e.m.answer(BEGIN, 200, "{}", false);
+        e.m.answer(RECORD, 502, "bad gateway", false);
+        assert!(matches!(go_with(&e, &ops), Outcome::Infra(_)));
+        assert_eq!(e.sender.noted("o1").map(|n| n.state), Some("begun".to_string()));
+        assert_eq!(e.cfg.skip.reason("o1"), Some(Reason::Unavailable));
+        assert!(ops.pauses.left("mb1").is_none());
+    }
+
+    #[test]
+    fn an_unsendable_mail_is_noted_so_a_lost_report_is_reported_again() {
+        let none = catcher(Some("no-utf8"));
+        let e = env("utf8-lost");
+        let mut j = send_job_answer(1, none.port);
+        j["rcpt"] = json!(["jörg@example.org"]);
+        e.m.answer(JOB, 200, &j.to_string(), false);
+        e.m.answer(BEGIN, 200, "{}", false);
+        e.m.queue(RECORD, 502, "bad gateway");
+        assert!(matches!(go(&e), Outcome::Infra(_)));
+        let n = e.sender.noted("o1").unwrap();
+        assert_eq!((n.state.as_str(), n.error_id.as_deref()), ("failed", Some("send.no_smtputf8")));
+        // the next holder reports it again, no server asked, nothing unclear
+        j["started"] = json!({"attempt": 1, "at": "2026-12-24T10:00:00Z"});
+        e.m.answer(JOB, 200, &j.to_string(), false);
+        e.m.answer(RECORD, 200, r#"{"state": "failed"}"#, false);
+        assert_eq!(go(&e), Outcome::Failed("send.no_smtputf8".into()));
+        let r = bodies(&e.m, RECORD);
+        // (the client may repeat a report whose answer was lost)
+        assert!(r.len() >= 2 && r.iter().all(|b| b["result"] == "failed" && b["errorId"] == "send.no_smtputf8"), "{r:?}");
+        assert_eq!(e.m.bodies(BEGIN).len(), 1);
+        assert!(none.mails.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn refusals_of_send_job_report_only_a_final_one() {
         // final, naming the attempt: failed for good, nothing begun, no kernel
         let e = env("job-final");
@@ -1368,7 +1444,7 @@ mod tests {
         let mut j = send_job_answer(1, s.port);
         j["sentCopy"] = json!({"wanted": true, "folder": null});
         j["started"] = json!({"attempt": 1, "at": "2026-12-24T10:00:00Z"});
-        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(1), copy: Some("trying".into()), at: Some("2026-12-24T10:00:01Z".into()) }).unwrap();
+        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(1), copy: Some("trying".into()), at: Some("2026-12-24T10:00:01Z".into()), error_id: None }).unwrap();
         e.m.answer(JOB, 200, &j.to_string(), false);
         e.m.answer(RECORD, 200, r#"{"state": "sent"}"#, false);
         e.m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"server": format!("127.0.0.1:{}", imap.port), "imapSecurity": "none", "account": "k", "credentialRef": "kasse"}}]}).to_string(), false);

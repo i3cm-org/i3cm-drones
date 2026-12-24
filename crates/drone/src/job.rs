@@ -576,7 +576,9 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
         Sent::Connect(d) if smtp_code(&d).is_some_and(|c| c.starts_with('5')) => Err(Step::Fail(fail("send.rejected", d))),
         Sent::Transient(d) | Sent::Unclear(d) | Sent::Connect(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true, refusal_final: None })),
         Sent::Permanent(d) => Err(Step::Fail(fail("send.rejected", d))),
-        Sent::NoSmtpUtf8(d) => Err(Step::Fail(fail("send.no_smtputf8", d))),
+        Sent::Unsendable(id, d) => Err(Step::Fail(fail(id, d))),
+        // no usable password: the mailbox's, as before
+        Sent::Secret(d) => Err(Step::Infra(format!("SMTP login for mailbox {mailbox}: {d}"))),
         // other refusals of the login stay refusals of the mail here, as before
         Sent::Login(d) if !matches!(smtp_code(&d).as_deref(), Some("530" | "534" | "535")) => Err(Step::Fail(fail("send.rejected", d))),
         Sent::Login(d) => Err(Step::Infra(format!("SMTP login for mailbox {mailbox}: {d}"))),
@@ -2239,6 +2241,27 @@ pub(crate) mod tests {
         assert!(b["description"].as_str().unwrap().contains("gave up after 27"), "{b}");
         cfg.max_attempts = 0;
         assert_eq!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()), "no limit");
+    }
+
+    #[test]
+    fn without_a_usable_password_the_earlier_contract_fails_no_mail() {
+        use base64::Engine;
+        let c = crate::smtp::tests::catcher(None);
+        let dir = std::env::temp_dir().join(format!("job-nopw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = dir.join("secrets.json");
+        i3cm_core_client::write_private(&secrets, br#"{"other": "pw"}"#).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
+        let m = Mock::start();
+        m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(b"Message-ID: <p@x>\r\n\r\nx\r\n"), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
+        m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
+        m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        let client = Client::new(&m.base(), "t");
+        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        assert!(matches!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("w"), &job()), Outcome::Infra(_)));
+        assert!(m.bodies("POST /v1/modules/mail/ops/sent").iter().all(|b| !String::from_utf8_lossy(b).contains("failed")), "no mail failed");
+        assert!(c.mails.lock().unwrap().is_empty());
     }
 
     #[test]

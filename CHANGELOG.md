@@ -90,7 +90,9 @@ All notable changes to this project are documented here. The format follows
   beyond ASCII to a server without SMTPUTF8 fail as `send.no_smtputf8` instead of a retry. With
   the earlier contract, a server that offers no AUTH (or no common mechanism) is a refusal of the
   mail (`send.rejected`) instead of a retry, and an unreadable `--smtp-ca` a retry instead of
-  `send.rejected`.
+  `send.rejected`. 8-bit content to a server without 8BITMIME fails as `send.no_8bitmime` (it was a
+  retry). A missing or not host-bound password stays an infrastructure error for the mailbox,
+  no mail fails; 530, 534 and 535 at `MAIL` or `RCPT` are the login's as before.
 - The SMTP journal must note `taken` before a send: when it cannot (a full volume), the earlier
   contract does not send either and treats it as an infrastructure error.
 - Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's
