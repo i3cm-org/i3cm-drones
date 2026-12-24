@@ -40,8 +40,10 @@ All notable changes to this project are documented here. The format follows
   `{"later": true, "retryAfter": s}` (also with `more: true`, which it goes before) means the
   module cannot go on now and is no failed attempt. The drone releases the lock, reports nothing
   (no `failX`, no kernel `fail`), logs it and lets the object rest `s` seconds (60 when missing or
-  not a whole number, clamped to 1 to 3600, in memory only); the next run starts anew, so the
-  module resumes its open transaction.
+  not a whole number, clamped to 5 to 3600, so minimum 5 s, in memory only; a `later` that is no
+  boolean is logged and ignored; ten in a row on one object bring a warning); the next run starts
+  anew, so the module resumes its open transaction, and its resuming call names the `portion` it
+  applied.
 - **Configuration read while running.** The drone's entry (`base:DroneConfig`) is read again every
   `--config-minutes` (setting `configMinutes`, default 5) and after a lock by filter that found
   nothing. While it says `paused`, the core, job and unpack modes take no new work, log "paused"

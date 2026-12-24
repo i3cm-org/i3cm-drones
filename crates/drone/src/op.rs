@@ -20,7 +20,8 @@
 //! * `{"later": true, "retryAfter": s}` (also with `more`, which it goes
 //!   before): the module cannot go on now (no failed attempt). The drone
 //!   releases the lock, reports nothing and lets the object rest `s` seconds
-//!   (60 when missing, 1 to 3600); the next run starts anew
+//!   (60 when missing, 5 to 3600); the next run starts anew; ten such
+//!   answers in a row on one object are logged as a warning
 //! * `ns:failX {id, status: retry | failed, errorId, description}` when
 //!   `stepX` is refused with an error that does not pass; the module keeps the
 //!   counter on the part type
@@ -50,7 +51,9 @@
 //! kernel's `fail` without `final`. `failX` runs under the lock without
 //! releasing it and is optional; the kernel counts.
 //!
-//! The key of a portion is `op:<id>:<lock>.<n>`: `n` counts the portions
+//! On the old contract (failures through the module's fail operation,
+//! without `--fail-with kernel`) the key of a portion is
+//! `op:<id>:<lock>.<n>`: `n` counts the portions
 //! answered with 2xx under this lock, which is always 1 now that each
 //! portion has its own lock. A portion sent again after a lost answer or a
 //! passing error keeps its key; after a 2xx the next one, under its new lock,
@@ -95,6 +98,12 @@ const DONE_AGAIN: Duration = Duration::from_secs(120);
 pub const DEFAULT_MAX_PORTIONS: u64 = 100_000;
 /// The rest of an answer `later` without a usable `retryAfter`.
 pub const LATER_DEFAULT: u64 = 60;
+/// The shortest rest after `later`: a module answering it at once again
+/// does not keep the drone busy.
+pub const LATER_MIN: u64 = 5;
+/// `later` answers in a row on one object that bring a warning (and every
+/// so many after).
+pub const LATER_WARN: u32 = 10;
 /// Entries of the per-object memories at most (then they start again).
 const REMEMBERED: usize = 10_000;
 
@@ -119,11 +128,13 @@ pub struct Op {
     gave_up: Mutex<HashMap<String, u32>>,
     /// When a step was done last, per object.
     done_at: Mutex<HashMap<String, Instant>>,
+    /// `later` answers in a row per object.
+    laters: Mutex<HashMap<String, u32>>,
 }
 
 impl Op {
     pub fn new(step_op: &str) -> Op {
-        Op { step_op: step_op.into(), stop: Default::default(), max_portions: DEFAULT_MAX_PORTIONS, failed_ids: vec![], until: None, gave_up: Default::default(), done_at: Default::default() }
+        Op { step_op: step_op.into(), stop: Default::default(), max_portions: DEFAULT_MAX_PORTIONS, failed_ids: vec![], until: None, gave_up: Default::default(), done_at: Default::default(), laters: Default::default() }
     }
 }
 
@@ -246,12 +257,31 @@ fn relock(client: &Client, cfg: &JobConfig, object: &str, portions: u64) -> Resu
 
 /// The rest a 2xx answer asks for with `"later": true` (the JSON boolean;
 /// it goes before `more`): `retryAfter` seconds, [`LATER_DEFAULT`] when
-/// missing or no whole number, clamped to 1..[`crate::skip::LATER_MAX`].
-fn later(body: &Value) -> Option<u64> {
-    if body.get("later") != Some(&Value::Bool(true)) {
-        return None;
+/// missing or no whole number, clamped to
+/// [`LATER_MIN`]..[`crate::skip::LATER_MAX`]. A `later` that is no boolean
+/// is logged and ignored.
+fn later(object: &str, op: &str, body: &Value) -> Option<u64> {
+    match body.get("later") {
+        Some(Value::Bool(true)) => {}
+        None | Some(Value::Null) | Some(Value::Bool(false)) => return None,
+        Some(v) => {
+            eprintln!("job: {object}: {op} answered later = {}, not a boolean; ignored", v.to_string().chars().take(40).collect::<String>());
+            return None;
+        }
     }
-    Some(body.get("retryAfter").and_then(Value::as_u64).unwrap_or(LATER_DEFAULT).clamp(1, crate::skip::LATER_MAX))
+    Some(body.get("retryAfter").and_then(Value::as_u64).unwrap_or(LATER_DEFAULT).clamp(LATER_MIN, crate::skip::LATER_MAX))
+}
+
+/// Counts a `later` answer on `object`; the count when it is the
+/// [`LATER_WARN`]th in a row (or a multiple of it), for a warning.
+fn later_again(op: &Op, object: &str) -> Option<u32> {
+    let mut m = op.laters.lock().unwrap();
+    if m.len() >= REMEMBERED && !m.contains_key(object) {
+        m.clear();
+    }
+    let c = m.entry(object.to_string()).or_insert(0);
+    *c += 1;
+    c.is_multiple_of(LATER_WARN).then_some(*c)
 }
 
 /// Whether a 2xx answer asks for the next portion: only `"more": true`.
@@ -293,7 +323,8 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
     let mut tx: Option<String> = None;
     let mut portion: u64 = 1;
     // The drone's distinct calls under the lock held, for the key without a
-    // `tx`; a resend keeps it. Each portion has its own lock, so it is 1.
+    // `tx`; a resend keeps it. Each portion has its own lock, so it is 1,
+    // unless the re-lock gives the same lock again: then it rises.
     let mut call: u64 = 1;
     loop {
         let why = if keeper.lost() {
@@ -336,10 +367,18 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
             std::thread::sleep(Duration::from_millis(if cfg!(test) { 0 } else { 2000 * tries as u64 }));
         };
         let what = format!("{} portion {n}", op.step_op);
+        let wait = match &r {
+            Ok(rep) => later(&job.object, &op.step_op, &rep.body),
+            Err(_) => None,
+        };
+        if wait.is_none() {
+            // any other answer ends a row of `later`
+            op.laters.lock().unwrap().remove(&job.object);
+        }
         match r {
             Ok(rep) => {
                 job::log_warnings(&job.object, &op.step_op, &rep.body);
-                if let Some(rest) = later(&rep.body) {
+                if let Some(rest) = wait {
                     // The module cannot go on now: no failed attempt,
                     // nothing reported; the next run starts anew (the
                     // module resumes its open `tx`).
@@ -347,6 +386,9 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                     release(client, job);
                     op.gave_up.lock().unwrap().remove(&job.object);
                     cfg.skip.add_exactly(&job.object, Reason::Later, rest);
+                    if let Some(c) = later_again(op, &job.object) {
+                        eprintln!("job: WARNING: {}: {} answered later {c} times in a row; the module does not get on with the object", job.object, op.step_op);
+                    }
                     return Outcome::Skipped(format!("{what}: the module asks to come back later; resting {rest} s"));
                 }
                 if more(&job.object, &op.step_op, &rep.body) {
@@ -399,8 +441,8 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                     }
                     match relock(client, cfg, &job.object, n - 1) {
                         Ok(g) => {
+                            call = if g.lock == job.lock { call + 1 } else { 1 };
                             *job = g;
-                            call = 1;
                         }
                         Err(o) => return o,
                     }
@@ -1014,12 +1056,12 @@ mod tests {
     #[test]
     fn later_releases_reports_nothing_and_rests_for_the_time_asked() {
         for (c, m) in [{ let m = mock(); (cfg(), m) }, { let m = kmock(false); (kcfg(&m), m) }] {
-            m.answer(STEP, 200, r#"{"later": true, "retryAfter": 5}"#, false);
+            m.answer(STEP, 200, r#"{"later": true, "retryAfter": 8}"#, false);
             let out = run_one(&client(&m), &c, &op(), &job());
-            assert!(matches!(out, Outcome::Skipped(ref s) if s.contains("later") && s.contains("5 s")), "{out:?}");
+            assert!(matches!(out, Outcome::Skipped(ref s) if s.contains("later") && s.contains("8 s")), "{out:?}");
             assert_eq!(c.skip.reason(ID), Some(Reason::Later));
             let left = c.skip.rest_left(&[ID.into()]).unwrap();
-            assert!((4..=5).contains(&left), "{left}");
+            assert!((5..=8).contains(&left), "{left}");
             assert_eq!((keys(&m).len(), relocks(&m), released(&m)), (1, 0, 1));
             assert!(fails(&m).is_empty() && m.bodies(KFAIL).is_empty(), "no fail op, no kernel fail");
         }
@@ -1027,20 +1069,25 @@ mod tests {
 
     #[test]
     fn later_without_a_usable_retry_after_rests_a_minute_and_is_clamped() {
-        for (body, rest) in [(r#"{"later": true}"#, 60), (r#"{"later": true, "retryAfter": "x"}"#, 60), (r#"{"later": true, "retryAfter": -3}"#, 60), (r#"{"later": true, "retryAfter": 0}"#, 1), (r#"{"later": true, "retryAfter": 99999}"#, 3600)] {
+        for (body, rest) in [(r#"{"later": true}"#, 60), (r#"{"later": true, "retryAfter": "x"}"#, 60), (r#"{"later": true, "retryAfter": -3}"#, 60), (r#"{"later": true, "retryAfter": 0}"#, 5), (r#"{"later": true, "retryAfter": 3}"#, 5), (r#"{"later": true, "retryAfter": 99999}"#, 3600)] {
             let m = mock();
             m.answer(STEP, 200, body, false);
             let c = cfg();
             let out = run_one(&client(&m), &c, &op(), &job());
             assert!(matches!(out, Outcome::Skipped(ref s) if s.contains(&format!("resting {rest} s"))), "{body}: {out:?}");
             let left = c.skip.rest_left(&[ID.into()]).unwrap();
-            assert!(left <= rest && left + 1 >= rest, "{body}: {left}");
+            assert!(left <= rest && left + 3 >= rest, "{body}: {left}");
             assert!(fails(&m).is_empty(), "{body}");
         }
-        // only the boolean counts
+        // only the boolean counts (a warning, then ignored), with and without more
         let m = mock();
         m.answer(STEP, 200, r#"{"later": "yes"}"#, false);
         assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done);
+        let m = mock();
+        m.queue(STEP, 200, r#"{"more": true, "later": 1}"#);
+        m.answer(STEP, 200, "{}", false);
+        assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done);
+        assert_eq!(keys(&m).len(), 2, "more went on");
     }
 
     #[test]
@@ -1095,5 +1142,99 @@ mod tests {
         d.dedup();
         assert_eq!(d.len(), k.len(), "no key twice: {k:?}");
         assert_eq!(contract_key(ID, None, "L", 9, 2, false), format!("op:{ID}:L:2"));
+    }
+
+    #[test]
+    fn the_same_lock_again_at_the_re_lock_raises_the_call_count() {
+        let m = kmock(false);
+        m.queue(STEP, 200, r#"{"more": true}"#);
+        m.queue(LOCKS, 200, &grant("LX"));
+        m.queue(STEP, 200, r#"{"more": true}"#);
+        m.queue(LOCKS, 200, &grant("LX"));
+        m.queue(STEP, 200, r#"{"more": true}"#);
+        m.queue(LOCKS, 200, &grant("LX"));
+        m.answer(STEP, 200, r#"{"more": false}"#, false);
+        assert_eq!(run_one(&client(&m), &kcfg(&m), &op(), &job()), Outcome::Done);
+        assert_eq!(keys(&m), [format!("op:{ID}:new:L1"), format!("op:{ID}:LX:1"), format!("op:{ID}:LX:2"), format!("op:{ID}:LX:3")]);
+    }
+
+    #[test]
+    fn later_with_more_false_resets_the_give_ups_and_follows_resends() {
+        // more false
+        let m = mock();
+        m.answer(STEP, 200, r#"{"more": false, "later": true}"#, false);
+        let c = cfg();
+        assert!(matches!(run_one(&client(&m), &c, &op(), &job()), Outcome::Skipped(_)));
+        assert_eq!(c.skip.reason(ID), Some(Reason::Later));
+        // a run unavailable before, then later: the count of give-ups starts again
+        let o = op();
+        let m = mock();
+        m.answer(STEP, 503, r#"{"error_id": "server.error"}"#, false);
+        assert!(matches!(run_one(&client(&m), &cfg(), &o, &job()), Outcome::Infra(_)));
+        assert_eq!(o.gave_up.lock().unwrap().get(ID), Some(&1));
+        let m = mock();
+        m.answer(STEP, 200, r#"{"later": true}"#, false);
+        assert!(matches!(run_one(&client(&m), &cfg(), &o, &job()), Outcome::Skipped(_)));
+        assert!(o.gave_up.lock().unwrap().is_empty());
+        // later after resends for passing errors: the same key, then rests
+        let m = mock();
+        m.queue(STEP, 409, r#"{"error_id": "lock.held"}"#);
+        m.queue(STEP, 409, r#"{"error_id": "version.changed"}"#);
+        m.answer(STEP, 200, r#"{"later": true, "retryAfter": 30}"#, false);
+        let c = cfg();
+        assert!(matches!(run_one(&client(&m), &c, &op(), &job()), Outcome::Skipped(ref s) if s.contains("30 s")));
+        assert_eq!(keys(&m), [portion_key(ID, "L1", 1), portion_key(ID, "L1", 1), portion_key(ID, "L1", 1)]);
+        assert_eq!(c.skip.reason(ID), Some(Reason::Later));
+        assert!(fails(&m).is_empty() && released(&m) == 1);
+    }
+
+    #[test]
+    fn later_with_the_lock_lost_meanwhile_still_reports_nothing() {
+        let m = kmock(false);
+        m.answer("POST /v1/locks/L1/refresh", 404, r#"{"error_id": "lock.unknown"}"#, false);
+        m.answer(STEP, 200, r#"{"later": true}"#, false);
+        m.before(STEP, || std::thread::sleep(Duration::from_millis(1500)));
+        let mut c = kcfg(&m);
+        c.ttl = 2;
+        assert!(matches!(run_one(&client(&m), &c, &op(), &job()), Outcome::Skipped(_)));
+        assert_eq!(c.skip.reason(ID), Some(Reason::Later));
+        assert!(fails(&m).is_empty() && m.bodies(KFAIL).is_empty());
+    }
+
+    #[test]
+    fn ten_laters_in_a_row_are_counted_and_another_answer_resets() {
+        let m = mock();
+        m.answer(STEP, 200, r#"{"later": true}"#, false);
+        let o = op();
+        for _ in 0..LATER_WARN {
+            assert!(matches!(run_one(&client(&m), &cfg(), &o, &job()), Outcome::Skipped(_)));
+        }
+        assert_eq!(o.laters.lock().unwrap().get(ID), Some(&LATER_WARN));
+        assert_eq!(later_again(&o, ID), None, "the 11th warns not");
+        let m = mock();
+        m.answer(STEP, 200, "{}", false);
+        assert_eq!(run_one(&client(&m), &cfg(), &o, &job()), Outcome::Done);
+        assert!(o.laters.lock().unwrap().is_empty(), "reset by another answer");
+        let o = op();
+        assert!((1..LATER_WARN).all(|_| later_again(&o, ID).is_none()));
+        assert_eq!(later_again(&o, ID), Some(LATER_WARN));
+    }
+
+    #[test]
+    fn objects_resting_after_later_do_not_count_for_the_halt() {
+        let _g = crate::skip::halt_guard();
+        let skip = crate::skip::SkipList::in_memory();
+        let m = mock();
+        let ids: Vec<String> = (0..crate::skip::MAX_LOCKS).map(|i| format!("0f5e2b8a-6a3c-4c1e-9d2b-{i:012}")).collect();
+        for id in &ids {
+            skip.add_exactly(id, Reason::Later, 60);
+        }
+        let stop = AtomicBool::new(false);
+        for _ in 0..5 {
+            let grants: Vec<Granted> = ids.iter().map(|id| Granted { object: id.clone(), lock: "L1".into(), expires_at: String::new() }).collect();
+            assert!(job::pass_listed("job", &client(&m), &skip, grants, &stop, Instant::now()).is_none());
+        }
+        assert!(!stop.load(Ordering::Relaxed), "no halt");
+        assert!(!crate::skip::HALT.load(Ordering::Relaxed));
     }
 }

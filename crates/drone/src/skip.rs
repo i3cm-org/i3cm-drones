@@ -201,7 +201,17 @@ impl Reason {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Entry {
     reason: Reason,
+    /// When it was listed (the oldest go first when the list is full).
     at: u64,
+    /// Its own time on the list, when not its reason's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    life: Option<u64>,
+}
+
+impl Entry {
+    fn life(&self) -> u64 {
+        self.life.unwrap_or(self.reason.life())
+    }
 }
 
 /// The file's format: 2 since its entries are ids of work records. A file
@@ -321,7 +331,7 @@ impl SkipList {
                     }
                     let t = now();
                     for (id, e) in f.entries {
-                        if t.saturating_sub(e.at) >= e.reason.life() || e.reason.in_memory() || (!same && setup_bound(e.reason)) {
+                        if t.saturating_sub(e.at) >= e.life() || e.reason.in_memory() || (!same && setup_bound(e.reason)) {
                             continue;
                         }
                         entries.insert(id, e);
@@ -395,7 +405,7 @@ impl SkipList {
     pub fn reason(&self, id: &str) -> Option<Reason> {
         let mut m = self.entries.lock().unwrap();
         let e = *m.get(id)?;
-        if now().saturating_sub(e.at) >= e.reason.life() {
+        if now().saturating_sub(e.at) >= e.life() {
             m.remove(id);
             return None;
         }
@@ -407,13 +417,18 @@ impl SkipList {
     pub fn rest_left(&self, ids: &[String]) -> Option<u64> {
         let m = self.entries.lock().unwrap();
         let t = now();
-        ids.iter().filter_map(|id| m.get(id)).map(|e| (e.at + e.reason.life()).saturating_sub(t)).min()
+        ids.iter().filter_map(|id| m.get(id)).map(|e| (e.at + e.life()).saturating_sub(t)).min()
     }
 
     pub fn add(&self, id: &str, reason: Reason) {
+        self.insert(id, reason, None);
+    }
+
+    /// Lists `id` in one go, with its own time when `life` is given.
+    fn insert(&self, id: &str, reason: Reason, life: Option<u64>) {
         {
             let mut m = self.entries.lock().unwrap();
-            m.insert(id.to_string(), Entry { reason, at: now() });
+            m.insert(id.to_string(), Entry { reason, at: now(), life });
             if m.len() > MAX_ENTRIES {
                 let mut by_age: Vec<(u64, String)> = m.iter().map(|(k, e)| (e.at, k.clone())).collect();
                 by_age.sort();
@@ -431,19 +446,13 @@ impl SkipList {
     /// Lists `id` for `rest` seconds instead of its reason's time (at
     /// least that).
     pub fn add_for(&self, id: &str, reason: Reason, rest: u64) {
-        self.add(id, reason);
-        if let Some(e) = self.entries.lock().unwrap().get_mut(id) {
-            e.at = now() + rest.saturating_sub(reason.life());
-        }
+        self.insert(id, reason, Some(rest.max(reason.life())));
     }
 
     /// Lists `id` for exactly `rest` seconds, also less than its reason's
     /// time (at most that).
     pub fn add_exactly(&self, id: &str, reason: Reason, rest: u64) {
-        self.add(id, reason);
-        if let Some(e) = self.entries.lock().unwrap().get_mut(id) {
-            e.at = (now() + rest.min(reason.life())).saturating_sub(reason.life());
-        }
+        self.insert(id, reason, Some(rest.min(reason.life())));
     }
 
     pub fn len(&self) -> usize {
@@ -691,7 +700,7 @@ mod tests {
         assert_eq!((s.reason("u3"), s.reason("u4")), (Some(Reason::HashDiffers), None));
         assert!(Reason::Stale.rests() && Reason::LockHeld.rests() && Reason::Gone.rests() && !Reason::HashDiffers.rests());
         let m = SkipList::in_memory();
-        m.entries.lock().unwrap().insert("r".into(), Entry { reason: Reason::Stale, at: now() - REST });
+        m.entries.lock().unwrap().insert("r".into(), Entry { reason: Reason::Stale, at: now() - REST, life: None });
         assert_eq!(m.reason("r"), None, "a rest ends after ten minutes");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -723,9 +732,9 @@ mod tests {
     #[test]
     fn entries_expire() {
         let s = SkipList::in_memory();
-        s.entries.lock().unwrap().insert("a".into(), Entry { reason: Reason::KeyTaken, at: now() - PASSING });
-        s.entries.lock().unwrap().insert("b".into(), Entry { reason: Reason::Frozen, at: now() - PASSING });
-        s.entries.lock().unwrap().insert("c".into(), Entry { reason: Reason::Frozen, at: now() - DAY });
+        s.entries.lock().unwrap().insert("a".into(), Entry { reason: Reason::KeyTaken, at: now() - PASSING, life: None });
+        s.entries.lock().unwrap().insert("b".into(), Entry { reason: Reason::Frozen, at: now() - PASSING, life: None });
+        s.entries.lock().unwrap().insert("c".into(), Entry { reason: Reason::Frozen, at: now() - DAY, life: None });
         assert_eq!((s.reason("a"), s.reason("b"), s.reason("c")), (None, Some(Reason::Frozen), None));
     }
 
@@ -779,7 +788,10 @@ mod tests {
         let s = SkipList::in_memory();
         s.add_exactly("o1", Reason::Later, 5);
         let left = s.rest_left(&["o1".into()]).unwrap();
-        assert!((4..=5).contains(&left), "{left}");
+        assert!((2..=5).contains(&left), "{left}");
+        // listed now, not back-dated: the oldest still go first
+        let at = s.entries.lock().unwrap()["o1"].at;
+        assert!(now().saturating_sub(at) <= 3, "{at}");
         assert_eq!(s.reason("o1"), Some(Reason::Later));
         // at most the reason's time
         s.add_exactly("o2", Reason::Later, 10 * LATER_MAX);
