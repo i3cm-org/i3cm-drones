@@ -177,7 +177,7 @@ impl Reason {
             Reason::TooManyImages => "too many images of an earlier md",
             Reason::Refused => "refused three times in a row",
             Reason::Stale => "old parts still to be cleared (resting)",
-            Reason::LockHeld => "document locked by someone else (resting)",
+            Reason::LockHeld => "document locked by someone else or own lock lost (resting)",
             Reason::Gone => "record gone or settled (resting)",
             Reason::Closed => "job closed already by the module (resting)",
             Reason::NoMailbox => "mailbox not usable by the drone's account (resting)",

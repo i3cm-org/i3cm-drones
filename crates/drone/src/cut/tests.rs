@@ -359,20 +359,33 @@ fn a_mark_left_by_a_crash_reports_the_mail_at_start() {
     let m = crate::job::test_mock();
     m.answer("POST /v1/locks", 200, r#"{"lock": "L9", "objects": ["c8"]}"#, false);
     m.answer(FAIL_CUT, 200, "{}", false);
-    recover(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &w);
+    assert_eq!(recover(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &w), None);
     let f = &bodies(&m, FAIL_CUT)[0];
     assert_eq!((f["id"].as_str(), f["status"].as_str(), f["errorId"].as_str()), (Some("c8"), Some("retry"), Some("cut.crashed")));
     assert!(lines(&m, FAIL_CUT)[0].contains("lock=L9") && lines(&m, FAIL_CUT)[0].contains("release=true"));
     assert!(!w.join("cutting.json").exists());
     // the core not reachable: the mark stays
     std::fs::write(w.join("cutting.json"), r#"{"id": "c8"}"#).unwrap();
-    recover(&Client::new("http://127.0.0.1:1", "t"), &cfg(), &cutter(Fake::new()), &w);
+    assert_eq!(recover(&Client::new("http://127.0.0.1:1", "t"), &cfg(), &cutter(Fake::new()), &w), None);
     assert!(w.join("cutting.json").exists());
     // someone else holds it: left alone
     m.answer("POST /v1/locks", 409, r#"{"error_id": "lock.held"}"#, false);
-    recover(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &w);
+    assert_eq!(recover(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &w), None);
     assert!(!w.join("cutting.json").exists());
     assert_eq!(bodies(&m, FAIL_CUT).len(), 1);
+    // the module speaks the order contract: the drone stops, the mark stays
+    for refusal in ["mail.report_to_kernel", "mail.too_many_restarts"] {
+        std::fs::write(w.join("cutting.json"), r#"{"id": "c8"}"#).unwrap();
+        m.answer("POST /v1/locks", 200, r#"{"lock": "L9", "objects": ["c8"]}"#, false);
+        m.answer("DELETE /v1/locks/L9", 200, "{}", false);
+        m.answer(FAIL_CUT, 409, &format!(r#"{{"error_id": "{refusal}"}}"#), false);
+        let at = Mark::of(&m);
+        let o = recover(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &w);
+        assert!(o.as_deref().is_some_and(|s| s.contains(refusal) && s.contains("mail-cut-order")), "{refusal}: {o:?}");
+        assert!(w.join("cutting.json").exists(), "{refusal}");
+        assert_eq!((at.since(&m, FAIL_CUT), at.since(&m, "DELETE /v1/locks/L9")), (1, 1), "{refusal}");
+    }
+    let _ = std::fs::remove_dir_all(&w);
 }
 
 #[test]
@@ -748,7 +761,7 @@ fn on_the_order_contract_a_lost_lock_a_closed_cut_or_a_crash_mark() {
     m.answer(&kfail("k13"), 200, &kernel_answer(false), false);
     m.answer("DELETE /v1/locks/L9", 200, "{}", false);
     let at = Mark::of(&m);
-    recover(&Client::new(&m.base(), "t"), &kernel_cfg(&m), &cutter(Fake::new()), &w);
+    assert_eq!(recover(&Client::new(&m.base(), "t"), &kernel_cfg(&m), &cutter(Fake::new()), &w), None);
     assert_eq!((at.since(&m, &kfail("k13")), at.since(&m, FAIL_CUT)), (1, 0));
     let b = &bodies(&m, &kfail("k13"))[0];
     assert_eq!((b["final"].as_bool(), b["type"].as_str()), (Some(false), Some("mail:CutRecord")));

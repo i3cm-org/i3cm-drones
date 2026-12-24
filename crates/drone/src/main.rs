@@ -791,6 +791,15 @@ fn kernel_note(cfg: &job::JobConfig) -> String {
     }
 }
 
+/// Whether the drone takes a change of `failedIds` over while running: the
+/// job frame on the kernel's failure path reads it at each job; the
+/// operations executor keeps its own from the start, the `smtp` lanes keep
+/// every setting, and elsewhere it is not used.
+fn failed_ids_live(a: &Args) -> bool {
+    let w = a.worker.strip_prefix("worker:").unwrap_or(&a.worker);
+    a.mode == "job" && fail_with(a) == job::FailWith::Kernel && w != op::WORKER && w != "smtp"
+}
+
 /// The fail operation for the start line: `-` on the kernel's path, where
 /// the job mode calls none (the cutter's restarts aside).
 fn fail_op_shown(cfg: &job::JobConfig) -> String {
@@ -915,7 +924,10 @@ fn job_mode(a: &Args) -> ! {
         cut::mark_for_term(&work);
         cfg.worker = cut::WORKER.into();
         eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}{}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op, kernel_note(&cfg));
-        cut::recover(&client, &cfg, &cutter, &work);
+        if let Some(m) = cut::recover(&client, &cfg, &cutter, &work) {
+            eprintln!("i3cm-drone: stopping before any work: {}", i3cm_tickets::redact(&m));
+            std::process::exit(exit_code(true))
+        }
         let (done, failed, infra) = job::run(&client, &cfg, &cutter, &work, deadline, &cutter.stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(cutter.stop.load(Ordering::Relaxed)))
@@ -1065,7 +1077,7 @@ fn main() {
         let me = applied.or_else(|| client.drone_me().ok());
         // Read again while running: a pause, and settings that may change.
         if a.objects.is_empty() {
-            dconfig::set(dconfig::Watch::new(client.clone(), me.as_ref(), a.config_minutes.unwrap_or(dconfig::DEFAULT_MINUTES), &flagged));
+            dconfig::set(dconfig::Watch::new(client.clone(), me.as_ref(), a.config_minutes.unwrap_or(dconfig::DEFAULT_MINUTES), &flagged).failed_ids_live(failed_ids_live(&a)));
         }
         let _ = DRONE_ME.set(me);
     } else if a.worker.is_empty() {
@@ -1372,6 +1384,21 @@ mod tests {
         let a = parse_argv(&v);
         assert_eq!((a.worker.as_str(), a.step_op.as_str(), a.fail_op.as_str()), ("op", "x:stepY", "x:failY"));
         assert_eq!(a.failed_ids, ["x.a", "x.b"]);
+    }
+
+    #[test]
+    fn failed_ids_go_live_only_for_the_job_frame_on_the_kernel_s_path() {
+        let live = |worker: &str, kernel: bool| {
+            let mut v = vec!["--queue", "q", "--out", "o", "--mode", "job", "--worker", worker];
+            if kernel {
+                v.extend(["--fail-with", "kernel", "--fail-type", "mail:RecheckOrder"]);
+            }
+            failed_ids_live(&parse_argv(&v.into_iter().map(String::from).collect::<Vec<_>>()))
+        };
+        assert!(live("mail-recheck", true) && live("worker:mail-cut", true) && live("worker:pdf", true));
+        assert!(!live("mail-recheck", false), "the module's path does not use it");
+        assert!(!live("op", true) && !live("worker:op", true), "the operations executor keeps its own");
+        assert!(!live("smtp", true), "the smtp lanes keep every setting");
     }
 
     #[test]

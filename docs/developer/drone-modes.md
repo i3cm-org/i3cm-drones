@@ -56,7 +56,8 @@ effect while running:
 | Change | Effect |
 |---|---|
 | `paused` | at once, as above |
-| `retryIds`, `closedIds`, `failedIds` (job mode; `failedIds` only with `failWith: kernel`) | at the next job, unless a flag gave them, and only when the drone applied its entry at start (a drone started from flags alone keeps them); a key taken out of the entry goes back to the value at start. The `smtp` lanes keep the values of the start |
+| `retryIds`, `closedIds` (job mode) | at the next job, unless a flag gave them, and only when the drone applied its entry at start (a drone started from flags alone keeps them); a key taken out of the entry goes back to the value at start. The `smtp` lanes keep the values of the start |
+| `failedIds` (job mode with `failWith: kernel`) | as `retryIds`, for the job frame (worker, `tnef`, `mail-cut`, `mail-recheck`); the operations executor and the `smtp` lanes keep the value of the start, and without `failWith: kernel` it is not used; there a change is logged as below |
 | anything else (`filters`, `worker`, `mode`, operations, …) | logged once ("takes effect at the next start"); the drone goes on as started |
 
 A read that fails keeps what was read before; a refusal is logged once. `--objects` runs read
@@ -829,7 +830,7 @@ after a success.
 | the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
 | an internal stop (before reading, or between groups; a running cut is finished; SIGTERM ends the process at once and leaves the lock to expire) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
 | the drone is stopped by SIGTERM or SIGINT during a cut | nothing; the mark is removed on the signal, the lock runs out, the groups stored stay | no attempt counted |
-| the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed` | retry |
+| the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed`; when that report stops the drone (on the earlier contract against a module of the order contract) the mark stays and the drone ends with exit code 3 before it takes work | retry |
 | the original's sha256 differs | `retry`, `drone.input_changed` | retry |
 | network, uploads, staging limits | nothing | infrastructure |
 | `mail.not_waiting`, `mail.cut_failed` | nothing | closed already (rests 10 minutes) |

@@ -32,7 +32,9 @@ const EMPTY_REREAD: Duration = Duration::from_secs(60);
 /// While paused, the entry is read again this often.
 const PAUSE_WAIT: Duration = Duration::from_secs(60);
 /// Keys whose change takes effect while running.
-const LIVE: &[&str] = &["paused", "retryIds", "closedIds", "failedIds"];
+const LIVE: &[&str] = &["paused", "retryIds", "closedIds"];
+/// Live only for a drone whose path applies it ([`Watch::failed_ids_live`]).
+const FAILED_IDS: &str = "failedIds";
 
 /// The process's watch, when the drone runs against a core and read its entry.
 static WATCH: OnceLock<Watch> = OnceLock::new();
@@ -86,7 +88,7 @@ pub fn noticed_empty() -> bool {
 pub struct Live {
     pub retry_ids: Option<Vec<String>>,
     pub closed_ids: Option<Vec<String>>,
-    /// `failedIds`: taken over only on the kernel's failure path.
+    /// `failedIds`: only for a drone whose path takes it over while running.
     pub failed_ids: Option<Vec<String>>,
 }
 
@@ -96,6 +98,9 @@ pub struct Watch {
     every: Option<Duration>,
     /// Keys a flag set: the entry does not change them.
     flagged: BTreeSet<String>,
+    /// `failedIds` takes effect while running (the job frame on the
+    /// kernel's failure path); otherwise its change waits for a restart.
+    failed_live: bool,
     st: Mutex<St>,
 }
 
@@ -176,6 +181,7 @@ impl Watch {
             client,
             every: (minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60))),
             flagged: flagged.iter().map(|s| s.to_string()).collect(),
+            failed_live: false,
             st: Mutex::new(St {
                 paused: paused_of(&config),
                 first: config.clone(),
@@ -186,6 +192,16 @@ impl Watch {
                 refused: false,
             }),
         }
+    }
+
+    /// Whether a change of `failedIds` takes effect while running.
+    pub fn failed_ids_live(mut self, on: bool) -> Watch {
+        self.failed_live = on;
+        self
+    }
+
+    fn is_live(&self, key: &str) -> bool {
+        LIVE.contains(&key) || (self.failed_live && key == FAILED_IDS)
     }
 
     /// Reads the entry now.
@@ -214,7 +230,7 @@ impl Watch {
             eprintln!("{}", if paused { "i3cm-drone: paused by the drone's configuration (paused: true); no new work until the pause is lifted" } else { "i3cm-drone: resumed: the drone's configuration is no longer paused" });
             st.paused = paused;
         }
-        let waiting: BTreeSet<String> = changed(&st.first, &config).into_iter().filter(|k| !LIVE.contains(&k.as_str())).collect();
+        let waiting: BTreeSet<String> = changed(&st.first, &config).into_iter().filter(|k| !self.is_live(k)).collect();
         if !waiting.is_empty() && waiting != st.said {
             eprintln!("i3cm-drone: the drone's configuration changed ({}); that takes effect at the next start", waiting.iter().cloned().collect::<Vec<_>>().join(", "));
         }
@@ -268,7 +284,7 @@ impl Watch {
     pub fn live(&self) -> Live {
         let st = self.st.lock().unwrap();
         let take = |k: &str| if self.flagged.contains(k) { None } else { list(setting(&st.config, k)) };
-        Live { retry_ids: take("retryIds"), closed_ids: take("closedIds"), failed_ids: take("failedIds") }
+        Live { retry_ids: take("retryIds"), closed_ids: take("closedIds"), failed_ids: if self.failed_live { take(FAILED_IDS) } else { None } }
     }
 }
 
@@ -361,6 +377,39 @@ mod tests {
         let n = reads(&m);
         w.tick();
         assert_eq!(reads(&m), n);
+    }
+
+    #[test]
+    fn failed_ids_go_live_only_where_the_path_applies_them() {
+        let m = crate::job::test_mock();
+        let entry = |failed: &[&str]| json!({"name": "d1", "config": {"filters": ["tpl:toRender"], "worker": "templates", "settings": {"mode": "job", "failedIds": failed}}}).to_string();
+        let start: Value = serde_json::from_str(&entry(&["a.f"])).unwrap();
+        m.answer(ME, 200, &entry(&["b.f"]), false);
+        let new = |live: bool| {
+            let mut c = Client::new(&m.base(), "t");
+            c.backoff = Duration::ZERO;
+            Watch::new(c, Some(&start), 5, &[]).failed_ids_live(live)
+        };
+        // the job frame on the kernel's path: taken over, nothing logged
+        let w = new(true);
+        w.st.lock().unwrap().read_at = None;
+        w.tick();
+        assert_eq!(w.live().failed_ids, Some(vec!["b.f".to_string()]));
+        assert!(w.st.lock().unwrap().said.is_empty());
+        // any other path: the change waits for the next start, and says so
+        let w = new(false);
+        w.st.lock().unwrap().read_at = None;
+        w.tick();
+        assert_eq!(w.live().failed_ids, None);
+        assert_eq!(w.st.lock().unwrap().said, BTreeSet::from(["failedIds".to_string()]));
+        // flagged: neither taken over nor reported
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        let w = Watch::new(c, Some(&start), 5, &["failedIds"]).failed_ids_live(true);
+        w.st.lock().unwrap().read_at = None;
+        w.tick();
+        assert_eq!(w.live().failed_ids, None);
+        assert!(w.st.lock().unwrap().said.is_empty());
     }
 
     #[test]

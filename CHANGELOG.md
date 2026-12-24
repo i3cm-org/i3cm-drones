@@ -98,11 +98,15 @@ All notable changes to this project are documented here. The format follows
 
 - On the kernel's failure path a lost lock (`lock.expired`, `lock.unknown`, `lock.not_in_lock`)
   is no longer reported to the kernel, the object rests on the skip list, and
-  `drone.input_changed` is never final. `failedIds` follows the entry while running, like
-  `retryIds` and `closedIds`.
+  `drone.input_changed` is never final. `failedIds` follows the entry while running for the
+  job frame on the kernel's path, like `retryIds` and `closedIds`; on other paths (the operations
+  executor, the `smtp` lanes, the module's path) its change is logged as taking effect at the next
+  start.
 - `mail-cut` on the earlier contract stops (exit code 3) when `mail:failCut` answers
   `mail.report_to_kernel` or `mail.too_many_restarts`: the module speaks the order contract
-  (kind `mail-cut-order`); before, the mail was taken as closed and offered again at once.
+  (kind `mail-cut-order`); before, the mail was taken as closed and offered again at once. The
+  same answer to the report of a crash mark at start stops the drone before it takes work and
+  keeps the mark.
 - The core client is pinned to kernel 0.13.0-alpha.1 (8276f94); the drones work with kernel
   0.13.0 or later (the pre-release included).
 - The kernel's `fail` message of `smtp` finds the status code in the SMTP client's own error text

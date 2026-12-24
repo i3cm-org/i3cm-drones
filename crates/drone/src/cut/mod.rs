@@ -820,31 +820,38 @@ fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work:
 /// At start: a mark left by a drone that ended during a cut. The mail is
 /// locked by its id and reported as `retry` with `cut.crashed`; the module
 /// (on the kernel's path the kernel) counts the attempt. Kept when the core
-/// cannot be reached.
-pub fn recover(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path) {
+/// cannot be reached, and when the report says the drone must stop (the
+/// answer, `Some`, stops the drone before it takes work).
+pub fn recover(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path) -> Option<String> {
     clear_work(work);
     let p = marker_path(work);
-    let Ok(b) = std::fs::read(&p) else { return };
+    let Ok(b) = std::fs::read(&p) else { return None };
     let id = serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["id"].as_str().map(String::from)).filter(|i| crate::unpack::is_id(i));
     let Some(id) = id else {
         let _ = std::fs::remove_file(&p);
-        return;
+        return None;
     };
     match client.lock_object(&id, cfg.ttl) {
         Ok(g) => match g.into_iter().find(|g| g.object == id) {
             Some(job) => {
                 let o = report_fail(client, cfg, cutter, work, &job, Status::Retry, "cut.crashed", "the drone ended while it cut this mail");
+                // the lock is freed already
+                if let Outcome::Stop(m) = o {
+                    job::say(format!("cut: {id} was being cut when the drone ended; not reported, the mark stays: {m}"));
+                    return Some(m);
+                }
                 job::say(format!("cut: {id} was being cut when the drone ended: {o:?}"));
             }
             None => job::say(format!("cut: {id} was being cut when the drone ended; not granted, left alone")),
         },
         Err(Error::Infra(m)) => {
             job::say(format!("cut: {id} was being cut when the drone ended; the core is not reachable ({m}); the mark stays"));
-            return;
+            return None;
         }
         Err(e) => job::say(format!("cut: {id} was being cut when the drone ended; not locked ({}), left alone", e.error_id())),
     }
     let _ = std::fs::remove_file(&p);
+    None
 }
 
 /// At start no mail is being cut or re-checked by this drone: what earlier
