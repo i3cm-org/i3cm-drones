@@ -633,7 +633,7 @@ makes the re-check `failed`); there is no `retryRecheck`.
 ## Unpack mode
 
 `--mode unpack` turns archives of `@dms:needsUnpack` (default filter) into parts of the archive:
-ZIP (with ZIP64 and deflate64), 7z (LZMA, LZMA2, copy, and the BCJ and delta filters), tar,
+ZIP (with ZIP64 and deflate64), 7z (LZMA, LZMA2, copy, and the BCJ, BCJ2 and delta filters), tar,
 tar.gz, and gzip as one packed file. The drone goes by the content's signature, not by the media
 type: a record typed `application/x-7z-compressed` whose content does not start with
 `37 7A BC AF 27 1C` is `skipped` (`archive.unsupported`) like any other format it cannot read.
@@ -645,7 +645,10 @@ or an encrypted header is `skipped` (`archive.encrypted`) as a whole: nothing of
 be read is `broken` and the next block is read (the rest of a solid block is broken with it), an
 entry declared larger than the entry limit is listed only, and the limits count the bytes as
 they are decoded; in a solid block the bytes of an entry not taken out are decoded to reach the
-ones behind it and count as well. A 7z inside another archive is a part like an inner ZIP and is
+ones behind it and count as well. Entries compressed with PPMd, BZip2, Deflate or Zstd are
+`unsupported` (the archive `partial`); BCJ2 is read. Links (a Unix symlink in the attributes, a
+Windows reparse point) are listed only, as in a ZIP. A decoder may take a dictionary of up to
+256 MiB; the extraction child may take about 1.3 GiB for a 7z. A 7z inside another archive is a part like an inner ZIP and is
 unpacked as the next level.
 
 **Records, not archives.** The filter hands out unpacking records (`dms:UnpackRecord`, dms 0.5),

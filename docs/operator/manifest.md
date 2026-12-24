@@ -64,6 +64,11 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `mail-cut` | L | none | 4096 | 300 | `mail:cutter` | filter `mail:readyToCut`; events `mail:needsCut`; ops `mail:cutJob` / `mail:cutMail` / `mail:failCut`; at most 3 attempts (`cutTries`) |
 | `mail-recheck` | L | none | 4096 | 120 | `mail:cutter` | filter `mail:readyToRecheck`; events `mail:needsRecheck`; ops `mail:recheckJob` / `mail:recheckMail` / `mail:failRecheck`; reads only; the module counts the tries |
 
+The `unpack` drone reads every archive in a child process limited to 2 GiB of address space. For
+a 7z that child may take up to about 1.3 GiB (the four decoders of one block, each with a
+dictionary of up to 256 MiB plus its buffers, and the header): give the container at least 2 GiB
+of memory besides what the drone itself uses.
+
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see
 [../developer/drone-modes.md](../developer/drone-modes.md)).

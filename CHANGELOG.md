@@ -12,12 +12,16 @@ All notable changes to this project are documented here. The format follows
 
 - **Unpacker: 7z.** Archives whose content starts with the 7z signature are unpacked like ZIPs
   (pure-Rust reader `sevenz-rust2`, without its default features: LZMA, LZMA2, copy, and the
-  BCJ and delta filters). The media type `application/x-7z-compressed` alone is not believed: a
+  BCJ, BCJ2 and delta filters). The media type `application/x-7z-compressed` alone is not believed: a
   file without the signature is `skipped` (`archive.unsupported`). An encrypted 7z (content or
   header) is `skipped` (`archive.encrypted`) as a whole, nothing of it is taken out. The limits
   (files, headers, bytes per entry and in all, the tree's) count the bytes as they are decoded,
-  in solid blocks also those of entries not taken out; a decoder may take at most 256 MiB for
-  its dictionary, and it runs in one thread. An unreadable entry is `broken` (in a solid block
+  in solid blocks also those of entries not taken out; a decoder may take a dictionary of up to
+  256 MiB (7-Zip 24.09 and later at `-mx8`/`-mx9`) and 16 MiB for its buffers, the four of one
+  block together four times that, and it runs in one thread: the extraction child may take about
+  1.3 GiB for a 7z. Entries compressed with PPMd, BZip2, Deflate or Zstd are `unsupported` (the
+  archive `partial`); BCJ2 is read. Links (Unix symlinks in the attributes, Windows reparse
+  points) are listed only, like in a ZIP. An unreadable entry is `broken` (in a solid block
   with the rest of the block), the next block is read. Inner 7z archives are parts like inner
   ZIPs and are unpacked as the next level. RAR stays `archive.unsupported`.
 - **Cutting executor `--worker mail-cut`** in the job mode, for mail's `mail:cutJob` →
