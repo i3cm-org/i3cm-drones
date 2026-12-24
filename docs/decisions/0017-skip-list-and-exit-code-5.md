@@ -32,6 +32,10 @@ restart it would upload for them again.
 6. A supervisor should not restart a drone after exit code 5; it needs a person or a changed setup.
    No starter confirms this yet.
 
+Note (2026-12-24): which objects a drone leaves for a while (frozen ones among them) follows from
+what the drones do today ([0016](0016-frozen-objects.md)) and from what the module's profile for
+the drone account allows; it is no rule for all time. The skip list itself stays as decided.
+
 ## Alternatives considered
 
 - **Cool down in memory only:** a restart would upload for the same objects again.

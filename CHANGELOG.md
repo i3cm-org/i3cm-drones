@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Docs: the job mode in the terms of a part-type mode.** README, architecture, operator and
+  developer docs and ADR 0018 (dated note) describe the job mode's work as a named condition pair
+  on a part type: an events condition (`@ns:needsX`, `--events-filter`) that wakes the drone and a
+  lock condition (`@ns:readyToX`, `--filter`) that is polled; the module's attached part type is
+  the order, taking it off is the acceptance. Failure counting in the module and `--fail-op` are
+  described as today's state. Flags and settings are unchanged.
+- **Docs: prohibitions as today's state.** ADRs 0007, 0016 and 0017 (dated notes), the README,
+  architecture, importer and drone-mode docs describe what importers and drones do not do (change
+  the IMAP source, do more than send and report, work on frozen objects) as the current state;
+  what a drone may do is given by the module's profile for the drone account.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

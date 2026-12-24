@@ -25,6 +25,12 @@ refusal falls into the general branch: the lock is freed and the object comes ba
 6. A refusal of texts on a frozen object for lack of rights is logged as a probable missing
    `derive` in the profile, and the object goes on the skip list.
 
+Note (2026-12-24): these points describe how the drones treat frozen objects today, not a rule for
+all time. What a drone may do with an object is given by the module's profile for the drone
+account. Today the unpacker unpacks a frozen archive like any other (dms makes loose parts of its
+files), so rule 3 holds for the TNEF executor only and `--work-on-frozen` has no effect on the
+unpacker; see [../developer/drone-modes.md](../developer/drone-modes.md#unpack-mode).
+
 ## Alternatives considered
 
 - **Only wait after `object.frozen`:** the object stays in the filter and every round uploads

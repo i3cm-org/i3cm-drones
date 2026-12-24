@@ -9,7 +9,7 @@ here are described in [core-client.md](core-client.md).
 |---|---|---|
 | [core](#core-mode) | `--core` (default mode with a core) | dms: a renderer filter and `dms:render` |
 | [files](#files-mode) | `--queue` | none: local files in, files out |
-| [job](#job-mode) | `--mode job` | any module: input, done and fail operation |
+| [job](#job-mode) | `--mode job` | any module: a condition pair on a part type; input, done and fail operation |
 | [unpack](#unpack-mode) | `--mode unpack` | dms: `needsUnpack`, `dms:addParts`, `dms:finishUnpack` |
 | [extract child](#extract-child) | `--extract` | the parent drone only |
 
@@ -197,23 +197,36 @@ the core's objects.
 
 ## Job mode
 
-The job mode serves any module that offers three operations and a named filter of jobs. The
-frame knows no module: filter, worker and operations come from flags (see
+The job mode is, in today's name, a part-type mode: it serves any module that offers its
+operations and a named condition pair on a part type. The frame knows no module: conditions,
+worker and operations come from flags (see
 [Configuration from the core](#configuration-from-the-core)). It runs one job at a time (the `smtp`
-executor runs lanes, see below).
+executor runs lanes, see below). The flag `--mode job` and the word "job" in flags and settings
+stay as they are.
 
-**Unfinished work, not a queue.** A module that takes something in attaches a part type to the
-object for each step that is still open, with a named condition on it. The drone finds the work
-through that condition (`--events-filter` wakes it, `--filter` is locked from), works under the
-object's lock, delivers through the module's operations, and the module detaches the part type or
-sets a failure state with a counter. Steps run one after another (the next step's condition needs
-the result of the one before, or the step before attaches the next part type) or side by side
-(several part types, each with its own condition and lock): each step is a drone line of its own;
-the frame needs nothing more for it.
+**Unfinished work, not a queue.** A module that takes something in marks the object: it attaches a
+part type for each step that is still open. That mark is the order. The module names a condition
+pair on the part type: an events condition (`@ns:needsX`, given with `--events-filter`) that wakes
+the drone, and a lock condition (`@ns:readyToX`, given with `--filter`) that the drone polls and
+locks from; the lock condition may use `now()`, for example to wait after a `retry`, and then gives
+no events of its own. The drone works under the object's lock and delivers through the module's
+operations. When the step is done, the module takes the part type off again: that is the
+acceptance. The mail-cut and op executors work this way today (`mail:CutRecord`, the module's
+part type for `op`); mail-recheck works through the same kind of pair on `mail:Recheck`, and the
+worker component for mail's archive PDFs through `mail:needsArchivePdf` and `mail:readyToArchive`.
+Steps run one after another (the next step's condition needs the result of the one before, or the
+step before attaches the next part type) or side by side (several part types, each with its own
+condition and lock): each step is a drone line of its own; the frame needs nothing more for it.
 
-**The drone writes to the object only through the module's operations.** Its account needs
-`write` on the part type alone, so that it can lock; it never writes attributes, parts or content
-of the object itself. What the module stores, it stores in its own operation.
+**Failures, today.** A failed step goes to the module's fail operation (`--fail-op`, by default the
+done operation), and today the module keeps the failure state and its counter itself, on the part
+type or beside it; `--attempts-attr` and `--max-attempts` let the drone read that counter and
+report a `retry` at the limit as `failed`. A failure state kept by the core is not built yet.
+
+**What the drone may write is given by the module's profile.** Its account gets the profile the
+module offers for the drone account; today the profiles of the modules served here give `write` on
+the part type alone, so that the drone can lock. With them the drone writes no attributes, parts
+or content of the object itself; what the module stores, it stores in its own operation.
 
 **Executors.** The frame finds, locks, reads the input operation and reports through the done or
 fail operation; what turns an input into the body of the done operation is an executor, a plug-in
@@ -223,7 +236,7 @@ behind the trait `job::Executor` (`crates/drone/src/job.rs`):
 |---|---|
 | `name` | the worker name an input must name |
 | `unnamed_ok` | an input may leave the name out (`smtp`) |
-| `needs_unfrozen` | frozen objects are left alone (`tnef`) |
+| `needs_unfrozen` | today frozen objects get no work (`tnef`) |
 | `result` | the body of the done operation from the input (`id`, `status` and `sha256` given) |
 | `run_own` | an executor with reports of its own runs the whole locked job (`mail-cut`: one report per group; `mail-recheck`: one report; `op`: one call per portion) |
 | `forget` | the job ended for good; state kept for it may go (`smtp`) |
@@ -233,8 +246,8 @@ new executor; finding, locking, keys, retries and the skip list stay the frame's
 
 | Flag | Meaning |
 |---|---|
-| `--filter` | the named filter jobs are locked from |
-| `--events-filter` | the filter whose events wake the drone (default `--filter`); a filter with `now()` gives no events, so a module may lock from one and announce through another |
+| `--filter` | the lock condition jobs are locked from (`@ns:readyToX`) |
+| `--events-filter` | the events condition whose events wake the drone (`@ns:needsX`; default `--filter`); a condition with `now()` gives no events, so a module may lock from one and announce through another |
 | `--input-op`, `--done-op` | `ns:op` of the module (required) |
 | `--fail-op` | `ns:op` for failures (default: the done operation) |
 | `--done-status` | the word for success in the done operation (default `done`) |
@@ -380,7 +393,8 @@ mail once, when the send is released, and stores it.
   once; one thread keeps all leases. A lease is renewed right before its send; a job whose lease
   was lost is not sent.
 * **Not built:** storing a copy of the sent mail in the mailbox's IMAP folder (for example
-  "Sent"). The executor only sends and reports.
+  "Sent"). Today the executor sends and reports, nothing else; what a drone may do at all is given
+  by the module's profile for its account.
 
 ### Executor: `tnef`
 
@@ -415,9 +429,10 @@ i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /da
 | `ns:stepX {"id"}` | one portion under the drone's lock. `{"more": true}` (the JSON boolean): the drone releases the lock, waits a second, locks the object again and calls the next portion under the new lock, so others (the author, a cancel) can get in between portions. Any other 2xx answer means the step is done: the module took the part type off, the drone releases the lock. An answer that is no object, or a `more` that is no boolean, is logged as a warning and taken as done |
 | `ns:failX {"id", "status": "retry" \| "failed", "errorId", "description", "error"}` | when `stepX` is refused with an error that does not pass; it releases the lock |
 
-**The drone writes to the object only through `stepX` and `failX`**, nothing else: no
+**Today the drone writes to the object only through `stepX` and `failX`**, nothing else: no
 attributes, no parts, no content. Its account needs no right on the object beyond `write` on the
-part type for the lock; what the module stores, it stores as its carrier in its own operation.
+part type for the lock, which is what the module's profile for the drone account gives; what the
+module stores, it stores as its carrier in its own operation.
 
 **Portions, locks and keys.** Between two portions the lock goes back: after a 2xx with `more` the
 drone releases it, waits one second and locks the same object again (`POST /v1/locks` with
@@ -567,8 +582,8 @@ mail; the drone follows `@mail:needsRecheck` and locks the re-check from `@mail:
 (it uses `now()`: polled). The account is the cutting drone's: profile `mail:cutter`, which holds
 `read` and `write` on `mail:Recheck`, `write` only for the lock.
 
-**The drone only reads.** No uploads, no tickets; it writes nothing but its one report or the fail
-report.
+**Today the drone only reads here.** No uploads, no tickets; it writes nothing but its one report or
+the fail report.
 
 ```sh
 i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /data \

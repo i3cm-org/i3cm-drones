@@ -8,7 +8,7 @@ details are in the developer and operator guides, the reasons in [decisions/](de
 flowchart LR
   subgraph Core["i3cm core (kernel + modules)"]
     API["REST API /v1<br/>locks, events, uploads,<br/>module operations"]
-    F["named filters of modules<br/>(dms:needsMdDocling, …)"]
+    F["named conditions of modules<br/>(dms:needsMdDocling, …)"]
   end
   subgraph DroneNet["drone network (internal)"]
     D["i3cm-drone<br/>frame + worker"]
@@ -39,9 +39,10 @@ flowchart LR
     `docling`, `convert`, `text`; and the built-in executors `smtp`, `tnef`, `mail-cut`, `mail-recheck` and `op` of the job mode;
   * worker components: WebAssembly components of the WIT world `i3cm:worker`, signed packages
     such as `mdplain` and `archive-pdf` in `workers/`.
-* **Drone:** `i3cm-drone`, a frame outside the core that finds work through a named filter, feeds
-  a worker and writes the result back through the module's operation, under its own drone
-  account.
+* **Drone:** `i3cm-drone`, a frame outside the core that finds work through a named condition
+  (in the job mode, the part-type mode: a condition pair on a part type the module attached as its
+  order), feeds a worker and writes the result back through the module's operation, under its own
+  drone account; what that account may do is given by the module's profile for it.
 * **Runner:** `i3cm-runner`, a static binary mounted read-only into the unmodified tool image and
   set as its entrypoint. It runs commands it is given and moves files; it has no tool logic.
 
@@ -177,9 +178,9 @@ and [decision 0009](decisions/0009-egress-by-server-name.md).
 ## Importers
 
 `i3cm-scan` brings files of a scan folder into dms (`dms:import`); `i3cm-imap` brings messages of
-IMAP folders into mail (`mail:import`). Both are read-only towards their source: the scan importer
-remembers what it took in a state file (or moves files to a receipt folder), the IMAP importer
-opens folders with `EXAMINE` and fetches with `BODY.PEEK`. Every write carries an idempotency key
+IMAP folders into mail (`mail:import`). Today both are read-only towards their source: the scan
+importer remembers what it took in a state file (or moves files to a receipt folder), the IMAP
+importer opens folders with `EXAMINE` and fetches with `BODY.PEEK`. Every write carries an idempotency key
 derived from business facts (scan source and SHA-256; mailbox, folder, UIDVALIDITY and UID), so a
 retry after a break resends the same body with the same tickets, kept in the state file
 ([decision 0015](decisions/0015-idempotency-with-pickup-tickets.md)). Passwords stay in a local secrets file and can be bound
@@ -220,9 +221,9 @@ repeat after a lost answer sends the same body under the same key; see
 [operator/importers.md](operator/importers.md).
 
 **Frozen objects.** Before a drone creates or uploads images or parts it reads `frozen` from the
-object. The text ladder sends only the texts to a frozen object; the TNEF executor leaves it
-alone. The unpacker unpacks a frozen archive like any other: dms 0.5 makes loose parts of its
-files, so `--work-on-frozen` has no effect there. `--work-on-frozen` (off by default) turns this
+object. Today the text ladder sends only the texts to a frozen object, and the TNEF executor does
+no work on it. The unpacker unpacks a frozen archive like any other: dms 0.5 makes loose parts of
+its files, so `--work-on-frozen` has no effect there. `--work-on-frozen` (off by default) turns this
 off for a kind of drone whose module makes objects of their own for such results
 ([decision 0016](decisions/0016-frozen-objects.md)).
 

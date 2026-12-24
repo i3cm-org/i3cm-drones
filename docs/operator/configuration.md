@@ -65,6 +65,11 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 
 ### Job mode
 
+The job mode is the part-type mode: `--filter` names the lock condition (`@ns:readyToX`) on the
+part type a module attaches for an open step, `--events-filter` the events condition
+(`@ns:needsX`) that wakes the drone; see
+[../developer/drone-modes.md](../developer/drone-modes.md#job-mode).
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--input-op ns:op` | required | the module's input operation |

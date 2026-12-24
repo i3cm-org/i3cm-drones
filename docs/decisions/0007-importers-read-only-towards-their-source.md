@@ -19,6 +19,10 @@ person's mail client because an importer fetched it.
 3. One importer per state file, enforced with a `flock` on a lock file next to it (the state file's
    extension replaced by `.lock`).
 
+Note (2026-12-24): the points above describe what the importers do today, not a rule for all
+time. What an importer or drone may do in the core is given by the module's profile for its
+account; a later decision may change what an importer does with its source.
+
 ## Alternatives considered
 
 - **Mark mails as seen or move them to a done folder:** changes what people see and needs write
