@@ -393,10 +393,12 @@ fn gzip(input: &Path, out: &Path, limits: Limits) -> Report {
 const SEVENZ_MEMORY_KB: usize = (256 + 16) * 1024;
 
 /// Whether a 7z entry is a link: a Unix symlink in the high word of the
-/// attributes, or a Windows reparse point.
+/// attributes. A Windows reparse point is not taken as a link: the bit is
+/// also on files with content (deduplicated, cloud placeholders), and the
+/// header carries no reparse tag to tell them apart.
 fn sevenz_link(f: &sevenz_rust2::ArchiveEntry) -> bool {
     let a = f.windows_attributes();
-    f.has_windows_attributes && ((a & 0x8000 != 0 && (a >> 16) & 0o170000 == 0o120000) || a & 0x400 != 0)
+    f.has_windows_attributes && a & 0x8000 != 0 && (a >> 16) & 0o170000 == 0o120000
 }
 
 /// Whether a 7z error means encryption: the reader has no AES, so an
@@ -1071,8 +1073,8 @@ mod tests {
             let (r, d) = run(&format!("7z-link-{solid}"), &z, Limits::ARCHIVE);
             assert_eq!(r.outcome, Outcome::Ok, "{r:?}");
             let got: Vec<_> = r.entries.iter().map(|e| (e.name.as_str(), e.status)).collect();
-            assert_eq!(got, [("a.txt", EntryStatus::Ok), ("l", EntryStatus::NotAFile), ("w", EntryStatus::NotAFile), ("b.txt", EntryStatus::Ok)], "solid {solid}");
-            assert_eq!(out_files(&d).len(), 2);
+            assert_eq!(got, [("a.txt", EntryStatus::Ok), ("l", EntryStatus::NotAFile), ("w", EntryStatus::Ok), ("b.txt", EntryStatus::Ok)], "solid {solid}");
+            assert_eq!(out_files(&d).len(), 3);
             let _ = std::fs::remove_dir_all(&d);
         }
         // In a solid block a link's bytes are read past and count.

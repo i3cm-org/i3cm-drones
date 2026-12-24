@@ -20,8 +20,8 @@ All notable changes to this project are documented here. The format follows
   256 MiB (7-Zip 24.09 and later at `-mx8`/`-mx9`) and 16 MiB for its buffers, the four of one
   block together four times that, and it runs in one thread: the extraction child may take about
   1.3 GiB for a 7z. Entries compressed with PPMd, BZip2, Deflate or Zstd are `unsupported` (the
-  archive `partial`); BCJ2 is read. Links (Unix symlinks in the attributes, Windows reparse
-  points) are listed only, like in a ZIP. An unreadable entry is `broken` (in a solid block
+  archive `partial`); BCJ2 is read. Links (Unix symlinks in the attributes) are listed only,
+  like in a ZIP; a Windows reparse point is taken out like a file. An unreadable entry is `broken` (in a solid block
   with the rest of the block), the next block is read. Inner 7z archives are parts like inner
   ZIPs and are unpacked as the next level. RAR stays `archive.unsupported`.
 - **Cutting executor `--worker mail-cut`** in the job mode, for mail's `mail:cutJob` →
