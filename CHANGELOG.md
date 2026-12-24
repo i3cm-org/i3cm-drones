@@ -42,11 +42,34 @@ All notable changes to this project are documented here. The format follows
   lifted. `retryIds` and `closedIds` take effect while running in the job mode (not in the smtp
   lanes, not when a flag gave them, not for a drone started from flags alone); other changes are
   logged and wait for the next start.
+- **Order contract of the sending drone** (`--send-contract order`, setting `sendContract`; mail
+  0.16 and later). The `smtp` executor speaks mail's order contract: `sendJob` (attempt, mailbox
+  object, `sentCopy`, `started`), `beginAttempt` (`--begin-op`, setting `beginOp`) before the SMTP
+  dialogue, `recordAttempt` with `sent`, `retry` (then the kernel's `fail` on `mail:SendOrder`),
+  `failed` with `final` (no `fail`, unless the module only recorded it) or `unclear` (an attempt
+  begun elsewhere that no journal entry here settles; sent again when the module answers
+  `resend`). The journal notes `begun`, `taken`, `accepted`, `retry` or `failed` with the
+  attempt's number: an attempt begun here and never at a server is sent under the same number, a
+  mail the journal knows as accepted is only reported again. `mail.stale_attempt` asks `sendJob`
+  again (three rounds per lock), `mail.not_waiting` and `{send: false}` close the order,
+  `mail.campaign_paused`, `mail.campaign_cancelled` and `mail.mailbox_retired` release it without
+  a report; `repeated` answers count as the first. The envelope sender is the job's `sendFrom`.
+  It needs `--fail-with kernel`; the default stays `--send-contract mail`, the earlier contract,
+  for one release. New manifest kind `smtp-order` (profile `mail-smtp:dispatcher`, egress 465 and
+  993).
+- **Copy in the sent folder** (order contract, `sentCopy.wanted`): after the send the mail is
+  appended unchanged, `\Seen`, to the job's folder or the IMAP server's `\Sent` folder (else
+  `Sent`, `Sent Items`, `Sent Messages`, `Sent Mail`), over the mailbox's `server`, `account` and
+  `credentialRef` with the SMTP secrets file; reported as `sentCopy` `ok`, `failed` (reason in
+  `message`; the mail stays sent) or `skipped`, once per mail.
 
 ### Changed
 
 - The core client is pinned to kernel 0.13.0-alpha.1 (8276f94); the drones work with kernel
   0.13.0 or later (the pre-release included).
+- The kernel's `fail` message of `smtp` finds the status code in the SMTP client's own error text
+  as well (`send.transient: SMTP 451` instead of `no SMTP status code`); a refusal of the module
+  (not `send.*`) keeps its description there.
 - Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's
   fields `kind` and `error: {id, message}` (and `tx`) instead of `status`, `errorId`,
   `description` and `error` as one line; on the default path nothing changes.

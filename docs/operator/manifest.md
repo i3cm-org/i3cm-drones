@@ -59,6 +59,7 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `unpack` | L | none | 8192 | 120 | `dms:unpacker` | |
 | `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
+| `smtp-order` | S | none | 256 | 120 | `mail-smtp:dispatcher` | the order contract of mail 0.16 and later: filter `mail:readyToSend`; events `mail:needsSend`; ops `mail:sendJob` / `mail:beginAttempt` / `mail:recordAttempt`; failures to the kernel (`mail:SendOrder`); secret `smtp-credentials`; dynamic egress on 465 and 993 (the copy in the IMAP sent folder), at most 20 names each |
 | `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiver` | filter `mail:readyToArchive`; settings for mail's archive tasks |
 | `massmail-prepare` | S | none | none | 60 | `massmail:preparer` | filter `massmail:readyToPrepare`; events `massmail:needsPrepare`; `--worker op` with `massmail:stepPrepare` / `massmail:failPrepare`; closed: `massmail.not_preparing`, `massmail.not_a_mailing`; failed at once: `massmail.bad_list`, `massmail.changed` |
 | `mail-cut` | L | none | 4096 | 300 | `mail:cutter` | filter `mail:readyToCut`; events `mail:needsCut`; ops `mail:cutJob` / `mail:cutMail` / `mail:failCut`; at most 3 attempts (`cutTries`) |
@@ -88,7 +89,7 @@ runner (see [README.md](README.md#a-drone-with-a-tool-step-by-step)).
 
 * Each name under `secrets` is written by the starter as a file `/run/secrets/secret.<name>`,
   readable by the drone's user 10001 and by no group or others.
-* `smtp`: the secrets file described in [importers.md](importers.md#secrets-files), passed as
+* `smtp` and `smtp-order`: the secrets file described in [importers.md](importers.md#secrets-files), passed as
   `--secrets /run/secrets/secret.smtp-credentials`.
 * The drone's token is not declared here: every drone has one, as a file for `--token-file`
   (see [tokens.md](tokens.md)).
