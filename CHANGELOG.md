@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Manifest: suggested setup of the sending drone.** The kind `smtp` now suggests its
+  `base:DroneConfig`: worker `smtp` on `mail:readyToSend` (events from `mail:needsSend`),
+  `mail:sendJob` → `mail:sent`, `sendAttempts` up to 27, and for mail 0.16's campaigns
+  `retryIds` `mail.campaign_paused` (reported as `retry`, the lock freed) and `closedIds`
+  `mail.campaign_cancelled` (nothing reported, the mail left alone).
+
 - **Docs: the job mode in the terms of a part-type mode.** README, architecture, operator and
   developer docs and ADR 0018 (dated note) describe the job mode's work as a named condition pair
   on a part type: an events condition (`@ns:needsX`, `--events-filter`) that wakes the drone and a

@@ -1250,6 +1250,20 @@ mod tests {
     }
 
     #[test]
+    fn the_manifest_sets_up_the_sending_drone() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let d = &m["drones"]["smtp"];
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"name": "send-1", "config": d["droneConfig"]}));
+        assert_eq!((a.mode.as_str(), a.filter.as_str(), a.worker.as_str()), ("job", "@mail:readyToSend", "worker:smtp"));
+        let c = job_config(&a);
+        assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str(), c.fail_op.as_str()), ("mail:needsSend", "mail:sendJob", "mail:sent", "mail:sent"));
+        assert_eq!((c.attempts_attr.as_str(), c.max_attempts), ("sendAttempts", 27));
+        assert_eq!(c.retry_ids, ["mail.campaign_paused"]);
+        assert_eq!(c.closed_ids, ["mail.campaign_cancelled"]);
+    }
+
+    #[test]
     fn the_manifest_sets_up_the_archive_pdf_drone() {
         let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
         let d = &m["drones"]["archive-pdf"];

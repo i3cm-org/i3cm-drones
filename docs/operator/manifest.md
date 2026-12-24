@@ -3,7 +3,7 @@
 `deploy/drones.json` describes each kind of drone for a container starter: which image, which
 tool containers, how much data space, which secrets, how long to wait on stop, and which profiles
 the drone account needs. For the rungs of the text ladder and for kinds with a fixed setup with a
-module (`archive-pdf`) it also suggests the drone's `base:DroneConfig` (`droneConfig`: `worker`,
+module (`archive-pdf`, `smtp`) it also suggests the drone's `base:DroneConfig` (`droneConfig`: `worker`,
 the ordered `filters`, and `settings` for the account's free settings); the drone itself reads its
 filters and worker from the `base:DroneConfig` in the core, never from the manifest. The job settings (mode, operations, done status, attempts) from the account's
 free settings, everything else (rates, runners) from flags (see

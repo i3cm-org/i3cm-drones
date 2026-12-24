@@ -128,7 +128,27 @@
           "port": 465,
           "max": 20
         }
-      ]
+      ],
+      "droneConfig": {
+        "worker": "smtp",
+        "filters": [
+          "mail:readyToSend"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsSend",
+          "inputOp": "mail:sendJob",
+          "doneOp": "mail:sent",
+          "attemptsAttr": "sendAttempts",
+          "maxAttempts": 27,
+          "retryIds": [
+            "mail.campaign_paused"
+          ],
+          "closedIds": [
+            "mail.campaign_cancelled"
+          ]
+        }
+      }
     },
     "archive-pdf": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
