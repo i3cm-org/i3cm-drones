@@ -117,7 +117,8 @@ All notable changes to this project are documented here. The format follows
   checksum is no tar any more (`archive.unsupported` instead of damaged); inputs of zeros only
   from 1 KiB to 1 MiB are empty; a part whose content starts with a valid tar header gets the
   media type `application/x-tar` when its name says nothing. A header with the signed checksum
-  of old writers is taken as tar but refused by the reader (damaged).
+  of old writers is taken as tar but refused by the reader (damaged). On the contract `part` such
+  an empty tar finishes `empty` with the note `{code: "archive.zero_blocks"}`.
 - Contract `part`: the message of `archive.too_large` names only the limit exceeded, with its
   number in the right grammar ("more than 1 file", bytes below 1 MiB).
 

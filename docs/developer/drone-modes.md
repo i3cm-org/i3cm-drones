@@ -1019,7 +1019,9 @@ checks the whole package before it stores anything. Per archive, under its lock:
    either way the lock goes back without a report.
 4. **Finish** `{id, contentHash, outcome: "ok" | "empty", tool, toolVersion, total, md?,
    notes?}` once every file has a part (checked per file): `ok` with the table of contents as
-   `md`; `empty` for an archive without files. Links and other non-files are no parts: each is a
+   `md`; `empty` for an archive without files. An input of zero blocks only (1 KiB to 1 MiB,
+   plain or gzipped) is read as an empty tar and finishes `empty` with the note `{code:
+   "archive.zero_blocks"}`. Links and other non-files are no parts: each is a
    note `{code: "link.skipped", path}`; when more than fit in 100 notes, the last is `{code:
    "link.skipped.more", count}` without a path. `partsMore` repeats the finish; the lock goes
    after the last answer. A finish refused with `dms.unpack_payload` goes once more without the
