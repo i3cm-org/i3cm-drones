@@ -53,9 +53,9 @@
 //!
 //! On the old contract (failures through the module's fail operation,
 //! without `--fail-with kernel`) the key of a portion is
-//! `op:<id>:<lock>.<n>`: `n` counts the portions
-//! answered with 2xx under this lock, which is always 1 now that each
-//! portion has its own lock. A portion sent again after a lost answer or a
+//! `op:<id>:<lock>.<n>`: `n` counts the drone's distinct calls under this
+//! lock from 1, so it is 1 as each portion has its own lock, and rises only
+//! when a re-lock gives the same lock again. A portion sent again after a lost answer or a
 //! passing error keeps its key; after a 2xx the next one, under its new lock,
 //! gets a new key. The lock is part of it, so a step
 //! done again later (under a new lock) never meets a key whose 2xx answer the
@@ -323,7 +323,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
     let mut tx: Option<String> = None;
     let mut portion: u64 = 1;
     // The drone's distinct calls under the lock held, for the key without a
-    // `tx`; a resend keeps it. Each portion has its own lock, so it is 1,
+    // `tx` and the old contract's key; a resend keeps it. Each portion has its own lock, so it is 1,
     // unless the re-lock gives the same lock again: then it rises.
     let mut call: u64 = 1;
     loop {
@@ -350,7 +350,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
             }
             (contract_key(&job.object, tx.as_deref(), &job.lock, portion, call, n == 1), b)
         } else {
-            (portion_key(&job.object, &job.lock, 1), json!({"id": job.object}))
+            (portion_key(&job.object, &job.lock, call), json!({"id": job.object}))
         };
         let mut tries = 0;
         let r = loop {
@@ -1197,8 +1197,23 @@ mod tests {
         let mut c = kcfg(&m);
         c.ttl = 2;
         assert!(matches!(run_one(&client(&m), &c, &op(), &job()), Outcome::Skipped(_)));
+        assert!(m.log().iter().any(|l| l.starts_with("POST /v1/locks/L1/refresh")), "the lock was lost: {:?}", m.log());
         assert_eq!(c.skip.reason(ID), Some(Reason::Later));
         assert!(fails(&m).is_empty() && m.bodies(KFAIL).is_empty());
+    }
+
+    #[test]
+    fn the_same_lock_again_raises_the_old_contract_s_key_too() {
+        let m = mock();
+        m.queue(STEP, 200, r#"{"more": true}"#);
+        m.queue(LOCKS, 200, &grant("LX"));
+        m.queue(STEP, 200, r#"{"more": true}"#);
+        m.queue(LOCKS, 200, &grant("LX"));
+        m.queue(STEP, 200, r#"{"more": true}"#);
+        m.queue(LOCKS, 200, &grant("LY"));
+        m.answer(STEP, 200, "{}", false);
+        assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done);
+        assert_eq!(keys(&m), [portion_key(ID, "L1", 1), portion_key(ID, "LX", 1), portion_key(ID, "LX", 2), portion_key(ID, "LY", 1)]);
     }
 
     #[test]

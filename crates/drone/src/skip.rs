@@ -203,7 +203,9 @@ struct Entry {
     reason: Reason,
     /// When it was listed (the oldest go first when the list is full).
     at: u64,
-    /// Its own time on the list, when not its reason's.
+    /// Its own time on the list, when not its reason's. Older binaries
+    /// ignore it and use the reason's time; only reasons kept in memory set
+    /// it today, so it never reaches the file yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     life: Option<u64>,
 }

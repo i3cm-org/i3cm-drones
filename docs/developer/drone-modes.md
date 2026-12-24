@@ -519,8 +519,8 @@ or not granted (an empty grant, a 404), lets the object rest for 30 seconds; not
 A stop or the end of the run time, also one that comes during the gap, ends the run without a
 re-lock. A release that fails is logged (the re-lock may then meet the old lock as `lock.held`).
 Each call carries its lock in `I3cm-Lock` (never released by `stepX`) and the Idempotency-Key
-`op:<id>:<lock>.<n>`; `n` counts the portions answered with 2xx under this lock and, as each
-portion has its own lock, is 1. A portion sent again after a lost answer or a passing error keeps
+`op:<id>:<lock>.<n>`; `n` counts the drone's distinct calls under the same lock from 1: as each
+portion has its own lock it is 1, and it rises only when a re-lock gives the same lock again. A portion sent again after a lost answer or a passing error keeps
 its key; the next portion, under its new lock, gets a new one. The lock is part of the key, so a
 step done again later never meets a key whose 2xx answer the core still keeps. The lock is renewed
 while a portion runs (every half of `--lock-ttl`); a refresh refused with `lock.expired`,
