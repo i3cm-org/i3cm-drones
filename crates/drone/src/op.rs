@@ -33,8 +33,9 @@
 //!
 //! With the kernel's failure path (`--fail-with kernel`) the executor
 //! follows the operations contract: `stepX {id, tx?, portion}`; the `tx` of
-//! an answer goes with the next portion (`portion` counts from 1 per
-//! transaction); the key is `op:<id>:<tx>:<portion>`, without a `tx`
+//! an answer goes with the next portion, numbered after the `portion` the
+//! answer names (the module's own count: a resumed `tx` goes on from its
+//! stored portion), else counted by the drone from 1 per transaction; the key is `op:<id>:<tx>:<portion>`, without a `tx`
 //! `op:<id>:<lock>:<portion>`, and for the first call of a run, which knows
 //! no `tx` yet, `op:<id>:new:<lock>`. A refusal with `params.final: true` (or
 //! named in `--failed-ids`) goes to `failX {id, tx?, kind: "failed", error:
@@ -318,10 +319,16 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 if more(&job.object, &op.step_op, &rep.body) {
                     n += 1;
                     if contract {
-                        // A new `tx` (the first, or a new start of the
-                        // module) had its portion 1 now.
+                        // The module names the portion it applied (a
+                        // resumed `tx` goes on from its stored one);
+                        // without it a new `tx` (the first, or a new start)
+                        // had its portion 1 now.
                         let now = tx_of(&rep.body);
-                        portion = if now.is_some() && now != tx { 2 } else { portion + 1 };
+                        portion = match rep.body["portion"].as_u64().filter(|p| *p > 0) {
+                            Some(p) => p + 1,
+                            None if now.is_some() && now != tx => 2,
+                            None => portion + 1,
+                        };
                         tx = now;
                     }
                     // Between portions the lock goes back for a moment, so
@@ -464,6 +471,7 @@ mod tests {
             work_on_frozen: false,
             fail_with: Default::default(),
             fail_type: String::new(),
+            fail_route: None,
         }
     }
 
@@ -518,8 +526,9 @@ mod tests {
 
     const KFAIL: &str = "POST /v1/objects/0f5e2b8a-6a3c-4c1e-9d2b-7f1a2b3c4d5e/fail";
 
-    fn kcfg() -> JobConfig {
-        JobConfig { fail_with: FailWith::Kernel, fail_type: "massmail:Preparing".into(), ..cfg() }
+    fn kcfg(m: &Mock) -> JobConfig {
+        let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()) };
+        JobConfig { fail_with: FailWith::Kernel, fail_type: "massmail:Preparing".into(), fail_route: Some(Arc::new(route)), ..cfg() }
     }
 
     fn kmock(failed: bool) -> Mock {
@@ -543,10 +552,48 @@ mod tests {
         m.queue(STEP, 200, r#"{"more": true, "tx": "T2"}"#);
         m.queue(LOCKS, 200, &grant("L4"));
         m.answer(STEP, 200, r#"{"more": false}"#, false);
-        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Done);
+        assert_eq!(run_one(&client(&m), &kcfg(&m), &op(), &job()), Outcome::Done);
         assert_eq!(keys(&m), [format!("op:{ID}:new:L1"), format!("op:{ID}:T1:2"), format!("op:{ID}:T1:3"), format!("op:{ID}:T2:2")]);
         assert_eq!(steps(&m), [json!({"id": ID, "portion": 1}), json!({"id": ID, "tx": "T1", "portion": 2}), json!({"id": ID, "tx": "T1", "portion": 3}), json!({"id": ID, "tx": "T2", "portion": 2})]);
         assert!(fails(&m).is_empty() && m.bodies(KFAIL).is_empty());
+    }
+
+    #[test]
+    fn a_resumed_tx_goes_on_from_the_portion_the_module_names() {
+        // a second run: the first call knows no tx; the module takes up its
+        // stored one and applied its portion 5
+        let m = kmock(false);
+        m.queue(STEP, 200, r#"{"more": true, "tx": "T9", "portion": 5}"#);
+        m.queue(LOCKS, 200, &grant("L2"));
+        // a lost answer: the same portion again under the tx key
+        m.queue(STEP, 503, r#"{"error_id": "server.busy"}"#);
+        m.queue(STEP, 503, r#"{"error_id": "server.busy"}"#);
+        m.queue(STEP, 503, r#"{"error_id": "server.busy"}"#);
+        m.queue(STEP, 200, r#"{"more": true, "tx": "T9"}"#);
+        m.queue(LOCKS, 200, &grant("L3"));
+        m.answer(STEP, 200, r#"{"more": false, "tx": "T9", "portion": 7}"#, false);
+        let mut c = client(&m);
+        c.backoff = Duration::ZERO;
+        assert_eq!(run_one(&c, &kcfg(&m), &op(), &job()), Outcome::Done);
+        let k = keys(&m);
+        assert_eq!(k.first(), Some(&format!("op:{ID}:new:L1")));
+        assert!(k[1..k.len() - 1].iter().all(|x| *x == format!("op:{ID}:T9:6")), "{k:?}");
+        assert!(k.len() >= 4, "resent: {k:?}");
+        assert_eq!(k.last(), Some(&format!("op:{ID}:T9:7")));
+        let b = steps(&m);
+        assert_eq!(b[1], json!({"id": ID, "tx": "T9", "portion": 6}));
+        assert_eq!(b.last().unwrap(), &json!({"id": ID, "tx": "T9", "portion": 7}));
+    }
+
+    #[test]
+    fn tickets_never_reach_the_fail_op_or_the_kernel() {
+        let m = kmock(false);
+        m.answer(STEP, 422, r#"{"error_id": "tpl.odd", "description": "ticket tk_0123456789abcdef0123456789abcdef refused"}"#, false);
+        assert_eq!(run_one(&client(&m), &kcfg(&m), &op(), &job()), Outcome::Retry("tpl.odd".into()));
+        let f = fails(&m);
+        assert!(!f[0].to_string().contains("tk_0123456789abcdef"), "{}", f[0]);
+        let k = String::from_utf8(m.bodies(KFAIL)[0].clone()).unwrap();
+        assert!(!k.contains("tk_0123456789abcdef"), "{k}");
     }
 
     #[test]
@@ -559,7 +606,7 @@ mod tests {
         // a lost answer: the same portion under the same key
         m.queue(STEP, 503, r#"{"error_id": "server.busy"}"#);
         m.answer(STEP, 200, r#"{"more": false}"#, false);
-        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Done);
+        assert_eq!(run_one(&client(&m), &kcfg(&m), &op(), &job()), Outcome::Done);
         let k = keys(&m);
         assert_eq!(k[..3], [format!("op:{ID}:new:L1"), format!("op:{ID}:L2:2"), format!("op:{ID}:L3:3")]);
         assert!(k[3..].iter().all(|x| *x == format!("op:{ID}:L3:3")), "{k:?}");
@@ -571,7 +618,7 @@ mod tests {
         let m = kmock(true);
         m.queue(STEP, 200, r#"{"more": true, "tx": "T1"}"#);
         m.answer(STEP, 422, r#"{"error_id": "tpl.missing_data", "description": "field x", "params": {"final": true}}"#, false);
-        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Failed("tpl.missing_data".into()));
+        assert_eq!(run_one(&client(&m), &kcfg(&m), &op(), &job()), Outcome::Failed("tpl.missing_data".into()));
         let f = fails(&m);
         assert_eq!(f.len(), 1);
         assert_eq!((f[0]["kind"].as_str(), f[0]["tx"].as_str(), f[0]["error"]["id"].as_str()), (Some("failed"), Some("T1"), Some("tpl.missing_data")));
@@ -591,7 +638,7 @@ mod tests {
     fn another_refusal_goes_as_retry_and_passing_errors_report_nothing() {
         let m = kmock(false);
         m.answer(STEP, 422, r#"{"error_id": "tpl.odd", "description": "odd"}"#, false);
-        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Retry("tpl.odd".into()));
+        assert_eq!(run_one(&client(&m), &kcfg(&m), &op(), &job()), Outcome::Retry("tpl.odd".into()));
         assert_eq!(fails(&m)[0]["kind"], "retry");
         assert!(fails(&m)[0].get("tx").is_none());
         let k: Value = serde_json::from_slice(&m.bodies(KFAIL)[0]).unwrap();
@@ -599,23 +646,23 @@ mod tests {
         // the kernel says the limit is reached
         let m = kmock(true);
         m.answer(STEP, 422, r#"{"error_id": "tpl.odd"}"#, false);
-        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Failed("tpl.odd".into()));
+        assert_eq!(run_one(&client(&m), &kcfg(&m), &op(), &job()), Outcome::Failed("tpl.odd".into()));
         // named in --failed-ids: failed and final
         let m = kmock(true);
         m.answer(STEP, 422, r#"{"error_id": "tpl.bad_run"}"#, false);
         let mut o = op();
         o.failed_ids = vec!["tpl.bad_run".into()];
-        assert_eq!(run_one(&client(&m), &kcfg(), &o, &job()), Outcome::Failed("tpl.bad_run".into()));
+        assert_eq!(run_one(&client(&m), &kcfg(&m), &o, &job()), Outcome::Failed("tpl.bad_run".into()));
         assert_eq!(fails(&m)[0]["kind"], "failed");
         // passing: no fail op, no kernel
         let m = kmock(false);
         m.answer(STEP, 409, r#"{"error_id": "lock.held"}"#, false);
-        assert!(matches!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Infra(_)));
+        assert!(matches!(run_one(&client(&m), &kcfg(&m), &op(), &job()), Outcome::Infra(_)));
         assert!(fails(&m).is_empty() && m.bodies(KFAIL).is_empty());
         // without a fail op only the kernel
         let m = kmock(false);
         m.answer(STEP, 422, r#"{"error_id": "tpl.odd"}"#, false);
-        let c = JobConfig { fail_op: String::new(), ..kcfg() };
+        let c = JobConfig { fail_op: String::new(), ..kcfg(&m) };
         assert_eq!(run_one(&client(&m), &c, &op(), &job()), Outcome::Retry("tpl.odd".into()));
         assert!(fails(&m).is_empty() && m.bodies(KFAIL).len() == 1);
         // the old path stays the default: status, no kernel, params.final ignored

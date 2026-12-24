@@ -991,6 +991,8 @@ impl Source for CoreSource {
                         return None;
                     }
                 }
+                // Paused: the next round holds again; no wait for events.
+                Ok(_) if crate::dconfig::paused() => continue,
                 Ok(_) => {
                     let left = self.until.saturating_duration_since(Instant::now()).as_secs().min(t.events as u64) as u32;
                     if left == 0 {

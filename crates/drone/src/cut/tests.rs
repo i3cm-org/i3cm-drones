@@ -36,6 +36,7 @@ fn cfg() -> JobConfig {
         work_on_frozen: false,
         fail_with: Default::default(),
         fail_type: String::new(),
+        fail_route: None,
     }
 }
 

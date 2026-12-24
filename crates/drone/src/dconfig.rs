@@ -12,7 +12,8 @@
 //!   own until it releases them.
 //! * Settings that are safe to change while running take effect at once:
 //!   `paused`, and in the job mode `retryIds` and `closedIds` (unless a flag
-//!   gave them). Any other change (filters, worker, mode, operations) is
+//!   gave them, and only when the entry was applied at start: a drone
+//!   started from flags alone keeps them). Any other change (filters, worker, mode, operations) is
 //!   logged once and takes effect at the next start.
 //!
 //! A failed read keeps what was read before; a refusal is logged once.
@@ -43,13 +44,35 @@ pub fn set(w: Watch) {
 
 /// The process's watch, if any.
 pub fn get() -> Option<&'static Watch> {
+    #[cfg(test)]
+    if let Some(w) = TEST.with(|t| *t.borrow()) {
+        return Some(w);
+    }
     WATCH.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A watch for this test thread only.
+    static TEST: std::cell::RefCell<Option<&'static Watch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Uses `w` as the watch of this test thread.
+#[cfg(test)]
+pub fn set_for_test(w: Watch) {
+    let w: &'static Watch = Box::leak(Box::new(w));
+    TEST.with(|t| *t.borrow_mut() = Some(w));
 }
 
 /// Waits while the process's watch says paused; true when it waited (the
 /// caller asks for work again afterwards). Without a watch: false.
 pub fn hold_while_paused(stop: &AtomicBool, deadline: Instant) -> bool {
     get().is_some_and(|w| w.hold_while_paused(stop, deadline))
+}
+
+/// Whether the process's watch says paused (without a watch: no).
+pub fn paused() -> bool {
+    get().is_some_and(|w| w.paused())
 }
 
 /// A lock by filter found nothing: the entry is read again (at most once a
@@ -87,6 +110,8 @@ struct St {
     /// `None`: never read (or due at once).
     read_at: Option<Instant>,
     paused: bool,
+    /// `first` holds a successful read.
+    have_first: bool,
     /// The last set of changes logged as waiting for a restart.
     said: BTreeSet<String>,
     /// A refusal of the read was logged.
@@ -142,6 +167,9 @@ impl Watch {
     /// read comes at once). `minutes` 0: read again only to notice a pause.
     pub fn new(client: Client, me: Option<&Value>, minutes: u64, flagged: &[&str]) -> Watch {
         let config = me.map(config_of).unwrap_or(Value::Null);
+        if paused_of(&config) {
+            eprintln!("i3cm-drone: paused by the drone's configuration (paused: true); no new work until the pause is lifted");
+        }
         Watch {
             client,
             every: (minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60))),
@@ -149,6 +177,7 @@ impl Watch {
             st: Mutex::new(St {
                 paused: paused_of(&config),
                 first: config.clone(),
+                have_first: me.is_some(),
                 config,
                 read_at: me.map(|_| Instant::now()),
                 said: BTreeSet::new(),
@@ -174,12 +203,16 @@ impl Watch {
         };
         st.refused = false;
         let config = config_of(&me);
+        if !st.have_first {
+            st.first = config.clone();
+            st.have_first = true;
+        }
         let paused = paused_of(&config);
         if paused != st.paused {
             eprintln!("{}", if paused { "i3cm-drone: paused by the drone's configuration (paused: true); no new work until the pause is lifted" } else { "i3cm-drone: resumed: the drone's configuration is no longer paused" });
             st.paused = paused;
         }
-        let waiting: BTreeSet<String> = changed(&st.first, &config).into_iter().filter(|k| !LIVE.contains(&k.as_str()) || self.flagged.contains(k)).collect();
+        let waiting: BTreeSet<String> = changed(&st.first, &config).into_iter().filter(|k| !LIVE.contains(&k.as_str())).collect();
         if !waiting.is_empty() && waiting != st.said {
             eprintln!("i3cm-drone: the drone's configuration changed ({}); that takes effect at the next start", waiting.iter().cloned().collect::<Vec<_>>().join(", "));
         }
@@ -312,7 +345,14 @@ mod tests {
         w.st.lock().unwrap().read_at = None;
         w.tick();
         assert_eq!(w.live().retry_ids, None);
-        assert!(w.st.lock().unwrap().said.contains("retryIds"));
+        assert_eq!(w.st.lock().unwrap().said, BTreeSet::from(["filters".to_string()]), "a flagged live key is not reported");
+        // not read at start: the first read is the base, nothing changed
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        let w = Watch::new(c, None, 5, &[]);
+        w.tick();
+        assert!(w.st.lock().unwrap().said.is_empty());
+        assert_eq!(w.st.lock().unwrap().first["filters"], json!(["tpl:toRenderOffice"]));
         // 0 minutes: read again only to notice a pause
         let w = watch(&m, 0, &[]);
         w.st.lock().unwrap().read_at = None;

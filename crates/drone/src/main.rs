@@ -737,6 +737,27 @@ fn fail_with(a: &Args) -> job::FailWith {
     w
 }
 
+/// With `--fail-with kernel`: the kernel must take `fail` (`GET /v1/version`:
+/// 0.13.0 or later, its pre-releases included, or `failures` among its
+/// `features`), else the drone ends with exit code 3; then the route for
+/// `fail` (sent once, outside the client's resends).
+fn kernel_route(url: &str, a: &Args, client: &i3cm_token::Client, cfg: &mut job::JobConfig) {
+    if cfg.fail_with != job::FailWith::Kernel {
+        return;
+    }
+    for w in [cut::WORKER, cut::recheck::WORKER] {
+        if a.worker == w || a.worker == format!("worker:{w}") {
+            die(&format!("--worker {w} reports through its own operations: --fail-with kernel is not for it"));
+        }
+    }
+    let v = until_up("GET /v1/version", || client.get("/v1/version")).body;
+    if !job::kernel_has_fail(&v) {
+        eprintln!("i3cm-drone: kernel too old: version {} has no POST /v1/objects/{{id}}/fail; --fail-with kernel needs kernel 0.13.0 or later", v["version"].as_str().unwrap_or("?"));
+        std::process::exit(STOPPED);
+    }
+    cfg.fail_route = Some(Arc::new(job::FailRoute { base: url.to_string(), token: job::FailToken::File(a.token_file.clone()) }));
+}
+
 /// The job mode's settings from the flags (and the drone's configuration).
 fn job_config(a: &Args) -> job::JobConfig {
     let fail_with = fail_with(a);
@@ -750,6 +771,7 @@ fn job_config(a: &Args) -> job::JobConfig {
     job::JobConfig {
         fail_with,
         fail_type: a.fail_type.clone(),
+        fail_route: None,
         filter: a.filter.clone(),
         events_filter: a.events_filter.clone(),
         attempts_attr: if kernel { String::new() } else { a.attempts_attr.clone() },
@@ -778,6 +800,7 @@ fn op_mode(url: &str, a: &Args) -> ! {
     }
     let client = core_client(url, a);
     let mut cfg = job_config(a);
+    kernel_route(url, a, &client, &mut cfg);
     if a.fail_op.is_empty() {
         cfg.fail_op = String::new();
     }
@@ -807,6 +830,7 @@ fn job_mode(a: &Args) -> ! {
     }
     let client = core_client(url, a);
     let mut cfg = job_config(a);
+    kernel_route(url, a, &client, &mut cfg);
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
     let deadline = run_until();
@@ -821,7 +845,7 @@ fn job_mode(a: &Args) -> ! {
         cut::mark_for_term(&work);
         cfg.worker = cut::WORKER.into();
         if cfg.fail_with == job::FailWith::Kernel {
-            eprintln!("i3cm-drone: mail-cut reports through its own operations; --fail-with kernel has no effect here");
+            die("--worker mail-cut reports through its own operations: --fail-with kernel is not for it");
         }
         eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
         cut::recover(&client, &cfg, &work);
@@ -836,7 +860,7 @@ fn job_mode(a: &Args) -> ! {
         cut::clear_work(&work);
         cfg.worker = cut::recheck::WORKER.into();
         if cfg.fail_with == job::FailWith::Kernel {
-            eprintln!("i3cm-drone: mail-recheck reports through its own operations; --fail-with kernel has no effect here");
+            die("--worker mail-recheck reports through its own operations: --fail-with kernel is not for it");
         }
         eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
         let (done, failed, infra) = job::run(&client, &cfg, &rc, &work, deadline, &rc.stop);
@@ -966,7 +990,11 @@ fn main() {
         let flagged: Vec<&str> = [("retryIds", !a.retry_ids.is_empty()), ("closedIds", !a.closed_ids.is_empty())].into_iter().filter(|(_, f)| *f).map(|(k, _)| k).collect();
         // The entry also gives the account's profiles for the skip list's
         // fingerprint; read once more when the flags needed nothing from it.
-        let me = apply_config(&mut a, &client).or_else(|| client.drone_me().ok());
+        let applied = apply_config(&mut a, &client);
+        // Settings change while running only for a drone that took them
+        // from its entry at start; one started from flags alone keeps them.
+        let flagged = if applied.is_some() { flagged } else { vec!["retryIds", "closedIds"] };
+        let me = applied.or_else(|| client.drone_me().ok());
         // Read again while running: a pause, and settings that may change.
         if a.objects.is_empty() {
             dconfig::set(dconfig::Watch::new(client.clone(), me.as_ref(), a.config_minutes.unwrap_or(dconfig::DEFAULT_MINUTES), &flagged));
