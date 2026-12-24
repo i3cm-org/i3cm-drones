@@ -106,6 +106,9 @@ pub enum Sent {
     Permanent(String),
     /// Login refused: stop for this mailbox, the job stays.
     Login(String),
+    /// The envelope has addresses beyond ASCII and the server offers no
+    /// SMTPUTF8: this server cannot take the mail (`send.no_smtputf8`).
+    NoSmtpUtf8(String),
     /// No usable connection to the server (connect, DNS, TLS or STARTTLS,
     /// the greeting and EHLO): it says nothing about the mail.
     Connect(String),
@@ -386,12 +389,13 @@ impl SmtpSender {
                 if let Some(pem) = &self.ca {
                     match Certificate::from_pem(pem) {
                         Ok(c) => b = b.add_root_certificate(c),
-                        Err(e) => return Sent::Permanent(format!("TLS: {e}")),
+                        Err(e) => return Sent::Connect(format!("TLS: {e}")),
                     }
                 }
+                // the drone's TLS setup, not the mail's
                 match b.build_rustls() {
                     Ok(p) => Some(p),
-                    Err(e) => return Sent::Permanent(format!("TLS: {e}")),
+                    Err(e) => return Sent::Connect(format!("TLS: {e}")),
                 }
             }
         };
@@ -400,7 +404,7 @@ impl SmtpSender {
         if let Err(e) = self.write_entry(job, &Entry { message_id: message_id.into(), state: "taken".into(), attempt, ..Default::default() }) {
             return Sent::Journal(e);
         }
-        match dialogue(mb, tls.as_ref(), &password, &envelope, eml) {
+        match dialogue(mb, tls.as_ref(), &password, &envelope, &crlf(eml)) {
             Ok(r) => {
                 let response = format!("{} {}", r.code(), r.message().collect::<Vec<_>>().join(" "));
                 if let Err(e) = self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone(), attempt, copy: None, at: Some(now_rfc3339()) }) {
@@ -416,6 +420,36 @@ impl SmtpSender {
             Err(f) => f.sent(),
         }
     }
+}
+
+/// The mail with CRLF line endings, the canonical form of SMTP and IMAP:
+/// a bare LF or a bare CR becomes CRLF (stored originals may have either).
+/// A mail in CRLF already comes back unchanged.
+pub(crate) fn crlf(eml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let canonical = eml.iter().enumerate().all(|(i, b)| match b {
+        b'\r' => eml.get(i + 1) == Some(&b'\n'),
+        b'\n' => i > 0 && eml[i - 1] == b'\r',
+        _ => true,
+    });
+    if canonical {
+        return std::borrow::Cow::Borrowed(eml);
+    }
+    let mut out = Vec::with_capacity(eml.len() + eml.len() / 32);
+    let mut i = 0;
+    while i < eml.len() {
+        match eml[i] {
+            b'\r' => {
+                out.extend_from_slice(b"\r\n");
+                if eml.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'\n' => out.extend_from_slice(b"\r\n"),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// The step of the SMTP dialogue an error came in.
@@ -439,22 +473,28 @@ struct Fault {
     /// The server's status, if it answered with one.
     code: Option<String>,
     permanent: bool,
+    /// The client's own error (no AUTH offered, no common mechanism).
+    client: bool,
+    /// Addresses beyond ASCII, no SMTPUTF8 offered.
+    no_smtputf8: bool,
 }
 
 impl Fault {
     fn at(phase: Phase) -> impl Fn(lettre::transport::smtp::Error) -> Fault + Copy {
-        move |e| Fault { phase, text: e.to_string(), code: e.status().map(|c| c.to_string()), permanent: e.is_permanent() }
+        move |e| Fault { phase, text: e.to_string(), code: e.status().map(|c| c.to_string()), permanent: e.is_permanent(), client: e.is_client(), no_smtputf8: false }
     }
 
     /// A positive answer of the wrong kind: out of step with the server.
     fn unexpected(phase: Phase, r: &Response) -> Fault {
-        Fault { phase, text: format!("unexpected reply code {}", r.code()), code: None, permanent: false }
+        Fault { phase, text: format!("unexpected reply code {}", r.code()), code: None, permanent: false, client: false, no_smtputf8: false }
     }
 
     fn sent(self) -> Sent {
         match self.phase {
-            // refused for good at the login: the mailbox's setup
-            Phase::Auth if self.permanent => Sent::Login(self.text),
+            _ if self.no_smtputf8 => Sent::NoSmtpUtf8(self.text),
+            // refused for good at the login, or no login possible (no AUTH
+            // offered, no common mechanism): the mailbox's setup
+            Phase::Auth if self.permanent || self.client => Sent::Login(self.text),
             // no usable connection (a 4xx greeting stays a retry)
             Phase::Connect if !self.code.as_deref().is_some_and(|c| c.starts_with('4')) => Sent::Connect(self.text),
             // the message went over the wire, no status came back: the
@@ -484,6 +524,16 @@ fn dialogue(mb: &Mailbox, tls: Option<&TlsParameters>, password: &str, envelope:
         conn.auth(DEFAULT_MECHANISMS, &Credentials::new(mb.account.clone(), password.to_string())).map_err(Fault::at(Phase::Auth))?;
         let mut options = vec![];
         if envelope.from().into_iter().chain(envelope.to()).any(|a| !AsRef::<str>::as_ref(a).is_ascii()) {
+            if !conn.server_info().supports_feature(Extension::SmtpUtfEight) {
+                return Err(Fault {
+                    phase: Phase::Envelope,
+                    text: "the envelope has addresses beyond ASCII, and the server offers no SMTPUTF8".into(),
+                    code: None,
+                    permanent: true,
+                    client: true,
+                    no_smtputf8: true,
+                });
+            }
             options.push(MailParameter::SmtpUtfEight);
         }
         if !eml.is_ascii() && conn.server_info().supports_feature(Extension::EightBitMime) {
@@ -562,8 +612,21 @@ pub(crate) mod tests {
                     }
                     let up = line.to_ascii_uppercase();
                     if up.starts_with("EHLO") {
-                        let _ = write!(w, "250-catcher\r\n250 AUTH PLAIN LOGIN\r\n");
+                        match reject {
+                            Some("no-auth") => {
+                                let _ = write!(w, "250 catcher\r\n");
+                            }
+                            Some("no-utf8" | "drop-auth") => {
+                                let _ = write!(w, "250-catcher\r\n250 AUTH PLAIN LOGIN\r\n");
+                            }
+                            _ => {
+                                let _ = write!(w, "250-catcher\r\n250-SMTPUTF8\r\n250 AUTH PLAIN LOGIN\r\n");
+                            }
+                        }
                     } else if up.starts_with("AUTH") {
+                        if reject == Some("drop-auth") {
+                            break;
+                        }
                         if let Some(code) = reject.filter(|c| ["530", "534", "535", "504", "538"].contains(c)) {
                             let _ = write!(w, "{code} 5.7.8 authentication failed\r\n");
                         } else {
@@ -757,19 +820,11 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("smtp-t3-{}", std::process::id()));
         let s = sender(&dir);
         let rcpt = vec!["a@example.org".to_string()];
-        // at the greeting, at RCPT: the server cannot have the mail
         // no connection, a break at the greeting: the connection's
         assert!(matches!(s.send("j1", &mb(catcher(Some("drop-greeting")).port), &rcpt, EML, "<m1@x>"), Sent::Connect(_)));
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        assert!(matches!(s.send("j0", &mb(closed), &rcpt, EML, "<m0@x>"), Sent::Connect(_)));
-        // a server that wants no STARTTLS-less client: the connection's too
-        let plain = catcher(None);
-        let mut starttls = mb(plain.port);
-        starttls.security = Security::StartTls;
-        match s.send("j5", &starttls, &rcpt, EML, "<m5@x>") {
-            Sent::Connect(d) => assert!(d.contains("STARTTLS"), "{d}"),
-            Sent::Transient(d) | Sent::Permanent(d) | Sent::Login(d) | Sent::Unclear(d) | Sent::Journal(d) | Sent::Accepted(d) => panic!("not the connection's: {d}"),
-        }
+        // port 1: nothing listens there, and no test binds it
+        assert!(matches!(s.send("j0", &mb(1), &rcpt, EML, "<m0@x>"), Sent::Connect(_)));
+        // a break after the greeting, before the message: retry
         assert!(matches!(s.send("j2", &mb(catcher(Some("drop-rcpt")).port), &rcpt, EML, "<m2@x>"), Sent::Transient(_)));
         // after the message: it may have it
         let c = catcher(Some("drop"));
@@ -779,6 +834,43 @@ pub(crate) mod tests {
         for code in ["535", "530", "504", "538"] {
             assert!(matches!(s.send("j4", &mb(catcher(Some(code)).port), &rcpt, EML, "<m4@x>"), Sent::Login(ref d) if d.contains(code)), "{code}");
         }
+        // no login possible (no AUTH offered): the login's; a break at AUTH: retry
+        assert!(matches!(s.send("j6", &mb(catcher(Some("no-auth")).port), &rcpt, EML, "<m6@x>"), Sent::Login(_)));
+        assert!(matches!(s.send("j7", &mb(catcher(Some("drop-auth")).port), &rcpt, EML, "<m7@x>"), Sent::Transient(_)));
+        // addresses beyond ASCII: SMTPUTF8 when offered, else refused before MAIL
+        let utf8 = vec!["jörg@example.org".to_string()];
+        let offered = catcher(None);
+        assert!(matches!(s.send("j8", &mb(offered.port), &utf8, EML, "<m8@x>"), Sent::Accepted(_)));
+        assert_eq!(offered.mails.lock().unwrap().len(), 1);
+        let none = catcher(Some("no-utf8"));
+        assert!(matches!(s.send("j9", &mb(none.port), &utf8, EML, "<m9@x>"), Sent::NoSmtpUtf8(_)));
+        assert!(none.mails.lock().unwrap().is_empty());
+        // a server without STARTTLS when it is required: the connection's
+        let plain = catcher(None);
+        let mut starttls = mb(plain.port);
+        starttls.security = Security::StartTls;
+        match s.send("j5", &starttls, &rcpt, EML, "<m5@x>") {
+            Sent::Connect(d) => assert!(d.contains("STARTTLS"), "{d}"),
+            Sent::Transient(d) | Sent::Permanent(d) | Sent::Login(d) | Sent::Unclear(d) | Sent::Journal(d) | Sent::Accepted(d) | Sent::NoSmtpUtf8(d) => panic!("not the connection's: {d}"),
+        }
+    }
+
+    #[test]
+    fn line_endings_become_crlf() {
+        assert!(matches!(crlf(b"a\r\nb\r\n"), std::borrow::Cow::Borrowed(_)), "CRLF unchanged");
+        assert_eq!(&*crlf(b"a\nb\n"), b"a\r\nb\r\n");
+        assert_eq!(&*crlf(b"a\rb\r"), b"a\r\nb\r\n");
+        assert_eq!(&*crlf(b"a\r\nb\nc\rd\n\re"), b"a\r\nb\r\nc\r\nd\r\n\r\ne");
+        assert_eq!(&*crlf(b"\n\n"), b"\r\n\r\n");
+        assert_eq!(&*crlf(b""), b"");
+        // sent so: a dot at a line's start is doubled, the mail ends in CRLF.CRLF
+        let dir = std::env::temp_dir().join(format!("smtp-t4-{}", std::process::id()));
+        let s = sender(&dir);
+        let c = catcher(None);
+        let eml = b"From: kasse@example.org\nMessage-ID: <m1@example.org>\nSubject: x\n\nfirst\n.\n.dot\rlast";
+        assert!(matches!(s.send("j1", &mb(c.port), &["a@example.org".to_string()], eml, "<m1@example.org>"), Sent::Accepted(_)));
+        let mails = c.mails.lock().unwrap();
+        assert_eq!(mails[0].2, b"From: kasse@example.org\r\nMessage-ID: <m1@example.org>\r\nSubject: x\r\n\r\nfirst\r\n..\r\n..dot\r\nlast\r\n".to_vec());
     }
 
     #[test]

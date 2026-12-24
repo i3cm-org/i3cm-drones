@@ -150,7 +150,8 @@ pub(crate) fn append(sender: &SmtpSender, acc: &Access, folder: Option<&str>, em
         if !plain_name(&folder) {
             return Err(format!("folder {folder:?}: only printable ASCII without quotes and backslashes"));
         }
-        session.append(&folder, eml).flag(imap::types::Flag::Seen).finish().map_err(|e| format!("APPEND to {folder}: {}", one_line(&e.to_string())))?;
+        // in CRLF, as IMAP wants it (the stored original may have bare LF)
+        session.append(&folder, &crate::smtp::crlf(eml)).flag(imap::types::Flag::Seen).finish().map_err(|e| format!("APPEND to {folder}: {}", one_line(&e.to_string())))?;
         Ok(folder)
     })();
     let _ = session.logout();
@@ -393,8 +394,9 @@ pub(crate) mod tests {
         assert_eq!(append(&s, &acc, None, eml).unwrap(), "Sent Items");
         assert_eq!(f.appended.lock().unwrap().as_slice(), &[("Sent Items".to_string(), eml.to_vec())]);
         assert!(f.logins.lock().unwrap()[0].contains("k@example.org"));
-        // a folder the job names wins
-        assert_eq!(append(&s, &acc, Some("Archive/Out"), eml).unwrap(), "Archive/Out");
+        // a folder the job names wins; bare LF goes as CRLF
+        assert_eq!(append(&s, &acc, Some("Archive/Out"), b"Message-ID: <a@x>\n\nHallo\n").unwrap(), "Archive/Out");
+        assert_eq!(f.appended.lock().unwrap()[1], ("Archive/Out".to_string(), eml.to_vec()));
         // no sent folder: an error, nothing appended
         let f = fake_imap(&[("\\HasNoChildren", "INBOX")], false);
         let acc = Access { port: f.port, ..acc };

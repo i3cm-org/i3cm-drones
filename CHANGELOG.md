@@ -85,6 +85,12 @@ All notable changes to this project are documented here. The format follows
 - The kernel's `fail` message of `smtp` finds the status code in the SMTP client's own error text
   as well (`send.transient: SMTP 451` instead of `no SMTP status code`); a refusal of the module
   (not `send.*`) keeps its description there.
+- `smtp` (both contracts, which share the send): the mail goes out with CRLF line endings (a bare
+  LF or bare CR of the stored original becomes CRLF), the copy in the sent folder too. Addresses
+  beyond ASCII to a server without SMTPUTF8 fail as `send.no_smtputf8` instead of a retry. With
+  the earlier contract, a server that offers no AUTH (or no common mechanism) is a refusal of the
+  mail (`send.rejected`) instead of a retry, and an unreadable `--smtp-ca` a retry instead of
+  `send.rejected`.
 - The SMTP journal must note `taken` before a send: when it cannot (a full volume), the earlier
   contract does not send either and treats it as an infrastructure error.
 - Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's

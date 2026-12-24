@@ -495,6 +495,7 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
             }
             Sent::Login(d) => return Next::Over(not_sent(client, cfg, ops, sender, job, &lane, attempt, &begun, "setup.login", &d)),
             Sent::Connect(d) => return Next::Over(not_sent(client, cfg, ops, sender, job, &lane, attempt, &begun, "setup.connect", &d)),
+            Sent::NoSmtpUtf8(d) => return report_failed(client, cfg, sender, job, attempt, "send.no_smtputf8", &d, false),
             Sent::Permanent(d) => {
                 noted("failed", &d);
                 return report_failed(client, cfg, sender, job, attempt, "send.rejected", &d, true);
@@ -857,7 +858,9 @@ mod tests {
         assert_eq!(bodies(&e.m, KFAIL)[0]["message"], "send.transient: no SMTP status code");
         // no connection at all: the lane's, not_sent with setup.connect
         let silent = catcher(Some("drop-greeting"));
-        for (name, port) in [("noconn", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()), ("greeting", silent.port)] {
+        // (port 1: nothing listens there, and no test binds it; a freed port
+        // may be taken by another test meanwhile)
+        for (name, port) in [("noconn", 1), ("greeting", silent.port)] {
             let e = env(name);
             e.m.answer(JOB, 200, &send_job_answer(1, port).to_string(), false);
             e.m.answer(BEGIN, 200, "{}", false);
