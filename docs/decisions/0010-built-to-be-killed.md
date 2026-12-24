@@ -12,11 +12,12 @@ minutes. A drone that needs a graceful shutdown makes every stop slow and every 
 
 1. The drone ends at once on SIGTERM and SIGINT, with exit code 128 plus the signal.
 2. All state needed to continue lives in the core (locks, objects, results) or in files written
-   atomically in the drone's data volume (SMTP journal, pending unpack finishes).
+   atomically in the drone's data volume (SMTP journal, unpack redo markers).
 3. Every write is idempotent ([0006](0006-idempotency-from-business-facts.md)). A lock that its
    drone no longer refreshes expires, and its object is free again.
 4. Steps that must end together are arranged so that a kill between them is repaired on the next
-   start: an archive with parts always gets its finish, kept on disk in advance.
+   start: an unpacking run gets a redo marker on disk before its first call, and an interrupted run
+   is unpacked again in full instead of being closed.
 
 ## Alternatives considered
 
@@ -27,6 +28,6 @@ minutes. A drone that needs a graceful shutdown makes every stop slow and every 
 ## Consequences
 
 `stopGrace` in the manifest is an upper bound only. A killed drone loses the tool run in hand,
-which is repeated later. Recovery code (replaying kept finishes, the SMTP journal) runs on every
+which is repeated later. Recovery code (redoing marked unpack runs, the SMTP journal) runs on every
 start and must be tested; the SMTP drone has a test hook that aborts right after a server accepted
 a mail.

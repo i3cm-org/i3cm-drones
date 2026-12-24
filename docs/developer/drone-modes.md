@@ -469,10 +469,10 @@ Answers that end a record at once, on either operation:
 
 | Answer | What the drone does |
 |---|---|
-| success with `done` (any mark, for example `document_gone`) | nothing more is sent or uploaded; a kept finish is deleted; the lock is freed (a 404 on that is only a log line); the record counts as done, also when the finish said `failed`; with a mark other than `document_gone` the record rests for 10 minutes in memory |
+| success with `done` (any mark, for example `document_gone`) | nothing more is sent or uploaded; the redo marker is deleted; the lock is freed (a 404 on that is only a log line); the record counts as done, also when the finish said `failed`; with a mark other than `document_gone` the record rests for 10 minutes in memory |
 | `422 dms.no_content` | as `done` |
 | `409 dms.unpack_stale` (old parts of the archive are still to be cleared) | no finish, nothing kept; the lock is freed; the record rests for 10 minutes, in memory only |
-| `409 lock.held` (someone else holds the archive) | on the parts operation: the lock is freed, a finish kept after earlier parts stays for later; on the finish: repeated as any finish that does not get through, then kept; the record rests for 10 minutes, in memory only |
+| `409 lock.held` (someone else holds the archive) | on the parts operation: the lock is freed and the redo marker stays; on the finish: repeated as any finish that does not get through, then the marker stays; the record rests for 10 minutes, in memory only, and its marker is not tried while it rests |
 
 The tickets of a group that no operation took are forgotten with a log line each. A resting record
 counts as an infrastructure error without the usual pause of 10 seconds; when it is offered again,
@@ -488,16 +488,18 @@ only its lock is freed.
 | nesting | at most two archives above |
 | child process | 600 s CPU time, 2 GiB address space |
 
-**An interrupted run is never closed.** Once a run has made or confirmed its first part, the drone
-keeps a redo marker in `<out>/work/redo.unpack-rec/<record>.json` (named after the record, its
+**An interrupted run is never closed.** dms opens a run with its first query or parts operation,
+and from then on no longer offers the record. So before that first call the drone keeps a redo marker in `<out>/work/redo.unpack-rec/<record>.json` (named after the record, its
 body naming the archive and the content hash, never a ticket); the finish removes it. A run that
 ends before its finish (stop, end of runtime, a crash, trouble that passes) sends no finish at
 all: a close would delete the parts of earlier content that the run did not reach (dms 0.6). Its
 lock is released and the marker stays. Before new work, each round locks every marked record by
 id and unpacks its archive again in full: the queries come first, so parts already there are not
 uploaded again; then the finish. `lock.held` on that lock (someone else unpacks it) or a gone
-record (404) drops the marker, as does any settled end (done, new content, a closed run); after
-passing trouble the marker is tried again a minute later at the earliest, and failures to lock
+record (404) drops the marker, as does any settled end (done, new content, a closed run). Passing
+trouble, a stop of the drone (an inactive module, a refused token) and `lock.held` on an operation
+keep it; a resting record's marker waits for the rest, others are tried again a minute later at the
+earliest, and a stop ends the round of markers; and failures to lock
 the record write at most one line per file in 10 minutes. A finish that does not get through is
 repeated for some minutes; then the marker stays. A drone's own trouble after parts closes the
 run as `failed`, which deletes nothing (`failed` is also a broken archive). A finish refused for

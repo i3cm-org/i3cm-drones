@@ -14,13 +14,15 @@ All notable changes to this project are documented here. The format follows
   and 0.3.2 closed a run that ended after its first parts (stop, end of runtime, a crash with a
   kept finish, trouble on the way) with `finishUnpack` `skipped` (`drone.interrupted`). From dms
   0.6.0-alpha.3 on, `skipped` after new content deletes the parts of the earlier content that the
-  run did not reach: data loss. **Do not run drones 0.3.1 or 0.3.2 with dms 0.6.x.** Now an
-  interruption after parts sends no finish at all: the lock is released and a redo marker is kept
-  in `<out>/work/redo.unpack-rec/<record>.json` (the record, its archive and the content hash,
-  never a ticket). Before new work, each round locks every marked record by id and unpacks it
+  run did not reach: data loss. **Do not run drones 0.3.1 or 0.3.2 with dms 0.6.x.** Now a redo
+  marker is written (atomically) in `<out>/work/redo.unpack-rec/<record>.json` before the first
+  query or parts call, since dms opens the run with it (the record, its archive and the content
+  hash, never a ticket), and an interruption sends no finish at all: the lock is released and the
+  marker stays. Before new work, each round locks every marked record by id and unpacks it
   again in full (queries first, so parts already there are not uploaded again), then finishes
   it. `lock.held` or a gone record (404 on the lock) drops the marker, so does a settled end;
-  passing trouble keeps it, tried once a minute at the most. A drone's own trouble after parts
+  passing trouble, a stop and `lock.held` on an operation keep it (a resting record waits for its
+  rest, others are tried once a minute at the most; a stop ends the round). A drone's own trouble after parts
   closes as `failed`, which deletes nothing. A `409 dms.unpack_closed` on `dms:addParts` settles
   the record. Finishes kept by 0.3.1 or 0.3.2 in `<out>/work/pending.unpack-rec/` are not sent:
   each becomes a redo marker.

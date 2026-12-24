@@ -53,11 +53,13 @@
 //! `dms.unpack_stale` (old parts are still to be cleared) and `lock.held`
 //! (someone else holds the archive) let the record rest for ten minutes.
 //!
-//! Uploads that no op took are forgotten with a log line each. An archive
-//! with parts is not offered again: once a parts op was taken, every way out
-//! ends with the done op, as `skipped` with the reason if nothing better is
-//! possible (`skipped` with `drone.interrupted`: `failed` is a broken archive). Before that, infrastructure errors release the lock only, and
-//! the record comes again.
+//! Uploads that no op took are forgotten with a log line each. dms does not
+//! offer a record again once a run is open on it (its first query or parts
+//! op). So before the first parts op the drone keeps a redo marker on disk;
+//! a run that ends before its finish sends no finish at all (a close would
+//! delete parts of earlier content it did not reach) and leaves the marker,
+//! and the record is locked by id and unpacked again in full later. A
+//! drone's own trouble closes as `failed`, which deletes nothing.
 
 use crate::container::Extractor;
 use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Keeper, Outcome, Step, DENIED, PASSING};
@@ -817,10 +819,10 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     let job = Job { grant, archive: archive.id.clone() };
     let dir = work.join(format!("unpack-{record}"));
     let _ = std::fs::remove_dir_all(&dir);
-    // A parts op was taken: from here on the archive ends with the done op.
-    // (A first one whose answer was lost even after repeats counts as not
-    // taken; the done op would most likely not get through either.)
-    let mut sent = false;
+    // A run is open at dms (or may be): from here on the record keeps its
+    // redo marker until a settled end. True from the start when an earlier
+    // run left a marker.
+    let mut sent = redo_dir(work).join(format!("{record}.json")).exists();
     // The content's hash as read when the archive was taken: with every
     // call, so new content in between is not taken for the old.
     let hash = archive.hash.clone();
@@ -876,17 +878,17 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         }
         let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
         let mut ids = BTreeMap::new();
+        // dms opens the run with the first query, before any upload: the
+        // marker comes first. Should the drone end before the finish, the
+        // record is unpacked again in full, never closed as interrupted (a
+        // close deletes earlier parts this run did not reach). A marker
+        // too many is harmless: its redo ends settled.
+        if !files.is_empty() && !sent {
+            sent = true;
+            mark_redo(work, record, &job.archive, &hash);
+        }
         for (n, group) in files.chunks(cfg.batch.max(1)).enumerate() {
             let res = send_batch(client, cfg, &job, &hash, &r, &out, group, n, &mut ids);
-            // Parts made or confirmed (`existing`): the archive has parts
-            // now. Should the drone end before the finish, the record is
-            // unpacked again in full (a redo marker), never closed as
-            // interrupted: a close deletes earlier parts this run did not
-            // reach.
-            if !ids.is_empty() && !sent {
-                sent = true;
-                mark_redo(work, record, &job.archive, &hash);
-            }
             match res? {
                 Batch::Done => {}
                 Batch::Full(d) => {
@@ -928,7 +930,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
             return (Outcome::Done, false);
         }
         Err(End::Rest(reason, why)) => {
-            // After `lock.held`, a finish kept after parts stays for later.
+            // After `lock.held`, the redo marker stays for later.
             if reason == Reason::Stale {
                 drop_pending(work, record);
             }
@@ -1126,12 +1128,27 @@ fn drop_pending(work: &Path, record: &str) {
 
 /// Marks the record to be unpacked again in full: its archive and the
 /// content hash of the interrupted run; never a ticket.
-fn mark_redo(work: &Path, record: &str, archive: &str, hash: &str) {
+fn mark_redo(work: &Path, record: &str, archive: &str, hash: &str) -> bool {
     let d = redo_dir(work);
-    let _ = std::fs::create_dir_all(&d);
     let body = json!({"archive": archive, "contentHash": hash});
-    if let Err(e) = std::fs::write(d.join(format!("{record}.json")), body.to_string()) {
-        eprintln!("unpack: {record}: redo marker NOT written ({e}); an interruption now leaves the archive partial", e = redact(&e.to_string()));
+    // Written in full and synced before it gets its name, then the
+    // directory synced: a power cut leaves the marker or nothing.
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        std::fs::create_dir_all(&d)?;
+        let tmp = d.join(format!(".{record}.tmp"));
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body.to_string().as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, d.join(format!("{record}.json")))?;
+        std::fs::File::open(&d)?.sync_all()
+    };
+    match write() {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("unpack: {record}: redo marker NOT written ({e}); an interruption now leaves the archive partial", e = redact(&e.to_string()));
+            false
+        }
     }
 }
 
@@ -1143,7 +1160,10 @@ fn convert_pending(work: &Path) {
         let path = f.path();
         if let Some(record) = path.file_stem().and_then(|s| s.to_str()).filter(|o| is_id(o)) {
             let body = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
-            mark_redo(work, record, body["id"].as_str().unwrap_or(""), body["contentHash"].as_str().unwrap_or(""));
+            if !mark_redo(work, record, body["id"].as_str().unwrap_or(""), body["contentHash"].as_str().unwrap_or("")) {
+                // Kept for the next start.
+                continue;
+            }
             eprintln!("unpack: {record}: a finish kept by an earlier build is not sent; the record is unpacked again");
         }
         let _ = std::fs::remove_file(&path);
@@ -1171,18 +1191,31 @@ static REPLAY: std::sync::LazyLock<Pace> = std::sync::LazyLock::new(Default::def
 /// the finish. A record someone else holds, or one gone, loses its marker
 /// (the holder does the work); a settled end drops it; trouble keeps it
 /// for a later try. Answers the outcomes, as for records of the filter.
+#[cfg(test)]
 fn redo_marked(client: &Client, cfg: &UnpackConfig, work: &Path) -> Vec<(String, Outcome)> {
+    redo_marked_until(client, cfg, work, &AtomicBool::new(false))
+}
+
+fn redo_marked_until(client: &Client, cfg: &UnpackConfig, work: &Path, stop: &AtomicBool) -> Vec<(String, Outcome)> {
     convert_pending(work);
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(redo_dir(work)) else { return out };
     for f in rd.flatten() {
+        if stop.load(Ordering::Relaxed) || matches!(out.last(), Some((_, Outcome::Stop(_)))) {
+            break;
+        }
         let path = f.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
         let Some(record) = path.file_stem().and_then(|s| s.to_str()).filter(|o| is_id(o)).map(String::from) else {
             let _ = std::fs::remove_file(&path);
             continue;
         };
-        // At most one try per marker in a while after one that did not get through.
-        if !REPLAY.due(&record, Duration::from_secs(60)) {
+        // At most one try per marker in a while after one that did not get
+        // through; a record resting on the skip list (someone holds it, its
+        // content downloads with another hash) waits for its rest.
+        if !REPLAY.due(&record, Duration::from_secs(60)) || cfg.skip.reason(&record).is_some() {
             continue;
         }
         let grant = match client.lock_object(&record, cfg.ttl) {
@@ -1190,6 +1223,9 @@ fn redo_marked(client: &Client, cfg: &UnpackConfig, work: &Path) -> Vec<(String,
                 Some(g) => g,
                 None => {
                     REPLAY.failed(&record);
+                    if LOCK_LINES.may_say(&record, Duration::from_secs(600)) {
+                        eprintln!("unpack: {record}: redo, the lock was granted on no object; later");
+                    }
                     continue;
                 }
             },
@@ -1215,14 +1251,13 @@ fn redo_marked(client: &Client, cfg: &UnpackConfig, work: &Path) -> Vec<(String,
         };
         eprintln!("unpack: {record}: unpacked again in full (interrupted before)");
         let o = run_one(client, cfg, work, &Granted { object: record.clone(), lock: grant.lock, expires_at: grant.expires_at });
-        match &o {
-            // Trouble: run_record kept the marker when parts went out
-            // (or never got that far); a later try.
-            Outcome::Infra(m) if !m.starts_with(CONTENT_CHANGED) && !m.starts_with(RESTING) => REPLAY.failed(&record),
-            _ => {
-                REPLAY.clear(&record);
-                drop_pending(work, &record);
-            }
+        // run_record drops the marker on a settled end and keeps it
+        // otherwise (trouble, a stop, someone holding the archive): a
+        // later try.
+        if path.exists() {
+            REPLAY.failed(&record);
+        } else {
+            REPLAY.clear(&record);
         }
         out.push((record, o));
     }
@@ -1264,7 +1299,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
     report_old_pending(work);
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         // Interrupted records first, before new work.
-        for (record, o) in redo_marked(client, cfg, work) {
+        for (record, o) in redo_marked_until(client, cfg, work, stop) {
             match o {
                 Outcome::Done => {
                     done += 1;
@@ -1914,8 +1949,12 @@ mod tests {
         assert!(resting(&o), "{o:?}");
         assert_eq!(said.len(), 2);
         assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
-        assert!(released(&m, "lk") && !kept(&work, "rec").exists());
+        // the run was open at dms: the marker stays for a redo
+        assert!(released(&m, "lk") && kept(&work, "rec").exists());
         assert_eq!(cfg.skip.reason("rec"), Some(Reason::LockHeld));
+        // while the record rests, its marker is not tried
+        assert!(redo_marked(&c, &cfg, &work).is_empty() && kept(&work, "rec").exists());
+        let _ = std::fs::remove_file(kept(&work, "rec"));
         m.queue("POST /v1/locks", 200, r#"{"lock":"lk2","objects":["rec"]}"#);
         m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
         let before = m.log().len();
@@ -2024,6 +2063,58 @@ mod tests {
     fn asking(content: &[u8]) -> (Mock, Client, UnpackConfig, std::path::PathBuf) {
         let (m, c, cfg, work) = setup(content);
         (m, c, UnpackConfig { asks: Default::default(), ..cfg }, work)
+    }
+
+    #[test]
+    fn the_marker_comes_before_the_first_query() {
+        // dms opens the run with a query that answers needsUpload only; the
+        // upload then fails: the record is marked, no finish is sent.
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = asking(&z);
+        m.queue("POST /v1/modules/dms/ops/addParts", 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+        m.answer("POST /v1/upload-tokens", 503, r#"{"error_id":"server.busy"}"#, false);
+        let o = run_one(&c, &cfg, &work, &job());
+        assert!(matches!(o, Outcome::Infra(_)), "{o:?}");
+        assert!(kept(&work, "rec").exists(), "marked before the query");
+        assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_redo_that_stops_or_meets_a_held_archive_keeps_its_marker() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        // the module goes inactive during the redo: the drone stops, the marker stays
+        let (m, c, cfg, work) = asking(&z);
+        archive(&m, "rstop", "arc", &z);
+        mark_redo(&work, "rstop", "arc", "sha256:00");
+        m.answer("POST /v1/locks", 200, r#"{"lock":"L2","objects":["rstop"]}"#, false);
+        m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"module.inactive"}"#, false);
+        let done = redo_marked(&c, &cfg, &work);
+        assert!(matches!(done.as_slice(), [(_, Outcome::Stop(_))]), "{done:?}");
+        assert!(kept(&work, "rstop").exists());
+        assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+        // someone holds the archive (lock.held on the parts op): the marker stays, the record rests
+        let (m, c, cfg, work) = asking(&z);
+        archive(&m, "rhold", "arc", &z);
+        mark_redo(&work, "rhold", "arc", "sha256:00");
+        m.answer("POST /v1/locks", 200, r#"{"lock":"L3","objects":["rhold"]}"#, false);
+        m.answer("POST /v1/modules/dms/ops/addParts", 409, r#"{"error_id":"lock.held"}"#, false);
+        let _ = redo_marked(&c, &cfg, &work);
+        assert!(kept(&work, "rhold").exists());
+        assert_eq!(cfg.skip.reason("rhold"), Some(Reason::LockHeld));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_stop_ends_the_redo_round() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = asking(&z);
+        mark_redo(&work, "rs1", "arc", "sha256:00");
+        let stop = AtomicBool::new(true);
+        assert!(redo_marked_until(&c, &cfg, &work, &stop).is_empty());
+        assert!(m.bodies("POST /v1/locks").is_empty() && kept(&work, "rs1").exists());
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     fn has_ticket(p: &Value) -> bool {
@@ -2177,8 +2268,8 @@ mod tests {
         assert!(!kept(&work, "rheld").exists());
         assert!(m.bodies("POST /v1/modules/dms/ops/addParts").is_empty());
         let _ = std::fs::remove_dir_all(&work);
-        // closed by another drone meanwhile (dms 0.6.0-alpha.6 offers
-        // partial records again): dms.unpack_closed, no finish, dropped
+        // closed by another drone meanwhile (should dms offer partial
+        // records some day): dms.unpack_closed, no finish, dropped
         let (m, c, cfg, work) = asking(&z);
         archive(&m, "rclo", "arc", &z);
         mark_redo(&work, "rclo", "arc", "sha256:00");
