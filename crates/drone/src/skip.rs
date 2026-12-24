@@ -429,6 +429,16 @@ impl SkipList {
         }
     }
 
+    /// Lists `id` for exactly `rest` seconds, shorter than its reason's
+    /// time too (a rest the other side names, such as a lock's expiry).
+    pub fn add_exactly(&self, id: &str, reason: Reason, rest: u64) {
+        self.add(id, reason);
+        if let Some(e) = self.entries.lock().unwrap().get_mut(id) {
+            let life = reason.life();
+            e.at = if rest >= life { now() + (rest - life) } else { now().saturating_sub(life - rest) };
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.lock().unwrap().len()
     }
