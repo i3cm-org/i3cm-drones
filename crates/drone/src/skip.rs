@@ -68,6 +68,9 @@ pub const MAILBOX_REST: u64 = 1800;
 /// locked, or that was not granted, between two portions, or whose step was
 /// done twice within two minutes.
 pub const HELD_REST: u64 = 30;
+/// The longest rest a step operation may ask for with `later`
+/// ([`Reason::Later`]); shorter ones go through [`SkipList::add_exactly`].
+pub const LATER_MAX: u64 = 3600;
 
 /// Set when a drone halts on its skip list: the process ends with [`HALTED`].
 pub static HALT: AtomicBool = AtomicBool::new(false);
@@ -139,6 +142,9 @@ pub enum Reason {
     /// `failure.not_attached`, `failure.not_processing`): resting, in
     /// memory only.
     FailureRefused,
+    /// The step operation answered `later`: the module cannot go on now
+    /// (no failed attempt); resting for the time it asked, in memory only.
+    Later,
 }
 
 impl Reason {
@@ -149,17 +155,18 @@ impl Reason {
             Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable | Reason::FailureRefused => REST,
             Reason::NoMailbox => MAILBOX_REST,
             Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice => HELD_REST,
+            Reason::Later => LATER_MAX,
         }
     }
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later)
     }
 
     /// For the log line of a halt.
@@ -186,6 +193,7 @@ impl Reason {
             Reason::NotRelocked => "not granted again between two portions (resting)",
             Reason::DoneTwice => "step done twice within two minutes (resting)",
             Reason::FailureRefused => "failure report refused by the kernel (resting)",
+            Reason::Later => "the module asked to come back later (resting)",
         }
     }
 }
@@ -426,6 +434,15 @@ impl SkipList {
         self.add(id, reason);
         if let Some(e) = self.entries.lock().unwrap().get_mut(id) {
             e.at = now() + rest.saturating_sub(reason.life());
+        }
+    }
+
+    /// Lists `id` for exactly `rest` seconds, also less than its reason's
+    /// time (at most that).
+    pub fn add_exactly(&self, id: &str, reason: Reason, rest: u64) {
+        self.add(id, reason);
+        if let Some(e) = self.entries.lock().unwrap().get_mut(id) {
+            e.at = (now() + rest.min(reason.life())).saturating_sub(reason.life());
         }
     }
 
@@ -755,5 +772,21 @@ mod tests {
             assert!(!t.invalid(&format!("p{i}")).stop);
         }
         assert!(t.invalid("last").stop);
+    }
+
+    #[test]
+    fn add_exactly_honours_a_rest_shorter_than_the_reason_s_time() {
+        let s = SkipList::in_memory();
+        s.add_exactly("o1", Reason::Later, 5);
+        let left = s.rest_left(&["o1".into()]).unwrap();
+        assert!((4..=5).contains(&left), "{left}");
+        assert_eq!(s.reason("o1"), Some(Reason::Later));
+        // at most the reason's time
+        s.add_exactly("o2", Reason::Later, 10 * LATER_MAX);
+        assert!(s.rest_left(&["o2".into()]).unwrap() <= LATER_MAX);
+        // a rest of nothing has ended
+        s.add_exactly("o3", Reason::Later, 0);
+        assert_eq!(s.reason("o3"), None);
+        assert!(Reason::Later.rests() && Reason::Later.in_memory());
     }
 }

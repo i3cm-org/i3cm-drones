@@ -505,7 +505,7 @@ i3cm-drone --core https://i3cm.example --token-file /run/secrets/token --out /da
 | `@ns:needsX` | events condition on the part type: wakes the drone |
 | `@ns:readyToX` | polled lock condition (may use `now()`, for example to wait after a `retry`) |
 | profile | `write` on the part type only, so that the drone can lock |
-| `ns:stepX {"id"}` | one portion under the drone's lock. `{"more": true}` (the JSON boolean): the drone releases the lock, waits a second, locks the object again and calls the next portion under the new lock, so others (the author, a cancel) can get in between portions. Any other 2xx answer means the step is done: the module took the part type off, the drone releases the lock. An answer that is no object, or a `more` that is no boolean, is logged as a warning and taken as done |
+| `ns:stepX {"id"}` | one portion under the drone's lock. `{"more": true}` (the JSON boolean): the drone releases the lock, waits a second, locks the object again and calls the next portion under the new lock, so others (the author, a cancel) can get in between portions. Any other 2xx answer means the step is done: the module took the part type off, the drone releases the lock. An answer that is no object, or a `more` that is no boolean, is logged as a warning and taken as done. `{"later": true, "retryAfter": s}` (see below) goes before `more` |
 | `ns:failX {"id", "status": "retry" \| "failed", "errorId", "description", "error"}` | when `stepX` is refused with an error that does not pass; it releases the lock |
 
 **The drone writes to the object only through `stepX` and `failX`**, nothing else: no
@@ -530,12 +530,22 @@ is over, the run ends between portions without a re-lock. An object offered agai
 was done is worked again at once; when its step is then done again within two minutes of the last
 done, it rests for 30 seconds (logged). A closed id from `stepX` lets it rest as usual.
 
+**Later.** A 2xx answer with `"later": true` (the JSON boolean, with or without `more`; it goes
+before `more`) says the module cannot go on now, for example because its carrier has too many
+open transactions or a value is reserved. It is no failed attempt: the drone releases the lock,
+sends neither `failX` nor the kernel's `fail`, logs it and lets the object rest for `retryAfter`
+seconds (a whole number; 60 when it is missing or not one, clamped to 1 to 3600; in memory only,
+not counted for the halt). The next run on the object starts like a new start: on the operations
+contract without `tx` under `op:<id>:new:<lock>`, so the module resumes its stored transaction,
+which stays open.
+
 Passing errors are the job framework's, without `idempotency.conflict` and `ticket.invalid`: a
 portion's key taken or a ticket refused comes from a fault, and a resend would meet it again.
 
 | Situation | The drone sends | Outcome |
 |---|---|---|
 | `{"more": true}` | the lock released; after a second the object locked again and the next portion under the new lock | goes on |
+| `{"later": true, "retryAfter": s}`, also with `more: true` | nothing; the lock is released | left alone, the object rests `s` seconds (60 by default, 1 to 3600); the next run starts anew |
 | `lock.held` on the re-lock | nothing | left alone, the object rests (30 seconds) |
 | the object gone or not granted on the re-lock (empty grant, 404, also `404 rights.denied`, which the core answers for an object that is gone or no longer lockable) | nothing | left alone, the object rests (30 seconds) |
 | an answer without `more` | nothing; the lock is released | done |
@@ -557,8 +567,8 @@ above stays as it is.
 | Piece | Contract |
 |---|---|
 | `ns:stepX {"id", "tx"?, "portion"}` | `tx` is missing on the first call of a run; after an answer it is the answer's `tx` (an empty or missing one is none). The next `portion` is the answer's `portion` + 1: the module names the portion it applied, so a run that takes up a stored `tx` (the first call, under `op:<id>:new:<lock>`, answers with that `tx` and, say, portion 5) goes on with portion 6 under `op:<id>:<tx>:6`. Without `portion` in the answer the drone counts: from 1 per transaction (an answer with a new `tx` was its portion 1, so the next is 2), without a `tx` the portions of the run |
-| answer | `{"more": true, "tx", "portion"?, "progress"?}` goes on (`progress` only for the log), `{"more": false}` (or any answer without `more`) is done; `{"repeated": true, …}` is taken as it comes |
-| key | with a `tx` `op:<id>:<tx>:<portion>`; without one `op:<id>:<lock>:<portion>`; the first call of a run (a new start) `op:<id>:new:<lock>` |
+| answer | `{"more": true, "tx", "portion"?, "progress"?}` goes on (`progress` only for the log), `{"more": false}` (or any answer without `more`) is done; `{"later": true, "retryAfter"?}` (also with `more`) lets the object rest without a failed attempt, the open `tx` is resumed in the next run; `{"repeated": true, …}` is taken as it comes |
+| key | with a `tx` `op:<id>:<tx>:<portion>`; without one `op:<id>:<lock>:<n>`, `n` counting the drone's distinct calls under this lock from 1 (a resend after a passing error keeps it; as each portion has its own lock, it is 1), not the module's portion, which starts at 1 again after a rollback; the first call of a run (a new start) `op:<id>:new:<lock>` |
 | `ns:failX {"id", "tx"?, "kind": "retry" \| "failed", "error": {"id", "message"}}` | the clean-up, optional (`--fail-op` may be left out): under the lock, not releasing it; then the kernel's `fail`, `final` when `kind` is `failed`. A refusal of `failX` is logged and the kernel is told all the same (one that holds for every job stops the drone) |
 
 | Situation | The drone sends | Outcome |
@@ -574,7 +584,7 @@ line) so far; on the kernel's path it gets the contract's `kind` and `error: {id
 instead.
 
 **tpl 0.5 `templates-run`.** The configuration of the operations drone for runs of tpl 0.5 (no
-transaction of the module in 0.5: `tx` is always empty, the key `op:<id>:<lock>:<portion>`; after
+transaction of the module in 0.5: `tx` is always empty, the key `op:<id>:<lock>:<n>`; after
 the first call of a run `op:<id>:new:<lock>`):
 
 | Setting | Value |
