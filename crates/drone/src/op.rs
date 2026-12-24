@@ -159,7 +159,7 @@ fn relock(client: &Client, cfg: &JobConfig, object: &str, portions: u64) -> Resu
         // The core answers a lock on an object that is gone or no longer
         // lockable for this account with 404 rights.denied (an Auth error
         // in the client): gone, not a refusal of the drone's rights.
-        Err(e @ (Error::Refused { status: 404, .. } | Error::Auth { status: 404, .. })) => {
+        Err(e @ Error::Refused { status: 404, .. }) | Err(e @ Error::Auth { status: 404, .. }) if !matches!(e, Error::Auth { .. }) || e.error_id() == "rights.denied" => {
             cfg.skip.add(object, Reason::NotRelocked);
             Err(Outcome::Skipped(format!("{after}: {} (gone); resting {} s", e.error_id(), crate::skip::HELD_REST)))
         }
@@ -301,7 +301,8 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 let msg = i3cm_tickets::redact(&format!("{what}: {e}"));
                 // A busy core or tenant says nothing about the step: rest
                 // without counting towards giving up.
-                let busy = ["tenant.busy", "server.busy", "order.retry"].contains(&e.error_id());
+                // The client turns these into Infra; their id is in the text.
+                let busy = matches!(&e, Error::Infra(m) if ["tenant.busy", "server.busy", "order.retry"].iter().any(|id| m.contains(id)));
                 let runs = if matches!(e, Error::Infra(_)) && !busy {
                     let mut g = op.gave_up.lock().unwrap();
                     if g.len() >= REMEMBERED && !g.contains_key(&job.object) {
@@ -560,6 +561,12 @@ mod tests {
         m.answer(STEP, 409, r#"{"error_id": "tenant.busy"}"#, false);
         assert!(matches!(run_one(&client(&m), &c, &op(), &job()), Outcome::Infra(_)));
         assert_eq!(c.skip.reason(ID), Some(Reason::Unavailable), "rests");
+        // a busy tenant in many runs in a row only rests, nothing is reported
+        let o = op();
+        for _ in 0..GIVE_UPS + 1 {
+            assert!(matches!(run_one(&client(&m), &cfg(), &o, &job()), Outcome::Infra(_)));
+        }
+        assert!(fails(&m).is_empty(), "busy counts no run");
     }
 
     #[test]

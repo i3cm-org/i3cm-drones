@@ -535,7 +535,7 @@ after a success.
 | over the reader's limits | `failed`, `mail.too_many_parts` | failed |
 | original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
 | the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
-| the end of the runtime or an internal stop (before reading, or between groups; SIGTERM ends the process at once and leaves the lock to expire) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
+| an internal stop (before reading, or between groups; a running cut is finished; SIGTERM ends the process at once and leaves the lock to expire) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
 | the drone is stopped by SIGTERM or SIGINT during a cut | nothing; the mark is removed on the signal, the lock runs out, the groups stored stay | no attempt counted |
 | the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed` | retry |
 | the original's sha256 differs | `retry`, `drone.input_changed` | retry |

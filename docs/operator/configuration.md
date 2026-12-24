@@ -25,7 +25,7 @@ status, attempts) from the account's free settings (see
 |---|---|---|
 | `--core URL` | — | the core; selects the core mode (or `--mode`) |
 | `--queue FILE` | — | a JSONL queue of local files; selects the files mode |
-| `--out DIR` | required | work directory and results; `<out>/work` holds downloads, `<out>/journal` the SMTP journal |
+| `--out DIR` | required | work directory and results; `<out>/work` holds downloads, `<out>/journal` the SMTP journal; one directory per drone, never shared by two running drones |
 | `--token-file FILE` | — | the drone's token; mode 600 or 400 (group and others no access) |
 | `--filter @ns:name` | `filters` in `base:DroneConfig` (read only when a flag is missing): the core mode takes the whole list, the job and unpack modes the first; `@dms:needsUnpack` in unpack mode | repeatable: the named filters to lock from, in their order of priority (core mode; each at most once); the job and unpack modes take the first |
 | `--worker W` | `worker` in `base:DroneConfig` (read only when a flag is missing); `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `mail-cut`, `mail-recheck`, `op`, `wasm:PKG.tar.gz`, `worker:NAME` |
