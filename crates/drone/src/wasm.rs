@@ -66,6 +66,11 @@ impl WasmWorker {
         &self.manifest.tools
     }
 
+    /// The version from the manifest.
+    pub fn version(&self) -> &str {
+        &self.manifest.version
+    }
+
     /// `name@version` from the manifest.
     pub fn name_version(&self) -> String {
         format!("{}@{}", self.manifest.name, self.manifest.version)

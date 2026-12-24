@@ -34,6 +34,8 @@ fn cfg() -> JobConfig {
         closed_ids: vec![],
         skip: Default::default(),
         work_on_frozen: false,
+        fail_with: Default::default(),
+        fail_type: String::new(),
     }
 }
 

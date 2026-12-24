@@ -135,6 +135,10 @@ pub enum Reason {
     /// The operations executor finished the object's step twice within
     /// two minutes: a short rest, in memory only.
     DoneTwice,
+    /// The kernel took no failure report for the object (`failure.open`,
+    /// `failure.not_attached`, `failure.not_processing`): resting, in
+    /// memory only.
+    FailureRefused,
 }
 
 impl Reason {
@@ -142,7 +146,7 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
-            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable => REST,
+            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable | Reason::FailureRefused => REST,
             Reason::NoMailbox => MAILBOX_REST,
             Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice => HELD_REST,
         }
@@ -150,12 +154,12 @@ impl Reason {
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused)
     }
 
     /// For the log line of a halt.
@@ -181,6 +185,7 @@ impl Reason {
             Reason::HeldBetween => "locked by someone else between two portions (resting)",
             Reason::NotRelocked => "not granted again between two portions (resting)",
             Reason::DoneTwice => "step done twice within two minutes (resting)",
+            Reason::FailureRefused => "failure report refused by the kernel (resting)",
         }
     }
 }

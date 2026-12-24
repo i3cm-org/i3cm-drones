@@ -316,7 +316,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 };
                 if runs >= GIVE_UPS {
                     op.gave_up.lock().unwrap().remove(&job.object);
-                    let f = Fail { error_id: UNAVAILABLE.into(), description: format!("unavailable in {runs} runs in a row; last: {msg}"), hint: None, retry: true };
+                    let f = Fail { error_id: UNAVAILABLE.into(), description: format!("unavailable in {runs} runs in a row; last: {msg}"), hint: None, retry: true, refusal_final: None };
                     return job::report_failure(client, cfg, op, job, Step::Fail(f));
                 }
                 release(client, job);
@@ -330,13 +330,18 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                     Step::Infra(format!("{}{what}: {}", job::CLOSED, e.error_id()))
                 } else if NOT_PASSING.contains(&e.error_id()) {
                     // passing elsewhere, a refusal here (infra_or_fail would pass it)
-                    let f = Fail { error_id: e.error_id().to_string(), description: i3cm_tickets::redact(&format!("{what}: {e}")), hint: None, retry: !op.failed_ids.iter().any(|x| x == e.error_id()) };
+                    let named = op.failed_ids.iter().any(|x| x == e.error_id());
+                    let f = Fail { error_id: e.error_id().to_string(), description: i3cm_tickets::redact(&format!("{what}: {e}")), hint: None, retry: !named, refusal_final: Some(named) };
                     Step::Fail(f)
                 } else {
                     match job::infra_or_fail(e, &what) {
                         // the module keeps the counter: retry unless named as failed
                         Step::Fail(mut f) => {
-                            f.retry = !op.failed_ids.contains(&f.error_id);
+                            let named = op.failed_ids.contains(&f.error_id);
+                            f.retry = !named;
+                            // the kernel's path: final when named or when
+                            // the refusal said `params.final: true`
+                            f.refusal_final = Some(named || f.refusal_final == Some(true));
                             Step::Fail(f)
                         }
                         s => s,
@@ -375,6 +380,8 @@ mod tests {
             closed_ids: vec!["massmail.not_preparing".into()],
             skip: Default::default(),
             work_on_frozen: false,
+            fail_with: Default::default(),
+            fail_type: String::new(),
         }
     }
 

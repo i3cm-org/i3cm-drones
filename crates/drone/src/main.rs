@@ -176,6 +176,10 @@ struct Args {
     work_on_frozen: bool,
     /// `--max-mail-size` in bytes (mail-cut); `None`: the setting, else the default.
     max_mail_size: Option<u64>,
+    /// `--fail-with module|kernel` (empty: the setting, else `module`).
+    fail_with: String,
+    /// `--fail-type ns:Type`: the processing type of the kernel's `fail`.
+    fail_type: String,
 }
 
 /// Largest `--max-mail-size` in MiB (1 TiB).
@@ -308,6 +312,8 @@ fn defaults() -> Args {
         objects: vec![],
         work_on_frozen: false,
         max_mail_size: None,
+        fail_with: String::new(),
+        fail_type: String::new(),
     }
 }
 
@@ -360,6 +366,8 @@ fn parse_argv(v: &[String]) -> Args {
             "--batch" => a.batch = val.parse().ok().filter(|b| (1..=50).contains(b)).unwrap_or_else(|| die("--batch N (1 to 50)")),
             "--fail-op" => a.fail_op = val,
             "--step-op" => a.step_op = val,
+            "--fail-with" => a.fail_with = job::FailWith::parse(&val).map(|_| val.clone()).unwrap_or_else(|| die("--fail-with module|kernel")),
+            "--fail-type" => a.fail_type = val,
             "--done-status" => a.done_status = val,
             "--events-filter" => a.events_filter = val,
             "--attempts-attr" => a.attempts_attr = val,
@@ -647,7 +655,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     if a.closed_ids.is_empty() {
         a.closed_ids = setting(cfg, "closedIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
-    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.step_op, "stepOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr")] {
+    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.step_op, "stepOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr"), (&mut a.fail_with, "failWith"), (&mut a.fail_type, "failType")] {
         if field.is_empty() {
             *field = text(key);
         }
@@ -705,13 +713,33 @@ fn make_wasm(a: &Args) -> Option<wasm::WasmWorker> {
     Some(wk)
 }
 
+/// The failure path of the job mode, checked: `kernel` needs a processing
+/// type, and the drone then counts no attempts itself.
+fn fail_with(a: &Args) -> job::FailWith {
+    let w = if a.fail_with.is_empty() { job::FailWith::Module } else { job::FailWith::parse(&a.fail_with).unwrap_or_else(|| die(&format!("failWith {:?}: module or kernel", a.fail_with))) };
+    if w == job::FailWith::Kernel && a.fail_type.is_empty() {
+        die("--fail-with kernel needs --fail-type ns:Type (or failType in the drone's settings): the processing type the kernel counts");
+    }
+    w
+}
+
 /// The job mode's settings from the flags (and the drone's configuration).
 fn job_config(a: &Args) -> job::JobConfig {
+    let fail_with = fail_with(a);
+    let kernel = fail_with == job::FailWith::Kernel;
+    if kernel && (!a.attempts_attr.is_empty() || a.max_attempts > 0) {
+        eprintln!("i3cm-drone: --attempts-attr and --max-attempts are ignored with --fail-with kernel: the kernel counts the attempts");
+    }
+    if kernel {
+        eprintln!("i3cm-drone: failed attempts go to the kernel (POST /v1/objects/{{id}}/fail, type {})", a.fail_type);
+    }
     job::JobConfig {
+        fail_with,
+        fail_type: a.fail_type.clone(),
         filter: a.filter.clone(),
         events_filter: a.events_filter.clone(),
-        attempts_attr: a.attempts_attr.clone(),
-        max_attempts: a.max_attempts,
+        attempts_attr: if kernel { String::new() } else { a.attempts_attr.clone() },
+        max_attempts: if kernel { 0 } else { a.max_attempts },
         echo_sha256: a.echo_sha256,
         retry_ids: a.retry_ids.clone(),
         closed_ids: a.closed_ids.clone(),
@@ -730,11 +758,15 @@ fn job_config(a: &Args) -> job::JobConfig {
 /// The job mode with the operations executor: the module's step operation is
 /// called in portions under the drone's lock until the step is done.
 fn op_mode(url: &str, a: &Args) -> ! {
-    if a.filter.is_empty() || a.step_op.is_empty() || a.fail_op.is_empty() {
-        die("--worker op needs --filter, --step-op and --fail-op (or them in the drone's configuration)");
+    let kernel = fail_with(a) == job::FailWith::Kernel;
+    if a.filter.is_empty() || a.step_op.is_empty() || (a.fail_op.is_empty() && !kernel) {
+        die("--worker op needs --filter, --step-op and --fail-op (or them in the drone's configuration; with --fail-with kernel the fail operation may be left out)");
     }
     let client = core_client(url, a);
     let mut cfg = job_config(a);
+    if a.fail_op.is_empty() {
+        cfg.fail_op = String::new();
+    }
     cfg.worker = op::WORKER.into();
     cfg.done_op = a.step_op.clone();
     let work = a.out.join("work");
@@ -774,6 +806,9 @@ fn job_mode(a: &Args) -> ! {
         cutter.stop = Arc::new(AtomicBool::new(false));
         cut::mark_for_term(&work);
         cfg.worker = cut::WORKER.into();
+        if cfg.fail_with == job::FailWith::Kernel {
+            eprintln!("i3cm-drone: mail-cut reports through its own operations; --fail-with kernel has no effect here");
+        }
         eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
         cut::recover(&client, &cfg, &work);
         let (done, failed, infra) = job::run(&client, &cfg, &cutter, &work, deadline, &cutter.stop);
@@ -786,6 +821,9 @@ fn job_mode(a: &Args) -> ! {
         rc.stop = Arc::new(AtomicBool::new(false));
         cut::clear_work(&work);
         cfg.worker = cut::recheck::WORKER.into();
+        if cfg.fail_with == job::FailWith::Kernel {
+            eprintln!("i3cm-drone: mail-recheck reports through its own operations; --fail-with kernel has no effect here");
+        }
         eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
         let (done, failed, infra) = job::run(&client, &cfg, &rc, &work, deadline, &rc.stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
@@ -1218,6 +1256,29 @@ mod tests {
         let a = parse_argv(&v);
         assert_eq!((a.worker.as_str(), a.step_op.as_str(), a.fail_op.as_str()), ("op", "x:stepY", "x:failY"));
         assert_eq!(a.failed_ids, ["x.a", "x.b"]);
+    }
+
+    #[test]
+    fn the_kernel_failure_path_comes_from_flags_or_settings() {
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--worker", "op", "--fail-with", "kernel", "--fail-type", "tpl:RunPending", "--attempts-attr", "n", "--max-attempts", "3"].map(String::from).to_vec();
+        let a = parse_argv(&v);
+        assert_eq!((a.fail_with.as_str(), a.fail_type.as_str()), ("kernel", "tpl:RunPending"));
+        let c = job_config(&a);
+        assert_eq!((c.fail_with, c.fail_type.as_str()), (job::FailWith::Kernel, "tpl:RunPending"));
+        assert_eq!((c.attempts_attr.as_str(), c.max_attempts), ("", 0), "the kernel counts");
+        // the default stays the module's fail operation
+        let a = parse_argv(&["--queue", "q", "--out", "o", "--attempts-attr", "n", "--max-attempts", "3"].map(String::from));
+        let c = job_config(&a);
+        assert_eq!((c.fail_with, c.attempts_attr.as_str(), c.max_attempts), (job::FailWith::Module, "n", 3));
+        // from the settings, a flag wins
+        let me = json!({"name": "d1", "config": {"filters": ["tpl:toRender"], "worker": "templates", "settings": {"mode": "job", "failWith": "kernel", "failType": "tpl:Rendering"}}});
+        let mut a = defaults();
+        apply_drone_config(&mut a, &me);
+        assert_eq!((a.fail_with.as_str(), a.fail_type.as_str()), ("kernel", "tpl:Rendering"));
+        let mut a = defaults();
+        a.fail_with = "module".into();
+        apply_drone_config(&mut a, &me);
+        assert_eq!(job_config(&a).fail_with, job::FailWith::Module);
     }
 
     #[test]

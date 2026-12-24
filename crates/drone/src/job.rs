@@ -10,6 +10,10 @@
 //! * done op `{id, status, ticket?, mediaType?, filename?, texts?, metrics?, toolVersion?}` (release)
 //! * fail op `{id, status: "failed" | "retry", errorId, description, error, hint?}` (release;
 //!   `error` is `errorId: description` in one line)
+//! * or, with the kernel's failure path ([`FailWith::Kernel`]), instead of the
+//!   fail op: `POST /v1/objects/{id}/fail {type, message, final, tool,
+//!   toolVersion, log}` while the lock is still held, then the lock is
+//!   released; the kernel counts the attempts
 //!
 //! An infrastructure failure releases the lock and writes nothing; so do the
 //! passing refusals of the core ([`PASSING`]: `lock.held`, `order.retry`,
@@ -75,6 +79,32 @@ pub struct JobConfig {
     /// TNEF parts go to a frozen object as to any other (the module makes
     /// objects of their own for them).
     pub work_on_frozen: bool,
+    /// Where a failed attempt goes: the module's fail op (the default) or
+    /// the kernel's `fail`.
+    pub fail_with: FailWith,
+    /// The processing type named in the kernel's `fail` (`tpl:Rendering`).
+    pub fail_type: String,
+}
+
+/// Where a failed attempt is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FailWith {
+    /// The module's fail operation (`--fail-op`); the module counts.
+    #[default]
+    Module,
+    /// The kernel's `POST /v1/objects/{id}/fail` for the processing type
+    /// (`--fail-type`); the kernel counts.
+    Kernel,
+}
+
+impl FailWith {
+    pub fn parse(s: &str) -> Option<FailWith> {
+        match s {
+            "module" => Some(FailWith::Module),
+            "kernel" => Some(FailWith::Kernel),
+            _ => None,
+        }
+    }
 }
 
 /// The job's report count so far, from its attribute.
@@ -110,10 +140,15 @@ pub struct Fail {
     pub(crate) hint: Option<String>,
     /// Report `retry` (the job stays) instead of `failed`.
     pub(crate) retry: bool,
+    /// A refusal of the core or a module: whether it said `params.final:
+    /// true`. On the kernel's failure path only that makes such an attempt
+    /// final; `None` for the drone's own failures (worker, executor), whose
+    /// `retry` decides.
+    pub(crate) refusal_final: Option<bool>,
 }
 
 pub(crate) fn fail(id: &str, d: impl Into<String>) -> Fail {
-    Fail { error_id: id.into(), description: d.into(), hint: None, retry: false }
+    Fail { error_id: id.into(), description: d.into(), hint: None, retry: false, refusal_final: None }
 }
 
 pub enum Step {
@@ -182,11 +217,12 @@ pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
         ref e @ Error::Auth { ref error_id, ref description, .. } if is_stop(e) => Step::Stop(format!("{what}: {error_id}: {description}")),
         // rights.denied / 403 on one object or mailbox: that job only.
         Error::Auth { error_id, description, .. } => Step::Infra(format!("{DENIED}{what}: {error_id}: {description}")),
-        Error::Refused { error_id, description, hint, .. } => Step::Fail(Fail {
+        Error::Refused { error_id, description, hint, params, .. } => Step::Fail(Fail {
             error_id: if error_id.is_empty() { "drone.refused".into() } else { error_id },
             description: format!("{what}: {description}"),
             hint: Some(hint).filter(|h| !h.is_empty()),
             retry: false,
+            refusal_final: Some(params["final"] == Value::Bool(true)),
         }),
     }
 }
@@ -360,7 +396,15 @@ pub trait Executor {
     fn result(&self, client: &Client, cfg: &JobConfig, job: &Granted, input: &Value, dir: &Path, base: Map<String, Value>, tickets: &mut Vec<u64>) -> Result<Value, Step>;
     /// The job ended for good (done or failed): state kept for it may go.
     fn forget(&self, _object: &str) {}
+    /// Tool and version named in the kernel's failure report.
+    fn tool(&self) -> (String, String) {
+        (DRONE.into(), DRONE_VERSION.into())
+    }
 }
+
+/// The drone as a tool in a failure report.
+pub const DRONE: &str = "i3cm-drone";
+pub const DRONE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A worker component as the executor (`--worker NAME`).
 pub struct Wasm<'a>(pub &'a WasmWorker, pub Arc<dyn Tools>);
@@ -371,6 +415,9 @@ impl Executor for Wasm<'_> {
     }
     fn result(&self, client: &Client, cfg: &JobConfig, _job: &Granted, input: &Value, dir: &Path, base: Map<String, Value>, tickets: &mut Vec<u64>) -> Result<Value, Step> {
         wasm_result(client, cfg, self.0, self.1.clone(), input, dir, base, tickets)
+    }
+    fn tool(&self) -> (String, String) {
+        (crate::worker::Worker::name(self.0).to_string(), self.0.version().to_string())
     }
 }
 
@@ -405,6 +452,9 @@ impl Executor for Tnef {
     fn result(&self, client: &Client, _cfg: &JobConfig, _job: &Granted, input: &Value, dir: &Path, base: Map<String, Value>, tickets: &mut Vec<u64>) -> Result<Value, Step> {
         tnef_result(client, &self.0, input, dir, base, tickets)
     }
+    fn tool(&self) -> (String, String) {
+        (crate::container::TOOL.into(), crate::container::TOOL_VERSION.into())
+    }
 }
 
 /// The result of a worker component for the done op.
@@ -419,7 +469,7 @@ fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
     let out = match wk.run_task(&task, &inputs, tools, cfg.budget) {
         Ok(o) => o,
         Err(RunError::Infra(m)) => return Err(Step::Infra(m)),
-        Err(RunError::Worker { error_id, description, hint, .. }) => return Err(Step::Fail(Fail { error_id, description, hint, retry: false })),
+        Err(RunError::Worker { error_id, description, hint, .. }) => return Err(Step::Fail(Fail { error_id, description, hint, retry: false, refusal_final: None })),
     };
     if out.verdict == Verdict::Failed {
         return Err(Step::Fail(fail("worker.failed", out.note.clone().unwrap_or_else(|| "the worker judged its result failed".into()))));
@@ -487,7 +537,7 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
             body.insert("at".into(), json!(crate::smtp::now_rfc3339()));
             Ok(Value::Object(body))
         }
-        Sent::Transient(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true })),
+        Sent::Transient(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true, refusal_final: None })),
         Sent::Permanent(d) => Err(Step::Fail(fail("send.rejected", d))),
         Sent::Login(d) => Err(Step::Infra(format!("SMTP login for mailbox {mailbox}: {d}"))),
     }
@@ -729,7 +779,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                     }
                     if t.twice {
                         cfg.skip.add(&job.object, Reason::TicketInvalid);
-                        Err(Step::Fail(Fail { error_id: "drone.ticket_invalid".into(), description: format!("{}: ticket.invalid twice in a row", cfg.done_op), hint: None, retry: true }))
+                        Err(Step::Fail(Fail { error_id: "drone.ticket_invalid".into(), description: format!("{}: ticket.invalid twice in a row", cfg.done_op), hint: None, retry: true, refusal_final: None }))
                     } else {
                         Err(infra_or_fail(e, &cfg.done_op))
                     }
@@ -772,6 +822,11 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
         Err(Step::Fail(mut f)) => {
             if cfg.retry_ids.iter().any(|r| r == &f.error_id) {
                 f.retry = true;
+                f.refusal_final = f.refusal_final.map(|_| false);
+            }
+            if cfg.fail_with == FailWith::Kernel {
+                let fin = kernel_final(&f);
+                return report_to_kernel(client, cfg, exec, job, &f, fin);
             }
             if f.retry && !cfg.attempts_attr.is_empty() && cfg.max_attempts > 0 {
                 let n = attempts_of(client, &job.object, &cfg.attempts_attr).unwrap_or(0);
@@ -810,6 +865,134 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                     Outcome::Infra(i3cm_tickets::redact(&format!("{denied}{}: {e:?}", cfg.fail_op)))
                 }
             }
+        }
+    }
+}
+
+/// Whether a failed attempt is final for the kernel: a refusal only when it
+/// said `params.final: true`, the drone's own failure when it would have
+/// been reported `failed`.
+pub(crate) fn kernel_final(f: &Fail) -> bool {
+    match f.refusal_final {
+        Some(fin) => fin,
+        None => !f.retry,
+    }
+}
+
+/// The kernel's `message` at most, in characters.
+pub const MAX_MESSAGE: usize = 1000;
+/// The kernel's `log` at most is 64 KiB; the drone stays below.
+const MAX_LOG: usize = 60 * 1024;
+/// Answers of the kernel's `fail` after which the object rests: there is
+/// nothing to report (an open failure, the processing type not attached or
+/// not one with `@retries`).
+pub const FAILURE_REST: &[&str] = &["failure.open", "failure.not_attached", "failure.not_processing"];
+/// Answers of the kernel's `fail` after which it goes once more, shortened.
+const FAILURE_SHORTEN: &[&str] = &["failure.bad_message", "failure.log_too_large"];
+/// Prefix of the stop when the kernel has no `fail`.
+pub const KERNEL_TOO_OLD: &str = "kernel too old: ";
+
+/// One line, without control characters.
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// A 404 of the `fail` route itself (not of the object or a failure): a
+/// kernel without it (before 0.13).
+fn no_fail_route(e: &Error) -> bool {
+    matches!(e, Error::Refused { status: 404, error_id, .. } if !error_id.starts_with("object.") && !error_id.starts_with("failure."))
+}
+
+/// The body of the kernel's `fail`: `message` is `<error_id>: <description>`
+/// in one line, at most [`MAX_MESSAGE`] characters; `log` only technical
+/// details (the drone, the executor, the whole description when the message
+/// had to be cut).
+pub(crate) fn kernel_fail_body(cfg: &JobConfig, exec: &dyn Executor, f: &Fail, fin: bool) -> Value {
+    let (tool, version) = exec.tool();
+    let full = one_line(&i3cm_tickets::redact(&format!("{}: {}", f.error_id, f.description)));
+    let message: String = full.chars().take(MAX_MESSAGE).collect();
+    let mut log = format!("{DRONE} {DRONE_VERSION}, executor {}, {}", exec.name(), if fin { "final" } else { "not final" });
+    if let Some(h) = &f.hint {
+        log.push_str(&format!("; hint: {}", one_line(&i3cm_tickets::redact(h))));
+    }
+    if message.chars().count() < full.chars().count() {
+        log.push_str("; whole description: ");
+        log.push_str(&full);
+    }
+    let log: String = log.chars().take(MAX_LOG / 4).collect();
+    json!({"type": cfg.fail_type, "message": message, "final": fin, "tool": tool, "toolVersion": version, "log": log})
+}
+
+/// Reports a failed attempt to the kernel (`POST /v1/objects/{id}/fail`)
+/// while the lock is still held, then releases the lock. The kernel counts:
+/// `failed` in its answer is the end of the work, anything else a retry
+/// after its waiting time.
+pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, f: &Fail, fin: bool) -> Outcome {
+    let path = format!("/v1/objects/{}/fail", job.object);
+    let body = kernel_fail_body(cfg, exec, f, fin);
+    let mut r = client.post(&path, &body, Some(&job_key(job, "kernel-fail")));
+    if let Err(e) = &r {
+        if FAILURE_SHORTEN.contains(&e.error_id()) {
+            say(format!("job: {} fail: {}; once more, shortened", job.object, e.error_id()));
+            let mut short = body.clone();
+            short["message"] = json!(format!("{}: the description was refused by the kernel", one_line(&f.error_id)).chars().take(MAX_MESSAGE).collect::<String>());
+            short["log"] = json!(format!("{DRONE} {DRONE_VERSION}, executor {}", exec.name()));
+            r = client.post(&path, &short, Some(&job_key(job, "kernel-fail-short")));
+        }
+    }
+    let release = || {
+        let _ = client.release_lock(&job.lock);
+    };
+    match r {
+        Ok(rep) => {
+            release();
+            let b = &rep.body;
+            say(format!(
+                "job: {} fail {} {}: attempt {} of {}, failed {}, counted {}{}",
+                job.object,
+                cfg.fail_type,
+                f.error_id,
+                b["attempts"],
+                b["retries"],
+                b["failed"],
+                b["counted"],
+                b["retryAfter"].as_str().map(|t| format!(", again after {t}")).unwrap_or_default()
+            ));
+            if b["failed"].as_bool() == Some(true) {
+                exec.forget(&job.object);
+                Outcome::Failed(f.error_id.clone())
+            } else {
+                Outcome::Retry(f.error_id.clone())
+            }
+        }
+        Err(e) if FAILURE_REST.contains(&e.error_id()) => {
+            release();
+            cfg.skip.add(&job.object, Reason::FailureRefused);
+            let why = match e.error_id() {
+                "failure.open" => "a failure is open already",
+                "failure.not_attached" => "the processing type is no longer attached",
+                _ => "the type has no @retries: check --fail-type",
+            };
+            say(format!("job: {} fail {}: {} ({why}); nothing reported, it rests", job.object, cfg.fail_type, e.error_id()));
+            Outcome::Skipped(format!("{}: {why}", e.error_id()))
+        }
+        Err(e) if e.error_id() == "lock.held" => {
+            release();
+            cfg.skip.add(&job.object, Reason::LockHeld);
+            Outcome::Infra(format!("fail {}: lock.held; the object comes again", cfg.fail_type))
+        }
+        Err(e) if no_fail_route(&e) => {
+            release();
+            Outcome::Stop(format!("{KERNEL_TOO_OLD}POST /v1/objects/{{id}}/fail answered 404 {}; --fail-with kernel needs kernel 0.13.0 or later", e.error_id()))
+        }
+        Err(e) if is_stop(&e) => {
+            release();
+            Outcome::Stop(i3cm_tickets::redact(&format!("fail {}: {e}", cfg.fail_type)))
+        }
+        Err(e) => {
+            release();
+            let denied = if i3cm_core_client::is_denied(&e) { DENIED } else { "" };
+            Outcome::Infra(i3cm_tickets::redact(&format!("{denied}fail {}: {e:?}", cfg.fail_type)))
         }
     }
 }
@@ -1232,6 +1415,8 @@ mod tests {
             closed_ids: vec![],
             skip: Default::default(),
             work_on_frozen: false,
+            fail_with: Default::default(),
+            fail_type: String::new(),
         }
     }
 
@@ -1289,6 +1474,150 @@ mod tests {
         assert_eq!(out, Outcome::Failed("kit.failed".into()));
         assert_eq!(body(&m, "POST /v1/modules/tpl/ops/fail")["hint"], "do not ask");
         assert!(m.bodies("POST /v1/modules/tpl/ops/store").is_empty());
+    }
+
+    const KFAIL: &str = "POST /v1/objects/j1/fail";
+
+    fn kernel_cfg(worker: &str) -> JobConfig {
+        JobConfig { fail_with: FailWith::Kernel, fail_type: "tpl:Rendering".into(), ..cfg(worker) }
+    }
+
+    fn kernel_answer(failed: bool) -> String {
+        json!({"attempts": 1, "retries": 3, "failed": failed, "counted": true, "failureType": "tpl:RenderingFailure", "retryAfter": "2026-12-24T10:00:00Z"}).to_string()
+    }
+
+    #[test]
+    fn with_the_kernel_path_a_failure_goes_to_the_kernel_not_to_the_fail_op() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-k1-{}", std::process::id()));
+        // a worker error the drone reports as failed today: final
+        let m = Mock::start();
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        m.answer(KFAIL, 200, &kernel_answer(true), false);
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "fail", "inputs": []}).to_string(), false);
+        let client = Client::new(&m.base(), "t");
+        assert_eq!(run_one(&client, &kernel_cfg(&name), &Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("kit.failed".into()));
+        assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty(), "no fail op");
+        let b = body(&m, KFAIL);
+        assert_eq!((b["type"].as_str(), b["final"].as_bool(), b["tool"].as_str(), b["toolVersion"].as_str()), (Some("tpl:Rendering"), Some(true), Some(name.as_str()), Some("0.1.0")));
+        assert!(b["message"].as_str().unwrap().starts_with("kit.failed: "), "{b}");
+        assert!(b["log"].as_str().unwrap().contains("do not ask"), "the hint goes to the log: {b}");
+        // the report while the lock is held, the release after it
+        let log = m.log();
+        let at = |p: &str| log.iter().position(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {log:?}"));
+        assert!(at(KFAIL) < at("DELETE /v1/locks/L1"), "{log:?}");
+        // a module refusal without params.final: not final, the kernel counts
+        let m = Mock::start();
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 422, r#"{"error_id": "tpl.not_converted", "description": "not yet"}"#, false);
+        let client = Client::new(&m.base(), "t");
+        assert_eq!(run_one(&client, &kernel_cfg(&name), &Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Retry("tpl.not_converted".into()));
+        let b = body(&m, KFAIL);
+        assert_eq!(b["final"], false);
+        assert_eq!(b["message"], "tpl.not_converted: tpl:jobInput: not yet");
+        // with params.final: final
+        let m = Mock::start();
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        m.answer(KFAIL, 200, &kernel_answer(true), false);
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 422, r#"{"error_id": "tpl.rejected", "description": "no", "params": {"final": true}}"#, false);
+        let client = Client::new(&m.base(), "t");
+        assert_eq!(run_one(&client, &kernel_cfg(&name), &Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.rejected".into()));
+        assert_eq!(body(&m, KFAIL)["final"], true);
+        // --retry-ids wins over params.final
+        let m = Mock::start();
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 422, r#"{"error_id": "tpl.rejected", "params": {"final": true}}"#, false);
+        let client = Client::new(&m.base(), "t");
+        let c = JobConfig { retry_ids: vec!["tpl.rejected".into()], ..kernel_cfg(&name) };
+        assert_eq!(run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Retry("tpl.rejected".into()));
+        assert_eq!(body(&m, KFAIL)["final"], false);
+    }
+
+    #[test]
+    fn the_kernel_message_is_one_line_of_at_most_1000_characters() {
+        let f = Fail { error_id: "kit.failed".into(), description: format!("line\none {}", "x".repeat(3000)), hint: None, retry: false, refusal_final: None };
+        let c = kernel_cfg("testkit");
+        struct Bare;
+        impl Executor for Bare {
+            fn name(&self) -> String {
+                "bare".into()
+            }
+            fn result(&self, _: &Client, _: &JobConfig, _: &Granted, _: &Value, _: &Path, _: Map<String, Value>, _: &mut Vec<u64>) -> Result<Value, Step> {
+                Err(Step::Infra(String::new()))
+            }
+        }
+        let b = kernel_fail_body(&c, &Bare, &f, true);
+        let msg = b["message"].as_str().unwrap();
+        assert_eq!(msg.chars().count(), MAX_MESSAGE);
+        assert!(msg.starts_with("kit.failed: line one") && !msg.contains('\n'), "{msg}");
+        assert!(b["log"].as_str().unwrap().contains("whole description"), "the rest goes to the log");
+        assert_eq!((b["tool"].as_str(), b["toolVersion"].as_str()), (Some(DRONE), Some(DRONE_VERSION)));
+    }
+
+    #[test]
+    fn answers_of_the_kernel_fail_route() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-k2-{}", std::process::id()));
+        let run = |m: &Mock, c: &JobConfig| {
+            m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+            m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "fail", "inputs": []}).to_string(), false);
+            let mut client = Client::new(&m.base(), "t");
+            client.backoff = Duration::ZERO;
+            run_one(&client, c, &Wasm(&wk, Arc::new(NoTools)), &work, &job())
+        };
+        // nothing to report: the object rests, no loop
+        for id in FAILURE_REST {
+            let m = Mock::start();
+            m.answer(KFAIL, 409, &format!(r#"{{"error_id": "{id}"}}"#), false);
+            let c = kernel_cfg(&name);
+            assert!(matches!(run(&m, &c), Outcome::Skipped(_)), "{id}");
+            assert_eq!(c.skip.reason("j1"), Some(Reason::FailureRefused), "{id}");
+            assert_eq!(m.bodies(KFAIL).len(), 1, "{id}: once");
+            assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "{id}");
+        }
+        // a message or log refused: once more, shortened
+        for id in ["failure.bad_message", "failure.log_too_large"] {
+            let m = Mock::start();
+            m.queue(KFAIL, 400, &format!(r#"{{"error_id": "{id}"}}"#));
+            m.answer(KFAIL, 200, &kernel_answer(false), false);
+            assert_eq!(run(&m, &kernel_cfg(&name)), Outcome::Retry("kit.failed".into()), "{id}");
+            let bodies = m.bodies(KFAIL);
+            assert_eq!(bodies.len(), 2, "{id}");
+            let second: Value = serde_json::from_slice(&bodies[1]).unwrap();
+            assert_eq!(second["message"], "kit.failed: the description was refused by the kernel");
+            assert!(!second["log"].as_str().unwrap().contains("whole description"));
+            // refused twice: no third try
+            let m = Mock::start();
+            m.answer(KFAIL, 400, &format!(r#"{{"error_id": "{id}"}}"#), false);
+            assert!(matches!(run(&m, &kernel_cfg(&name)), Outcome::Infra(_)), "{id}");
+            assert_eq!(m.bodies(KFAIL).len(), 2, "{id}");
+        }
+        // someone else's lock: passing
+        let m = Mock::start();
+        m.answer(KFAIL, 409, r#"{"error_id": "lock.held"}"#, false);
+        let c = kernel_cfg(&name);
+        assert!(matches!(run(&m, &c), Outcome::Infra(_)));
+        assert_eq!(c.skip.reason("j1"), Some(Reason::LockHeld));
+        // no fail route (a kernel before 0.13): stop
+        let m = Mock::start();
+        assert!(matches!(run(&m, &kernel_cfg(&name)), Outcome::Stop(ref s) if s.starts_with(KERNEL_TOO_OLD)), "the mock knows no fail route");
+        let m = Mock::start();
+        m.answer(KFAIL, 404, "404 page not found", false);
+        assert!(matches!(run(&m, &kernel_cfg(&name)), Outcome::Stop(ref s) if s.starts_with(KERNEL_TOO_OLD)));
+        // the object gone is no old kernel
+        let m = Mock::start();
+        m.answer(KFAIL, 404, r#"{"error_id": "object.not_found"}"#, false);
+        assert!(matches!(run(&m, &kernel_cfg(&name)), Outcome::Infra(_)));
+        // with the module path nothing goes to the kernel
+        let m = Mock::start();
+        m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
+        assert_eq!(run(&m, &cfg(&name)), Outcome::Failed("kit.failed".into()));
+        assert!(m.bodies(KFAIL).is_empty());
     }
 
     #[test]
@@ -1579,7 +1908,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new() };
         m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
         assert_eq!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
         assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
@@ -1607,7 +1936,7 @@ mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new() };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");
@@ -1645,7 +1974,7 @@ mod tests {
         m.answer("POST /v1/modules/mail/ops/sent", 409, r#"{"error_id": "idempotency.conflict"}"#, false);
         m.answer("DELETE /v1/locks/Lc1", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new() };
         let j = Granted { object: "jc1".into(), lock: "Lc1".into(), expires_at: String::new() };
         assert!(matches!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("work"), &j), Outcome::Infra(_)));
         assert_eq!(c.mails.lock().unwrap().len(), 1, "sent once");
@@ -1685,7 +2014,7 @@ mod tests {
         }
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new() };
         let stop = AtomicBool::new(false);
         let t = Instant::now();
         let deadline = t + Duration::from_secs(3);
@@ -1719,7 +2048,7 @@ mod tests {
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         let mut c = Client::new(&m.base(), "t");
         c.backoff = Duration::ZERO;
-        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false };
+        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new() };
         (m, c, cfg, dir, sender)
     }
 
