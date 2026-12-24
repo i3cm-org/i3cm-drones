@@ -761,6 +761,11 @@ impl CoreSource {
             self.release_all(&later);
             return Ok(round);
         }
+        // Paused by the drone's configuration: no lock (the wait for events
+        // after an empty round follows).
+        if crate::dconfig::hold_while_paused(&self.stop, crate::run_until()) {
+            return Ok(Round::default());
+        }
         let resting = self.ladder.resting();
         let mut round = Round::default();
         // Locks on resting and listed records are held until the request
@@ -769,6 +774,10 @@ impl CoreSource {
         let mut later = Vec::new();
         let out = self.take_lanes(&resting, &mut round, &mut later);
         self.release_all(&later);
+        if out.is_ok() && round.tried == 0 && round.passed == 0 {
+            // An empty lock is how a pause shows: read the configuration.
+            crate::dconfig::noticed_empty();
+        }
         out.map(|_| round)
     }
 

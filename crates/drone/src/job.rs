@@ -1098,6 +1098,10 @@ fn wait_for_news(client: &Client, cfg: &JobConfig, cursor: &mut Option<String>, 
 }
 
 fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String>, tally: &Tally, stop: &AtomicBool) -> Vec<Granted> {
+    // Paused by the drone's configuration: no lock, no wait for events.
+    if crate::dconfig::hold_while_paused(stop, crate::run_until()) {
+        return Vec::new();
+    }
     let grants = match client.lock_by_filter(&cfg.filter, limit, cfg.ttl) {
         Ok(g) => g,
         // Any refusal of the filter itself holds for every job.
@@ -1114,6 +1118,10 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
         }
     };
     if grants.is_empty() {
+        // An empty lock is how a pause shows: the next round holds.
+        if crate::dconfig::noticed_empty() {
+            return grants;
+        }
         // At most 55 s: then the lock filter is asked again, so jobs whose
         // waiting time ran out come back without an event.
         let ev_filter = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
@@ -1135,7 +1143,13 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
 pub fn run(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
     let tally = Tally::default();
     let mut cursor: Option<String> = None;
+    // The settings that may change while running (`retryIds`, `closedIds`).
+    let mut live = cfg.clone();
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        if let Some(w) = crate::dconfig::get() {
+            take_live(&mut live, cfg, &w.live());
+        }
+        let cfg = &live;
         let grants = take(client, cfg, cfg.skip.limit(1, 0), &mut cursor, &tally, stop);
         let Some(job) = pass_listed("job", client, &cfg.skip, grants, stop, deadline) else { continue };
         let t = Instant::now();
@@ -1143,6 +1157,18 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Path, d
         tally.note(&job, o, t, deadline, stop);
     }
     tally.get()
+}
+
+/// Takes over what the drone's configuration changed while running; a
+/// setting no longer there goes back to the value at start.
+pub(crate) fn take_live(live: &mut JobConfig, start: &JobConfig, l: &crate::dconfig::Live) {
+    for (field, now, first, name) in [(&mut live.retry_ids, &l.retry_ids, &start.retry_ids, "retryIds"), (&mut live.closed_ids, &l.closed_ids, &start.closed_ids, "closedIds")] {
+        let want = now.as_ref().unwrap_or(first);
+        if field != want {
+            eprintln!("job: {name} now {}", if want.is_empty() { "none".to_string() } else { want.join(", ") });
+            *field = want.clone();
+        }
+    }
 }
 
 /// The first granted object not on the skip list; the other locks are
@@ -1618,6 +1644,17 @@ mod tests {
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
         assert_eq!(run(&m, &cfg(&name)), Outcome::Failed("kit.failed".into()));
         assert!(m.bodies(KFAIL).is_empty());
+    }
+
+    #[test]
+    fn retry_and_closed_ids_follow_the_configuration_while_running() {
+        let start = JobConfig { retry_ids: vec!["a.x".into()], ..cfg("w") };
+        let mut live = start.clone();
+        take_live(&mut live, &start, &crate::dconfig::Live { retry_ids: Some(vec!["b.y".into()]), closed_ids: Some(vec!["c.z".into()]) });
+        assert_eq!((live.retry_ids.clone(), live.closed_ids.clone()), (vec!["b.y".to_string()], vec!["c.z".to_string()]));
+        // gone from the entry (or given by a flag): the value at start
+        take_live(&mut live, &start, &crate::dconfig::Live::default());
+        assert_eq!((live.retry_ids, live.closed_ids), (vec!["a.x".to_string()], vec![]));
     }
 
     #[test]

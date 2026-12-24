@@ -1317,7 +1317,13 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        // Paused by the drone's configuration: no lock, no wait for events.
+        if crate::dconfig::hold_while_paused(stop, deadline) {
+            continue;
+        }
         let job = match client.lock_by_filter(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
+            // An empty lock is how a pause shows: the next round holds.
+            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
             Ok(g) if g.is_empty() => None,
             Ok(g) => match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
                 Some(j) => Some(j),

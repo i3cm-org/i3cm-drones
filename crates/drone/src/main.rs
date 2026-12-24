@@ -84,6 +84,7 @@
 mod container;
 mod core;
 mod cut;
+mod dconfig;
 mod flatten;
 mod job;
 mod images;
@@ -180,6 +181,9 @@ struct Args {
     fail_with: String,
     /// `--fail-type ns:Type`: the processing type of the kernel's `fail`.
     fail_type: String,
+    /// `--config-minutes N`: the drone's entry read again every N minutes
+    /// (0: only to notice a pause); `None`: the setting, else 5.
+    config_minutes: Option<u64>,
 }
 
 /// Largest `--max-mail-size` in MiB (1 TiB).
@@ -314,6 +318,7 @@ fn defaults() -> Args {
         max_mail_size: None,
         fail_with: String::new(),
         fail_type: String::new(),
+        config_minutes: None,
     }
 }
 
@@ -368,6 +373,7 @@ fn parse_argv(v: &[String]) -> Args {
             "--step-op" => a.step_op = val,
             "--fail-with" => a.fail_with = job::FailWith::parse(&val).map(|_| val.clone()).unwrap_or_else(|| die("--fail-with module|kernel")),
             "--fail-type" => a.fail_type = val,
+            "--config-minutes" => a.config_minutes = Some(val.parse().ok().filter(|m| *m <= 1440).unwrap_or_else(|| die("--config-minutes N (0 to 1440)"))),
             "--done-status" => a.done_status = val,
             "--events-filter" => a.events_filter = val,
             "--attempts-attr" => a.attempts_attr = val,
@@ -643,6 +649,9 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     }
     a.echo_sha256 |= setting(cfg, "echoSha256").as_bool().unwrap_or(false);
     a.work_on_frozen |= setting(cfg, "workOnFrozen").as_bool().unwrap_or(false);
+    if a.config_minutes.is_none() {
+        a.config_minutes = setting(cfg, "configMinutes").as_u64().filter(|m| *m <= 1440);
+    }
     if a.max_mail_size.is_none() {
         a.max_mail_size = setting(cfg, "maxMailSize").as_u64().filter(|n| (1..=MAX_MAIL_MIB).contains(n)).map(|n| n << 20);
     }
@@ -948,9 +957,15 @@ fn main() {
     let _ = RUN_UNTIL.set(Instant::now() + Duration::from_secs_f64((a.max_minutes * 60.0).min(1e9)));
     if let Some(url) = &a.core {
         let client = core_client(url, &a);
+        // Settings a flag gave stay as they are when the entry changes.
+        let flagged: Vec<&str> = [("retryIds", !a.retry_ids.is_empty()), ("closedIds", !a.closed_ids.is_empty())].into_iter().filter(|(_, f)| *f).map(|(k, _)| k).collect();
         // The entry also gives the account's profiles for the skip list's
         // fingerprint; read once more when the flags needed nothing from it.
         let me = apply_config(&mut a, &client).or_else(|| client.drone_me().ok());
+        // Read again while running: a pause, and settings that may change.
+        if a.objects.is_empty() {
+            dconfig::set(dconfig::Watch::new(client.clone(), me.as_ref(), a.config_minutes.unwrap_or(dconfig::DEFAULT_MINUTES), &flagged));
+        }
         let _ = DRONE_ME.set(me);
     } else if a.worker.is_empty() {
         a.worker = "ocrmypdf".into();
