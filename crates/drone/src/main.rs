@@ -78,8 +78,10 @@
 //!                   and checked before anything is stored, a package that cannot be unpacked goes
 //!                   to the kernel's POST /v1/objects/{id}/fail (type dms:UnpackPending, final);
 //!                   limits per package: --unpack-disk-gib 50, --unpack-files 100000,
-//!                   --unpack-memory-mib 4096, --unpack-cpu-minutes 60 (settings unpackDiskGiB,
-//!                   unpackFiles, unpackMemoryMiB, unpackCpuMinutes). Default --unpack-contract
+//!                   --unpack-memory-mib 4096, --unpack-cpu-minutes 60, one file at most
+//!                   --unpack-max-entry-gib 8, uploads per group at most --unpack-group-mib 2048
+//!                   (settings unpackDiskGiB, unpackFiles, unpackMemoryMiB, unpackCpuMinutes,
+//!                   unpackMaxEntryGiB, unpackGroupMiB). Default --unpack-contract
 //!                   record (dms 0.5 and 0.6, unpacking records).
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
@@ -207,6 +209,8 @@ struct Args {
     unpack_files: Option<u64>,
     unpack_memory_mib: Option<u64>,
     unpack_cpu_minutes: Option<u64>,
+    unpack_max_entry_gib: Option<u64>,
+    unpack_group_mib: Option<u64>,
 }
 
 /// Largest `--max-mail-size` in MiB (1 TiB).
@@ -217,6 +221,10 @@ const MAX_UNPACK_GIB: u64 = 1 << 16;
 const MAX_UNPACK_FILES: u64 = 10_000_000;
 const MAX_UNPACK_MEMORY_MIB: u64 = 1 << 20;
 const MAX_UNPACK_CPU_MINUTES: u64 = 7 * 24 * 60;
+/// One file at most: the core's largest upload.
+const MAX_UNPACK_ENTRY_GIB: u64 = 16;
+/// Bytes uploaded per group at most: the account's staging space (8 GiB).
+const MAX_UNPACK_GROUP_MIB: u64 = 8 << 10;
 
 /// The unpacking contract named: `part` (dms 0.7.0 and later, the work
 /// type at the archive) or `record` (dms 0.5 and 0.6, unpacking records).
@@ -372,6 +380,8 @@ fn defaults() -> Args {
         unpack_files: None,
         unpack_memory_mib: None,
         unpack_cpu_minutes: None,
+        unpack_max_entry_gib: None,
+        unpack_group_mib: None,
     }
 }
 
@@ -430,6 +440,8 @@ fn parse_argv(v: &[String]) -> Args {
             "--unpack-disk-gib" => a.unpack_disk_gib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_GIB).contains(n)).unwrap_or_else(|| die("--unpack-disk-gib N (1 to 65536)"))),
             "--unpack-files" => a.unpack_files = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_FILES).contains(n)).unwrap_or_else(|| die("--unpack-files N (1 to 10000000)"))),
             "--unpack-memory-mib" => a.unpack_memory_mib = Some(val.parse().ok().filter(|n| (256..=MAX_UNPACK_MEMORY_MIB).contains(n)).unwrap_or_else(|| die("--unpack-memory-mib N (256 to 1048576)"))),
+            "--unpack-max-entry-gib" => a.unpack_max_entry_gib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_ENTRY_GIB).contains(n)).unwrap_or_else(|| die("--unpack-max-entry-gib N (1 to 16)"))),
+            "--unpack-group-mib" => a.unpack_group_mib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_GROUP_MIB).contains(n)).unwrap_or_else(|| die("--unpack-group-mib N (1 to 8192)"))),
             "--unpack-cpu-minutes" => a.unpack_cpu_minutes = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_CPU_MINUTES).contains(n)).unwrap_or_else(|| die("--unpack-cpu-minutes N (1 to 10080)"))),
             "--config-minutes" => a.config_minutes = Some(val.parse().ok().filter(|m| *m <= 1440).unwrap_or_else(|| die("--config-minutes N (0 to 1440)"))),
             "--done-status" => a.done_status = val,
@@ -575,8 +587,9 @@ fn open_skip_records(client: &i3cm_token::Client, work: &std::path::Path, filter
 }
 
 /// The start line for `--work-on-frozen` in a mode where it does nothing.
-fn frozen_switch_note(mode: &str, work_on_frozen: bool) -> Option<String> {
-    (work_on_frozen && mode == "unpack").then(|| format!("i3cm-drone: --work-on-frozen (workOnFrozen) has no effect in the {mode} mode: a frozen archive is unpacked like any other"))
+fn frozen_switch_note(mode: &str, contract: &str, work_on_frozen: bool) -> Option<String> {
+    let how = if contract == "part" { "whether a frozen archive gets parts is dms's to decide (its filter and its answers)" } else { "a frozen archive is unpacked like any other" };
+    (work_on_frozen && mode == "unpack").then(|| format!("i3cm-drone: --work-on-frozen (workOnFrozen) has no effect in the {mode} mode: {how}"))
 }
 
 /// The fingerprint of the ladder's setup: the whole ordered list of filters,
@@ -716,7 +729,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
             a.unpack_contract = unpack_contract(&c).map(String::from).unwrap_or_else(|| die(&format!("unpackContract {c:?}: part or record")));
         }
     }
-    for (field, key, range) in [(&mut a.unpack_disk_gib, "unpackDiskGiB", 1..=MAX_UNPACK_GIB), (&mut a.unpack_files, "unpackFiles", 1..=MAX_UNPACK_FILES), (&mut a.unpack_memory_mib, "unpackMemoryMiB", 256..=MAX_UNPACK_MEMORY_MIB), (&mut a.unpack_cpu_minutes, "unpackCpuMinutes", 1..=MAX_UNPACK_CPU_MINUTES)] {
+    for (field, key, range) in [(&mut a.unpack_disk_gib, "unpackDiskGiB", 1..=MAX_UNPACK_GIB), (&mut a.unpack_files, "unpackFiles", 1..=MAX_UNPACK_FILES), (&mut a.unpack_memory_mib, "unpackMemoryMiB", 256..=MAX_UNPACK_MEMORY_MIB), (&mut a.unpack_cpu_minutes, "unpackCpuMinutes", 1..=MAX_UNPACK_CPU_MINUTES), (&mut a.unpack_max_entry_gib, "unpackMaxEntryGiB", 1..=MAX_UNPACK_ENTRY_GIB), (&mut a.unpack_group_mib, "unpackGroupMiB", 1..=MAX_UNPACK_GROUP_MIB)] {
         if field.is_none() {
             let v = setting(cfg, key);
             if !v.is_null() {
@@ -988,6 +1001,12 @@ fn package_limits(a: &Args) -> unpack_part::PackageLimits {
     if let Some(m) = a.unpack_cpu_minutes {
         l.cpu = Duration::from_secs(m * 60);
     }
+    if let Some(g) = a.unpack_max_entry_gib {
+        l.max_entry = g << 30;
+    }
+    if let Some(m) = a.unpack_group_mib {
+        l.group_bytes = m << 20;
+    }
     l
 }
 
@@ -1018,7 +1037,7 @@ fn unpack_part_mode(url: &str, a: &Args) -> ! {
     kernel_route(url, a, &client, &mut cfg.fail);
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
-    if let Some(note) = frozen_switch_note(&a.mode, a.work_on_frozen) {
+    if let Some(note) = frozen_switch_note(&a.mode, &a.unpack_contract, a.work_on_frozen) {
         eprintln!("{note}");
     }
     cfg.set_skip(open_skip(&client, &work, &cfg.filter, "unpack-part", false));
@@ -1035,8 +1054,8 @@ fn unpack_mode(a: &Args) -> ! {
     if a.unpack_contract == "part" {
         unpack_part_mode(url, a);
     }
-    if a.unpack_disk_gib.is_some() || a.unpack_files.is_some() || a.unpack_memory_mib.is_some() || a.unpack_cpu_minutes.is_some() {
-        eprintln!("i3cm-drone: the limits per package (--unpack-disk-gib, --unpack-files, --unpack-memory-mib, --unpack-cpu-minutes) apply to --unpack-contract part only; the record contract keeps its fixed limits");
+    if a.unpack_disk_gib.is_some() || a.unpack_files.is_some() || a.unpack_memory_mib.is_some() || a.unpack_cpu_minutes.is_some() || a.unpack_max_entry_gib.is_some() || a.unpack_group_mib.is_some() {
+        eprintln!("i3cm-drone: the limits per package (--unpack-disk-gib, --unpack-files, --unpack-memory-mib, --unpack-cpu-minutes, --unpack-max-entry-gib, --unpack-group-mib) apply to --unpack-contract part only; the record contract keeps its fixed limits");
     }
     let client = core_client(url, a);
     let mut cfg = unpack::UnpackConfig::new(&a.filter);
@@ -1051,7 +1070,7 @@ fn unpack_mode(a: &Args) -> ! {
     }
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
-    if let Some(note) = frozen_switch_note(&a.mode, a.work_on_frozen) {
+    if let Some(note) = frozen_switch_note(&a.mode, &a.unpack_contract, a.work_on_frozen) {
         eprintln!("{note}");
     }
     cfg.skip = open_skip_records(&client, &work, &cfg.filter, "unpack");
@@ -1412,12 +1431,12 @@ mod tests {
     #[test]
     fn the_unpack_contract_and_the_limits_per_package_come_from_flags_or_settings() {
         // from the settings: the contract decides the default filter
-        let me = json!({"config": {"settings": {"mode": "unpack", "unpackContract": "part", "unpackDiskGiB": 20, "unpackFiles": 500, "unpackMemoryMiB": 1024, "unpackCpuMinutes": 5}}});
+        let me = json!({"config": {"settings": {"mode": "unpack", "unpackContract": "part", "unpackDiskGiB": 20, "unpackFiles": 500, "unpackMemoryMiB": 1024, "unpackCpuMinutes": 5, "unpackMaxEntryGiB": 4, "unpackGroupMiB": 512}}});
         let mut a = defaults();
         apply_drone_config(&mut a, &me);
         assert_eq!((a.mode.as_str(), a.unpack_contract.as_str(), a.filter.as_str(), a.worker.as_str()), ("unpack", "part", "@dms:unpack", "unpack"));
         let l = package_limits(&a);
-        assert_eq!((l.disk, l.files, l.memory, l.cpu), (20 << 30, 500, 1 << 30, Duration::from_secs(300)));
+        assert_eq!((l.disk, l.files, l.memory, l.cpu, l.max_entry, l.group_bytes), (20 << 30, 500, 1 << 30, Duration::from_secs(300), 4 << 30, 512 << 20));
         // without one: the record contract, its filter, the default limits
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));
@@ -1634,8 +1653,9 @@ mod tests {
 
     #[test]
     fn the_frozen_switch_has_no_effect_in_the_unpack_mode() {
-        assert!(frozen_switch_note("unpack", true).is_some_and(|n| n.contains("no effect")));
-        assert_eq!(frozen_switch_note("unpack", false), None);
-        assert_eq!(frozen_switch_note("job", true), None, "TNEF still follows it");
+        assert!(frozen_switch_note("unpack", "", true).is_some_and(|n| n.contains("no effect") && n.contains("like any other")));
+        assert!(frozen_switch_note("unpack", "part", true).is_some_and(|n| n.contains("dms's to decide")));
+        assert_eq!(frozen_switch_note("unpack", "part", false), None);
+        assert_eq!(frozen_switch_note("job", "", true), None, "TNEF still follows it");
     }
 }

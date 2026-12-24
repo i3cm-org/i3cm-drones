@@ -52,8 +52,21 @@ pub(crate) fn truncate(s: &mut String, max: usize) {
             cut -= 1;
         }
         s.truncate(cut);
-        while s.ends_with('/') {
-            s.pop();
+        // A cut never leaves `.` or `..` as the last segment, nor an empty one.
+        loop {
+            while s.ends_with('/') {
+                s.pop();
+            }
+            let last = s.rsplit('/').next().unwrap_or("");
+            if last == "." || last == ".." {
+                let keep = s.len() - last.len();
+                s.truncate(keep);
+                continue;
+            }
+            break;
+        }
+        if s.is_empty() {
+            s.push('_');
         }
     }
 }
@@ -129,6 +142,15 @@ mod tests {
         let c = clean(&long, "x");
         assert!(c.len() <= MAX_PATH && c.chars().all(|c| c == 'ä'));
         assert_eq!(last("a/b/c.pdf"), "c.pdf");
+        // a cut that would end in `.` or `..`
+        for (seg, keep) in [("..xyz", 2), (".xyz", 1), ("..xyz", 1)] {
+            let mut s = format!("{}/{seg}", "d".repeat(10));
+            truncate(&mut s, 11 + keep);
+            assert_eq!(s, "d".repeat(10), "{seg} {keep}");
+        }
+        let mut s = "..abc".to_string();
+        truncate(&mut s, 2);
+        assert_eq!(s, "_");
         assert_eq!(last("c.pdf"), "c.pdf");
     }
 

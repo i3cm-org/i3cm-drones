@@ -38,13 +38,18 @@ pub struct Limits {
     pub max_total: u64,
     /// Bytes of one entry at most.
     pub max_entry: u64,
+    /// A ZIP that is a document (OOXML, ODF, EPUB) or a program (JAR) is
+    /// unpacked like any ZIP instead of being skipped as such (the caller's
+    /// list of work decides what is an archive).
+    #[serde(default)]
+    pub documents_as_archives: bool,
 }
 
 impl Limits {
     /// Archives (one level; the caller subtracts what the levels above used).
-    pub const ARCHIVE: Limits = Limits { max_entries: 1000, max_headers: 10_000, max_total: 1 << 30, max_entry: 512 << 20 };
+    pub const ARCHIVE: Limits = Limits { max_entries: 1000, max_headers: 10_000, max_total: 1 << 30, max_entry: 512 << 20, documents_as_archives: false };
     /// TNEF: parts of one mail attachment.
-    pub const TNEF: Limits = Limits { max_entries: 50, max_headers: 10_000, max_total: 256 << 20, max_entry: 64 << 20 };
+    pub const TNEF: Limits = Limits { max_entries: 50, max_headers: 10_000, max_total: 256 << 20, max_entry: 64 << 20, documents_as_archives: false };
 }
 
 /// The outcome of one extraction.
@@ -181,10 +186,14 @@ pub struct PackageFailure {
     /// `archive.damaged`, `archive.unsupported`, `archive.document`, or the
     /// report's own reason when it is none of these.
     pub code: String,
-    /// One line without any name from the package.
+    /// One line of fixed text and counts, without any name or other text
+    /// from the package.
     pub summary: String,
     /// The cleaned paths of the entries concerned, at most 20.
     pub entries: Vec<String>,
+    /// The report's notes (they may quote the package: names in a gzip
+    /// header, a mimetype, a reader's error): for a log, never a message.
+    pub detail: Vec<String>,
 }
 
 /// Entries named in a [`PackageFailure`] at most.
@@ -205,7 +214,7 @@ impl Report {
         let fam = self.family();
         let named = |s: EntryStatus| -> Vec<String> { self.entries.iter().filter(|e| e.status == s).map(|e| e.name.clone()).take(FAILURE_ENTRIES).collect() };
         let count = |s: EntryStatus| self.entries.iter().filter(|e| e.status == s).count();
-        let fail = |code: &str, summary: String, entries: Vec<String>| Some(PackageFailure { code: code.into(), summary, entries });
+        let fail = |code: &str, summary: String, entries: Vec<String>| Some(PackageFailure { code: code.into(), summary, entries, detail: self.notes.clone() });
         // Entries first: they say more than the reason a run settled on.
         for (s, code, what) in [
             (EntryStatus::Encrypted, "archive.encrypted", "encrypted"),
@@ -220,15 +229,14 @@ impl Report {
                 return fail(code, summary, named(s));
             }
         }
-        let note = self.notes.first().cloned().unwrap_or_default();
         match (self.outcome, self.reason.as_deref()) {
             (Outcome::Ok | Outcome::Empty, None) => None,
-            (_, Some(r)) if r == format!("{fam}.limit") => fail("archive.too_large", format!("too large for this unpacker: {note}"), vec![]),
+            (_, Some(r)) if r == format!("{fam}.limit") => fail("archive.too_large", "too large for this unpacker: a limit of the package was reached".into(), vec![]),
             (_, Some(r)) if r == format!("{fam}.encrypted") => fail("archive.encrypted", "the package is encrypted".into(), vec![]),
-            (_, Some(r)) if r == format!("{fam}.broken") => fail("archive.damaged", format!("the package is damaged: {note}"), vec![]),
-            (_, Some(r)) if r == format!("{fam}.unsupported") => fail("archive.unsupported", format!("a format this unpacker does not read: {note}"), vec![]),
-            (_, Some("archive.office" | "archive.program")) => fail("archive.document", format!("a document or program in archive form, not a package: {note}"), vec![]),
-            (_, Some(r)) => fail(r, note, vec![]),
+            (_, Some(r)) if r == format!("{fam}.broken") => fail("archive.damaged", "the package is damaged".into(), vec![]),
+            (_, Some(r)) if r == format!("{fam}.unsupported") => fail("archive.unsupported", "a format this unpacker does not read".into(), vec![]),
+            (_, Some("archive.office" | "archive.program")) => fail("archive.document", "a document or program in archive form, not a package".into(), vec![]),
+            (_, Some(r)) => fail(r, "the package could not be read".into(), vec![]),
             // Partial without a reason and without an entry to blame cannot
             // be told from the entries: as a whole.
             (o, None) => fail(&format!("{fam}.incomplete"), format!("not read completely ({o:?})"), vec![]),
@@ -378,7 +386,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("i3cm-unpack-out-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let mut o = Out::new(&d, Limits { max_entries: 3, max_headers: 10, max_total: 10, max_entry: 6 });
+        let mut o = Out::new(&d, Limits { max_entries: 3, max_headers: 10, max_total: 10, max_entry: 6, ..Limits::ARCHIVE });
         let (f, n, sha) = o.write_bytes(b"hello").unwrap();
         assert_eq!((f.as_str(), n), ("e-000001", 5));
         assert_eq!(sha, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
@@ -411,6 +419,12 @@ mod tests {
             assert_eq!(f.code, code, "{reason}");
         }
         assert!(Report::skipped("zip", "archive.limit", "n").package_failure().unwrap().summary.starts_with("too large for this unpacker"));
+        // notes go to the detail, never to the summary
+        for reason in ["archive.limit", "archive.broken", "archive.unsupported", "archive.office", "unpack.crashed"] {
+            let f = Report::skipped("zip", reason, "secret-name.txt: bad").package_failure().unwrap();
+            assert!(!f.summary.contains("secret-name"), "{reason}: {}", f.summary);
+            assert_eq!(f.detail, ["secret-name.txt: bad"]);
+        }
         let mut r = Report::new("zip");
         r.outcome = Outcome::Partial;
         assert_eq!(r.package_failure().unwrap().code, "archive.incomplete");

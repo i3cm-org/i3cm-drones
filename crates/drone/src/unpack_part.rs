@@ -10,36 +10,31 @@
 //! * the pre-check, before anything is sent to dms: the content is
 //!   downloaded into the work directory (checked against the hash) and read
 //!   whole in a child process ([`crate::container`]) within the operator's
-//!   limits per package ([`PackageLimits`]: disk, files, memory, CPU time;
-//!   one file at most the core's upload limit). Every business error of the
-//!   package (encrypted, an unknown method, a damaged entry or archive, a
-//!   format not read, over a limit: "too large for this unpacker") goes to
-//!   the kernel as `POST /v1/objects/{id}/fail {type: "dms:UnpackPending",
-//!   final: true}` (the kernel failure path of the job mode, sent once), and
-//!   nothing is stored;
-//! * parts in groups of at most 50: first a query (entries without a
-//!   ticket, with `sha256`), then uploads of the files answered
+//!   limits per package ([`PackageLimits`]). Every business error of the
+//!   package goes to the kernel as `POST /v1/objects/{id}/fail {type:
+//!   "dms:UnpackPending", final: true}` (the kernel failure path of the job
+//!   mode, sent once), and nothing is stored. The message carries fixed
+//!   texts and counts only; names and the reader's notes go to the log;
+//! * parts in groups (at most 50 files and a budget of bytes, so the
+//!   account's staging space is never filled): first a query (entries
+//!   without a ticket, with `sha256`), then uploads of the files answered
 //!   `needsUpload` only, then the parts op with their tickets
 //!   (`dms:addParts`); a part kept from an earlier attempt is never
-//!   uploaded again, so `dms.duplicate_part` is never provoked;
+//!   uploaded again. Tickets no op took are released;
 //! * the done op `dms:finishUnpack {outcome: ok | empty, tool, toolVersion,
-//!   total, md?, notes?}` (links and other non-files: notes
-//!   `link.skipped`); `partsMore` on either op repeats the same body under a
-//!   new key.
+//!   total, md?, notes?}`; `partsMore` on either op repeats the same body
+//!   under a new key.
 //!
-//! After the first call to dms only passing failures can come (a time-out,
-//! a lost connection, a lock): they go to the kernel without `final`, which
-//! counts them and offers the archive again after its waiting time. The
-//! next attempt queries first and uploads only what is missing, so no redo
-//! marker is kept on disk: dms offers the archive again as long as it
-//! carries the work type, also after a lock that ran out. `dms.too_deep`
-//! and `dms.container_chain` are final. New content (`dms.content_changed`)
-//! releases the lock without a report; `done` marks, `dms.unpack_closed` and
-//! `dms.failure_open` end the archive at once.
+//! After the first call to dms only passing failures can come; they go to
+//! the kernel without `final`, which counts them and offers the archive
+//! again after its waiting time. The next attempt queries first and uploads
+//! only what is missing, so no redo marker is kept on disk. Someone else's
+//! lock (`lock.held`) and a full staging space are not counted: the lock
+//! goes back and the archive rests.
 
 use crate::container::{Extractor, TOOL, TOOL_VERSION};
-use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Executor, Fail, FailWith, JobConfig, Keeper, Outcome, Step};
-use crate::record::{done_mark, Streak, HASH_MISMATCH, MISMATCHES};
+use crate::job::{fail, infra_or_fail, is_stop, Executor, Fail, FailWith, JobConfig, Keeper, Outcome, Step, Up, LOCK_LOST};
+use crate::record::{done_mark, Streak, MISMATCHES};
 use crate::skip::{Reason, SkipList, TICKETS};
 use crate::unpack::{existing, is_id, op_more, Capped, CONTENT_CHANGED, RESTING};
 use i3cm_core_client::{idempotency_key, Error, Granted, Reply};
@@ -57,11 +52,15 @@ use std::time::{Duration, Instant};
 pub const FILTER: &str = "@dms:unpack";
 /// The work type, the processing type of the kernel's `fail`.
 pub const PENDING: &str = "dms:UnpackPending";
-/// The core's largest upload (`upload.too_large` above): one file of a
-/// package at most.
+/// The core's largest upload (`upload.too_large` above).
 pub const UPLOAD_LIMIT: u64 = 16 << 30;
 /// Notes of `finishUnpack` at most (dms keeps 100).
 pub const MAX_NOTES: usize = 100;
+/// The rest after a full staging space (`upload.staging_full`).
+pub const STAGING_REST: u64 = 1800;
+/// The first rest after the machine's own trouble; it doubles each time in
+/// a row, up to 16 times.
+pub const MACHINE_REST: u64 = 600;
 
 /// The operator's limits for one package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +69,10 @@ pub struct PackageLimits {
     pub disk: u64,
     /// Files in one package at most.
     pub files: u64,
+    /// One file at most (below the account's staging space of the core).
+    pub max_entry: u64,
+    /// Bytes uploaded per group at most (a single larger file goes alone).
+    pub group_bytes: u64,
     /// Address space of the reading child.
     pub memory: u64,
     /// CPU time of the reading child.
@@ -78,27 +81,43 @@ pub struct PackageLimits {
 
 impl Default for PackageLimits {
     fn default() -> PackageLimits {
-        PackageLimits { disk: 50 << 30, files: 100_000, memory: 4 << 30, cpu: Duration::from_secs(3600) }
+        PackageLimits { disk: 50 << 30, files: 100_000, max_entry: 8 << 30, group_bytes: 2 << 30, memory: 4 << 30, cpu: Duration::from_secs(3600) }
     }
 }
 
 impl PackageLimits {
     /// The limits of the reading for an archive of `size` bytes: what is
-    /// left of the disk after the archive itself, one file at most the
-    /// upload limit, headers (directories, links) four per file.
+    /// left of the disk after the archive itself, one file at most
+    /// `max_entry` (and the upload limit), headers (directories, links)
+    /// four per file; documents in ZIP form are unpacked (dms's filter
+    /// decides what is an archive).
     pub fn extraction(&self, size: u64) -> Limits {
         let total = self.disk.saturating_sub(size);
-        Limits { max_entries: self.files, max_headers: self.files.saturating_mul(4).max(10_000), max_total: total, max_entry: UPLOAD_LIMIT.min(total) }
+        Limits {
+            max_entries: self.files,
+            max_headers: self.files.saturating_mul(4).max(10_000),
+            max_total: total,
+            max_entry: self.max_entry.min(UPLOAD_LIMIT).min(total),
+            documents_as_archives: true,
+        }
     }
 
     /// The reading child with these limits.
     pub fn extractor(&self) -> Extractor {
-        Extractor::Child { cpu: self.cpu, memory: self.memory }
+        Extractor::Child { cpu: self.cpu, memory: self.memory, precise: true }
     }
 
-    /// One line for the start.
+    /// One line for the start, and for a message about a limit.
     pub fn line(&self) -> String {
-        format!("disk {} MiB, {} files, memory {} MiB, CPU {} s per package", self.disk >> 20, self.files, self.memory >> 20, self.cpu.as_secs())
+        format!(
+            "disk {} MiB, {} files, one file {} MiB, memory {} MiB, CPU {} s per package; groups up to {} MiB",
+            self.disk >> 20,
+            self.files,
+            self.max_entry >> 20,
+            self.memory >> 20,
+            self.cpu.as_secs(),
+            self.group_bytes >> 20
+        )
     }
 }
 
@@ -188,18 +207,34 @@ impl Executor for Unpacker {
 
 /// How the work on an archive ended before (or instead of) a success.
 enum End {
-    /// Nothing more to do (gone, closed, a failure open): the outcome, and
-    /// the rest on the skip list, if any.
+    /// Nothing more to do (gone, closed, a failure open): the outcome, a
+    /// log line, and the rest on the skip list, if any.
     Settled(Outcome, String, Option<Reason>),
+    /// Not counted: the lock goes back, nothing is reported, the archive
+    /// rests this long (someone else's lock, a full staging space).
+    Rest(Reason, u64, String),
     /// The package cannot be unpacked: a final failure to the kernel.
     Package(Fail),
+    /// A failure without `final` to the kernel, before or after a call to
+    /// dms (another hash downloaded, a refused read, the child killed).
+    Passing(Fail),
     /// Trouble: before the first call to dms the lock goes back; after it,
     /// a failure without `final` to the kernel. A stop stops the drone.
     Step(Step),
+    /// The machine's own trouble before any call to dms: the lock goes
+    /// back, the archive rests longer each time.
+    Machine(String),
+    /// A refusal that holds for every archive after parts were sent
+    /// (`dms.bad_params`, …): a failure without `final` for this one, then
+    /// the drone stops.
+    Halt(String, String),
+    /// The drone's lock is gone (expired, refused on a refresh): nothing
+    /// is reported, the kernel counted the expiry.
+    Lost(String),
+    /// The drone stops between groups: the lock goes back.
+    Interrupted,
     /// New content: the lock goes back, nothing is reported.
     ContentChanged(String),
-    /// The download did not match the hash; its size.
-    Mismatch(u64),
 }
 
 impl From<Step> for End {
@@ -211,20 +246,23 @@ impl From<Step> for End {
 /// `dms.content_changed` in a row per archive; the third lists it.
 static CONTENT_CHANGES: std::sync::LazyLock<Streak> = std::sync::LazyLock::new(Default::default);
 
+/// The machine's trouble in a row per archive: the rest grows.
+static MACHINE: std::sync::LazyLock<Streak> = std::sync::LazyLock::new(Default::default);
+
 /// The archive as read under the lock.
 struct Archive {
     id: String,
     /// `sha256:<hex>` of the work type's content.
     hash: String,
-    size: u64,
 }
 
-/// A read refused: the archive is left alone for a while, never reported.
-fn read_refused(e: Error, what: &str) -> End {
+/// A read of the archive or its content refused: gone (404 of the
+/// archive) is settled; any other refusal is a failure without `final`.
+fn read_refused(e: Error, what: &str, gone_ok: bool) -> End {
     match e {
-        Error::Refused { status: 404, .. } => End::Settled(Outcome::Skipped(format!("{what} gone or not readable")), String::new(), Some(Reason::Gone)),
+        Error::Refused { status: 404, .. } if gone_ok => End::Settled(Outcome::Skipped(format!("{what} gone or not readable")), String::new(), Some(Reason::Gone)),
         e => match infra_or_fail(e, what) {
-            Step::Fail(f) => End::Settled(Outcome::Skipped(format!("{what}: {}", f.error_id)), String::new(), Some(Reason::Unreadable)),
+            Step::Fail(f) => End::Passing(Fail { hint: Some(format!("{}: {}", f.error_id, f.description)), ..fail("unpack.read_refused", format!("reading the {what} was refused ({})", f.error_id)) }),
             s => End::Step(s),
         },
     }
@@ -239,31 +277,32 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Reads the archive: its work type, its content's hash and size.
-fn read(client: &Client, id: &str) -> Result<Archive, End> {
-    let o = client.get(&format!("/v1/objects/{id}")).map_err(|e| read_refused(e, "archive"))?.body;
-    let Some(want) = pending_sha(&o) else {
-        // Unpacked meanwhile, or a filter that lags behind.
-        return Err(End::Settled(Outcome::Done, format!("no {PENDING}: not up for unpacking"), Some(Reason::Closed)));
-    };
-    let Some(have) = o["content"]["sha256"].as_str().filter(|h| is_hex64(h)) else {
-        return Err(End::Settled(Outcome::Skipped("no content".into()), "the archive has no content".into(), Some(Reason::Gone)));
-    };
-    if !is_hex64(want) {
-        return Err(End::Settled(Outcome::Skipped(format!("{PENDING} names no valid hash")), String::new(), Some(Reason::Unreadable)));
+/// A final failure of the package: fixed text and counts in the message,
+/// names and notes in the log (the hint).
+fn package(code: &str, summary: impl Into<String>, entries: &[String], detail: &[String]) -> End {
+    let mut hint = Vec::new();
+    if !entries.is_empty() {
+        hint.push(format!("entries: {}", entries.join(", ")));
     }
-    if !want.eq_ignore_ascii_case(have) {
-        // The work type is not yet on the new content.
-        return Err(End::ContentChanged(format!("{CONTENT_CHANGED}: {PENDING} names other content than the archive has")));
+    if !detail.is_empty() {
+        hint.push(format!("notes: {}", detail.join("; ")));
     }
-    Ok(Archive { id: id.into(), hash: format!("sha256:{}", want.to_ascii_lowercase()), size: o["content"]["size"].as_u64().unwrap_or(0) })
+    let hint = (!hint.is_empty()).then(|| hint.join("; "));
+    End::Package(Fail { error_id: code.into(), description: summary.into(), hint, retry: false, refusal_final: Some(true) })
 }
 
-/// A failure of the package, final: the message without names from it,
-/// the names in the log (the hint).
-fn package(code: &str, summary: impl Into<String>, entries: &[String]) -> End {
-    let hint = (!entries.is_empty()).then(|| format!("entries: {}", entries.join(", ")));
-    End::Package(Fail { error_id: code.into(), description: summary.into(), hint, retry: false, refusal_final: Some(true) })
+/// Seconds until `params.expires` (RFC 3339) of a `lock.held`, between a
+/// minute and an hour; ten minutes without one.
+fn until_expires(params: &Value) -> u64 {
+    let at = params["expires"].as_str().or(params["expiresAt"].as_str()).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+    match at {
+        Some(t) => (t.timestamp() - unix_now()).clamp(60, 3600) as u64,
+        None => crate::skip::REST,
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// How an answer of the parts or the done op ends the work, if it does.
@@ -282,9 +321,19 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         CONTENT_CHANGED => End::ContentChanged(format!("{CONTENT_CHANGED}: {op}")),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
         "dms.not_an_archive" => End::Settled(Outcome::Skipped(eid.clone()), format!("{op}: {eid}"), Some(Reason::Unreadable)),
-        "dms.too_deep" => package(&eid, "the archive lies deeper than the kernel nests parts", &[]),
-        "dms.container_chain" => package(&eid, "the chain of archives above runs in a circle or is too deep", &[]),
-        "dms.bad_params" | "dms.unpack_outcome" | "dms.unpack_payload" | "dms.md_inline_image" => End::Step(Step::Stop(format!("{op}: {eid}: {}", redact(&e.to_string())))),
+        "dms.too_deep" => package(&eid, "the archive lies deeper than the kernel nests parts", &[], &[]),
+        "dms.container_chain" => package(&eid, "the chain of archives above runs in a circle or is too deep", &[], &[]),
+        // Someone else holds a whole above (an outer archive being written):
+        // not counted, the archive waits until that lock expires.
+        "lock.held" => {
+            let params = match &e {
+                Error::Refused { params, .. } => params.clone(),
+                _ => Value::Null,
+            };
+            End::Rest(Reason::LockHeld, until_expires(&params), format!("{op}: lock.held"))
+        }
+        l if LOCK_LOST.contains(&l) => End::Lost(format!("{op}: {eid}")),
+        "dms.bad_params" | "dms.unpack_outcome" | "dms.unpack_payload" | "dms.md_inline_image" => End::Halt(eid.clone(), format!("{op}: {eid}: {}", redact(&e.to_string()))),
         _ if i3cm_core_client::is_denied(&e) && !matches!(e, Error::Infra(_)) => End::Step(Step::Stop(format!("{op} refused ({eid}): the account lacks write on {PENDING} or derive on the archive (profile dms:unpacker)"))),
         _ if is_stop(&e) => End::Step(Step::Stop(format!("{op}: {}", redact(&e.to_string())))),
         _ if i3cm_core_client::is_ticket_invalid(&e) => {
@@ -302,10 +351,15 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
 /// Where the work on an archive stands.
 struct Job<'a> {
     grant: &'a Granted,
+    keeper: &'a Keeper,
+    stop: &'a AtomicBool,
     hash: String,
     /// A call that may write went to dms: from then on, trouble is reported
     /// to the kernel without `final`.
     sent: bool,
+    /// Notes for the done op: parts dms keeps with other bytes than read
+    /// (`dms.duplicate_part`).
+    kept_other: Vec<Value>,
 }
 
 impl Job<'_> {
@@ -318,6 +372,18 @@ impl Job<'_> {
     fn body(&self, parts: Vec<Value>) -> Value {
         json!({"id": self.grant.object, "contentHash": self.hash, "tool": TOOL, "toolVersion": TOOL_VERSION, "parts": parts})
     }
+
+    /// Before a call to dms: the lock must still be held, the drone not
+    /// stopping.
+    fn go_on(&self) -> Result<(), End> {
+        if self.keeper.lost() {
+            return Err(End::Lost("the lock was lost on a refresh".into()));
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(End::Interrupted);
+        }
+        Ok(())
+    }
 }
 
 /// The parameters of a `dms.duplicate_part` refusal, if it is one.
@@ -328,15 +394,89 @@ fn duplicate(res: &Result<Reply, Error>) -> Option<Value> {
     }
 }
 
-/// The paths `dms.duplicate_part` names, with their ids into `ids`; an
-/// error when it names none of `paths` (not a state to repeat).
-fn duplicates(params: &Value, ids: &mut BTreeMap<String, String>, paths: &[&str], op: &str) -> Result<std::collections::BTreeSet<String>, End> {
+/// The paths `dms.duplicate_part` names (dms refused the whole call): their
+/// ids into `ids` and a note each for the done op; an error when it names
+/// none of `paths` (not a state to repeat).
+fn duplicates(job: &mut Job, params: &Value, ids: &mut BTreeMap<String, String>, paths: &[&str], op: &str) -> Result<std::collections::BTreeSet<String>, End> {
     let known = existing(params, ids);
     if !paths.iter().any(|p| known.contains(*p)) {
         return Err(End::Step(Step::Fail(fail("dms.duplicate_part", format!("{op} names duplicates outside this group")))));
     }
-    eprintln!("unpack: WARNING: {op} answered dms.duplicate_part for {} paths; they are taken as stored", known.len());
+    for p in paths.iter().filter(|p| known.contains(**p)) {
+        eprintln!("unpack: WARNING: {}: {op}: dms keeps a part with other bytes at {p}; noted as part.kept_other_bytes", job.grant.object);
+        job.kept_other.push(json!({"code": "part.kept_other_bytes", "path": p, "id": ids.get(*p)}));
+    }
     Ok(known)
+}
+
+/// Gives tickets no op took back to the core, so they stop counting
+/// against the account's staging space.
+fn release_tickets<'u>(client: &Client, why: &str, ups: impl Iterator<Item = &'u Up>) {
+    let (mut n, mut bytes, mut failed) = (0u64, 0u64, 0u64);
+    for u in ups {
+        match client.release_ticket(u.ticket.as_str()) {
+            Ok(_) => {
+                n += 1;
+                bytes += u.size;
+            }
+            Err(_) => {
+                failed += 1;
+                i3cm_tickets::forgotten("unpack", why, u.size);
+            }
+        }
+    }
+    if n > 0 || failed > 0 {
+        eprintln!("unpack: {n} tickets ({bytes} bytes) released ({why}){}", if failed > 0 { format!(", {failed} not released (they expire)") } else { String::new() });
+    }
+}
+
+/// Uploads the files of `which`; on an error the tickets got so far are
+/// released. A file the core refuses as too large is a final failure; a
+/// full staging space is not counted (the archive rests).
+fn upload(client: &Client, r: &Report, dir: &Path, which: &[usize]) -> Result<Vec<(usize, Up)>, End> {
+    let mut done: Vec<(usize, Up)> = Vec::new();
+    for &i in which {
+        let e = &r.entries[i];
+        let (Some(f), Some(sha)) = (e.file.as_deref(), e.sha256.as_deref()) else { continue };
+        match client.upload(&dir.join(f), sha, Some(&e.media_type), Some(&crate::job::upload_name(&e.name)), None, &mut |_| {}) {
+            Ok(u) => done.push((i, u.into())),
+            Err(err) => {
+                if let Error::Infra(m) = &err {
+                    i3cm_tickets::interrupted("unpack", m, e.size);
+                }
+                release_tickets(client, "another upload of the group failed", done.iter().map(|(_, u)| u));
+                if i3cm_core_client::is_lasting(&err) {
+                    return Err(End::Rest(Reason::Unavailable, STAGING_REST, format!("upload: the account's staging space is full ({})", if err.to_string().contains("ticket.too_many") { "ticket.too_many" } else { "upload.staging_full" })));
+                }
+                if err.error_id() == "upload.too_large" {
+                    return Err(package("archive.too_large", "too large for this unpacker: a file is larger than the core takes", std::slice::from_ref(&e.name), &[]));
+                }
+                return Err(infra_or_fail(err, "upload").into());
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// The groups: at most `batch` files and `budget` bytes each (a larger
+/// file goes alone), in the report's order.
+fn groups(r: &Report, files: &[usize], batch: usize, budget: u64) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut bytes = 0u64;
+    for &i in files {
+        let size = r.entries[i].size;
+        if !cur.is_empty() && (cur.len() >= batch.clamp(1, 50) || bytes.saturating_add(size) > budget) {
+            out.push(std::mem::take(&mut cur));
+            bytes = 0;
+        }
+        cur.push(i);
+        bytes = bytes.saturating_add(size);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// One group: the query, the uploads of what is missing, the parts op.
@@ -347,11 +487,12 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
     let lock = job.grant.lock.clone();
     // The query: which of these files does the archive have already?
     let mut asking: Vec<usize> = group.to_vec();
-    let mut upload: Vec<usize> = Vec::new();
+    let mut to_upload: Vec<usize> = Vec::new();
     for round in 0..3 {
         if asking.is_empty() {
             break;
         }
+        job.go_on()?;
         let parts = asking.iter().map(|&i| {
             let e = &r.entries[i];
             json!({"path": e.name, "sha256": e.sha256.as_deref().unwrap_or("").to_ascii_lowercase(), "size": e.size, "mediaType": e.media_type})
@@ -360,10 +501,8 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
         job.sent = true;
         let res = op_more(client, &cfg.parts_op, &body, &job.key(&["ask", &n.to_string(), &round.to_string()]), &lock, false, &id);
         if let Some(params) = duplicate(&res) {
-            // only with a state of dms this drone did not leave: as for an
-            // upload, the named parts count
             let names: Vec<&str> = asking.iter().map(|&i| r.entries[i].name.as_str()).collect();
-            let known = duplicates(&params, ids, &names, &cfg.parts_op)?;
+            let known = duplicates(job, &params, ids, &names, &cfg.parts_op)?;
             asking.retain(|&i| !known.contains(&r.entries[i].name));
             continue;
         }
@@ -377,22 +516,26 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
             }
         }
         // needsUpload, and (defensively) any file the answer left out
-        upload.extend(asking.iter().filter(|&&i| !there.contains(&r.entries[i].name)));
+        to_upload.extend(asking.iter().filter(|&&i| !there.contains(&r.entries[i].name)));
         if !there.is_empty() {
-            eprintln!("unpack: {id}: group {n}: {} parts there already, {} to upload", there.len(), upload.len());
+            eprintln!("unpack: {id}: group {n}: {} parts there already, {} to upload", there.len(), to_upload.len());
         }
         asking.clear();
     }
     if !asking.is_empty() {
         return Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))).into());
     }
-    if upload.is_empty() {
+    if to_upload.is_empty() {
         return Ok(());
     }
-    let mut ups = crate::job::upload_entries(client, "unpack", r, out, &upload)?;
+    let mut ups = upload(client, r, out, &to_upload)?;
     for round in 0..3 {
         if ups.is_empty() {
             return Ok(());
+        }
+        if let Err(e) = job.go_on() {
+            release_tickets(client, "the work stopped before the parts op", ups.iter().map(|(_, u)| u));
+            return Err(e);
         }
         let parts = ups.iter().map(|(i, u)| {
             let e = &r.entries[*i];
@@ -400,19 +543,20 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
         });
         let body = job.body(parts.collect());
         let res = op_more(client, &cfg.parts_op, &body, &job.key(&["parts", &n.to_string(), &round.to_string()]), &lock, false, &id);
-        // A refusal took no ticket (a busy answer neither).
+        // A refusal took no ticket (a busy answer neither, nor a `done`).
         let refused = matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") || matches!(&res, Err(e) if crate::unpack::not_run(e)) || done_mark(&res).is_some();
         if let Some(params) = duplicate(&res) {
+            // dms refused the whole call: the named paths are left out, the rest goes again
             let names: Vec<&str> = ups.iter().map(|(i, _)| r.entries[*i].name.as_str()).collect();
-            let known = match duplicates(&params, ids, &names, &cfg.parts_op) {
+            let known = match duplicates(job, &params, ids, &names, &cfg.parts_op) {
                 Ok(k) => k,
                 Err(e) => {
-                    drop_uploads("unpack", "dms.duplicate_part outside the group", ups.iter().map(|(_, u)| u.size));
+                    release_tickets(client, "dms.duplicate_part outside the group", ups.iter().map(|(_, u)| u));
                     return Err(e);
                 }
             };
             let (dup, rest): (Vec<_>, Vec<_>) = ups.into_iter().partition(|(i, _)| known.contains(&r.entries[*i].name));
-            drop_uploads("unpack", "dms.duplicate_part", dup.iter().map(|(_, u)| u.size));
+            release_tickets(client, "dms.duplicate_part", dup.iter().map(|(_, u)| u));
             ups = rest;
             continue;
         }
@@ -427,7 +571,7 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
                         }
                     }
                 }
-                drop_uploads("unpack", &format!("{} kept the part of earlier content", cfg.parts_op), ups.iter().filter(|(i, _)| kept.contains(&r.entries[*i].name)).map(|(_, u)| u.size));
+                release_tickets(client, "the parts op kept the part of earlier content", ups.iter().filter(|(i, _)| kept.contains(&r.entries[*i].name)).map(|(_, u)| u));
                 if let Some(n) = reply.body["replaced"].as_u64().filter(|n| *n > 0) {
                     eprintln!("unpack: {id}: {n} parts of earlier content replaced");
                 }
@@ -435,22 +579,27 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
             }
             Err(e) => {
                 if refused {
-                    drop_uploads("unpack", &format!("{} refused", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
+                    release_tickets(client, "the parts op refused", ups.iter().map(|(_, u)| u));
                 }
                 return Err(e);
             }
         }
     }
-    drop_uploads("unpack", "repeated duplicates", ups.iter().map(|(_, u)| u.size));
+    release_tickets(client, "repeated duplicates", ups.iter().map(|(_, u)| u));
     Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))).into())
 }
 
-/// The notes of the done op: links and other non-files left out.
-fn notes(r: &Report) -> Vec<Value> {
+/// The notes of the done op: parts kept with other bytes, then links and
+/// other non-files left out (more than fit: one note with their count).
+fn notes(job: &Job, r: &Report) -> Vec<Value> {
+    let mut v: Vec<Value> = job.kept_other.iter().take(MAX_NOTES - 1).cloned().collect();
     let left: Vec<&str> = r.entries.iter().filter(|e| e.status == EntryStatus::NotAFile).map(|e| e.name.as_str()).collect();
-    let mut v: Vec<Value> = left.iter().take(MAX_NOTES - 1).map(|p| json!({"code": "link.skipped", "path": p})).collect();
-    if left.len() > MAX_NOTES - 1 {
-        v.push(json!({"code": "link.skipped.more", "path": format!("{} more", left.len() - (MAX_NOTES - 1))}));
+    let room = MAX_NOTES - v.len();
+    if left.len() <= room {
+        v.extend(left.iter().map(|p| json!({"code": "link.skipped", "path": p})));
+    } else {
+        v.extend(left.iter().take(room - 1).map(|p| json!({"code": "link.skipped", "path": p})));
+        v.push(json!({"code": "link.skipped.more", "count": left.len() - (room - 1)}));
     }
     v
 }
@@ -459,7 +608,7 @@ fn notes(r: &Report) -> Vec<Value> {
 fn done_body(job: &Job, r: &Report, ids: &BTreeMap<String, String>, files: usize) -> Value {
     let outcome = if files == 0 { "empty" } else { "ok" };
     let mut b = json!({"id": job.grant.object, "contentHash": job.hash, "outcome": outcome, "tool": TOOL, "toolVersion": TOOL_VERSION, "total": r.entries.len()});
-    let n = notes(r);
+    let n = notes(job, r);
     if !n.is_empty() {
         b["notes"] = Value::Array(n);
     }
@@ -470,84 +619,136 @@ fn done_body(job: &Job, r: &Report, ids: &BTreeMap<String, String>, files: usize
 }
 
 /// The pre-check: the archive downloaded and read whole within the limits.
-/// Gives the report and the directory of its files, or why the package is
-/// not to be stored at all.
+/// Gives the report, or why the package is not to be stored at all.
 fn precheck(client: &Client, cfg: &PartConfig, a: &Archive, dir: &Path) -> Result<Report, End> {
     let lim = &cfg.limits;
-    if a.size > lim.disk {
-        return Err(package("archive.too_large", format!("too large for this unpacker: the archive has {} bytes, the limit is {} bytes", a.size, lim.disk), &[]));
-    }
     let out = dir.join("out");
-    std::fs::create_dir_all(&out).map_err(|e| Step::Infra(format!("work dir: {e}")))?;
+    std::fs::create_dir_all(&out).map_err(|e| End::Machine(format!("work dir: {e}")))?;
     let input = dir.join("archive");
-    {
-        let f = std::fs::File::create(&input).map_err(|e| Step::Infra(format!("work file: {e}")))?;
+    let size = {
+        let f = std::fs::File::create(&input).map_err(|e| End::Machine(format!("work file: {e}")))?;
         let mut w = Capped { inner: f, left: lim.disk, over: false, hash: <sha2::Sha256 as sha2::Digest>::new(), size: 0 };
         let res = client.download(&a.id, &mut w);
         if w.over {
-            return Err(package("archive.too_large", format!("too large for this unpacker: the archive is larger than {} bytes", lim.disk), &[]));
+            return Err(package("archive.too_large", format!("too large for this unpacker: the archive is larger than the disk limit of {} MiB", lim.disk >> 20), &[], &[]));
         }
-        res.map_err(|e| read_refused(e, "content"))?;
+        res.map_err(|e| read_refused(e, "content", false))?;
         let got = format!("sha256:{}", i3cm_unpack::hex(&sha2::Digest::finalize(w.hash)));
         if a.hash != got {
-            return Err(End::Mismatch(w.size));
+            // nothing stored yet: counted, the archive comes again
+            return Err(End::Passing(Fail { hint: Some(format!("{} bytes downloaded", w.size)), ..fail("archive.hash_mismatch", "the content downloaded has another hash than the work names") }));
         }
-    }
-    let r = cfg.extractor.run(Kind::Archive, &input, &out, lim.extraction(a.size));
+        w.size
+    };
+    let r = cfg.extractor.run(Kind::Archive, &input, &out, lim.extraction(size));
     let _ = std::fs::remove_file(&input);
-    // The machine's trouble, not the package's: the lock goes back.
-    if matches!(r.reason.as_deref(), Some("unpack.start" | "unpack.read" | "unpack.write")) {
-        return Err(Step::Infra(crate::container::note(&r)).into());
+    let detail = || {
+        let mut d = r.notes.clone();
+        d.truncate(20);
+        d
+    };
+    match r.reason.as_deref() {
+        // The machine's trouble, not the package's: the lock goes back.
+        Some("unpack.start" | "unpack.read" | "unpack.write") => return Err(End::Machine(crate::container::note(&r))),
+        // Killed from outside, or past its wall time: not the package's for sure.
+        Some(code @ ("unpack.killed" | "unpack.timeout")) => {
+            let what = if code == "unpack.killed" { "the reading was killed (signal 9)" } else { "the reading ran past its wall time" };
+            return Err(End::Passing(Fail { hint: Some(detail().join("; ")), ..fail(code, what) }));
+        }
+        _ => {}
     }
     if let Some(pf) = r.package_failure() {
-        // A crash under the limits is the package's: it cannot be read here.
-        return Err(package(&pf.code, pf.summary, &pf.entries));
+        let summary = match pf.code.as_str() {
+            "archive.too_large" if pf.detail.iter().any(|n| n.contains("of memory")) => format!("too large for this unpacker: the reading needs more than {} MiB of memory", lim.memory >> 20),
+            "archive.too_large" if pf.detail.iter().any(|n| n.contains("CPU time")) => format!("too large for this unpacker: the reading needs more than {} s of CPU time", lim.cpu.as_secs()),
+            "archive.too_large" => format!("{} ({})", pf.summary, lim.line()),
+            "unpack.crashed" => "the reading ended abnormally (a parser fault)".to_string(),
+            _ => pf.summary.clone(),
+        };
+        return Err(package(&pf.code, summary, &pf.entries, &pf.detail));
     }
     Ok(r)
 }
 
 /// Works on one locked archive.
 fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Result<Reply, End> {
-    let a = read(client, &job.grant.object)?;
-    job.hash = a.hash.clone();
+    let id = job.grant.object.clone();
+    let o = client.get(&format!("/v1/objects/{id}")).map_err(|e| read_refused(e, "archive", true))?.body;
+    let Some(want) = pending_sha(&o).map(String::from) else {
+        // Unpacked meanwhile, or a filter that lags behind.
+        return Err(End::Settled(Outcome::Done, format!("no {PENDING}: not up for unpacking"), Some(Reason::Closed)));
+    };
+    if !is_hex64(&want) {
+        return Err(End::Passing(fail("unpack.bad_work", format!("{PENDING} names no valid hash"))));
+    }
+    job.hash = format!("sha256:{}", want.to_ascii_lowercase());
+    let Some(have) = o["content"]["sha256"].as_str().filter(|h| is_hex64(h)) else {
+        // The work type without content: one finish, dms answers
+        // `done: "no_content"` and detaches the work type itself.
+        job.go_on()?;
+        job.sent = true;
+        let body = json!({"id": id, "contentHash": job.hash, "outcome": "empty", "tool": TOOL, "toolVersion": TOOL_VERSION});
+        let lock = job.grant.lock.clone();
+        let res = op_more(client, &cfg.done_op, &body, &job.key(&["no-content"]), &lock, false, &id);
+        return match refusal(&id, &cfg.done_op, res) {
+            Ok(_) => Err(End::Settled(Outcome::Done, format!("{}: no content, closed", cfg.done_op), Some(Reason::Gone))),
+            Err(e) => Err(e),
+        };
+    };
+    if !want.eq_ignore_ascii_case(have) {
+        // The work type is not yet on the new content.
+        return Err(End::ContentChanged(format!("{CONTENT_CHANGED}: {PENDING} names other content than the archive has")));
+    }
+    let a = Archive { id: id.clone(), hash: job.hash.clone() };
     let r = precheck(client, cfg, &a, dir)?;
     let out = dir.join("out");
     let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
     let mut ids = BTreeMap::new();
-    for (n, group) in files.chunks(cfg.batch.clamp(1, 50)).enumerate() {
+    for (n, group) in groups(&r, &files, cfg.batch, cfg.limits.group_bytes).iter().enumerate() {
         send_group(client, cfg, job, &r, &out, group, n, &mut ids)?;
-        eprintln!("unpack: {} parts {}/{}", a.id, ids.len(), files.len());
+        eprintln!("unpack: {id} parts {}/{}", ids.len(), files.len());
         for &i in group {
             if let Some(f) = &r.entries[i].file {
                 let _ = std::fs::remove_file(out.join(f));
             }
         }
     }
-    if ids.len() < files.len() {
-        // Every file answered with a part, or the attempt is not through.
-        return Err(Step::Infra(format!("{} of {} files have no part after the parts op", files.len() - ids.len(), files.len())).into());
+    // Every file has a part, or the attempt is not through.
+    let missing = files.iter().filter(|&&i| !ids.contains_key(&r.entries[i].name)).count();
+    if missing > 0 {
+        return Err(Step::Infra(format!("{missing} of {} files have no part after the parts op", files.len())).into());
     }
+    job.go_on()?;
     let mut body = done_body(job, &r, &ids, files.len());
     let lock = job.grant.lock.clone();
     job.sent = true;
-    let res = op_more(client, &cfg.done_op, &body, &job.key(&["finish", "1"]), &lock, true, &a.id);
-    match refusal(&a.id, &cfg.done_op, res) {
+    let res = op_more(client, &cfg.done_op, &body, &job.key(&["finish", "1"]), &lock, true, &id);
+    match refusal(&id, &cfg.done_op, res) {
         // The table of contents refused: once more without it.
-        Err(End::Step(Step::Stop(m))) if body.get("md").is_some() && m.contains("dms.unpack_payload") => {
-            eprintln!("unpack: {}: {} refused with the table of contents ({}); once more without it", a.id, cfg.done_op, redact(&m));
+        Err(End::Halt(code, m)) if body.get("md").is_some() && code == "dms.unpack_payload" => {
+            eprintln!("unpack: {id}: {} refused with the table of contents ({}); once more without it", cfg.done_op, redact(&m));
             if let Some(o) = body.as_object_mut() {
                 o.remove("md");
             }
-            let res = op_more(client, &cfg.done_op, &body, &job.key(&["finish", "2"]), &lock, true, &a.id);
-            refusal(&a.id, &cfg.done_op, res)
+            let res = op_more(client, &cfg.done_op, &body, &job.key(&["finish", "2"]), &lock, true, &id);
+            refusal(&id, &cfg.done_op, res)
         }
         r => r,
     }
 }
 
+/// Clears what earlier runs left in the work directory.
+pub fn clear_work(work: &Path) {
+    for f in std::fs::read_dir(work).into_iter().flatten().flatten() {
+        if f.file_name().to_str().is_some_and(|n| n.starts_with("unpack-")) && f.path().is_dir() {
+            let _ = std::fs::remove_dir_all(f.path());
+        }
+    }
+}
+
 /// Works on one locked archive (`grant.object`): unpacks it, or reports the
 /// failure to the kernel. Every way out releases the lock.
-pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted) -> Outcome {
+pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, stop: &AtomicBool) -> Outcome {
     let id = grant.object.as_str();
     let release = || {
         if let Err(e) = client.release_lock(&grant.lock) {
@@ -558,19 +759,23 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted) 
         release();
         return Outcome::Infra(format!("not an object id: {:?}", id.chars().take(80).collect::<String>()));
     }
-    let _keeper = Keeper::start(client.clone(), grant.lock.clone(), cfg.ttl);
+    let keeper = Keeper::start(client.clone(), grant.lock.clone(), cfg.ttl);
     let dir = work.join(format!("unpack-{id}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut job = Job { grant, hash: String::new(), sent: false };
+    let mut job = Job { grant, keeper: &keeper, stop, hash: String::new(), sent: false, kept_other: Vec::new() };
     let r = attempt(client, cfg, &mut job, &dir);
+    let sent = job.sent;
+    drop(job);
+    drop(keeper);
     let _ = std::fs::remove_dir_all(&dir);
-    if !matches!(r, Err(End::Mismatch(_))) {
-        HASH_MISMATCH.clear(id);
-    }
     if !matches!(r, Err(End::ContentChanged(_))) {
         CONTENT_CHANGES.clear(id);
     }
+    if !matches!(r, Err(End::Machine(_))) {
+        MACHINE.clear(id);
+    }
     let kernel = |f: &Fail, fin: bool| crate::job::report_to_kernel(client, &cfg.fail, &Unpacker, grant, f, fin);
+    let passing = |f: Fail| kernel(&Fail { retry: true, refusal_final: Some(false), ..f }, false);
     match r {
         Ok(reply) => {
             // op_more released the lock after the last answer.
@@ -589,9 +794,42 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted) 
             }
             o
         }
+        Err(End::Rest(reason, secs, why)) => {
+            release();
+            cfg.skip.add_for(id, reason, secs);
+            eprintln!("unpack: {id}: {why}; not counted, it rests {secs} s");
+            Outcome::Infra(format!("{RESTING}{why}"))
+        }
         Err(End::Package(f)) => {
             eprintln!("unpack: {id}: not unpacked: {}: {}", f.error_id, redact(&f.description));
             kernel(&f, true)
+        }
+        Err(End::Passing(f)) => passing(f),
+        Err(End::Machine(m)) => {
+            release();
+            let n = MACHINE.bump(id);
+            let secs = MACHINE_REST << (n.saturating_sub(1).min(4));
+            cfg.skip.add_for(id, Reason::Unavailable, secs);
+            eprintln!("unpack: {id}: the machine's trouble ({}), {n} in a row; it rests {secs} s", redact(&m));
+            Outcome::Infra(format!("{RESTING}{m}"))
+        }
+        Err(End::Halt(code, m)) => {
+            if sent {
+                // counted for this archive, so it ends after the last attempt
+                let _ = passing(fail(&code, "refused by dms; the drone stops"));
+            } else {
+                release();
+            }
+            Outcome::Stop(m)
+        }
+        Err(End::Lost(m)) => {
+            release();
+            eprintln!("unpack: {id}: {m}; nothing reported (the kernel counts an expired lock)");
+            Outcome::Infra(m)
+        }
+        Err(End::Interrupted) => {
+            release();
+            Outcome::Infra("stopping between groups; the lock went back".into())
         }
         Err(End::ContentChanged(m)) => {
             release();
@@ -602,25 +840,14 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted) 
             }
             Outcome::Infra(m)
         }
-        Err(End::Mismatch(size)) => {
-            release();
-            let n = HASH_MISMATCH.bump(id);
-            let line = format!("archive {id} downloaded with another hash than read ({size} bytes; {n} in a row)");
-            eprintln!("unpack: {line}");
-            if n >= MISMATCHES {
-                HASH_MISMATCH.clear(id);
-                cfg.skip.add(id, Reason::HashDiffers);
-            }
-            Outcome::Infra(line)
-        }
         Err(End::Step(Step::Stop(m))) => {
             release();
             Outcome::Stop(m)
         }
         // Passing trouble after a call to dms: the kernel counts the
         // attempt and offers the archive again after its waiting time.
-        Err(End::Step(Step::Infra(m))) if job.sent => kernel(&Fail { error_id: "unpack.interrupted".into(), description: redact(&m), hint: None, retry: true, refusal_final: Some(false) }, false),
-        Err(End::Step(Step::Fail(f))) if job.sent => kernel(&Fail { retry: true, refusal_final: Some(false), ..f }, false),
+        Err(End::Step(Step::Infra(m))) if sent => passing(Fail { hint: Some(redact(&m)), ..fail("unpack.interrupted", "the work was interrupted after parts were sent") }),
+        Err(End::Step(Step::Fail(f))) if sent => passing(Fail { hint: Some(redact(&f.description)), description: "refused after parts were sent".into(), ..f }),
         Err(End::Step(Step::Infra(m))) => {
             release();
             Outcome::Infra(m)
@@ -638,6 +865,8 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
     let (mut done, mut failed, mut infra) = (0, 0, 0);
     let denials = i3cm_core_client::Denials::default();
     let mut cursor: Option<String> = None;
+    // What an earlier run left (a crash, a kill) takes no disk from this one.
+    clear_work(work);
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         // Paused by the drone's configuration (while dms:upgradeStock runs):
         // no lock, no wait for events.
@@ -678,7 +907,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             continue;
         };
         let t = Instant::now();
-        match run_one(client, cfg, work, &job) {
+        match run_one(client, cfg, work, &job, stop) {
             Outcome::Done => {
                 done += 1;
                 denials.ok();
@@ -784,8 +1013,20 @@ mod tests {
         json!({"attempts": 1, "retries": 3, "failed": failed, "counted": true}).to_string()
     }
 
+    fn go(c: &Client, cfg: &PartConfig, work: &Path) -> Outcome {
+        run_one(c, cfg, work, &grant(), &AtomicBool::new(false))
+    }
+
     fn grant() -> Granted {
         Granted { object: "arc".into(), lock: "lk".into(), expires_at: String::new() }
+    }
+
+    /// The kernel's message carries fixed texts and counts only.
+    fn no_names(k: &Value) {
+        let msg = k["message"].as_str().unwrap();
+        for n in [".txt", "secret", ".zip", "mimetype", "Content_Types"] {
+            assert!(!msg.contains(n), "{n} in {msg}");
+        }
     }
 
     fn json_bodies(m: &Mock, route: &str) -> Vec<Value> {
@@ -819,7 +1060,7 @@ mod tests {
         let (m, c, cfg, work) = setup(&z);
         missing_then_stored(&m, &["a.txt", "b.txt"], 1);
         missing_then_stored(&m, &["c.txt"], 3);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         let adds = json_bodies(&m, ADD);
         assert_eq!(adds.len(), 4);
         let hash = format!("sha256:{}", sha_hex(&z));
@@ -848,7 +1089,7 @@ mod tests {
     fn an_archive_without_files_finishes_empty_with_its_links_as_notes() {
         let z = zip_of(&[]);
         let (m, c, cfg, work) = setup(&z);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         assert!(m.bodies(ADD).is_empty());
         let fin = json_bodies(&m, FIN);
         assert_eq!(fin[0]["outcome"], "empty");
@@ -865,7 +1106,7 @@ mod tests {
         b.append(&h, &[][..]).unwrap();
         let t = b.into_inner().unwrap();
         let (m, c, cfg, work) = setup(&t);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         assert!(m.bodies(ADD).is_empty());
         let fin = json_bodies(&m, FIN);
         assert_eq!(fin[0]["outcome"], "empty");
@@ -878,7 +1119,7 @@ mod tests {
     fn fails_final(z: &[u8], code: &str, cfg_of: impl Fn(&mut PartConfig)) -> Value {
         let (m, c, mut cfg, work) = setup(z);
         cfg_of(&mut cfg);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Failed(code.into()));
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed(code.into()));
         assert!(m.bodies(ADD).is_empty(), "{code}: nothing stored");
         assert!(m.bodies(FIN).is_empty());
         assert_eq!(uploads(&m), 0);
@@ -886,6 +1127,7 @@ mod tests {
         assert_eq!(k.len(), 1);
         assert_eq!((k[0]["type"].as_str(), k[0]["final"].as_bool(), k[0]["tool"].as_str()), (Some(PENDING), Some(true), Some(TOOL)));
         assert!(k[0]["message"].as_str().unwrap().starts_with(&format!("{code}: ")), "{}", k[0]);
+        no_names(&k[0]);
         let log = m.log();
         let at = |p: &str| log.iter().position(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {log:?}"));
         assert!(at(KFAIL) < at("DELETE /v1/locks/lk "), "reported under the lock");
@@ -909,37 +1151,50 @@ mod tests {
         fails_final(&z[..z.len() / 2], "archive.damaged", |_| {});
         // a format not read, and a document in archive form
         fails_final(b"Rar!\x1a\x07\x01\0", "archive.unsupported", |_| {});
-        fails_final(&zip_of(&[("[Content_Types].xml", b"<T/>"), ("_rels/.rels", b"<R/>")]), "archive.document", |_| {});
         // more files than the operator allows
         let k = fails_final(&two(), "archive.too_large", |c| c.limits.files = 1);
         assert!(k["message"].as_str().unwrap().contains("too large for this unpacker"), "{k}");
     }
 
     #[test]
-    fn the_operators_disk_limit_fails_the_package_before_the_download() {
+    fn the_operators_disk_limit_counts_the_bytes_downloaded_not_the_size_named() {
         let z = zip_of(&[("a.txt", b"a")]);
         let k = fails_final(&z, "archive.too_large", |c| c.limits.disk = 10);
         assert!(k["message"].as_str().unwrap().contains("too large for this unpacker"));
+        // the size the object names is smaller than what comes: the download stops at the limit
         let (m, c, mut cfg, work) = setup(&z);
         cfg.limits.disk = 10;
-        run_one(&c, &cfg, &work, &grant());
-        assert!(m.bodies(CONTENT).is_empty() && !m.log().iter().any(|l| l.starts_with(CONTENT)), "not downloaded");
+        m.answer("GET /v1/objects/arc", 200, &archive_body(&z, "application/zip").replacen(&format!("\"size\":{}", z.len()), "\"size\":1", 1), false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        let _ = std::fs::remove_dir_all(&work);
+        // the size named is far larger than what comes: unpacked
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.limits.disk = 1 << 20;
+        m.answer("GET /v1/objects/arc", 200, &archive_body(&z, "application/zip").replacen(&format!("\"size\":{}", z.len()), "\"size\":1099511627776", 1), false);
+        missing_then_stored(&m, &["a.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         let _ = std::fs::remove_dir_all(&work);
         // unpacked larger than the disk allows after the archive
         let big = zip_of(&[("a.txt", &[b'x'; 4096])]);
         fails_final(&big, "archive.too_large", |c| c.limits.disk = big.len() as u64 + 100);
+        // one file larger than the operator allows
+        fails_final(&big, "archive.too_large", |c| c.limits.max_entry = 1000);
     }
 
     #[test]
     fn the_limits_per_package_reach_the_reading() {
-        let l = PackageLimits { disk: 50 << 30, files: 7, memory: 1 << 30, cpu: Duration::from_secs(90) };
+        let l = PackageLimits { disk: 50 << 30, files: 7, max_entry: 20 << 30, group_bytes: 1 << 30, memory: 1 << 30, cpu: Duration::from_secs(90) };
         let e = l.extraction(10 << 30);
-        assert_eq!((e.max_entries, e.max_total, e.max_entry, e.max_headers), (7, 40 << 30, UPLOAD_LIMIT, 10_000));
+        assert_eq!((e.max_entries, e.max_total, e.max_entry, e.max_headers, e.documents_as_archives), (7, 40 << 30, UPLOAD_LIMIT, 10_000, true));
         assert_eq!(PackageLimits { disk: 1 << 30, ..l }.extraction(1 << 20).max_entry, (1 << 30) - (1 << 20));
-        assert!(matches!(l.extractor(), Extractor::Child { cpu, memory } if cpu == Duration::from_secs(90) && memory == 1 << 30));
+        assert_eq!(PackageLimits { max_entry: 8 << 30, ..l }.extraction(0).max_entry, 8 << 30);
+        assert!(matches!(l.extractor(), Extractor::Child { cpu, memory, precise: true } if cpu == Duration::from_secs(90) && memory == 1 << 30));
         let d = PackageLimits::default();
-        assert_eq!((d.disk, d.files), (50 << 30, 100_000));
+        assert_eq!((d.disk, d.files, d.max_entry, d.group_bytes), (50 << 30, 100_000, 8 << 30, 2 << 30));
         assert!(crate::container::report_cap(&d.extraction(0)) > 64 << 20);
+        // the child's abort on its address space, as Rust prints it
+        assert!(crate::container::out_of_memory("memory allocation of 4294967296 bytes failed\n"));
+        assert!(!crate::container::out_of_memory("thread 'main' panicked"));
     }
 
     #[test]
@@ -948,7 +1203,7 @@ mod tests {
         let (m, c, cfg, work) = setup(&z);
         m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
         m.queue(ADD, 422, r#"{"error_id":"dms.too_deep","description":"deeper than four levels"}"#);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Failed("dms.too_deep".into()));
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("dms.too_deep".into()));
         let k = json_bodies(&m, KFAIL);
         assert_eq!(k[0]["final"], true);
         assert!(m.bodies(FIN).is_empty());
@@ -962,7 +1217,7 @@ mod tests {
         m.answer(KFAIL, 200, &kernel_answer(false), false);
         missing_then_stored(&m, &["a.txt", "b.txt"], 1);
         m.answer(ADD, 503, r#"{"error_id":"core.unavailable"}"#, false);
-        let o = run_one(&c, &cfg, &work, &grant());
+        let o = go(&c, &cfg, &work);
         assert_eq!(o, Outcome::Retry("unpack.interrupted".into()));
         let k = json_bodies(&m, KFAIL);
         assert_eq!((k.len(), k[0]["final"].as_bool()), (1, Some(false)));
@@ -972,7 +1227,7 @@ mod tests {
         // before any call to dms (the download breaks): the lock goes back, nothing reported
         let (m, c, cfg, work) = setup(&z);
         m.answer_bytes(CONTENT, 503, b"{\"error_id\":\"core.unavailable\"}");
-        assert!(matches!(run_one(&c, &cfg, &work, &grant()), Outcome::Infra(_)));
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(_)));
         assert!(m.bodies(KFAIL).is_empty() && m.bodies(ADD).is_empty());
         assert!(released(&m));
         let _ = std::fs::remove_dir_all(&work);
@@ -986,7 +1241,7 @@ mod tests {
         m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","id":"p1","kept":true},{"path":"b.txt","id":"p2","kept":true}]}"#);
         m.queue(ADD, 200, r#"{"parts":[{"path":"c.txt","needsUpload":true}]}"#);
         m.queue(ADD, 200, r#"{"parts":[{"path":"c.txt","id":"p3"}]}"#);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         assert_eq!(uploads(&m), 1, "only c.txt");
         let adds = json_bodies(&m, ADD);
         assert_eq!(adds.len(), 3);
@@ -1003,7 +1258,7 @@ mod tests {
         let z = zip_of(&[("inner.zip", &inner), ("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         missing_then_stored(&m, &["inner.zip", "a.txt"], 1);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         let adds = json_bodies(&m, ADD);
         let up: Vec<&Value> = adds[1]["parts"].as_array().unwrap().iter().collect();
         let inner_part = up.iter().find(|p| p["path"] == "inner.zip").unwrap();
@@ -1019,7 +1274,7 @@ mod tests {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         m.answer(ADD, 409, r#"{"error_id":"dms.content_changed"}"#, false);
-        let o = run_one(&c, &cfg, &work, &grant());
+        let o = go(&c, &cfg, &work);
         assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(CONTENT_CHANGED)), "{o:?}");
         assert!(m.bodies(KFAIL).is_empty());
         assert!(released(&m));
@@ -1027,7 +1282,7 @@ mod tests {
         // the work type still on the earlier content: no download either
         let (m, c, cfg, work) = setup(&z);
         m.answer("GET /v1/objects/arc", 200, &archive_body(&z, "application/zip").replacen(&sha_hex(&z), &"0".repeat(64), 1), false);
-        let o = run_one(&c, &cfg, &work, &grant());
+        let o = go(&c, &cfg, &work);
         assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(CONTENT_CHANGED)), "{o:?}");
         assert!(!m.log().iter().any(|l| l.starts_with(CONTENT)));
         let _ = std::fs::remove_dir_all(&work);
@@ -1039,14 +1294,14 @@ mod tests {
         // no work type: nothing sent
         let (m, c, cfg, work) = setup(&z);
         m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","content":{{"size":1,"sha256":"{}"}},"parts":[]}}"#, sha_hex(&z)), false);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         assert!(m.bodies(ADD).is_empty() && m.bodies(KFAIL).is_empty());
         assert_eq!(cfg.skip.reason("arc"), Some(Reason::Closed));
         let _ = std::fs::remove_dir_all(&work);
         for answer in [r#"{"id":"arc","done":"document_gone"}"#, r#"{"id":"arc","done":"no_content"}"#] {
             let (m, c, cfg, work) = setup(&z);
             m.answer(ADD, 200, answer, false);
-            assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+            assert_eq!(go(&c, &cfg, &work), Outcome::Done);
             assert!(m.bodies(FIN).is_empty() && m.bodies(KFAIL).is_empty());
             assert!(released(&m));
             let _ = std::fs::remove_dir_all(&work);
@@ -1055,7 +1310,7 @@ mod tests {
             let (m, c, cfg, work) = setup(&z);
             missing_then_stored(&m, &["a.txt"], 1);
             m.answer(FIN, 409, &format!(r#"{{"error_id":"{id}"}}"#), false);
-            assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done, "{id}");
+            assert_eq!(go(&c, &cfg, &work), Outcome::Done, "{id}");
             assert!(m.bodies(KFAIL).is_empty());
             assert!(released(&m));
             let _ = std::fs::remove_dir_all(&work);
@@ -1068,13 +1323,13 @@ mod tests {
         let (m, c, cfg, work) = setup(&z);
         missing_then_stored(&m, &["a.txt"], 1);
         m.queue(FIN, 200, r#"{"id":"arc","partsDeleted":50,"partsMore":true}"#);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         assert_eq!(m.bodies(FIN).len(), 2);
         let _ = std::fs::remove_dir_all(&work);
         let (m, c, cfg, work) = setup(&z);
         missing_then_stored(&m, &["a.txt"], 1);
         m.queue(FIN, 422, r#"{"error_id":"dms.unpack_payload","description":"md too long"}"#);
-        assert_eq!(run_one(&c, &cfg, &work, &grant()), Outcome::Done);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         let fin = json_bodies(&m, FIN);
         assert_eq!(fin.len(), 2);
         assert!(fin[0].get("md").is_some() && fin[1].get("md").is_none());
@@ -1086,9 +1341,336 @@ mod tests {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         m.answer(ADD, 403, r#"{"error_id":"rights.denied"}"#, false);
-        assert!(matches!(run_one(&c, &cfg, &work, &grant()), Outcome::Stop(_)));
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Stop(_)));
         assert!(m.bodies(KFAIL).is_empty());
         assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn documents_in_zip_form_are_unpacked_like_any_zip() {
+        let z = zip_of(&[("[Content_Types].xml", b"<T/>"), ("_rels/.rels", b"<R/>")]);
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["[Content_Types].xml", "_rels/.rels"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert_eq!(uploads(&m), 2);
+        let _ = std::fs::remove_dir_all(&work);
+        let jar = zip_of(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0"), ("a.class", b"\xca\xfe")]);
+        let (m, c, cfg, work) = setup(&jar);
+        missing_then_stored(&m, &["META-INF/MANIFEST.MF", "a.class"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn lock_held_on_a_whole_above_is_not_counted_and_rests_until_it_expires() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let expires = chrono::DateTime::from_timestamp(unix_now() + 900, 0).unwrap().to_rfc3339();
+        let held = json!({"error_id": "lock.held", "description": "a whole of this part is locked by someone else", "params": {"id": "outer", "holder": "x", "expires": expires}}).to_string();
+        // on the query, and on the finish
+        for on_finish in [false, true] {
+            let (m, c, cfg, work) = setup(&z);
+            if on_finish {
+                missing_then_stored(&m, &["a.txt"], 1);
+                m.answer(FIN, 409, &held, false);
+            } else {
+                m.answer(ADD, 409, &held, false);
+            }
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(RESTING)), "{o:?}");
+            assert!(m.bodies(KFAIL).is_empty(), "not reported");
+            assert!(released(&m));
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::LockHeld));
+            let left = cfg.skip.rest_left(&["arc".to_string()]).unwrap();
+            assert!((800..=900).contains(&left), "{left}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+
+    #[test]
+    fn a_lost_lock_reports_nothing() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        // refused as expired on the parts op
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(ADD, 409, r#"{"error_id":"lock.expired"}"#, false);
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(_)));
+        assert!(m.bodies(KFAIL).is_empty() && m.bodies(FIN).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+        // lost on a refresh while uploading: no parts op after it
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.ttl = 2;
+        m.answer("POST /v1/locks/lk/refresh", 409, r#"{"error_id":"lock.expired"}"#, false);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+        m.before("POST /upload/t1", || std::thread::sleep(Duration::from_millis(2500)));
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(_)));
+        assert_eq!(m.bodies(ADD).len(), 1, "only the query");
+        assert!(m.bodies(KFAIL).is_empty() && m.bodies(FIN).is_empty());
+        assert!(!m.bodies("POST /v1/tickets/release").is_empty(), "the ticket goes back");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_stop_between_groups_releases_the_lock() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        let (m, c, cfg, work) = setup(&z);
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","id":"p1"},{"path":"b.txt","id":"p2"}]}"#);
+        // the stop comes with the uploads: the parts op is not sent
+        m.before("POST /upload/t1", move || s2.store(true, Ordering::Relaxed));
+        let o = run_one(&c, &cfg, &work, &grant(), &stop);
+        assert!(matches!(o, Outcome::Infra(_)), "{o:?}");
+        assert!(m.bodies(KFAIL).is_empty() && m.bodies(FIN).is_empty());
+        assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_full_staging_space_mid_group_releases_the_tickets_and_rests() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue("POST /upload/t1", 200, &json!({"sha256": sha_hex(b"a"), "size": 1, "ticket": "tk_a"}).to_string());
+        m.queue("POST /upload/t1", 409, r#"{"error_id":"upload.staging_full"}"#);
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(RESTING)), "{o:?}");
+        assert!(m.bodies(KFAIL).is_empty(), "not counted");
+        let rel = json_bodies(&m, "POST /v1/tickets/release");
+        assert_eq!(rel, [json!({"ticket": "tk_a"})]);
+        assert_eq!(m.bodies(ADD).len(), 1, "no parts op");
+        let left = cfg.skip.rest_left(&["arc".to_string()]).unwrap();
+        assert!(left > 1700, "{left}");
+        assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+        // another upload error: tickets back, counted without final
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue("POST /upload/t1", 200, &json!({"sha256": sha_hex(b"a"), "size": 1, "ticket": "tk_a"}).to_string());
+        m.queue("POST /upload/t1", 503, r#"{"error_id":"server.busy"}"#);
+        m.queue("POST /upload/t1", 503, r#"{"error_id":"server.busy"}"#);
+        m.queue("POST /upload/t1", 503, r#"{"error_id":"server.busy"}"#);
+        m.queue("POST /upload/t1", 503, r#"{"error_id":"server.busy"}"#);
+        m.queue("POST /upload/t1", 503, r#"{"error_id":"server.busy"}"#);
+        m.answer("POST /upload/t1", 503, r#"{"error_id":"server.busy"}"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Retry("unpack.interrupted".into()));
+        assert_eq!(json_bodies(&m, "POST /v1/tickets/release"), [json!({"ticket": "tk_a"})]);
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!(k[0]["final"], false);
+        no_names(&k[0]);
+        let _ = std::fs::remove_dir_all(&work);
+        // a file the core refuses as too large: final
+        let (m, c, cfg, work) = setup(&z);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue("POST /upload/t1", 413, r#"{"error_id":"upload.too_large"}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!(k[0]["final"], true);
+        no_names(&k[0]);
+        assert!(k[0]["log"].as_str().unwrap().contains("a.txt"));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn groups_are_cut_by_count_and_by_bytes() {
+        let z = zip_of(&[("a.txt", &[b'a'; 600]), ("b.txt", &[b'b'; 600]), ("c.txt", b"c"), ("d.txt", &[b'd'; 2000])]);
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.batch = 50;
+        cfg.limits.group_bytes = 1000;
+        missing_then_stored(&m, &["a.txt"], 1);
+        missing_then_stored(&m, &["b.txt", "c.txt"], 2);
+        missing_then_stored(&m, &["d.txt"], 4);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let adds = json_bodies(&m, ADD);
+        let sizes: Vec<usize> = adds.iter().map(|b| b["parts"].as_array().unwrap().len()).collect();
+        assert_eq!(sizes, [1, 1, 2, 2, 1, 1], "a | b c | d (larger than the budget, alone)");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_duplicate_part_is_left_out_and_noted_in_the_finish() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        // in the query
+        let (m, c, cfg, work) = setup(&z);
+        m.queue(ADD, 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"a.txt","id":"pa"}]}}"#);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"b.txt","id":"pb"}]}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let adds = json_bodies(&m, ADD);
+        assert_eq!(adds[1]["parts"].as_array().unwrap().len(), 1, "the rest only");
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin[0]["notes"], json!([{"code": "part.kept_other_bytes", "path": "a.txt", "id": "pa"}]));
+        assert!(fin[0]["md"].as_str().unwrap().contains("`pa`"));
+        let _ = std::fs::remove_dir_all(&work);
+        // with the uploads: its ticket goes back, the rest goes again
+        let (m, c, cfg, work) = setup(&z);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"b.txt","id":"pb"}]}}"#);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","id":"pa"}]}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let adds = json_bodies(&m, ADD);
+        assert_eq!(adds.len(), 3);
+        assert_eq!(adds[2]["parts"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect::<Vec<_>>(), ["a.txt"]);
+        assert_eq!(m.bodies("POST /v1/tickets/release").len(), 1);
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin[0]["notes"], json!([{"code": "part.kept_other_bytes", "path": "b.txt", "id": "pb"}]));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn container_chain_is_final() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(ADD, 422, r#"{"error_id":"dms.container_chain"}"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("dms.container_chain".into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!(k[0]["final"], true);
+        no_names(&k[0]);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn the_kernels_answers_to_a_failure() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let busy = r#"{"error_id":"core.unavailable"}"#;
+        // not counted: a retry all the same
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(KFAIL, 200, &json!({"attempts": 1, "retries": 3, "failed": false, "counted": false}).to_string(), false);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 503, busy, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Retry("unpack.interrupted".into()));
+        let _ = std::fs::remove_dir_all(&work);
+        // the outcome unknown: sent once, the archive rests
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(KFAIL, 504, "<html>gateway timeout</html>", false);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 503, busy, false);
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(_)));
+        assert_eq!(m.bodies(KFAIL).len(), 1);
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Unavailable));
+        let _ = std::fs::remove_dir_all(&work);
+        // the work type gone after a finish whose answer was lost
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(KFAIL, 409, r#"{"error_id":"failure.not_attached"}"#, false);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 503, busy, false);
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(_)));
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::FailureRefused));
+        assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_hash_mismatch_or_a_refused_read_fails_without_final() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        m.answer_bytes(CONTENT, 200, &zip_of(&[("other.txt", b"x")]));
+        assert_eq!(go(&c, &cfg, &work), Outcome::Retry("archive.hash_mismatch".into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!((k.len(), k[0]["final"].as_bool()), (1, Some(false)));
+        assert!(m.bodies(ADD).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        m.answer_bytes(CONTENT, 410, br#"{"error_id":"content.purged"}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Retry("unpack.read_refused".into()));
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], false);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn work_without_content_finishes_once_and_takes_no_content_as_done() {
+        let (m, c, cfg, work) = setup(b"x");
+        m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","parts":[{{"type":"{PENDING}","attributes":{{"sha256":"{}"}}}}]}}"#, "a".repeat(64)), false);
+        m.answer(FIN, 200, r#"{"id":"arc","done":"no_content"}"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin.len(), 1);
+        assert_eq!(fin[0]["contentHash"], format!("sha256:{}", "a".repeat(64)));
+        assert!(m.bodies(ADD).is_empty() && m.bodies(KFAIL).is_empty());
+        assert!(!m.log().iter().any(|l| l.starts_with(CONTENT)));
+        assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn parts_more_on_the_parts_op_repeats_the_same_body() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 200, r#"{"partsDeleted":40,"partsMore":true}"#);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let adds = json_bodies(&m, ADD);
+        assert_eq!(adds.len(), 3);
+        assert_eq!(adds[1], adds[2]);
+        let keys: Vec<String> = m.log().iter().filter(|l| l.starts_with(ADD)).map(|l| l.split(" idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
+        assert_ne!(keys[1], keys[2]);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn more_links_than_notes_end_in_a_count() {
+        let mut b = tar::Builder::new(Vec::new());
+        for i in 0..130 {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_path(format!("l{i}")).unwrap();
+            h.set_link_name("x").unwrap();
+            h.set_cksum();
+            b.append(&h, &[][..]).unwrap();
+        }
+        let t = b.into_inner().unwrap();
+        let (m, c, cfg, work) = setup(&t);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let fin = json_bodies(&m, FIN);
+        let notes = fin[0]["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), MAX_NOTES);
+        assert_eq!(notes[MAX_NOTES - 1], json!({"code": "link.skipped.more", "count": 31}));
+        assert!(notes[..MAX_NOTES - 1].iter().all(|n| n["code"] == "link.skipped"));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_refusal_for_every_archive_after_parts_counts_this_one_then_stops() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 400, r#"{"error_id":"dms.bad_params","description":"x"}"#, false);
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Stop(_)));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!((k.len(), k[0]["final"].as_bool()), (1, Some(false)));
+        assert!(k[0]["message"].as_str().unwrap().starts_with("dms.bad_params: "));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn the_machines_trouble_rests_longer_each_time_and_old_work_is_cleared() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer("GET /v1/objects/mach", 200, &archive_body(&z, "application/zip").replacen("\"arc\"", "\"mach\"", 1), false);
+        // a work directory that is a file: nothing can be written
+        let file = work.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let g = Granted { object: "mach".into(), lock: "lk".into(), expires_at: String::new() };
+        let mut lefts = Vec::new();
+        for _ in 0..2 {
+            let o = run_one(&c, &cfg, &file, &g, &AtomicBool::new(false));
+            assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(RESTING)), "{o:?}");
+            lefts.push(cfg.skip.rest_left(&["mach".to_string()]).unwrap());
+        }
+        assert!(lefts[0] >= 590 && lefts[1] >= 1190, "{lefts:?}");
+        assert!(m.bodies(KFAIL).is_empty() && m.bodies(ADD).is_empty());
+        // what an earlier run left goes at the start
+        let old = work.join("unpack-old");
+        std::fs::create_dir_all(old.join("out")).unwrap();
+        std::fs::create_dir_all(work.join("keep")).unwrap();
+        clear_work(&work);
+        assert!(!old.exists() && work.join("keep").exists());
         let _ = std::fs::remove_dir_all(&work);
     }
 }

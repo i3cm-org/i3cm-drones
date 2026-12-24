@@ -24,7 +24,11 @@ pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone, Copy)]
 pub enum Extractor {
     /// In a child process with limits (the drone's own executable).
-    Child { cpu: Duration, memory: u64 },
+    /// `precise`: a child that ran past its wall time (`unpack.timeout`),
+    /// was killed from outside (`unpack.killed`) or ran out of its address
+    /// space (`<family>.limit`) is reported as such instead of as a limit
+    /// or a crash.
+    Child { cpu: Duration, memory: u64, precise: bool },
     /// In this process (unit tests: the test binary is no drone).
     #[allow(dead_code)]
     InProcess,
@@ -33,13 +37,13 @@ pub enum Extractor {
 impl Extractor {
     pub fn child(kind: Kind) -> Extractor {
         let cpu = Duration::from_secs(if kind == Kind::Tnef { 60 } else { 600 });
-        Extractor::Child { cpu, memory: 2 << 30 }
+        Extractor::Child { cpu, memory: 2 << 30, precise: false }
     }
 
     pub fn run(&self, kind: Kind, input: &Path, out: &Path, limits: Limits) -> Report {
         match *self {
             Extractor::InProcess => i3cm_unpack::extract(kind, input, out, limits),
-            Extractor::Child { cpu, memory } => child(kind, input, out, limits, cpu, memory),
+            Extractor::Child { cpu, memory, precise } => child(kind, input, out, limits, cpu, memory, precise),
         }
     }
 }
@@ -51,7 +55,13 @@ fn family(kind: Kind) -> &'static str {
     }
 }
 
-fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, memory: u64) -> Report {
+/// Whether the child's error output says an allocation failed (Rust's
+/// message before it aborts when the address space is used up).
+pub fn out_of_memory(stderr: &str) -> bool {
+    stderr.contains("memory allocation of") && stderr.contains("failed")
+}
+
+fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, memory: u64, precise: bool) -> Report {
     let fam = family(kind);
     let exe = match std::env::current_exe() {
         Ok(e) => e,
@@ -119,6 +129,9 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
     };
     #[cfg(not(unix))]
     let signal: Option<i32> = None;
+    if timed_out && precise {
+        return Report::failed(fam, "unpack.timeout", "the extraction ran past its wall time (blocked, or the machine too busy)");
+    }
     if timed_out {
         return Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of time");
     }
@@ -155,6 +168,8 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
         (Some(s), _) if s.success() => Report::failed(fam, "unpack.crashed", "no report from the extraction"),
         (_, Some(24)) => Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of CPU time"),
         (_, Some(25)) => Report::skipped(fam, &format!("{fam}.limit"), "an entry exceeded the file size limit"),
+        (_, Some(9)) if precise => Report::failed(fam, "unpack.killed", format!("the extraction was killed (signal 9: the machine's OOM killer or an operator){detail}")),
+        (_, Some(_)) if precise && out_of_memory(&stderr) => Report::skipped(fam, &format!("{fam}.limit"), format!("the extraction needs more than {} MiB of memory{detail}", memory >> 20)),
         (_, Some(sig)) => Report::failed(fam, "unpack.crashed", format!("the extraction ended on signal {sig} (out of memory or a parser fault){detail}")),
         // 3: the drone was gone before the child's limits held (or a usage error, 2).
         (Some(s), None) if matches!(s.code(), Some(2 | 3)) => Report::failed(fam, "unpack.start", format!("the extraction did not start: {s}{detail}")),

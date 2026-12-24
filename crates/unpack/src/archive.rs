@@ -165,10 +165,10 @@ fn zip(input: &Path, out: &Path, limits: Limits) -> Report {
     if za.len() as u64 > limits.max_headers {
         return Report::skipped("zip", "archive.limit", format!("{} entries, at most {} are read", za.len(), limits.max_headers));
     }
-    if za.index_for_name("[Content_Types].xml").is_some() && za.index_for_name("_rels/.rels").is_some() {
+    if !limits.documents_as_archives && za.index_for_name("[Content_Types].xml").is_some() && za.index_for_name("_rels/.rels").is_some() {
         return Report::skipped("zip", "archive.office", "an Office Open XML document");
     }
-    if !za.is_empty() {
+    if !limits.documents_as_archives && !za.is_empty() {
         let first_is_mimetype = za.by_index_raw(0).map(|f| f.name() == "mimetype").unwrap_or(false);
         if first_is_mimetype {
             let mut mt = [0u8; 80];
@@ -179,7 +179,7 @@ fn zip(input: &Path, out: &Path, limits: Limits) -> Report {
             }
         }
     }
-    if za.index_for_name("META-INF/MANIFEST.MF").is_some() {
+    if !limits.documents_as_archives && za.index_for_name("META-INF/MANIFEST.MF").is_some() {
         return Report::skipped("zip", "archive.program", "a Java archive");
     }
     let mut run = Run::new("zip", out, limits);
@@ -696,6 +696,13 @@ mod tests {
         assert_eq!(run("odt", &odt, Limits::ARCHIVE).0.reason.as_deref(), Some("archive.office"));
         let jar = zip_of(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0"), ("a.class", b"\xca\xfe")]);
         assert_eq!(run("jar", &jar, Limits::ARCHIVE).0.reason.as_deref(), Some("archive.program"));
+        // unpacked like any ZIP when the caller says so
+        let all = Limits { documents_as_archives: true, ..Limits::ARCHIVE };
+        for (n, z) in [("docx2", &docx), ("odt2", &odt), ("jar2", &jar)] {
+            let (r, d) = run(n, z, all);
+            assert_eq!((r.outcome, r.reason.as_deref()), (Outcome::Ok, None), "{n}: {r:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
         // Only one of the OOXML marks: an ordinary archive.
         let half = zip_of(&[("[Content_Types].xml", b"<Types/>"), ("a.txt", b"a")]);
         assert_eq!(run("half", &half, Limits::ARCHIVE).0.outcome, Outcome::Ok);
@@ -707,7 +714,7 @@ mod tests {
         let zeros = vec![0u8; 8 << 20];
         let z = zip_of(&[("a.bin", &zeros), ("b.bin", &zeros), ("c.bin", &zeros)]);
         assert!(z.len() < 200_000);
-        let lim = Limits { max_entries: 100, max_headers: 1000, max_total: 12 << 20, max_entry: 10 << 20 };
+        let lim = Limits { max_entries: 100, max_headers: 1000, max_total: 12 << 20, max_entry: 10 << 20, ..Limits::ARCHIVE };
         let (r, d) = run("bomb", &z, lim);
         assert_eq!((r.outcome, r.reason.as_deref()), (Outcome::Skipped, Some("archive.limit")), "{r:?}");
         assert_eq!(r.files(), 1);
@@ -1093,7 +1100,7 @@ mod tests {
             // All together over the total: stopped while decoding.
             let z = sevenz_of(&[("a.bin", &zeros), ("b.bin", &zeros), ("c.bin", &zeros)], solid);
             assert!(z.len() < 20_000, "{}", z.len());
-            let lim = Limits { max_entries: 100, max_headers: 1000, max_total: 3 << 20, max_entry: 3 << 20 };
+            let lim = Limits { max_entries: 100, max_headers: 1000, max_total: 3 << 20, max_entry: 3 << 20, ..Limits::ARCHIVE };
             let (r, d) = run(&format!("7z-bomb-{solid}"), &z, lim);
             assert_eq!((r.outcome, r.reason.as_deref()), (Outcome::Skipped, Some("archive.limit")), "{r:?}");
             assert_eq!((r.files(), r.bytes), (1, 2 << 20));
