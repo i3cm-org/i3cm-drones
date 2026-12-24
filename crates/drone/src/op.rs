@@ -31,6 +31,18 @@
 //!
 //! The drone writes to the object only through `stepX` and `failX`.
 //!
+//! With the kernel's failure path (`--fail-with kernel`) the executor
+//! follows the operations contract: `stepX {id, tx?, portion}`; the `tx` of
+//! an answer goes with the next portion (`portion` counts from 1 per
+//! transaction); the key is `op:<id>:<tx>:<portion>`, without a `tx`
+//! `op:<id>:<lock>:<portion>`, and for the first call of a run, which knows
+//! no `tx` yet, `op:<id>:new:<lock>`. A refusal with `params.final: true` (or
+//! named in `--failed-ids`) goes to `failX {id, tx?, kind: "failed", error:
+//! {id, message}}` and then to the kernel's `fail` with `final`; any other
+//! refusal that does not pass to `failX` with `kind: "retry"` and the
+//! kernel's `fail` without `final`. `failX` runs under the lock without
+//! releasing it and is optional; the kernel counts.
+//!
 //! The key of a portion is `op:<id>:<lock>.<n>`: `n` counts the portions
 //! answered with 2xx under this lock, which is always 1 now that each
 //! portion has its own lock. A portion sent again after a lost answer or a
@@ -41,7 +53,7 @@
 //! worked again; when its step is then done again within two minutes of the
 //! last done, it rests 30 s. A closed id from `stepX` lets it rest as usual.
 
-use crate::job::{self, Executor, Fail, JobConfig, Outcome, Step};
+use crate::job::{self, Executor, Fail, FailWith, JobConfig, Outcome, Step};
 use crate::skip::Reason;
 use i3cm_core_client::{Error, Granted};
 use i3cm_token::Client;
@@ -110,6 +122,56 @@ impl Op {
 /// The key of portion `n` under `lock`.
 pub fn portion_key(id: &str, lock: &str, n: u64) -> String {
     format!("op:{id}:{lock}.{n}")
+}
+
+/// The key of a portion by the operations contract (the kernel's failure
+/// path): with a `tx` `op:<id>:<tx>:<portion>`; without one
+/// `op:<id>:<lock>:<portion>`, and for a new start (the first call of a run)
+/// `op:<id>:new:<lock>`.
+pub fn contract_key(id: &str, tx: Option<&str>, lock: &str, portion: u64, new_start: bool) -> String {
+    match tx {
+        Some(tx) => format!("op:{id}:{tx}:{portion}"),
+        None if new_start => format!("op:{id}:new:{lock}"),
+        None => format!("op:{id}:{lock}:{portion}"),
+    }
+}
+
+/// The `tx` of a step's answer; an empty one is none.
+fn tx_of(body: &Value) -> Option<String> {
+    body["tx"].as_str().filter(|t| !t.is_empty()).map(String::from)
+}
+
+/// Reports a failure. On the kernel's path a [`Step::Fail`] first goes to
+/// the module's fail operation as a clean-up (`kind`, `error`, `tx`; under
+/// the lock, not releasing it), then to the kernel's `fail`; the rest as
+/// the job framework reports it.
+fn report(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted, step: Step, tx: Option<&str>) -> Outcome {
+    let mut f = match step {
+        Step::Fail(f) if cfg.fail_with == FailWith::Kernel => f,
+        s => return job::report_failure(client, cfg, op, job, s),
+    };
+    if cfg.retry_ids.iter().any(|r| r == &f.error_id) {
+        f.retry = true;
+        f.refusal_final = f.refusal_final.map(|_| false);
+    }
+    let fin = job::kernel_final(&f);
+    if !cfg.fail_op.is_empty() {
+        let message: String = i3cm_tickets::redact(&f.description).chars().map(|c| if c.is_control() { ' ' } else { c }).take(job::MAX_MESSAGE).collect();
+        let mut body = json!({"id": job.object, "kind": if fin { "failed" } else { "retry" }, "error": {"id": f.error_id, "message": message}});
+        if let Some(tx) = tx {
+            body["tx"] = json!(tx);
+        }
+        let (m, name) = job::split_op(&cfg.fail_op);
+        match client.module_op(m, name, &body, &job::job_key(job, &cfg.fail_op), Some((&job.lock, false))) {
+            Ok(r) => job::log_warnings(&job.object, &cfg.fail_op, &r.body),
+            Err(e) if job::is_stop(&e) => {
+                let _ = client.release_lock(&job.lock);
+                return Outcome::Stop(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)));
+            }
+            Err(e) => job::say(format!("job: {}: {} failed ({}); the kernel is told all the same", job.object, cfg.fail_op, i3cm_tickets::redact(&e.to_string()))),
+        }
+    }
+    job::report_to_kernel(client, cfg, op, job, &f, fin)
 }
 
 impl Executor for Op {
@@ -204,6 +266,11 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
     let (m, name) = job::split_op(&op.step_op);
     // `n` counts the portions of this run; each has its own lock.
     let mut n: u64 = 1;
+    // The operations contract (the kernel's failure path): the `tx` of the
+    // last answer and the portion within it.
+    let contract = cfg.fail_with == FailWith::Kernel;
+    let mut tx: Option<String> = None;
+    let mut portion: u64 = 1;
     loop {
         let why = if keeper.lost() {
             Some("the lock was lost")
@@ -221,10 +288,18 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
             release(client, job);
             return Outcome::Infra(format!("{}: {why} after {} portions; the step goes on in a later run", job.object, n - 1));
         }
-        let key = portion_key(&job.object, &job.lock, 1);
+        let (key, body) = if contract {
+            let mut b = json!({"id": job.object, "portion": portion});
+            if let Some(t) = &tx {
+                b["tx"] = json!(t);
+            }
+            (contract_key(&job.object, tx.as_deref(), &job.lock, portion, n == 1), b)
+        } else {
+            (portion_key(&job.object, &job.lock, 1), json!({"id": job.object}))
+        };
         let mut tries = 0;
         let r = loop {
-            let r = client.module_op(m, name, &json!({"id": job.object}), &key, Some((&job.lock, false)));
+            let r = client.module_op(m, name, &body, &key, Some((&job.lock, false)));
             let again = match &r {
                 Err(Error::Infra(_)) => true,
                 Err(e) => passing(e.error_id()),
@@ -242,6 +317,13 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 job::log_warnings(&job.object, &op.step_op, &rep.body);
                 if more(&job.object, &op.step_op, &rep.body) {
                     n += 1;
+                    if contract {
+                        // A new `tx` (the first, or a new start of the
+                        // module) had its portion 1 now.
+                        let now = tx_of(&rep.body);
+                        portion = if now.is_some() && now != tx { 2 } else { portion + 1 };
+                        tx = now;
+                    }
                     // Between portions the lock goes back for a moment, so
                     // others can get in; checks first, no re-lock for nothing.
                     let why = if keeper.lost() {
@@ -317,7 +399,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 if runs >= GIVE_UPS {
                     op.gave_up.lock().unwrap().remove(&job.object);
                     let f = Fail { error_id: UNAVAILABLE.into(), description: format!("unavailable in {runs} runs in a row; last: {msg}"), hint: None, retry: true, refusal_final: None };
-                    return job::report_failure(client, cfg, op, job, Step::Fail(f));
+                    return report(client, cfg, op, job, Step::Fail(f), tx.as_deref());
                 }
                 release(client, job);
                 cfg.skip.add(&job.object, if e.error_id() == "lock.held" { Reason::LockHeld } else { Reason::Unavailable });
@@ -347,7 +429,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                         s => s,
                     }
                 };
-                return job::report_failure(client, cfg, op, job, step);
+                return report(client, cfg, op, job, step, tx.as_deref());
             }
         }
     }
@@ -432,6 +514,117 @@ mod tests {
 
     fn fails(m: &Mock) -> Vec<Value> {
         m.bodies(FAIL).iter().map(|b| serde_json::from_slice(b).unwrap()).collect()
+    }
+
+    const KFAIL: &str = "POST /v1/objects/0f5e2b8a-6a3c-4c1e-9d2b-7f1a2b3c4d5e/fail";
+
+    fn kcfg() -> JobConfig {
+        JobConfig { fail_with: FailWith::Kernel, fail_type: "massmail:Preparing".into(), ..cfg() }
+    }
+
+    fn kmock(failed: bool) -> Mock {
+        let m = mock();
+        m.answer(KFAIL, 200, &json!({"attempts": 1, "retries": 3, "failed": failed, "counted": true}).to_string(), false);
+        m
+    }
+
+    fn steps(m: &Mock) -> Vec<Value> {
+        m.bodies(STEP).iter().map(|b| serde_json::from_slice(b).unwrap()).collect()
+    }
+
+    #[test]
+    fn the_contract_carries_tx_and_portion_and_keys_by_them() {
+        let m = kmock(false);
+        m.queue(STEP, 200, r#"{"more": true, "tx": "T1"}"#);
+        m.queue(LOCKS, 200, &grant("L2"));
+        m.queue(STEP, 200, r#"{"more": true, "tx": "T1", "progress": {"done": 2, "total": 5}}"#);
+        m.queue(LOCKS, 200, &grant("L3"));
+        // the module started anew (a new tx): that answer was its portion 1
+        m.queue(STEP, 200, r#"{"more": true, "tx": "T2"}"#);
+        m.queue(LOCKS, 200, &grant("L4"));
+        m.answer(STEP, 200, r#"{"more": false}"#, false);
+        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Done);
+        assert_eq!(keys(&m), [format!("op:{ID}:new:L1"), format!("op:{ID}:T1:2"), format!("op:{ID}:T1:3"), format!("op:{ID}:T2:2")]);
+        assert_eq!(steps(&m), [json!({"id": ID, "portion": 1}), json!({"id": ID, "tx": "T1", "portion": 2}), json!({"id": ID, "tx": "T1", "portion": 3}), json!({"id": ID, "tx": "T2", "portion": 2})]);
+        assert!(fails(&m).is_empty() && m.bodies(KFAIL).is_empty());
+    }
+
+    #[test]
+    fn without_tx_the_key_is_the_lock_and_the_portion() {
+        let m = kmock(false);
+        m.queue(STEP, 200, r#"{"more": true, "tx": ""}"#);
+        m.queue(LOCKS, 200, &grant("L2"));
+        m.queue(STEP, 200, r#"{"more": true}"#);
+        m.queue(LOCKS, 200, &grant("L3"));
+        // a lost answer: the same portion under the same key
+        m.queue(STEP, 503, r#"{"error_id": "server.busy"}"#);
+        m.answer(STEP, 200, r#"{"more": false}"#, false);
+        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Done);
+        let k = keys(&m);
+        assert_eq!(k[..3], [format!("op:{ID}:new:L1"), format!("op:{ID}:L2:2"), format!("op:{ID}:L3:3")]);
+        assert!(k[3..].iter().all(|x| *x == format!("op:{ID}:L3:3")), "{k:?}");
+        assert!(steps(&m).iter().all(|b| b.get("tx").is_none()));
+    }
+
+    #[test]
+    fn a_final_refusal_goes_to_fail_op_as_failed_then_to_the_kernel_with_final() {
+        let m = kmock(true);
+        m.queue(STEP, 200, r#"{"more": true, "tx": "T1"}"#);
+        m.answer(STEP, 422, r#"{"error_id": "tpl.missing_data", "description": "field x", "params": {"final": true}}"#, false);
+        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Failed("tpl.missing_data".into()));
+        let f = fails(&m);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0]["kind"].as_str(), f[0]["tx"].as_str(), f[0]["error"]["id"].as_str()), (Some("failed"), Some("T1"), Some("tpl.missing_data")));
+        assert!(f[0]["error"]["message"].as_str().unwrap().contains("field x"));
+        assert!(f[0].get("status").is_none(), "the contract's names");
+        let k: Vec<Value> = m.bodies(KFAIL).iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
+        assert_eq!((k.len(), k[0]["final"].as_bool(), k[0]["type"].as_str()), (1, Some(true), Some("massmail:Preparing")));
+        assert!(k[0]["message"].as_str().unwrap().starts_with("tpl.missing_data: "));
+        // fail op under the lock, not releasing; then the kernel; then the release
+        let log = m.log();
+        let at = |p: &str| log.iter().position(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {log:?}"));
+        assert!(log[at(FAIL)].contains("lock=LR") && !log[at(FAIL)].contains("release=true"), "{log:?}");
+        assert!(at(FAIL) < at(KFAIL) && at(KFAIL) < at("DELETE /v1/locks/LR"), "{log:?}");
+    }
+
+    #[test]
+    fn another_refusal_goes_as_retry_and_passing_errors_report_nothing() {
+        let m = kmock(false);
+        m.answer(STEP, 422, r#"{"error_id": "tpl.odd", "description": "odd"}"#, false);
+        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Retry("tpl.odd".into()));
+        assert_eq!(fails(&m)[0]["kind"], "retry");
+        assert!(fails(&m)[0].get("tx").is_none());
+        let k: Value = serde_json::from_slice(&m.bodies(KFAIL)[0]).unwrap();
+        assert_eq!(k["final"], false);
+        // the kernel says the limit is reached
+        let m = kmock(true);
+        m.answer(STEP, 422, r#"{"error_id": "tpl.odd"}"#, false);
+        assert_eq!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Failed("tpl.odd".into()));
+        // named in --failed-ids: failed and final
+        let m = kmock(true);
+        m.answer(STEP, 422, r#"{"error_id": "tpl.bad_run"}"#, false);
+        let mut o = op();
+        o.failed_ids = vec!["tpl.bad_run".into()];
+        assert_eq!(run_one(&client(&m), &kcfg(), &o, &job()), Outcome::Failed("tpl.bad_run".into()));
+        assert_eq!(fails(&m)[0]["kind"], "failed");
+        // passing: no fail op, no kernel
+        let m = kmock(false);
+        m.answer(STEP, 409, r#"{"error_id": "lock.held"}"#, false);
+        assert!(matches!(run_one(&client(&m), &kcfg(), &op(), &job()), Outcome::Infra(_)));
+        assert!(fails(&m).is_empty() && m.bodies(KFAIL).is_empty());
+        // without a fail op only the kernel
+        let m = kmock(false);
+        m.answer(STEP, 422, r#"{"error_id": "tpl.odd"}"#, false);
+        let c = JobConfig { fail_op: String::new(), ..kcfg() };
+        assert_eq!(run_one(&client(&m), &c, &op(), &job()), Outcome::Retry("tpl.odd".into()));
+        assert!(fails(&m).is_empty() && m.bodies(KFAIL).len() == 1);
+        // the old path stays the default: status, no kernel, params.final ignored
+        let m = kmock(true);
+        m.answer(STEP, 422, r#"{"error_id": "tpl.missing_data", "params": {"final": true}}"#, false);
+        assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Retry("tpl.missing_data".into()));
+        assert_eq!(fails(&m)[0]["status"], "retry");
+        assert!(m.bodies(KFAIL).is_empty());
+        assert_eq!(steps(&m), [json!({"id": ID})]);
     }
 
     #[test]
