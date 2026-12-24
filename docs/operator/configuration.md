@@ -128,9 +128,9 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`. With
 contract, `--done-op` is `mail:recordAttempt`, and a sent mail the job asks for goes into the
 mailbox's IMAP sent folder as well (its `server`, `account` and `credentialRef`, the password from
 the same secrets file; port 143 STARTTLS, every other port implicit TLS). A fault of a mailbox's
-setup (`setup.config`, `setup.secret`, `setup.login`) pauses that mailbox's lane for 10 minutes,
+setup (`setup.config`, `setup.secret`, `setup.connect`, `setup.login`) pauses that mailbox's lane for 10 minutes,
 doubled up to 2 hours, with a WARNING line naming the reason and the next try; nothing is
-reported for its mails (a refused login only takes the begun attempt back, as `not_sent`). See
+reported for its mails (no connection or a refused login only takes the begun attempt back, as `not_sent`). See
 [../developer/drone-modes.md](../developer/drone-modes.md#the-order-contract---send-contract-order).
 
 ### Unpack mode

@@ -54,11 +54,12 @@ All notable changes to this project are documented here. The format follows
   again (three rounds per lock), `mail.not_waiting` and `{send: false}` close the order,
   `mail.campaign_paused`, `mail.campaign_cancelled` and `mail.mailbox_retired` release it without
   a report; `repeated` answers count as the first. The envelope sender is the job's `sendFrom`.
-  Faults of a mailbox's setup (`setup.config`, `setup.secret`, `setup.login`) report nothing and
-  pause the mailbox's lane (10 minutes, doubled up to 2 hours, a WARNING line per pause; only a
-  mail sent ends it); a refused login (any 5xx at AUTH) after `beginAttempt` is reported
-  `not_sent` with `setup.login`, so the module takes the attempt back. A connection broken after
-  the message was sent is reported `unclear`, one broken before it `retry`; the drone sends again
+  Faults of a mailbox's setup (`setup.config`, `setup.secret`, `setup.connect`, `setup.login`)
+  report nothing and pause the mailbox's lane (10 minutes, doubled up to 2 hours, a WARNING line per pause; only a
+  mail sent ends it); no usable connection (connect, DNS, TLS, STARTTLS, greeting) and a refused
+  login (any 5xx at AUTH) after `beginAttempt` are reported `not_sent` with `setup.connect` or
+  `setup.login`, so the module takes the attempt back. A connection broken after the message was
+  sent is reported `unclear`, one broken after the greeting and before the message `retry`; the drone sends again
   only when the module answers `resend: true`, at most twice under one lock, and reports no
   `fail` after `unclear`. What the journal tells is reported before the lane's pause and the
   mailbox's setup are looked at. A `sendJob` refusal with

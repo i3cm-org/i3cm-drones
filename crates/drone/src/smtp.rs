@@ -106,10 +106,13 @@ pub enum Sent {
     Permanent(String),
     /// Login refused: stop for this mailbox, the job stays.
     Login(String),
+    /// No usable connection to the server (connect, DNS, TLS or STARTTLS,
+    /// the greeting and EHLO): it says nothing about the mail.
+    Connect(String),
     /// The journal could not note the send: nothing was sent.
     Journal(String),
-    /// The connection broke in the dialogue without an answer (after the
-    /// data, too): whether the server took the mail is not known.
+    /// The connection broke after the message was on the wire, without an
+    /// answer: whether the server took the mail is not known.
     Unclear(String),
 }
 
@@ -452,6 +455,8 @@ impl Fault {
         match self.phase {
             // refused for good at the login: the mailbox's setup
             Phase::Auth if self.permanent => Sent::Login(self.text),
+            // no usable connection (a 4xx greeting stays a retry)
+            Phase::Connect if !self.code.as_deref().is_some_and(|c| c.starts_with('4')) => Sent::Connect(self.text),
             // the message went over the wire, no status came back: the
             // server may have taken it
             Phase::Message if self.code.is_none() => Sent::Unclear(self.text),
@@ -753,7 +758,18 @@ pub(crate) mod tests {
         let s = sender(&dir);
         let rcpt = vec!["a@example.org".to_string()];
         // at the greeting, at RCPT: the server cannot have the mail
-        assert!(matches!(s.send("j1", &mb(catcher(Some("drop-greeting")).port), &rcpt, EML, "<m1@x>"), Sent::Transient(_)));
+        // no connection, a break at the greeting: the connection's
+        assert!(matches!(s.send("j1", &mb(catcher(Some("drop-greeting")).port), &rcpt, EML, "<m1@x>"), Sent::Connect(_)));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(matches!(s.send("j0", &mb(closed), &rcpt, EML, "<m0@x>"), Sent::Connect(_)));
+        // a server that wants no STARTTLS-less client: the connection's too
+        let plain = catcher(None);
+        let mut starttls = mb(plain.port);
+        starttls.security = Security::StartTls;
+        match s.send("j5", &starttls, &rcpt, EML, "<m5@x>") {
+            Sent::Connect(d) => assert!(d.contains("STARTTLS"), "{d}"),
+            Sent::Transient(d) | Sent::Permanent(d) | Sent::Login(d) | Sent::Unclear(d) | Sent::Journal(d) | Sent::Accepted(d) => panic!("not the connection's: {d}"),
+        }
         assert!(matches!(s.send("j2", &mb(catcher(Some("drop-rcpt")).port), &rcpt, EML, "<m2@x>"), Sent::Transient(_)));
         // after the message: it may have it
         let c = catcher(Some("drop"));

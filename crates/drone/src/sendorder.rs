@@ -10,14 +10,14 @@
 //! * begin op (`mail:beginAttempt {id, attempt}`) before the SMTP dialogue;
 //! * record op (`mail:recordAttempt {id, attempt, result, serverAnswer?,
 //!   errorId?, message?, final?, sentCopy?, at?}`) with `sent`, `retry`,
-//!   `failed` (with `final`), `unclear` or `not_sent` (a refused login
-//!   after the begin op);
+//!   `failed` (with `final`), `unclear` or `not_sent` (no connection or a
+//!   refused login after the begin op);
 //! * after `retry` the kernel's `fail` on the processing type
 //!   (`--fail-type`), which counts and lets the order wait; after `failed`
 //!   with `final` none, unless the module only recorded it.
 //!
 //! A fault of the mailbox's setup (`setup.config`, `setup.secret`,
-//! `setup.login`) concerns its lane, not the mail: nothing is reported, the
+//! `setup.connect`, `setup.login`) concerns its lane, not the mail: nothing is reported, the
 //! lock goes, and the lane pauses (10 minutes, doubled on each fault in a
 //! row up to 2 hours) with a WARNING line naming the reason and the next try.
 //!
@@ -493,7 +493,8 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
                 noted("retry", &d);
                 return report_retry(client, cfg, sender, job, attempt, "send.transient", &d);
             }
-            Sent::Login(d) => return Next::Over(not_sent(client, cfg, ops, sender, job, &lane, attempt, &begun, &d)),
+            Sent::Login(d) => return Next::Over(not_sent(client, cfg, ops, sender, job, &lane, attempt, &begun, "setup.login", &d)),
+            Sent::Connect(d) => return Next::Over(not_sent(client, cfg, ops, sender, job, &lane, attempt, &begun, "setup.connect", &d)),
             Sent::Permanent(d) => {
                 noted("failed", &d);
                 return report_failed(client, cfg, sender, job, attempt, "send.rejected", &d, true);
@@ -516,15 +517,16 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
     Next::Over(Outcome::Infra(format!("resend asked again after {SENDS} sends; it rests")))
 }
 
-/// The server refused the login after the begin op: `not_sent` with
-/// `setup.login` takes the begun attempt back (no count, the order keeps
+/// No usable connection, or the server refused the login, after the begin
+/// op: `not_sent` with `setup.connect` or `setup.login` takes the begun
+/// attempt back (no count, the order keeps
 /// waiting); the lane pauses. A module that does not know `not_sent` gets
 /// nothing: the journal notes the attempt begun again, so this drone sends
 /// it under the same number after the pause.
 #[allow(clippy::too_many_arguments)]
-fn not_sent(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSender, job: &Granted, lane: &str, attempt: i64, begun: &Entry, d: &str) -> Outcome {
+fn not_sent(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSender, job: &Granted, lane: &str, attempt: i64, begun: &Entry, id: &str, d: &str) -> Outcome {
     let (m, op) = split_op(&cfg.done_op);
-    let body = json!({"id": job.object, "attempt": attempt, "result": "not_sent", "errorId": "setup.login", "serverAnswer": cut(d, MAX_TEXT)});
+    let body = json!({"id": job.object, "attempt": attempt, "result": "not_sent", "errorId": id, "serverAnswer": cut(d, MAX_TEXT)});
     match client.module_op(m, op, &body, &key(job, "record-not_sent", attempt), Some((&job.lock, false))) {
         Ok(r) => {
             log_warnings(&job.object, &cfg.done_op, &r.body);
@@ -539,7 +541,7 @@ fn not_sent(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &Sm
             warn_unnoted(job, sender.note(&job.object, begun));
         }
     }
-    setup_fault(client, cfg, ops, job, lane, "setup.login", d)
+    setup_fault(client, cfg, ops, job, lane, id, d)
 }
 
 /// The begin op; `Err` ends the round.
@@ -843,15 +845,28 @@ mod tests {
         let log = e.m.log();
         let at = |p: &str| log.iter().position(|l| l.starts_with(p)).unwrap();
         assert!(at(RECORD) < at(KFAIL) && at(KFAIL) < at(RELEASE), "record, then the kernel under the lock, then release: {log:?}");
-        // no connection at all: retry as well
-        let e = env("noconn");
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        e.m.answer(JOB, 200, &send_job_answer(1, port).to_string(), false);
+        // a break after the greeting, before the message: retry as well
+        let e = env("rcptdrop");
+        let dropping = catcher(Some("drop-rcpt"));
+        e.m.answer(JOB, 200, &send_job_answer(1, dropping.port).to_string(), false);
         e.m.answer(BEGIN, 200, "{}", false);
         e.m.answer(RECORD, 200, r#"{"state": "waiting"}"#, false);
         e.m.answer(KFAIL, 200, &kernel_answer(false), false);
         assert_eq!(go(&e), Outcome::Retry("send.transient".into()));
+        assert_eq!(bodies(&e.m, RECORD)[0]["result"], "retry");
         assert_eq!(bodies(&e.m, KFAIL)[0]["message"], "send.transient: no SMTP status code");
+        // no connection at all: the lane's, not_sent with setup.connect
+        let silent = catcher(Some("drop-greeting"));
+        for (name, port) in [("noconn", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()), ("greeting", silent.port)] {
+            let e = env(name);
+            e.m.answer(JOB, 200, &send_job_answer(1, port).to_string(), false);
+            e.m.answer(BEGIN, 200, "{}", false);
+            e.m.answer(RECORD, 200, r#"{"state": "waiting"}"#, false);
+            assert_eq!(go(&e), Outcome::Skipped("setup.connect".into()), "{name}");
+            let r = bodies(&e.m, RECORD);
+            assert_eq!((r.len(), r[0]["result"].as_str(), r[0]["errorId"].as_str()), (1, Some("not_sent"), Some("setup.connect")), "{name}");
+            assert!(e.m.bodies(KFAIL).is_empty() && released(&e.m) && e.sender.noted("o1").is_none(), "{name}");
+        }
         // the kernel's fifth: failed
         // (a server answering 451: a freed port may be taken by another test meanwhile)
         let e = env("fifth");
