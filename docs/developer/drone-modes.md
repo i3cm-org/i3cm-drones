@@ -214,8 +214,8 @@ operations. When the step is done, the module takes the part type off again: tha
 acceptance. The mail-cut and op executors work this way today (`mail:CutRecord`, the module's
 part type for `op`); mail-recheck works through the same kind of pair on `mail:Recheck`, and the
 worker component for mail's archive PDFs through `mail:needsArchivePdf` and `mail:readyToArchive`.
-There the order is an object of its own (`mail:Recheck`, `mail:ArchiveTask`) that the module
-removes when the step is accepted. The `smtp` and `tnef` executors are found the same way through
+There the order is an object of its own (`mail:Recheck`, `mail:ArchiveTask`); the module
+closes or removes it when the step is accepted. The `smtp` and `tnef` executors are found the same way through
 the conditions their module names (for mail's sends `@mail:readyToSend` and `@mail:needsSend`).
 The frame does not need a pair: without `--events-filter` the lock condition also wakes the drone.
 Steps run one after another (the next step's condition needs the result of the one before, or the

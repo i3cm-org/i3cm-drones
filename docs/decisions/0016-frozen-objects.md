@@ -29,8 +29,8 @@ Note (2026-12-24): these points were decided for kernel 0.12; they are not a rul
 and not all of them describe today's state. Today dms takes images at a frozen document as at any
 other, so rule 2 no longer applies (only rule 5's resend without images after `object.frozen` is
 left), and the unpacker unpacks a frozen archive like any other (dms makes loose parts of its
-files), so rule 3 holds for the TNEF executor only; `--work-on-frozen` has an effect on TNEF only.
-What a drone may do with an object is given by the module's profile for the drone account; see [../developer/drone-modes.md](../developer/drone-modes.md#unpack-mode).
+files; see [../developer/drone-modes.md](../developer/drone-modes.md#unpack-mode)), so rule 3 holds for the TNEF executor only; `--work-on-frozen` has an effect on TNEF only.
+What a drone may do with an object is given by the module's profile for the drone account.
 
 ## Alternatives considered
 
