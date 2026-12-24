@@ -605,7 +605,12 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
 /// The notes of the done op: parts kept with other bytes, then links and
 /// other non-files left out (more than fit: one note with their count).
 fn notes(job: &Job, r: &Report) -> Vec<Value> {
-    let mut v: Vec<Value> = job.kept_other.iter().take(MAX_NOTES - 1).cloned().collect();
+    let mut v: Vec<Value> = Vec::new();
+    // zero blocks only: read as an empty tar (dms keeps the code)
+    if r.notes.iter().any(|n| n == i3cm_unpack::ZERO_BLOCKS) {
+        v.push(json!({"code": "archive.zero_blocks"}));
+    }
+    v.extend(job.kept_other.iter().take(MAX_NOTES - 1 - v.len()).cloned());
     let left: Vec<&str> = r.entries.iter().filter(|e| e.status == EntryStatus::NotAFile).map(|e| e.name.as_str()).collect();
     let room = MAX_NOTES - v.len();
     if left.len() <= room {
@@ -1749,6 +1754,23 @@ mod tests {
         let keys: Vec<String> = m.log().iter().filter(|l| l.starts_with(ADD)).map(|l| l.split(" idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
         assert_ne!(keys[1], keys[2]);
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn zero_blocks_only_finish_empty_with_a_note() {
+        for (name, data) in [("tar", vec![0u8; 10240]), ("tar.gz", {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(&[0u8; 10240]).unwrap();
+            gz.finish().unwrap()
+        })] {
+            let (m, c, cfg, work) = setup(&data);
+            assert_eq!(go(&c, &cfg, &work), Outcome::Done, "{name}");
+            assert!(m.bodies(ADD).is_empty());
+            let fin = json_bodies(&m, FIN);
+            assert_eq!(fin[0]["outcome"], "empty", "{name}");
+            assert_eq!(fin[0]["notes"], json!([{"code": "archive.zero_blocks"}]), "{name}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
     }
 
     #[test]

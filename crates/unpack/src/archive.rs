@@ -355,7 +355,7 @@ impl<R: std::io::BufRead + std::io::Seek> Read for Members<R> {
 
 /// A report of an input read as an empty tar says so.
 fn zero_tar(mut r: Report) -> Report {
-    r.notes.push("only zero blocks, read as an empty tar".into());
+    r.notes.push(crate::ZERO_BLOCKS.into());
     r
 }
 
@@ -906,10 +906,23 @@ mod tests {
             for (fmt, data) in [("tar", vec![0u8; n]), ("tar.gz", gz(&vec![0u8; n]))] {
                 let (r, d) = run(&format!("zeros{n}{fmt}"), &data, Limits::ARCHIVE);
                 assert_eq!((r.format.as_str(), r.outcome, r.entries.len()), (fmt, Outcome::Empty, 0), "{n} {fmt}: {r:?}");
-                assert!(r.notes.iter().any(|x| x == "only zero blocks, read as an empty tar"), "{r:?}");
+                assert!(r.notes.iter().any(|x| x == crate::ZERO_BLOCKS), "{r:?}");
                 let _ = std::fs::remove_dir_all(&d);
             }
         }
+        // a header with the signed sum of old writers: sniffed as tar, refused by the reader
+        let mut h = tar::Header::new_old();
+        h.as_old_mut().name[..5].copy_from_slice("\u{e4}.txt".as_bytes().get(..5).unwrap());
+        h.set_size(0);
+        h.set_cksum();
+        let mut block = h.as_bytes().to_vec();
+        let signed: i64 = block.iter().enumerate().map(|(i, &x)| if (148..156).contains(&i) { 32 } else { x as i8 as i64 }).sum();
+        block[148..156].copy_from_slice(format!("{signed:06o}\0 ").as_bytes());
+        assert!(crate::sniff::is_tar(&block));
+        block.extend_from_slice(&[0u8; 1024]);
+        let (r, d) = run("signed", &block, Limits::ARCHIVE);
+        assert_eq!((r.format.as_str(), r.reason.as_deref()), ("tar", Some("archive.broken")), "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
         // zeros that are no tar: one block, an odd length, more than 1 MiB
         for n in [512usize, 1025, (1 << 20) + 512] {
             let (r, d) = run(&format!("zeros{n}"), &vec![0u8; n], Limits::ARCHIVE);

@@ -1508,6 +1508,19 @@ mod tests {
     }
 
     #[test]
+    fn zero_blocks_only_finish_empty_on_the_record_path() {
+        let d = std::env::temp_dir().join(format!("i3cm-unpack-zero-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        std::fs::write(d.join("in"), vec![0u8; 10240]).unwrap();
+        let r = crate::container::Extractor::InProcess.run(i3cm_unpack::Kind::Archive, &d.join("in"), &d.join("out"), i3cm_unpack::Limits::ARCHIVE);
+        let b = done_body("r1", &r, &BTreeMap::new());
+        assert_eq!(b["outcome"], "empty", "{b}");
+        assert!(b["note"].as_str().unwrap().contains(i3cm_unpack::ZERO_BLOCKS), "{b}");
+        assert!(b.get("md").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn the_kept_line_counts_the_parts_found_by_asking() {
         assert_eq!(kept_line("r1", 0, 0, 0), None);
         assert_eq!(kept_line("r1", 3, 0, 0).as_deref(), Some("unpack: r1: 3 parts of earlier content kept (3 found by asking), 0 replaced"));

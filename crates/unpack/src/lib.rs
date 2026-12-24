@@ -199,6 +199,9 @@ pub struct PackageFailure {
 /// Entries named in a [`PackageFailure`] at most.
 pub const FAILURE_ENTRIES: usize = 20;
 
+/// The note of an input read as an empty tar from zero blocks only.
+pub const ZERO_BLOCKS: &str = "only zero blocks, read as an empty tar";
+
 impl Report {
     /// All or nothing: why this package is not to be stored at all, or
     /// `None` when every file in it was taken out. Links and other non-files
