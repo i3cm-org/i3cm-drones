@@ -37,6 +37,7 @@ fn cfg() -> JobConfig {
         fail_with: Default::default(),
         fail_type: String::new(),
         fail_route: None,
+        failed_ids: vec![],
     }
 }
 
@@ -61,12 +62,17 @@ fn input(id: &str, groups: u64, round: u64, last_key: Option<&str>, sha256: &str
 /// A mock with a mail `id` waiting for its first group.
 fn setup(id: &str) -> Mock {
     let m = Mock::start();
+    answers_on(&m, id);
+    m
+}
+
+/// The answers of [`setup`], set anew on one mock.
+fn answers_on(m: &Mock, id: &str) {
     m.answer(CUT_JOB, 200, &input(id, 0, 1, None, &sha(EML)), false);
     m.answer_bytes("GET /v1/objects/o1/content", 200, EML);
     m.answer(CUT_MAIL, 200, r#"{"done": false}"#, false);
     m.answer(FAIL_CUT, 200, "{}", false);
     m.answer("DELETE /v1/locks/L1", 200, "{}", false);
-    m
 }
 
 fn cutter(f: Fake) -> Cutter {
@@ -352,18 +358,18 @@ fn a_mark_left_by_a_crash_reports_the_mail_at_start() {
     let m = Mock::start();
     m.answer("POST /v1/locks", 200, r#"{"lock": "L9", "objects": ["c8"]}"#, false);
     m.answer(FAIL_CUT, 200, "{}", false);
-    recover(&Client::new(&m.base(), "t"), &cfg(), &w);
+    recover(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &w);
     let f = &bodies(&m, FAIL_CUT)[0];
     assert_eq!((f["id"].as_str(), f["status"].as_str(), f["errorId"].as_str()), (Some("c8"), Some("retry"), Some("cut.crashed")));
     assert!(lines(&m, FAIL_CUT)[0].contains("lock=L9") && lines(&m, FAIL_CUT)[0].contains("release=true"));
     assert!(!w.join("cutting.json").exists());
     // the core not reachable: the mark stays
     std::fs::write(w.join("cutting.json"), r#"{"id": "c8"}"#).unwrap();
-    recover(&Client::new("http://127.0.0.1:1", "t"), &cfg(), &w);
+    recover(&Client::new("http://127.0.0.1:1", "t"), &cfg(), &cutter(Fake::new()), &w);
     assert!(w.join("cutting.json").exists());
     // someone else holds it: left alone
     m.answer("POST /v1/locks", 409, r#"{"error_id": "lock.held"}"#, false);
-    recover(&Client::new(&m.base(), "t"), &cfg(), &w);
+    recover(&Client::new(&m.base(), "t"), &cfg(), &cutter(Fake::new()), &w);
     assert!(!w.join("cutting.json").exists());
     assert_eq!(bodies(&m, FAIL_CUT).len(), 1);
 }
@@ -548,4 +554,144 @@ fn work_dirs_of_earlier_runs_go_at_start() {
     assert!(!w.join("cut-m1").exists() && !w.join("recheck-m2").exists());
     assert!(w.join("unpack-r3").exists() && w.join("cut-file").exists(), "only cut and recheck dirs");
     let _ = std::fs::remove_dir_all(&w);
+}
+
+/// mail's order contract: the cut is `mail:CutRecord`, failed attempts go to
+/// the kernel; only a restart goes to `failCut`.
+fn kernel_cfg(m: &Mock) -> JobConfig {
+    let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()) };
+    JobConfig { fail_with: job::FailWith::Kernel, fail_type: "mail:CutRecord".into(), fail_route: Some(Arc::new(route)), attempts_attr: String::new(), max_attempts: 0, ..cfg() }
+}
+
+fn kfail(id: &str) -> String {
+    format!("POST /v1/objects/{id}/fail")
+}
+
+fn kernel_answer(failed: bool) -> String {
+    json!({"attempts": 1, "retries": 3, "failed": failed, "counted": true}).to_string()
+}
+
+/// The answers of [`setup`] for `id` on one mock, the kernel's `fail`
+/// (not the last attempt) included.
+fn kernel_answers(m: &Mock, id: &str) {
+    answers_on(m, id);
+    m.answer(&kfail(id), 200, &kernel_answer(false), false);
+}
+
+#[test]
+fn on_the_order_contract_failures_go_to_the_kernel() {
+    let m = Mock::start();
+    let run = |c: &Cutter, id: &str, w: &Path| run_one(&Client::new(&m.base(), "t"), &kernel_cfg(&m), c, w, &job(id));
+    // done: the groups, no fail of any kind
+    kernel_answers(&m, "k1");
+    assert_eq!(run(&cutter(Fake::new()), "k1", &work("k1")), Outcome::Done);
+    assert_eq!(bodies(&m, CUT_MAIL).len(), 1);
+    assert!(bodies(&m, FAIL_CUT).is_empty() && m.bodies(&kfail("k1")).is_empty());
+    // a mail the reader cannot read: final
+    kernel_answers(&m, "k2");
+    m.answer(&kfail("k2"), 200, &kernel_answer(true), false);
+    let mut f = Fake::new();
+    f.error = Some(Warning::new("mail.unparsable", "no header block"));
+    assert_eq!(run(&cutter(f), "k2", &work("k2")), Outcome::Failed("mail.unparsable".into()));
+    let b = &bodies(&m, &kfail("k2"))[0];
+    assert_eq!((b["type"].as_str(), b["final"].as_bool()), (Some("mail:CutRecord"), Some(true)));
+    assert!(b["message"].as_str().unwrap().starts_with("mail.unparsable: "), "{b}");
+    assert!(b["tool"].as_str().unwrap().starts_with("i3cm-drone mail-cut ") && b["toolVersion"] == json!("mail-logic@0000000+f1"), "{b}");
+    assert!(bodies(&m, FAIL_CUT).is_empty(), "no failCut");
+    let log = m.log();
+    let at = |p: &str| log.iter().rposition(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {log:?}"));
+    assert!(at(&kfail("k2")) < at("DELETE /v1/locks/L1"), "reported under the lock: {log:?}");
+    // passing: another original than the job names, a refusal the module
+    // counts, a changed mail; never final, never failCut
+    for (id, answer) in [("k3", None), ("k4", Some(r#"{"error_id": "mail.cut_incomplete"}"#)), ("k5", Some(r#"{"error_id": "mail.content_changed"}"#))] {
+        kernel_answers(&m, id);
+        if id == "k3" {
+            m.answer(CUT_JOB, 200, &input(id, 0, 1, None, &"00".repeat(32)), false);
+        }
+        if let Some(a) = answer {
+            m.answer(CUT_MAIL, 409, a, false);
+        }
+        let o = run(&cutter(Fake::new().part("2", b"x")), id, &work(id));
+        assert!(matches!(o, Outcome::Retry(_)), "{id}: {o:?}");
+        assert_eq!(bodies(&m, &kfail(id))[0]["final"], false, "{id}");
+        assert!(bodies(&m, FAIL_CUT).is_empty(), "{id}");
+    }
+    // a crashed child: not final
+    kernel_answers(&m, "k6");
+    let mut c = cutter(Fake::new());
+    c.reading = Reading::Crash("signal 9".into());
+    assert_eq!(run(&c, "k6", &work("k6")), Outcome::Retry("cut.crashed".into()));
+    assert_eq!(bodies(&m, &kfail("k6"))[0]["final"], false);
+    // the kernel's last attempt: failed, the kept report dropped
+    let w = work("k7");
+    kernel_answers(&m, "k7");
+    m.answer(CUT_MAIL, 503, r#"{"error_id": "server.busy"}"#, false);
+    run(&cutter(Fake::new().part("2", b"x")), "k7", &w);
+    assert!(w.join("pending.cut").join("k7.json").exists());
+    kernel_answers(&m, "k7");
+    m.answer("GET /v1/objects/o1", 200, r#"{"content": {"size": 4096}}"#, false);
+    m.answer(&kfail("k7"), 200, &kernel_answer(true), false);
+    let (o, said) = i3cm_tickets::capture(|| run_one(&Client::new(&m.base(), "t"), &kernel_cfg(&m), &Cutter::in_process(Arc::new(Fake::new().part("2", b"x")), 10), &w, &job("k7")));
+    assert_eq!(o, Outcome::Failed("cut.too_large".into()));
+    assert_eq!(bodies(&m, &kfail("k7"))[0]["final"], true);
+    assert!(!w.join("pending.cut").join("k7.json").exists());
+    assert!(said.iter().any(|l| l.contains("the cut ended before the kept report was answered")), "{said:?}");
+    assert!(bodies(&m, FAIL_CUT).is_empty());
+}
+
+#[test]
+fn on_the_order_contract_a_restart_stays_with_failcut() {
+    let m = Mock::start();
+    // another reading: failCut restart, no kernel fail
+    kernel_answers(&m, "k8");
+    m.answer(CUT_JOB, 200, &input("k8", 2, 1, Some(&format!("cut:k8:{}:1:2:mail-logic@1111111+f1", sha(EML))), &sha(EML)), false);
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &kernel_cfg(&m), &cutter(many()), &work("k8"), &job("k8")), Outcome::Retry("cut.parser_changed".into()));
+    let f = &bodies(&m, FAIL_CUT)[0];
+    assert_eq!((f["status"].as_str(), f["errorId"].as_str()), (Some("restart"), Some("cut.parser_changed")));
+    assert!(m.bodies(&kfail("k8")).is_empty());
+    // too many restarts, or the module wants the kernel: the attempt goes there
+    for (id, refusal) in [("k9", "mail.too_many_restarts"), ("k9b", "mail.report_to_kernel")] {
+        kernel_answers(&m, id);
+        m.answer(CUT_JOB, 200, &input(id, 2, 4, Some(&format!("cut:{id}:{}:4:2:mail-logic@1111111+f1", sha(EML))), &sha(EML)), false);
+        m.answer(FAIL_CUT, 409, &format!(r#"{{"error_id": "{refusal}"}}"#), false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &kernel_cfg(&m), &cutter(many()), &work(id), &job(id)), Outcome::Retry("cut.parser_changed".into()), "{refusal}");
+        let b = &bodies(&m, &kfail(id))[0];
+        assert_eq!(b["final"], false, "{refusal}");
+        assert!(b["message"].as_str().unwrap().contains(refusal), "{b}");
+    }
+    // on the earlier contract such a 409 still means closed
+    answers_on(&m, "k10");
+    m.answer(CUT_JOB, 200, &input("k10", 2, 4, Some(&format!("cut:k10:{}:4:2:mail-logic@1111111+f1", sha(EML))), &sha(EML)), false);
+    m.answer(FAIL_CUT, 409, r#"{"error_id": "mail.too_many_restarts"}"#, false);
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &cfg(), &cutter(many()), &work("k10"), &job("k10")), Outcome::Done);
+    assert!(m.bodies(&kfail("k10")).is_empty());
+}
+
+#[test]
+fn on_the_order_contract_a_lost_lock_a_closed_cut_or_a_crash_mark() {
+    let m = Mock::start();
+    for id in job::LOCK_LOST {
+        kernel_answers(&m, "k11");
+        m.answer(CUT_MAIL, 409, &format!(r#"{{"error_id": "{id}"}}"#), false);
+        let o = run_one(&Client::new(&m.base(), "t"), &kernel_cfg(&m), &cutter(Fake::new()), &work("k11"), &job("k11"));
+        assert!(matches!(o, Outcome::Infra(ref s) if s.contains(id)), "{id}: {o:?}");
+        assert!(m.bodies(&kfail("k11")).is_empty() && bodies(&m, FAIL_CUT).is_empty(), "{id}");
+    }
+    kernel_answers(&m, "k12");
+    m.answer(CUT_JOB, 409, r#"{"error_id": "mail.not_waiting"}"#, false);
+    assert_eq!(run_one(&Client::new(&m.base(), "t"), &kernel_cfg(&m), &cutter(Fake::new()), &work("k12"), &job("k12")), Outcome::Done);
+    assert!(m.bodies(&kfail("k12")).is_empty() && bodies(&m, FAIL_CUT).is_empty());
+    // the mark of a cut that died goes to the kernel at the next start
+    let w = work("kmark");
+    std::fs::create_dir_all(&w).unwrap();
+    std::fs::write(w.join("cutting.json"), r#"{"id": "k13"}"#).unwrap();
+    m.answer("POST /v1/locks", 200, r#"{"lock": "L9", "objects": ["k13"]}"#, false);
+    m.answer(&kfail("k13"), 200, &kernel_answer(false), false);
+    m.answer("DELETE /v1/locks/L9", 200, "{}", false);
+    recover(&Client::new(&m.base(), "t"), &kernel_cfg(&m), &cutter(Fake::new()), &w);
+    let b = &bodies(&m, &kfail("k13"))[0];
+    assert_eq!((b["final"].as_bool(), b["type"].as_str()), (Some(false), Some("mail:CutRecord")));
+    assert!(b["message"].as_str().unwrap().starts_with("cut.crashed: "));
+    assert!(bodies(&m, FAIL_CUT).is_empty());
+    assert!(!w.join("cutting.json").exists());
 }

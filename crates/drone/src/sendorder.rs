@@ -756,6 +756,7 @@ mod tests {
             fail_with: FailWith::Kernel,
             fail_type: "mail:SendOrder".into(),
             fail_route: Some(Arc::new(route)),
+            failed_ids: vec![],
         };
         Env { m, c, cfg, sender, dir }
     }

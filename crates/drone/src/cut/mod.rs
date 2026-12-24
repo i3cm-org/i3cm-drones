@@ -14,6 +14,11 @@
 //!   releases the lock
 //! * fail op `{id, status: "failed" | "retry" | "restart", errorId,
 //!   description, error}` (release)
+//! * or, on the kernel's failure path (`--fail-with kernel`, mail's order
+//!   contract), only `restart` through the fail op; a failed attempt goes to
+//!   the kernel's `fail` on `mail:CutRecord` (`final` for `failed`), and a
+//!   restart the module refuses (`mail.too_many_restarts`,
+//!   `mail.report_to_kernel`) as well, without `final`
 //!
 //! The key of a group, `cut:<id>:<sha256>:<round>:<group>:<toolVersion>`, is
 //! also its idempotency key at the core. A group whose answer was lost is
@@ -54,6 +59,9 @@ const CLOSED_IDS: &[&str] = &["mail.not_waiting", "mail.cut_failed", "mail.reche
 const STOP_IDS: &[&str] = &["mail.not_cutter"];
 /// Refusals of a report after which the next run reads the job afresh.
 const RELEASE_IDS: &[&str] = &["mail.cut_stale_round", "mail.cut_out_of_order"];
+/// Refusals of a restart after which the attempt goes to the kernel (the
+/// kernel's failure path only).
+const KERNEL_IDS: &[&str] = &["mail.too_many_restarts", "mail.report_to_kernel"];
 /// Passing refusals after which a report is sent once more at once.
 const REPEAT_IDS: &[&str] = &["lock.held", "order.retry", "version.changed"];
 
@@ -156,8 +164,16 @@ fn fail(status: Status, id: &str, d: impl Into<String>) -> End {
     End::Fail(status, id.into(), d.into())
 }
 
-fn of_step(s: job::Step) -> End {
+fn of_step(cfg: &JobConfig, s: job::Step) -> End {
     match s {
+        // On the kernel's path a lost lock counts no attempt, and a refusal
+        // is final only as the frame decides it (`params.final`,
+        // `failedIds`; never one of `retryIds`).
+        job::Step::Fail(f) if kernel(cfg) && job::LOCK_LOST.contains(&f.error_id.as_str()) => End::Infra(format!("lock lost: {}", f.error_id)),
+        job::Step::Fail(f) if kernel(cfg) => {
+            let fin = !cfg.retry_ids.contains(&f.error_id) && (job::kernel_final(&f) || cfg.failed_ids.contains(&f.error_id));
+            End::Fail(if fin { Status::Failed } else { Status::Retry }, f.error_id, f.description)
+        }
         job::Step::Fail(f) => End::Fail(Status::Failed, f.error_id, f.description),
         job::Step::Infra(m) => End::Infra(m),
         job::Step::Stop(m) => End::Stop(m),
@@ -175,7 +191,12 @@ fn refusal(cfg: &JobConfig, e: Error, what: &str) -> End {
             return End::Stop(i3cm_tickets::redact(&format!("{what}: {e}")));
         }
     }
-    of_step(job::infra_or_fail(e, what))
+    of_step(cfg, job::infra_or_fail(e, what))
+}
+
+/// Whether failed attempts go to the kernel (mail's order contract).
+pub(crate) fn kernel(cfg: &JobConfig) -> bool {
+    cfg.fail_with == job::FailWith::Kernel
 }
 
 /// What the input op gave for one mail.
@@ -346,6 +367,9 @@ impl job::Executor for Cutter {
     fn result(&self, _: &Client, _: &JobConfig, _: &Granted, _: &Value, _: &Path, _: Map<String, Value>, _: &mut Vec<u64>) -> Result<Value, job::Step> {
         Err(job::Step::Infra("the cutter runs on its own".into()))
     }
+    fn tool(&self) -> (String, String) {
+        (tool(), self.tool_version())
+    }
 }
 
 /// Works on one locked mail.
@@ -373,7 +397,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, j
             Pending::drop_file(work, &job.object);
         }
     }
-    let o = settle(client, cfg, work, job, r);
+    let o = settle(client, cfg, cutter, work, job, r);
     let _ = std::fs::remove_file(&marker);
     o
 }
@@ -671,7 +695,7 @@ impl Ctx<'_> {
 }
 
 /// Reports how a cut ended and frees what is left.
-fn settle(client: &Client, cfg: &JobConfig, work: &Path, job: &Granted, r: Result<(), End>) -> Outcome {
+fn settle(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work: &Path, job: &Granted, r: Result<(), End>) -> Outcome {
     let release = || {
         let _ = client.release_lock(&job.lock);
     };
@@ -696,20 +720,34 @@ fn settle(client: &Client, cfg: &JobConfig, work: &Path, job: &Granted, r: Resul
             release();
             Outcome::Stop(m)
         }
-        Err(End::Fail(status, id, description)) => report_fail(client, cfg, work, job, status, &id, &description),
+        Err(End::Fail(status, id, description)) => report_fail(client, cfg, exec, work, job, status, &id, &description),
     }
 }
 
 /// The fail op: `retry` at the limit of attempts goes as `failed`; a 409 of
 /// the module (not a passing one) means the mail is closed already. A mail
-/// that ended so drops the report kept for it.
-fn report_fail(client: &Client, cfg: &JobConfig, work: &Path, job: &Granted, mut status: Status, id: &str, description: &str) -> Outcome {
+/// that ended so drops the report kept for it. On the kernel's path only a
+/// restart goes to the fail op; a failed attempt goes to the kernel.
+#[allow(clippy::too_many_arguments)]
+fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work: &Path, job: &Granted, mut status: Status, id: &str, description: &str) -> Outcome {
     let forget = || {
         if let Some(p) = Pending::load(work, &job.object) {
             job::drop_uploads("cut", "the cut ended before the kept report was answered", p.all_sizes());
             Pending::drop_file(work, &job.object);
         }
     };
+    // To the kernel, which counts: `final` for `failed`.
+    let to_kernel = |status: Status, description: &str| {
+        let f = job::Fail { error_id: id.into(), description: description.into(), hint: None, retry: status != Status::Failed, refusal_final: None };
+        let o = job::report_to_kernel(client, cfg, exec, job, &f, status == Status::Failed);
+        if matches!(o, Outcome::Failed(_)) {
+            forget();
+        }
+        o
+    };
+    if kernel(cfg) && status != Status::Restart {
+        return to_kernel(status, description);
+    }
     let mut description = description.to_string();
     if status == Status::Retry && !cfg.attempts_attr.is_empty() && cfg.max_attempts > 0 {
         let n = job::attempts_of(client, &job.object, &cfg.attempts_attr).unwrap_or(0);
@@ -732,6 +770,12 @@ fn report_fail(client: &Client, cfg: &JobConfig, work: &Path, job: &Granted, mut
                 Status::Retry | Status::Restart => Outcome::Retry(id.into()),
             }
         }
+        // A restart the module no longer takes: the attempt goes to the
+        // kernel instead, which counts it.
+        Err(Error::Refused { status: 409, ref error_id, .. }) if kernel(cfg) && KERNEL_IDS.contains(&error_id.as_str()) => {
+            job::say(format!("cut: {} {}: {error_id}; the attempt goes to the kernel", job.object, cfg.fail_op));
+            to_kernel(Status::Retry, &format!("{description} ({} refused the restart: {error_id})", cfg.fail_op))
+        }
         Err(Error::Refused { status: 409, ref error_id, .. }) if !job::PASSING.contains(&error_id.as_str()) => {
             let _ = client.release_lock(&job.lock);
             forget();
@@ -751,8 +795,9 @@ fn report_fail(client: &Client, cfg: &JobConfig, work: &Path, job: &Granted, mut
 
 /// At start: a mark left by a drone that ended during a cut. The mail is
 /// locked by its id and reported as `retry` with `cut.crashed`; the module
-/// counts the attempt. Kept when the core cannot be reached.
-pub fn recover(client: &Client, cfg: &JobConfig, work: &Path) {
+/// (on the kernel's path the kernel) counts the attempt. Kept when the core
+/// cannot be reached.
+pub fn recover(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path) {
     clear_work(work);
     let p = marker_path(work);
     let Ok(b) = std::fs::read(&p) else { return };
@@ -764,7 +809,7 @@ pub fn recover(client: &Client, cfg: &JobConfig, work: &Path) {
     match client.lock_object(&id, cfg.ttl) {
         Ok(g) => match g.into_iter().find(|g| g.object == id) {
             Some(job) => {
-                let o = report_fail(client, cfg, work, &job, Status::Retry, "cut.crashed", "the drone ended while it cut this mail");
+                let o = report_fail(client, cfg, cutter, work, &job, Status::Retry, "cut.crashed", "the drone ended while it cut this mail");
                 job::say(format!("cut: {id} was being cut when the drone ended: {o:?}"));
             }
             None => job::say(format!("cut: {id} was being cut when the drone ended; not granted, left alone")),

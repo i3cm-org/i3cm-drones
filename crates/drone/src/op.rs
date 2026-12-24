@@ -472,6 +472,7 @@ mod tests {
             fail_with: Default::default(),
             fail_type: String::new(),
             fail_route: None,
+            failed_ids: vec![],
         }
     }
 

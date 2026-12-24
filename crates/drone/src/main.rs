@@ -70,6 +70,9 @@
 //!                   or mail-recheck (mail's recheckJob / recheckMail / failRecheck: a mail stored
 //!                    from a stripped copy, compared once with its original read in the same
 //!                    limited child; reads only, [--max-mail-size MiB]).
+//!                   With --fail-with kernel (mail's order contract) tnef, mail-cut and
+//!                   mail-recheck report failed attempts to the kernel; mail-cut keeps --fail-op
+//!                   for its restarts; --failed-ids ID,ID: refusals reported with final.
 //!        --mode unpack (with --core): unpacking records of --filter (default @dms:needsUnpack):
 //!                   the files of each record's archive become parts through --parts-op
 //!                   (dms:addParts, --batch N parts per call, at most 50), closed by --done-op
@@ -763,10 +766,9 @@ fn kernel_route(url: &str, a: &Args, client: &i3cm_token::Client, cfg: &mut job:
     if cfg.fail_with != job::FailWith::Kernel {
         return;
     }
-    for w in [cut::WORKER, cut::recheck::WORKER] {
-        if a.worker == w || a.worker == format!("worker:{w}") {
-            die(&format!("--worker {w} reports through its own operations: --fail-with kernel is not for it"));
-        }
+    // The cutter's restart stays the module's: it needs the fail operation.
+    if (a.worker == cut::WORKER || a.worker == format!("worker:{}", cut::WORKER)) && a.fail_op.is_empty() {
+        die("--worker mail-cut with --fail-with kernel needs --fail-op (mail:failCut): a new round of the cut is the module's");
     }
     let v = match until_up_every("GET /v1/version", START_PAUSE, Some(run_until()), || client.get("/v1/version")) {
         Ok(r) => r.body,
@@ -778,6 +780,15 @@ fn kernel_route(url: &str, a: &Args, client: &i3cm_token::Client, cfg: &mut job:
         std::process::exit(STOPPED);
     }
     cfg.fail_route = Some(Arc::new(job::FailRoute { base: url.to_string(), token: job::FailToken::File(a.token_file.clone()) }));
+}
+
+/// `, failures to the kernel (ns:Type)` for the start line, when so.
+fn kernel_note(cfg: &job::JobConfig) -> String {
+    if cfg.fail_with == job::FailWith::Kernel {
+        format!(", failures to the kernel ({})", cfg.fail_type)
+    } else {
+        String::new()
+    }
 }
 
 /// The job mode's settings from the flags (and the drone's configuration).
@@ -794,6 +805,7 @@ fn job_config(a: &Args) -> job::JobConfig {
         fail_with,
         fail_type: a.fail_type.clone(),
         fail_route: None,
+        failed_ids: if kernel { a.failed_ids.clone() } else { vec![] },
         filter: a.filter.clone(),
         events_filter: a.events_filter.clone(),
         attempts_attr: if kernel { String::new() } else { a.attempts_attr.clone() },
@@ -892,11 +904,8 @@ fn job_mode(a: &Args) -> ! {
         cutter.stop = Arc::new(AtomicBool::new(false));
         cut::mark_for_term(&work);
         cfg.worker = cut::WORKER.into();
-        if cfg.fail_with == job::FailWith::Kernel {
-            die("--worker mail-cut reports through its own operations: --fail-with kernel is not for it");
-        }
-        eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
-        cut::recover(&client, &cfg, &work);
+        eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}{}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op, kernel_note(&cfg));
+        cut::recover(&client, &cfg, &cutter, &work);
         let (done, failed, infra) = job::run(&client, &cfg, &cutter, &work, deadline, &cutter.stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(cutter.stop.load(Ordering::Relaxed)))
@@ -907,10 +916,8 @@ fn job_mode(a: &Args) -> ! {
         rc.stop = Arc::new(AtomicBool::new(false));
         cut::clear_work(&work);
         cfg.worker = cut::recheck::WORKER.into();
-        if cfg.fail_with == job::FailWith::Kernel {
-            die("--worker mail-recheck reports through its own operations: --fail-with kernel is not for it");
-        }
-        eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
+        let fail_op = if cfg.fail_with == job::FailWith::Kernel { "-".to_string() } else { cfg.fail_op.clone() };
+        eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {fail_op}{}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, kernel_note(&cfg));
         let (done, failed, infra) = job::run(&client, &cfg, &rc, &work, deadline, &rc.stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(rc.stop.load(Ordering::Relaxed)))
@@ -1462,6 +1469,40 @@ mod tests {
                 assert!(["image", "size", "tools", "data", "dataMb", "secrets", "stopGrace", "profiles", "egressDynamic", "droneConfig"].contains(&k.as_str()), "{kind}: {k}");
             }
         }
+    }
+
+    #[test]
+    fn the_manifest_sets_up_mail_s_order_contract_beside_the_earlier_one() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        // kind, profile, lock filter, events filter, input, done, fail op, processing type, failedIds
+        let kinds = [
+            ("tnef-order", "mail:tnefReader", "@mail:readyToTnef", "mail:needsTnef", "mail:tnefJob", "mail:addTnefParts", "", "mail:TnefOrder", vec![]),
+            ("archive-pdf-order", "mail:archiver", "@mail:readyToArchive", "mail:needsArchivePdf", "mail:archiveJob", "mail:storeArchivePdf", "", "mail:ArchiveOrder", vec!["mail.no_content"]),
+            ("archive-pdf-stock", "mail:archiver", "@mail:needsArchiveStock", "", "mail:archiveJob", "mail:storeArchivePdf", "", "mail:ArchivePdf", vec!["mail.no_content"]),
+            ("mail-cut-order", "mail:cutter", "@mail:readyToCut", "mail:needsCut", "mail:cutJob", "mail:cutMail", "mail:failCut", "mail:CutRecord", vec![]),
+            ("mail-recheck-order", "mail:cutter", "@mail:readyToRecheck", "mail:needsRecheck", "mail:recheckJob", "mail:recheckMail", "", "mail:RecheckOrder", vec!["mail.no_content"]),
+            ("mail-recheck-stock", "mail:cutter", "@mail:needsRecheckStock", "", "mail:recheckJob", "mail:recheckMail", "", "mail:Recheck", vec!["mail.no_content"]),
+        ];
+        for (kind, profile, filter, events, input, done, fail_op, ty, failed) in kinds {
+            let d = &m["drones"][kind];
+            assert_eq!(d["profiles"], json!([profile]), "{kind}");
+            let mut a = defaults();
+            apply_drone_config(&mut a, &json!({"name": kind, "config": d["droneConfig"]}));
+            assert_eq!((a.mode.as_str(), a.filter.as_str()), ("job", filter), "{kind}");
+            assert_eq!((a.fail_with.as_str(), a.fail_type.as_str(), a.fail_op.as_str()), ("kernel", ty, fail_op), "{kind}");
+            let c = job_config(&a);
+            assert_eq!((c.fail_with, c.fail_type.as_str()), (job::FailWith::Kernel, ty), "{kind}");
+            assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str()), (events, input, done), "{kind}");
+            assert_eq!((c.attempts_attr.as_str(), c.max_attempts), ("", 0), "{kind}: the kernel counts");
+            assert_eq!(c.failed_ids, failed, "{kind}");
+            // the earlier kind stays as it was
+            let old = kind.trim_end_matches("-order").trim_end_matches("-stock");
+            assert!(m["drones"][old]["droneConfig"]["settings"]["failWith"].is_null(), "{old}");
+        }
+        // failedIds only on the kernel's path
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"config": {"filters": ["mail:readyToArchive"], "worker": "archive-pdf", "settings": {"mode": "job", "inputOp": "mail:archiveJob", "doneOp": "mail:storeArchivePdf", "failOp": "mail:failArchivePdf", "failedIds": ["mail.no_content"]}}}));
+        assert!(job_config(&a).failed_ids.is_empty());
     }
 
     #[test]

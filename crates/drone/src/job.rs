@@ -86,6 +86,10 @@ pub struct JobConfig {
     pub fail_type: String,
     /// Where the kernel's `fail` goes (required with [`FailWith::Kernel`]).
     pub fail_route: Option<Arc<FailRoute>>,
+    /// Refusals of the module that end the work on the kernel's failure
+    /// path: reported with `final: true` (mail: `mail.no_content`, a mail
+    /// without its original). Only with [`FailWith::Kernel`].
+    pub failed_ids: Vec<String>,
 }
 
 /// Where a failed attempt is reported.
@@ -747,6 +751,13 @@ fn execute(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Path, j
     let dir = work.join(format!("job-{}", job.object));
     let _ = std::fs::create_dir_all(&dir);
     let r = (|| -> Result<Value, Step> {
+        if cfg.fail_with == FailWith::Kernel {
+            if let Some((field, other)) = WORK_FIELDS.iter().find_map(|f| input[*f].as_str().filter(|o| *o != job.object).map(|o| (*f, o))) {
+                let other: String = other.chars().take(80).collect();
+                cfg.skip.add(&job.object, Reason::Closed);
+                return Err(Step::Infra(format!("the job names its work on another object ({field} {other:?}); that one comes from its own filter")));
+            }
+        }
         let own = exec.name();
         let named = input["worker"].as_str();
         // A send job (mail:sendJob) need not name its executor.
@@ -866,7 +877,14 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                 f.refusal_final = f.refusal_final.map(|_| false);
             }
             if cfg.fail_with == FailWith::Kernel {
-                let fin = kernel_final(&f);
+                // The lock is gone: another drone may hold the work now, so
+                // no attempt is counted for it here.
+                if LOCK_LOST.contains(&f.error_id.as_str()) {
+                    let _ = client.release_lock(&job.lock);
+                    say(format!("job: {} lock lost ({}); nothing reported", job.object, f.error_id));
+                    return Outcome::Infra(format!("lock lost: {}", f.error_id));
+                }
+                let fin = !cfg.retry_ids.contains(&f.error_id) && (kernel_final(&f) || cfg.failed_ids.contains(&f.error_id));
                 return report_to_kernel(client, cfg, exec, job, &f, fin);
             }
             if f.retry && !cfg.attempts_attr.is_empty() && cfg.max_attempts > 0 {
@@ -914,11 +932,25 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
 /// said `params.final: true`, the drone's own failure when it would have
 /// been reported `failed`.
 pub(crate) fn kernel_final(f: &Fail) -> bool {
+    // The input changed since the job named it: the next job takes the new one.
+    if NOT_FINAL.contains(&f.error_id.as_str()) {
+        return false;
+    }
     match f.refusal_final {
         Some(fin) => fin,
         None => !f.retry,
     }
 }
+
+/// The drone's own failures that are never final on the kernel's path.
+pub(crate) const NOT_FINAL: &[&str] = &["drone.input_changed"];
+
+/// Fields of an input op's answer that name the object the work is on
+/// (mail's `archiveJob`: `archiveOrder` the mail, `archivePdf` an open
+/// archive PDF). On the kernel's failure path the drone reports on the
+/// object it locked, so work named on another object is left to the filter
+/// that offers that one.
+pub const WORK_FIELDS: &[&str] = &["archiveOrder", "archivePdf"];
 
 /// The kernel's `message` at most, in characters.
 pub const MAX_MESSAGE: usize = 1000;
@@ -1617,6 +1649,7 @@ pub(crate) mod tests {
             fail_with: Default::default(),
             fail_type: String::new(),
             fail_route: None,
+            failed_ids: vec![],
         }
     }
 
@@ -2228,7 +2261,7 @@ pub(crate) mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
         assert_eq!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
         assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
@@ -2256,7 +2289,7 @@ pub(crate) mod tests {
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");
@@ -2294,7 +2327,7 @@ pub(crate) mod tests {
         m.answer("POST /v1/modules/mail/ops/sent", 409, r#"{"error_id": "idempotency.conflict"}"#, false);
         m.answer("DELETE /v1/locks/Lc1", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         let j = Granted { object: "jc1".into(), lock: "Lc1".into(), expires_at: String::new() };
         assert!(matches!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("work"), &j), Outcome::Infra(_)));
         assert_eq!(c.mails.lock().unwrap().len(), 1, "sent once");
@@ -2334,7 +2367,7 @@ pub(crate) mod tests {
         }
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         let stop = AtomicBool::new(false);
         let t = Instant::now();
         let deadline = t + Duration::from_secs(3);
@@ -2368,7 +2401,7 @@ pub(crate) mod tests {
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         let mut c = Client::new(&m.base(), "t");
         c.backoff = Duration::ZERO;
-        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         (m, c, cfg, dir, sender)
     }
 
@@ -2711,6 +2744,195 @@ pub(crate) mod tests {
         assert!(lines[1].contains("mail.x") && !lines.iter().any(|l| l.chars().any(char::is_control)));
         let ((), lines) = said(|| log_warnings("j1", "x:op", &json!({})));
         assert!(lines.is_empty());
+    }
+
+    /// mail's order contract for archive PDFs: the lock on the mail with its
+    /// `mail:ArchiveOrder`, failed attempts to the kernel.
+    fn archive_orders(worker: &str, m: &Mock) -> JobConfig {
+        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()) };
+        JobConfig {
+            fail_op: "mail:storeArchivePdf".into(),
+            retry_ids: vec!["mail.content_changed".into()],
+            closed_ids: vec!["mail.not_waiting".into()],
+            failed_ids: vec!["mail.no_content".into()],
+            fail_with: FailWith::Kernel,
+            fail_type: "mail:ArchiveOrder".into(),
+            fail_route: Some(Arc::new(route)),
+            ..archive(worker)
+        }
+    }
+
+    const KFAIL_T1: &str = "POST /v1/objects/t1/fail";
+
+    /// The answers for an open mail `t1` with its archive order, set anew on
+    /// one mock (each mock keeps its port for the whole test run).
+    fn order_answers(m: &Mock, worker: &str) {
+        let sha = i3cm_worker_host::package::sha256_hex(EML);
+        m.answer(INPUT, 200, &json!({"worker": worker, "task": "blobs:1", "archiveOrder": "t1", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        m.answer("GET /v1/objects/m1", 200, r#"{"id": "m1", "_version": 3, "content": {"mediaType": "message/rfc822"}}"#, false);
+        m.answer_bytes("GET /v1/objects/m1/content", 200, EML);
+        m.answer(STORE, 200, r#"{"archivePdf": "p1"}"#, false);
+        m.answer(FAIL, 200, "{}", false);
+        m.answer(KFAIL_T1, 200, &kernel_answer(false), false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+    }
+
+    /// How many calls a route got so far.
+    fn calls(m: &Mock, route: &str) -> usize {
+        m.bodies(route).len()
+    }
+
+    #[test]
+    fn archive_orders_report_failed_attempts_to_the_kernel() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-ao-{}", std::process::id()));
+        let m = Mock::start();
+        let run = || run_one(&Client::new(&m.base(), "t"), &archive_orders(&name, &m), &Wasm(&wk, Arc::new(NoTools)), &work, &task());
+        // done: the PDF stored, nothing failed
+        order_answers(&m, &name);
+        assert_eq!(run(), Outcome::Done, "{:?}", m.log());
+        assert_eq!(body(&m, STORE)["sha256"], json!(i3cm_worker_host::package::sha256_hex(EML)));
+        assert_eq!((calls(&m, FAIL), calls(&m, KFAIL_T1)), (0, 0));
+        // a changed original: not final, no module fail op
+        order_answers(&m, &name);
+        m.answer(STORE, 409, r#"{"error_id": "mail.content_changed", "description": "the mail changed"}"#, false);
+        assert_eq!(run(), Outcome::Retry("mail.content_changed".into()));
+        let b = body(&m, KFAIL_T1);
+        assert_eq!((b["type"].as_str(), b["final"].as_bool()), (Some("mail:ArchiveOrder"), Some(false)));
+        assert_eq!((calls(&m, FAIL), calls(&m, KFAIL_T1)), (0, 1));
+        // the worker fails on the mail: final
+        order_answers(&m, &name);
+        m.answer(INPUT, 200, &json!({"worker": name, "task": "fail", "archiveOrder": "t1", "inputs": []}).to_string(), false);
+        m.answer(KFAIL_T1, 200, &kernel_answer(true), false);
+        assert_eq!(run(), Outcome::Failed("kit.failed".into()));
+        assert_eq!(body(&m, KFAIL_T1)["final"], true);
+        // a mail without its original (failedIds): final
+        order_answers(&m, &name);
+        m.answer(INPUT, 404, r#"{"error_id": "mail.no_content", "description": "the mail has no original"}"#, false);
+        m.answer(KFAIL_T1, 200, &kernel_answer(true), false);
+        assert_eq!(run(), Outcome::Failed("mail.no_content".into()));
+        assert_eq!(body(&m, KFAIL_T1)["final"], true);
+        // the input changed while it was read: not final
+        order_answers(&m, &name);
+        m.answer_bytes("GET /v1/objects/m1/content", 200, b"other");
+        assert_eq!(run(), Outcome::Retry("drone.input_changed".into()));
+        assert_eq!(body(&m, KFAIL_T1)["final"], false);
+        assert_eq!(calls(&m, KFAIL_T1), 4);
+        // closed already: nothing reported
+        order_answers(&m, &name);
+        m.answer(STORE, 409, r#"{"error_id": "mail.not_waiting"}"#, false);
+        assert_eq!(run(), Outcome::Done);
+        // the kernel too old for the carrier's upload: stop, nothing reported
+        order_answers(&m, &name);
+        m.answer(STORE, 400, r#"{"error_id": "mail.kernel_too_old"}"#, false);
+        assert!(matches!(run(), Outcome::Stop(_)));
+        assert_eq!((calls(&m, FAIL), calls(&m, KFAIL_T1)), (0, 4));
+        // a lost lock: nothing reported, the lock freed
+        for id in LOCK_LOST {
+            order_answers(&m, &name);
+            m.answer(STORE, 409, &format!(r#"{{"error_id": "{id}"}}"#), false);
+            let freed = m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/L1")).count();
+            let o = run();
+            assert!(matches!(o, Outcome::Infra(ref s) if s.contains(id)), "{id}: {o:?}");
+            assert_eq!((calls(&m, FAIL), calls(&m, KFAIL_T1)), (0, 4), "{id}");
+            assert!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/L1")).count() > freed, "{id}");
+        }
+        // the earlier contract still reports it through the fail op
+        order_answers(&m, &name);
+        m.answer(STORE, 409, r#"{"error_id": "lock.expired"}"#, false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &archive(&name), &Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Failed("lock.expired".into()));
+        assert_eq!(body(&m, FAIL)["status"], "failed");
+    }
+
+    #[test]
+    fn work_named_on_another_object_is_left_to_its_filter() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-ao-other-{}", std::process::id()));
+        let sha = i3cm_worker_host::package::sha256_hex(EML);
+        let m = Mock::start();
+        // a frozen mail locked: the job names its open archive PDF
+        order_answers(&m, &name);
+        m.answer(INPUT, 200, &json!({"worker": name, "task": "blobs:1", "archivePdf": "p9", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        let c = archive_orders(&name, &m);
+        let o = run_one(&Client::new(&m.base(), "t"), &c, &Wasm(&wk, Arc::new(NoTools)), &work, &task());
+        assert!(matches!(o, Outcome::Infra(ref s) if s.contains("archivePdf") && s.contains("p9")), "{o:?}");
+        assert!(calls(&m, STORE) == 0 && calls(&m, KFAIL_T1) == 0 && !m.log().iter().any(|l| l.contains("/content")));
+        assert_eq!(c.skip.reason("t1"), Some(Reason::Closed));
+        // the open archive PDF itself locked (needsArchiveStock): its own work
+        m.answer(INPUT, 200, &json!({"worker": name, "task": "blobs:1", "archivePdf": "t1", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        let c = JobConfig { fail_type: "mail:ArchivePdf".into(), ..archive_orders(&name, &m) };
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Done);
+        assert_eq!((body(&m, STORE)["id"].as_str(), calls(&m, STORE)), (Some("t1"), 1));
+        // the earlier contract does not look at the field
+        m.answer(INPUT, 200, &json!({"worker": name, "task": "blobs:1", "archivePdf": "p9", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &archive(&name), &Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Done);
+        assert_eq!(calls(&m, STORE), 2);
+    }
+
+    #[test]
+    fn tnef_orders_report_failed_attempts_to_the_kernel() {
+        let tnef = i3cm_unpack::testdata::sample();
+        let sha = i3cm_unpack::hex(&<sha2::Sha256 as sha2::Digest>::digest(&tnef));
+        let work = std::env::temp_dir().join(format!("job-test-tnef-k-{}", std::process::id()));
+        let ex = Tnef(crate::container::Extractor::InProcess);
+        const TJOB: &str = "POST /v1/modules/mail/ops/tnefJob";
+        const ADD: &str = "POST /v1/modules/mail/ops/addTnefParts";
+        const KF: &str = "POST /v1/objects/a1/fail";
+        let m = Mock::start();
+        let answers = |content: &[u8], with_sha: bool| {
+            let input = if with_sha { json!({"name": "tnef", "object": "a1", "sha256": sha}) } else { json!({"name": "tnef", "object": "a1"}) };
+            m.answer(TJOB, 200, &json!({"worker": "tnef", "task": {}, "inputs": [input]}).to_string(), false);
+            m.answer("GET /v1/objects/a1", 200, r#"{"id": "a1", "frozen": false, "content": {"mediaType": "application/ms-tnef"}}"#, false);
+            m.answer_bytes("GET /v1/objects/a1/content", 200, content);
+            m.answer(ADD, 200, r#"{"id": "a1", "outcome": "ok"}"#, false);
+            m.answer(KF, 200, &kernel_answer(false), false);
+            m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        };
+        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()) };
+        let c = JobConfig {
+            filter: "@mail:readyToTnef".into(),
+            events_filter: "@mail:needsTnef".into(),
+            input_op: "mail:tnefJob".into(),
+            done_op: "mail:addTnefParts".into(),
+            fail_op: "mail:addTnefParts".into(),
+            retry_ids: vec!["mail.content_changed".into()],
+            closed_ids: vec!["mail.not_waiting".into()],
+            fail_with: FailWith::Kernel,
+            fail_type: "mail:TnefOrder".into(),
+            fail_route: Some(Arc::new(route)),
+            ..cfg("tnef")
+        };
+        let j = Granted { object: "a1".into(), lock: "L1".into(), expires_at: String::new() };
+        let run = || run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &j);
+        // done
+        answers(&tnef, true);
+        assert_eq!(run(), Outcome::Done);
+        let b = body(&m, ADD);
+        assert_eq!((b["id"].as_str(), b["status"].as_str(), b["outcome"].as_str()), (Some("a1"), Some("done"), Some("ok")));
+        assert_eq!(calls(&m, KF), 0);
+        // a partial report without progress: the kernel's fail, not final
+        answers(&tnef[..tnef.len() - 30], false);
+        m.answer(ADD, 409, r#"{"error_id": "mail.no_progress", "description": "partial without a new part or body"}"#, false);
+        assert_eq!(run(), Outcome::Retry("mail.no_progress".into()));
+        assert_eq!(body(&m, ADD)["outcome"], "partial");
+        let k = body(&m, KF);
+        assert_eq!((k["type"].as_str(), k["final"].as_bool()), (Some("mail:TnefOrder"), Some(false)));
+        assert!(k["message"].as_str().unwrap().starts_with("mail.no_progress: "), "{k}");
+        assert_eq!((calls(&m, ADD), calls(&m, KF)), (2, 1), "the report once, no fail op");
+        // nothing readable: final, nothing reported to the module
+        answers(&tnef[..40], false);
+        m.answer(KF, 200, &kernel_answer(true), false);
+        assert_eq!(run(), Outcome::Failed("tnef.broken".into()));
+        assert_eq!(body(&m, KF)["final"], true);
+        assert_eq!(calls(&m, ADD), 2);
+        // a changed attachment: not final
+        answers(&tnef, true);
+        m.answer(ADD, 409, r#"{"error_id": "mail.content_changed"}"#, false);
+        assert_eq!(run(), Outcome::Retry("mail.content_changed".into()));
+        assert_eq!((body(&m, KF)["final"].as_bool(), calls(&m, KF)), (Some(false), 3));
+        let _ = std::fs::remove_dir_all(&work);
     }
 }
 

@@ -14,13 +14,17 @@
 //!   read (information only)
 //! * fail op `{id, status: "retry" | "failed", errorId, description, error}`
 //!   (release); the module counts the tries
+//! * or, on the kernel's failure path (`--fail-with kernel`, mail's order
+//!   contract: the lock on the mail with its `mail:RecheckOrder`, or on the
+//!   `mail:Recheck` of a frozen mail), no fail op: a failed attempt goes to
+//!   the kernel's `fail` on that type (`final` for `failed`)
 //!
 //! The drone only reads: no uploads, no tickets, nothing written but the
 //! two reports.
 
 use super::child::{self, Reread};
 use super::reader::{MailReader, StoredLimits};
-use super::{download, fail, original_of, refusal, settle, too_large, End, Reading, Status, REPEAT_IDS};
+use super::{download, fail, kernel, original_of, refusal, settle, too_large, End, Reading, Status, REPEAT_IDS};
 use crate::job::{self, JobConfig, Outcome};
 use crate::skip::Reason;
 use i3cm_core_client::{Error, Granted};
@@ -89,6 +93,9 @@ impl job::Executor for Rechecker {
     fn result(&self, _: &Client, _: &JobConfig, _: &Granted, _: &Value, _: &Path, _: Map<String, Value>, _: &mut Vec<u64>) -> Result<Value, job::Step> {
         Err(job::Step::Infra("the re-checker runs on its own".into()))
     }
+    fn tool(&self) -> (String, String) {
+        (format!("i3cm-drone {WORKER} {}", env!("CARGO_PKG_VERSION")), self.rev())
+    }
 }
 
 /// Works on one locked re-check.
@@ -102,7 +109,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, rc: &Rechecker, work: &Path, jo
     let _ = std::fs::remove_dir_all(&dir);
     let r = recheck(client, cfg, rc, &dir, job);
     let _ = std::fs::remove_dir_all(&dir);
-    settle(client, cfg, work, job, r)
+    settle(client, cfg, rc, work, job, r)
 }
 
 /// What the input op gave for one re-check.
@@ -194,6 +201,13 @@ fn recheck(client: &Client, cfg: &JobConfig, rc: &Rechecker, dir: &Path, job: &G
     let id = job.object.as_str();
     let (m, op) = job::split_op(&cfg.input_op);
     let input = client.module_op(m, op, &json!({"id": id}), &job::job_key(job, "input"), Some((&job.lock, false))).map_err(|e| refusal(cfg, e, &cfg.input_op))?.body;
+    // On the kernel's path a failure is reported on the locked object: a
+    // job for another one (the re-check the module made for a frozen mail)
+    // is left to the filter that offers it.
+    if let Some(other) = input["task"]["id"].as_str().filter(|t| kernel(cfg) && *t != id) {
+        cfg.skip.add(id, Reason::Closed);
+        return Err(End::Released(format!("the job names another re-check ({:?}); it comes from its own filter", other.chars().take(80).collect::<String>())));
+    }
     let task = task_of(&input, id)?;
     let meta = client.get(&format!("/v1/objects/{}", task.object)).map_err(|e| refusal(cfg, e, &format!("original {}", task.object)))?;
     if let Some(size) = meta.body["content"]["size"].as_u64().filter(|s| *s > rc.max_mail_size) {
@@ -304,6 +318,7 @@ mod tests {
             fail_with: Default::default(),
             fail_type: String::new(),
             fail_route: None,
+            failed_ids: vec![],
         }
     }
 
@@ -323,6 +338,12 @@ mod tests {
 
     fn setup_with(stored: Value, limits: Value, eml: &[u8]) -> Mock {
         let m = Mock::start();
+        answers_on(&m, stored, limits, eml);
+        m
+    }
+
+    /// The answers of [`setup_with`], set anew on one mock.
+    fn answers_on(m: &Mock, stored: Value, limits: Value, eml: &[u8]) {
         let mut task = json!({"id": ID, "mail": "m1", "tries": 0, "stored": stored});
         if !limits.is_null() {
             task["limits"] = limits;
@@ -333,7 +354,6 @@ mod tests {
         m.answer(REPORT, 200, r#"{"id": "rc1", "status": "matched", "keyMatches": true}"#, false);
         m.answer(FAIL, 200, "{}", false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
-        m
     }
 
     fn client(m: &Mock) -> Client {
@@ -505,5 +525,113 @@ mod tests {
         assert!(matches!(child::of_reread(json!({"error": {"errorId": "mail.unparsable", "detail": "x"}})), Reread::Mail(_)));
         assert!(matches!(child::of_reread(json!({"error": {"errorId": "cut.write", "detail": "x"}})), Reread::Infra(_)));
         assert!(matches!(child::of_reread(json!({"nothing": 1})), Reread::Crashed(_)));
+    }
+
+    const KFAIL: &str = "POST /v1/objects/rc1/fail";
+
+    /// mail's order contract: the lock on the mail with its re-check order,
+    /// failed attempts to the kernel.
+    fn kernel_cfg(m: &Mock) -> JobConfig {
+        let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()) };
+        JobConfig { fail_with: job::FailWith::Kernel, fail_type: "mail:RecheckOrder".into(), fail_route: Some(Arc::new(route)), fail_op: "mail:recheckMail".into(), failed_ids: vec!["mail.no_content".into()], ..cfg() }
+    }
+
+    fn kernel_answer(failed: bool) -> String {
+        json!({"attempts": 1, "retries": 3, "failed": failed, "counted": true}).to_string()
+    }
+
+    /// The answers of [`setup`] on one mock, the kernel's `fail` included.
+    fn kernel_answers(m: &Mock) {
+        answers_on(m, stored(), json!("module"), EML.as_bytes());
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+    }
+
+    fn calls(m: &Mock, route: &str) -> usize {
+        m.bodies(route).len()
+    }
+
+    #[test]
+    fn on_the_order_contract_failures_go_to_the_kernel() {
+        let m = Mock::start();
+        let run = |rc: &Rechecker, name: &str| run_one(&client(&m), &kernel_cfg(&m), rc, &work(name), &job());
+        // done: the report, no fail of any kind
+        kernel_answers(&m);
+        assert_eq!(run(&rechecker(), "k-done"), Outcome::Done);
+        assert_eq!((calls(&m, REPORT), calls(&m, FAIL), calls(&m, KFAIL)), (1, 0, 0));
+        // a passing failure (the child crashed): the kernel's fail without final
+        kernel_answers(&m);
+        let mut rc = rechecker();
+        rc.reading = Reading::Crash("the cutting child ended on signal 9".into());
+        assert_eq!(run(&rc, "k-crash"), Outcome::Retry("recheck.crashed".into()));
+        let b = &bodies(&m, KFAIL)[0];
+        assert_eq!((b["type"].as_str(), b["final"].as_bool()), (Some("mail:RecheckOrder"), Some(false)));
+        assert!(b["message"].as_str().unwrap().starts_with("recheck.crashed: "), "{b}");
+        assert!(b["tool"].as_str().unwrap().starts_with("i3cm-drone mail-recheck ") && b["toolVersion"] == json!(rechecker().rev()), "{b}");
+        assert_eq!((calls(&m, REPORT), calls(&m, FAIL)), (1, 0), "no module fail op");
+        let log = m.log();
+        let at = |p: &str| log.iter().rposition(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {log:?}"));
+        assert!(at(KFAIL) < at("DELETE /v1/locks/L1"), "reported under the lock: {log:?}");
+        let last = |m: &Mock| bodies(m, KFAIL).last().cloned().unwrap();
+        // the module has another original: not final
+        kernel_answers(&m);
+        m.answer(REPORT, 409, r#"{"error_id": "mail.content_changed"}"#, false);
+        assert_eq!(run(&rechecker(), "k-changed"), Outcome::Retry("mail.content_changed".into()));
+        assert_eq!(last(&m)["final"], false);
+        // the drone read another original than the job named: not final
+        kernel_answers(&m);
+        m.answer_bytes("GET /v1/objects/m1/content", 200, b"From: x\r\n\r\nother");
+        assert_eq!(run(&rechecker(), "k-sha"), Outcome::Retry("drone.input_changed".into()));
+        assert_eq!(last(&m)["final"], false);
+        // over the limits the stored values were read with: final
+        let raw = many();
+        answers_on(&m, json!({"attachments": 1}), json!("module"), raw.as_bytes());
+        m.answer(KFAIL, 200, &kernel_answer(true), false);
+        assert_eq!(run(&rechecker(), "k-final"), Outcome::Failed("mail.too_many_parts".into()));
+        assert_eq!(last(&m)["final"], true);
+        // a mail without its original (failedIds): final
+        kernel_answers(&m);
+        m.answer(JOB, 404, r#"{"error_id": "mail.no_content", "description": "the mail has no original"}"#, false);
+        m.answer(KFAIL, 200, &kernel_answer(true), false);
+        assert_eq!(run(&rechecker(), "k-nocontent"), Outcome::Failed("mail.no_content".into()));
+        assert_eq!(last(&m)["final"], true);
+        // another module refusal without params.final: the kernel counts it
+        kernel_answers(&m);
+        m.answer(REPORT, 400, r#"{"error_id": "mail.bad_params"}"#, false);
+        assert_eq!(run(&rechecker(), "k-bad"), Outcome::Retry("mail.bad_params".into()));
+        assert_eq!(last(&m)["final"], false);
+        assert_eq!((calls(&m, KFAIL), calls(&m, FAIL)), (6, 0));
+    }
+
+    #[test]
+    fn on_the_order_contract_a_lost_lock_or_closed_work_reports_nothing() {
+        let m = Mock::start();
+        for id in job::LOCK_LOST {
+            kernel_answers(&m);
+            m.answer(REPORT, 409, &format!(r#"{{"error_id": "{id}"}}"#), false);
+            let o = run_one(&client(&m), &kernel_cfg(&m), &rechecker(), &work("k-lost"), &job());
+            assert!(matches!(o, Outcome::Infra(ref s) if s.contains(id)), "{id}: {o:?}");
+            assert_eq!((calls(&m, KFAIL), calls(&m, FAIL)), (0, 0), "{id}");
+        }
+        kernel_answers(&m);
+        m.answer(REPORT, 409, r#"{"error_id": "mail.not_waiting"}"#, false);
+        let c = kernel_cfg(&m);
+        assert_eq!(run_one(&client(&m), &c, &rechecker(), &work("k-closed"), &job()), Outcome::Done);
+        assert_eq!(calls(&m, KFAIL), 0);
+        assert_eq!(c.skip.reason(ID), Some(Reason::Closed));
+        // a job for another re-check (a frozen mail's, made by the module):
+        // released, left to the filter that offers it
+        kernel_answers(&m);
+        let input = json!({"worker": WORKER, "task": {"id": "rc9", "mail": "m1", "tries": 0, "limits": "module", "stored": stored()}, "inputs": [{"name": "eml", "object": "m1", "sha256": sha()}]});
+        m.answer(JOB, 200, &input.to_string(), false);
+        let (reports, reads) = (calls(&m, REPORT), m.log().iter().filter(|l| l.contains("/content")).count());
+        let c = kernel_cfg(&m);
+        let o = run_one(&client(&m), &c, &rechecker(), &work("k-other"), &job());
+        assert!(matches!(o, Outcome::Infra(ref s) if s.contains("rc9")), "{o:?}");
+        assert_eq!((calls(&m, KFAIL), calls(&m, REPORT)), (0, reports));
+        assert_eq!(m.log().iter().filter(|l| l.contains("/content")).count(), reads, "nothing read");
+        assert_eq!(c.skip.reason(ID), Some(Reason::Closed));
+        // the earlier contract keeps its fail op for such a job
+        assert_eq!(run_one(&client(&m), &cfg(), &rechecker(), &work("k-other-old"), &job()), Outcome::Failed("drone.bad_input".into()));
+        assert_eq!((bodies(&m, FAIL)[0]["status"].as_str(), calls(&m, FAIL)), (Some("failed"), 1));
     }
 }
