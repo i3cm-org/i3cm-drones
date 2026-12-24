@@ -34,14 +34,33 @@ frozen objects. When it reads the entry, it fills only what its flags left open:
   refuses on its ladder) are the built-in
   workers (outside the job mode); any other name is fetched as `worker:<name>`.
 
-* `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`, `eventsFilter`, `attemptsAttr`,
-  `maxAttempts`, `echoSha256`, `retryIds`, `closedIds` and `workOnFrozen`: from `config.settings` (the account's free settings,
+* `mode`, `inputOp`, `doneOp`, `failOp`, `stepOp`, `doneStatus`, `eventsFilter`, `attemptsAttr`,
+  `maxAttempts`, `echoSha256`, `retryIds`, `failedIds`, `closedIds`, `workOnFrozen`, `failWith`,
+  `failType` and `configMinutes`: from `config.settings` (the account's free settings,
   the text `base:settings`, which the kernel delivers there as an object), else from the top of
   `config`. A flag always wins. With `mode` `unpack` and no worker or filter in the entry, the
   drone takes `unpack` and `@dms:needsUnpack`.
 
 `--mode` takes `job` and `unpack`; any other value, or none, means the core mode (or the files
 mode with `--queue`), without a warning.
+
+**Read again while running.** With `--core` the drone reads its entry again every
+`--config-minutes` (`configMinutes`, default 5; 0 only for the case below), and at once, at most
+once a minute, when a lock by filter finds nothing: the kernel answers a drone whose entry says
+`paused: true` with an empty lock (reading, events and locks on named ids go on). While the entry
+says `paused`, the core, job and unpack modes take no new work: the drone logs "paused" once,
+locks nothing by filter and waits for no events, reads the entry again every minute, and logs
+"resumed" when the pause is lifted. Locks it holds stay until it releases them. What changes take
+effect while running:
+
+| Change | Effect |
+|---|---|
+| `paused` | at once, as above |
+| `retryIds`, `closedIds` (job mode) | at the next job, unless a flag gave them; a key taken out of the entry goes back to the value at start |
+| anything else (`filters`, `worker`, `mode`, operations, …) | logged once ("takes effect at the next start"); the drone goes on as started |
+
+A read that fails keeps what was read before; a refusal is logged once. `--objects` runs read
+nothing again.
 
 ## Core mode
 
@@ -242,6 +261,8 @@ new executor; finding, locking, keys, retries and the skip list stay the frame's
 | `--retry-ids ID,…` | module refusals reported as `retry` instead of `failed` |
 | `--closed-id ID` | (repeatable) module refusals that say the job is closed already; see below |
 | `--echo-sha256` | send the first input's `sha256` back with the done operation |
+| `--fail-with module\|kernel` | where a failed attempt goes: the module's fail operation (default), or the kernel's `fail` (see [Failures to the kernel](#failures-to-the-kernel)) |
+| `--fail-type ns:Type` | with `--fail-with kernel`: the processing type the kernel counts (required) |
 
 ### The three operations
 
@@ -299,6 +320,62 @@ at its inputs: inputs are only read, and a frozen input is read like any other.
 The tickets of a done operation that was refused are forgotten with a log line; after a network
 error or `idempotency.in_progress` nothing is said about them. Parts a module did not take after a
 successful done operation expire unused; the answer does not say which, so no line is written.
+
+### Failures to the kernel
+
+With `--fail-with kernel` (setting `failWith`, kernel 0.13.0 or later) a failed attempt is not
+reported through the module's fail operation but to the kernel, which counts the attempts of the
+processing type (`@retries(n)` on the type), sets the waiting time and attaches `<Type>Failure`
+at the limit or on a final attempt; its lock by filter leaves such objects out by itself. The
+drone keeps no counter: `--attempts-attr` and `--max-attempts` are ignored with a warning. The
+default stays the module's fail operation, so modules that do not use the kernel's failures see
+no change.
+
+```json
+POST /v1/objects/{id}/fail
+{"type": "<--fail-type>", "message": "<error_id>: <description>", "final": false,
+ "tool": "<worker name>", "toolVersion": "<its version>", "log": "<technical details>"}
+```
+
+* The drone first drops its own work (tickets of a refused done operation, a clean-up through
+  `failX` in the `op` executor), then sends `fail` while it still holds the lock, then releases
+  the lock.
+* `message` is one line of at most 1000 characters, without content of the object: the error id
+  and the drone's description (for a refusal of the input operation the module's `error.id` and
+  `error.message`). `log` names the drone, the executor, a hint and, when the message had to be
+  cut, the whole description (at most 15 KiB).
+* `tool` and `toolVersion`: the worker component's name and version from its manifest; for
+  `tnef` `i3cm-unpack` and its version; otherwise `i3cm-drone` and its version.
+* `final`: for the drone's own failures (worker, executor) what it reported as `failed` before;
+  for a refusal of the core or a module only `params.final: true` (and, in the `op` executor, an
+  id in `--failed-ids`). `--retry-ids` keeps an attempt open.
+
+| Answer of `fail` | Outcome |
+|---|---|
+| 2xx, `failed: true` | failed (the kernel attached the failure) |
+| 2xx, `failed: false` | retry: the kernel lets the object wait (`retryAfter`) |
+| `failure.open`, `failure.not_attached`, `failure.not_processing` | left alone: nothing to report (a failure is open, the type is no longer attached, or the type has no `@retries`: check `--fail-type`); one log line, the object rests for 10 minutes |
+| `failure.bad_message`, `failure.log_too_large` | sent once more, shortened (`<error_id>: the description was refused by the kernel`, a log of one line) |
+| `lock.held` | infrastructure; the object rests and comes again |
+| 404 of the route itself (not `object.*` or `failure.*`) | stop, exit code 3: the kernel is too old for `--fail-with kernel` |
+| any other | infrastructure, as for the fail operation |
+
+`mail-cut` and `mail-recheck` report through their own operations; there `--fail-with kernel` has
+no effect (a log line says so).
+
+**tpl 0.5 renderers.** Three configurations, one per worker; `tpl:fail` no longer exists there,
+so the kernel's path is required:
+
+| Setting | `templates` | `templates-office` | `templates-latex` |
+|---|---|---|---|
+| `filters` (lock and events) | `tpl:toRender` | `tpl:toRenderOffice` | `tpl:toRenderLatex` |
+| `worker` | `templates` | `templates-office` | `templates-latex` |
+| `inputOp`, `doneOp` | `tpl:renderInput`, `tpl:store` | the same | the same |
+| `failWith`, `failType` | `kernel`, `tpl:Rendering` | the same | the same |
+| profile | `tpl:renderer` | the same | the same |
+
+Final ids of `tpl:renderInput` carry `params.final: true` from tpl 0.5 on; any other refusal
+(`tpl.not_converted`) is counted by the kernel (3 attempts, then `tpl:RenderingFailure`).
 
 ### Executor: worker component
 
@@ -456,6 +533,45 @@ portion's key taken or a ticket refused comes from a fault, and a resend would m
 | `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row |
 | the drone reaches the end of its runtime between portions | nothing; the lock is released | infrastructure; the step goes on in a later run |
 | SIGTERM or SIGINT | the process ends at once (ADR 0010) | the lock stays until it expires (`--lock-ttl`, 600 s by default); then the step goes on in a later run |
+
+**The operations contract (`--fail-with kernel`).** With the kernel's failure path the executor
+follows the operations contract of the modules (transactions in portions); without it everything
+above stays as it is.
+
+| Piece | Contract |
+|---|---|
+| `ns:stepX {"id", "tx"?, "portion"}` | `tx` is missing on the first call of a run; after an answer it is the answer's `tx` (an empty or missing one is none). `portion` counts from 1 per transaction: the next portion with the same `tx` is `portion + 1`; an answer with a new `tx` was portion 1 of it, so the next is 2. Without a `tx` it counts the portions of the run |
+| answer | `{"more": true, "tx", "progress"?}` goes on (`progress` only for the log), `{"more": false}` (or any answer without `more`) is done; `{"repeated": true, …}` is taken as it comes |
+| key | with a `tx` `op:<id>:<tx>:<portion>`; without one `op:<id>:<lock>:<portion>`; the first call of a run (a new start) `op:<id>:new:<lock>` |
+| `ns:failX {"id", "tx"?, "kind": "retry" \| "failed", "error": {"id", "message"}}` | the clean-up, optional (`--fail-op` may be left out): under the lock, not releasing it; then the kernel's `fail`, `final` when `kind` is `failed`. A refusal of `failX` is logged and the kernel is told all the same (one that holds for every job stops the drone) |
+
+| Situation | The drone sends | Outcome |
+|---|---|---|
+| a refusal with `params.final: true`, or an id in `--failed-ids` | `failX` with `kind: "failed"`, then `fail` with `final: true` | failed |
+| any other refusal that does not pass | `failX` with `kind: "retry"`, then `fail` without `final` | retry, or failed when the kernel reached the limit |
+| passing errors, a lost answer | the same portion again under the same key, no `failX` | as above |
+| the step unavailable in three runs in a row | `failX` with `retry` and `drone.step_unavailable`, then `fail` | retry |
+| a stop or the end of the run time between portions | nothing; the lock is released | infrastructure: the transaction stays open until the kernel drops it, the next run starts without `tx` |
+
+The module's fail operation used the fields `status`, `errorId`, `description` and `error` (one
+line) so far; on the kernel's path it gets the contract's `kind` and `error: {id, message}`
+instead.
+
+**tpl 0.5 `templates-run`.** The configuration of the operations drone for runs of tpl 0.5 (no
+transaction of the module in 0.5: `tx` is always empty, the key `op:<id>:<lock>:<portion>`; after
+the first call of a run `op:<id>:new:<lock>`):
+
+| Setting | Value |
+|---|---|
+| `mode`, `worker` | `job`, `op` |
+| `filters` (lock and events) | `tpl:runPending` |
+| `stepOp`, `failOp` | `tpl:stepRun`, `tpl:failRun` |
+| `failWith`, `failType` | `kernel`, `tpl:RunPending` (failure `tpl:RunPendingFailure`, 3 attempts) |
+| profile | `tpl:producer`; read rights in the source rooms are given to the account separately |
+
+Final ids of `tpl:stepRun` carry `params.final: true` (`tpl.missing_data`, `tpl.not_readable`,
+`tpl.mark_denied`, `tpl.no_target_rights`, `tpl.bad_run`); for a drone of the 0.4 line they are the
+list for `--failed-ids`.
 
 ### Executor: `mail-cut`
 
@@ -942,7 +1058,7 @@ infrastructure three times is given up for this run without being recorded.
 |---|---|
 | 0 | normal end: the queue is done, `--objects` are done, or `--max-minutes` has passed |
 | 2 | bad arguments; token file, trusted keys, worker package or work directory not usable; a start-up request refused, or still failing at the deadline |
-| 3 | stopped on a refusal that holds for every object or job, on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
+| 3 | stopped on a refusal that holds for every object or job, on a kernel without the `fail` route with `--fail-with kernel`, on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
 | 5 | the filter offers only listed objects: a full window of 50, three rounds in a row ([skip list](#skip-list)) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
 

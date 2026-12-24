@@ -49,7 +49,10 @@
 //!                   limit as failed, --echo-sha256 the first input's sha256 back with the
 //!                   done op, --retry-ids ID,ID refusals reported as retry, --closed-id ID
 //!                   (repeatable) refusals that say the job is closed already (no report,
-//!                   done; with one set, object.not_found of the job at the input op too); the worker
+//!                   done; with one set, object.not_found of the job at the input op too);
+//!                   --fail-with kernel --fail-type ns:Type: a failed attempt goes to the kernel's
+//!                   POST /v1/objects/{id}/fail instead of --fail-op, the kernel counts (kernel
+//!                   0.13.0 or later; default --fail-with module); the worker
 //!                   is a component (worker:/wasm:)
 //!                   or smtp (--secrets FILE, [--smtp-ca PEM] [--smtp-plain-hosts H,H] [--smtp-rate N/min] [--smtp-rate-max N/min]
 //!                    [--smtp-connections 4] [--smtp-held 500])
@@ -76,6 +79,8 @@
 //!        Objects passed over are kept in OUT/work/skip-<filter>-<hash>.json; a (first) filter
 //!        that offers only those (50 locks, three rounds in a row) ends the drone with exit code 5.
 //!        A stage dms refuses (dms.bad_stage) ends it with exit code 2.
+//!        --config-minutes N (with --core, default 5): the drone's configuration is read again
+//!        every N minutes and after an empty lock; while it says paused no new work is taken.
 //!        The token file is read again every 60 s (I3CM_TOKEN_TICK) and after a refused token; a new
 //!        token is confirmed with GET /v1/drones/me, the previous one kept until then. With no token
 //!        accepted the drone waits up to 120 s (I3CM_TOKEN_WAIT) for a new file, then ends with exit

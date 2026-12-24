@@ -36,6 +36,7 @@ status, attempts) from the account's free settings (see
 | `--mode job\|unpack` | core or files | any other value silently means core (or files) mode; see [../developer/drone-modes.md](../developer/drone-modes.md) |
 | `--events-filter @ns:name` | `--filter` | job and unpack mode: the filter whose events wake the drone |
 | `--work-on-frozen` | off (or `workOnFrozen` in the drone's settings) | images, archive parts and TNEF parts go to frozen objects as to any other; only for a module that makes objects of their own for them |
+| `--config-minutes N` | 5 (or `configMinutes`) | with `--core`: the drone's entry (`base:DroneConfig`) is read again every N minutes, 0 to 1440; 0 reads it again only after a lock by filter that found nothing (at most once a minute), to notice a pause. While it says `paused` the drone takes no new work; see [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core) |
 
 ### Workers of the ladder
 
@@ -69,10 +70,12 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 |---|---|---|
 | `--input-op ns:op` | required | the module's input operation |
 | `--done-op ns:op` | required (job); `dms:finishUnpack` (unpack) | the done operation |
-| `--fail-op ns:op` | the done operation | the fail operation |
+| `--fail-op ns:op` | the done operation | the fail operation (not called with `--fail-with kernel`, except by `op` as a clean-up) |
+| `--fail-with module\|kernel` | `module` (or `failWith`) | where a failed attempt goes: the module's fail operation, or the kernel's `POST /v1/objects/{id}/fail` (kernel 0.13.0 or later), which counts the attempts |
+| `--fail-type ns:Type` | — (or `failType`); required with `--fail-with kernel` | the processing type the kernel counts the attempts of (`tpl:Rendering`) |
 | `--done-status WORD` | `done` | status of success in the done operation |
-| `--attempts-attr A` | — | the job's attribute that counts its reports |
-| `--max-attempts N` | 0 (no limit) | with `--attempts-attr`: a `retry` that would reach N is `failed` |
+| `--attempts-attr A` | — | the job's attribute that counts its reports; ignored with a warning with `--fail-with kernel` |
+| `--max-attempts N` | 0 (no limit) | with `--attempts-attr`: a `retry` that would reach N is `failed`; ignored with a warning with `--fail-with kernel` |
 | `--retry-ids ID,ID` | — | module refusals reported as `retry` |
 | `--closed-id ID` | — (repeatable; or `closedIds` in the drone's settings) | module refusals that say the job is closed already: no report, the lock freed, the job done; with one set, `object.not_found` naming the job itself at the input operation too; the job then rests for 10 minutes. The setting is read only when the drone reads its entry (not when flags give filter, worker, operations and mode) |
 | `--echo-sha256` | off | send the first input's `sha256` back with the done operation |
@@ -82,8 +85,8 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 | Flag | Default | Meaning |
 |---|---|---|
 | `--step-op ns:op` | none (or `stepOp` in the drone's settings) | the module's step operation, called with `{"id"}` under the drone's lock, once per portion; the lock goes back between portions and the object is locked again |
-| `--fail-op ns:op` | none, required | the module's fail operation |
-| `--failed-ids ID,ID` | none (or `failedIds`) | refusals of the step operation reported as `failed`; all others go as `retry` |
+| `--fail-op ns:op` | none, required (optional with `--fail-with kernel`) | the module's fail operation; with `--fail-with kernel` the clean-up before the kernel's `fail` (`{id, tx?, kind, error}`) |
+| `--failed-ids ID,ID` | none (or `failedIds`) | refusals of the step operation reported as `failed`; all others go as `retry`. With `--fail-with kernel` a refusal with `params.final: true` is `failed` as well |
 
 No `--input-op` or `--done-op`. `--filter` is the polled lock condition (`@ns:readyToX`),
 `--events-filter` the condition that wakes the drone (`@ns:needsX`); `--retry-ids` and
@@ -144,7 +147,7 @@ A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
 |---|---|
 | 0 | normal end (queue done, `--objects` done, `--max-minutes` passed) |
 | 2 | bad arguments; a token file, key file, worker package or work directory not usable; a start-up request refused or still failing at the deadline; a filter named twice; in the core mode a stage dms refuses (`dms.bad_stage`) |
-| 3 | stopped on a refusal that holds for every object (token, module, filter), on rights refused for 20 distinct objects (`mail.not_a_mailbox` and `mail.no_sender` on send jobs included: give the drone's account `read` on the mailboxes), on `ticket.invalid` on 20 objects in a row, or because results could not be written |
+| 3 | stopped on a refusal that holds for every object (token, module, filter), on a kernel without `POST /v1/objects/{id}/fail` with `--fail-with kernel` (kernel too old), on rights refused for 20 distinct objects (`mail.not_a_mailbox` and `mail.no_sender` on send jobs included: give the drone's account `read` on the mailboxes), on `ticket.invalid` on 20 objects in a row, or because results could not be written |
 | 4 | no token is accepted any more: neither the current one, nor the previous one, nor a new one from the token file within `I3CM_TOKEN_WAIT`; write a new token file before restarting (see [tokens.md](tokens.md)) |
 | 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>-<hash>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
 | 128 + signal | ended by SIGTERM (143) or SIGINT (130) |

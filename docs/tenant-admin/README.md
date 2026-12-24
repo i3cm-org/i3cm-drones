@@ -64,18 +64,25 @@ documentation).
 ## Configuring a drone
 
 Attach `base:DroneConfig` to the drone account to name its filters and worker. The drone reads it
-at start (`GET /v1/drones/me`) when its flags leave `--filter` or `--worker` open.
+at start (`GET /v1/drones/me`) when its flags leave `--filter` or `--worker` open, and again while
+it runs: every 5 minutes (`configMinutes`), and at once when a lock by filter finds nothing.
+`paused: true` holds the drone without a restart: it logs "paused" once, takes no new work and
+reads the entry again every minute until the pause is lifted ("resumed"). `retryIds` and
+`closedIds` take effect while it runs; any other change (filters, worker, mode, operations) is
+logged and takes effect at the next start.
 
 | Value | Meaning |
 |---|---|
 | `filters` | named filters, `ns:name`, in their order of priority; a ladder drone (core mode) works through all of them, the job and unpack modes use the first; the control panel shows the queue of each |
 | `worker` | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, or the name of an installed worker component |
 | `concurrency`, `pollSeconds` | stored and shown; `pollSeconds` sets when a drone counts as idle. The drone itself takes neither: its threads follow its `--runner` flags |
+| `paused` | `true`: the drone takes no new work until it is `false` again (see above) |
 
 Free settings go into the text `base:settings` of the account (a JSON object). The core refuses
 values that look like credentials (`droneconfig.secret`): credentials stay in files next to the
 drone. The drone reads from it `mode`, `inputOp`, `doneOp`, `failOp`, `doneStatus`,
-`eventsFilter`, `attemptsAttr`, `maxAttempts`, `echoSha256`, `retryIds`, `closedIds` and `workOnFrozen`, for example
+`eventsFilter`, `attemptsAttr`, `maxAttempts`, `echoSha256`, `retryIds`, `closedIds`, `workOnFrozen`,
+`stepOp`, `failedIds`, `failWith`, `failType` and `configMinutes`, for example
 `{"mode": "job", "inputOp": "mail:sendInput", "doneOp": "mail:sent"}`. A flag given to the drone
 wins over the setting.
 

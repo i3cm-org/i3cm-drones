@@ -6,6 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Failures to the kernel** (`--fail-with kernel --fail-type ns:Type`, settings `failWith`,
+  `failType`; kernel 0.13.0 or later). The job mode can report a failed attempt to the kernel's
+  `POST /v1/objects/{id}/fail` instead of the module's fail operation: `type`, a one-line
+  `message` `<error_id>: <description>` of at most 1000 characters, `final`, `tool`,
+  `toolVersion` and a `log` of technical details only, sent after the drone dropped its own work
+  and while it still holds the lock, which goes afterwards. The kernel counts the attempts;
+  `--attempts-attr` and `--max-attempts` are ignored with a warning. `final` follows the drone's
+  own classification for worker and executor failures and `params.final: true` for refusals;
+  `--retry-ids` keeps an attempt open. `failure.open`, `failure.not_attached` and
+  `failure.not_processing` let the object rest, `failure.bad_message` and
+  `failure.log_too_large` send once more shortened, `lock.held` passes, and a 404 of the route
+  itself stops the drone with exit code 3 (kernel too old). The default stays `module`, so
+  today's modules keep working. tpl 0.5's renderers (`tpl:Rendering`) need it.
+- **Operations contract** in the `op` executor with `--fail-with kernel`: `stepX {id, tx?,
+  portion}`, the answer's `tx` carried to the next portion, keys `op:<id>:<tx>:<portion>`,
+  `op:<id>:<lock>:<portion>` without a `tx` and `op:<id>:new:<lock>` for a new start; a refusal
+  with `params.final: true` (or in `--failed-ids`) goes to `failX` with `kind: "failed"` and then
+  to the kernel with `final`, any other one to `failX` with `kind: "retry"` and the kernel
+  without `final`; `failX` is optional there and does not release the lock. The tpl 0.5
+  configurations (renderers and `templates-run`) are documented in
+  `docs/developer/drone-modes.md`.
+- **Configuration read while running.** The drone's entry (`base:DroneConfig`) is read again every
+  `--config-minutes` (setting `configMinutes`, default 5) and after a lock by filter that found
+  nothing. While it says `paused`, the core, job and unpack modes take no new work, log "paused"
+  once and wait without locking or waiting for events; "resumed" when lifted. `retryIds` and
+  `closedIds` take effect while running; other changes are logged and wait for the next start.
+
+### Changed
+
+- The core client is pinned to kernel 0.13.0-alpha.1 (8276f94); the drones work with kernel
+  0.13.0 or later (the pre-release included).
+- Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's
+  fields `kind` and `error: {id, message}` (and `tx`) instead of `status`, `errorId`,
+  `description` and `error` as one line; on the default path nothing changes.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
