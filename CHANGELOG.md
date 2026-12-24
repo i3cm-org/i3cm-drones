@@ -110,9 +110,16 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - `i3cm-unpack`: a tar is recognised by a valid header checksum (v7, GNU, ustar), not by the
-  `ustar` magic only, also inside gzip. An empty tar (zero blocks only, at most 1 MiB) is
-  `empty`, plain or gzipped, instead of `archive.unsupported` or one part of zeros.
-- Contract `part`: the message of `archive.too_large` names only the limit exceeded.
+  `ustar` magic only, also inside gzip. An empty tar (zero blocks only, a multiple of 512 bytes
+  from 1 KiB to 1 MiB) is `empty`, plain or gzipped, with the note "only zero blocks, read as an
+  empty tar", instead of `archive.unsupported` or one part of zeros. This changes the `record`
+  contract and TNEF as well: v7 tars are unpacked now; a block with the `ustar` magic but a wrong
+  checksum is no tar any more (`archive.unsupported` instead of damaged); inputs of zeros only
+  from 1 KiB to 1 MiB are empty; a part whose content starts with a valid tar header gets the
+  media type `application/x-tar` when its name says nothing. A header with the signed checksum
+  of old writers is taken as tar but refused by the reader (damaged).
+- Contract `part`: the message of `archive.too_large` names only the limit exceeded, with its
+  number in the right grammar ("more than 1 file", bytes below 1 MiB).
 
 ## [0.4.0] - 2026-12-24
 
