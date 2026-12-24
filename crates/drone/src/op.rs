@@ -325,7 +325,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                         // had its portion 1 now.
                         let now = tx_of(&rep.body);
                         portion = match rep.body["portion"].as_u64().filter(|p| *p > 0) {
-                            Some(p) => p + 1,
+                            Some(p) => p.saturating_add(1),
                             None if now.is_some() && now != tx => 2,
                             None => portion + 1,
                         };

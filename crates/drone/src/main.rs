@@ -750,7 +750,11 @@ fn kernel_route(url: &str, a: &Args, client: &i3cm_token::Client, cfg: &mut job:
             die(&format!("--worker {w} reports through its own operations: --fail-with kernel is not for it"));
         }
     }
-    let v = until_up("GET /v1/version", || client.get("/v1/version")).body;
+    let v = match until_up_every("GET /v1/version", START_PAUSE, Some(run_until()), || client.get("/v1/version")) {
+        Ok(r) => r.body,
+        Err(i3cm_core_client::Error::Refused { status: 404, .. }) => json!({}),
+        Err(e) => die(&format!("GET /v1/version: {e}")),
+    };
     if !job::kernel_has_fail(&v) {
         eprintln!("i3cm-drone: kernel too old: version {} has no POST /v1/objects/{{id}}/fail; --fail-with kernel needs kernel 0.13.0 or later", v["version"].as_str().unwrap_or("?"));
         std::process::exit(STOPPED);

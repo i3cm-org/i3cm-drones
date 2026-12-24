@@ -462,7 +462,9 @@ fn smtp_code(text: &str) -> Option<String> {
     (0..b.len().saturating_sub(2)).find_map(|i| {
         let w = &b[i..i + 3];
         let edge = |j: usize| j >= b.len() || !b[j].is_ascii_digit();
-        (w.iter().all(u8::is_ascii_digit) && (b'2'..=b'5').contains(&w[0]) && (i == 0 || !b[i - 1].is_ascii_digit()) && edge(i + 3)).then(|| String::from_utf8_lossy(w).into_owned())
+        // only where a reply line starts: at the start or after ": " or " said "
+        let starts = i == 0 || text[..i].ends_with(": ") || text[..i].ends_with(" said ");
+        (starts && w.iter().all(u8::is_ascii_digit) && (b'2'..=b'5').contains(&w[0]) && edge(i + 3)).then(|| String::from_utf8_lossy(w).into_owned())
     })
 }
 
@@ -1090,11 +1092,16 @@ pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Exec
                 Outcome::Retry(f.error_id.clone())
             };
         }
-        Sent::Unsent(m) | Sent::Unknown(m) => {
+        r @ (Sent::Unsent(_) | Sent::Unknown(_)) => {
+            let (maybe, m) = match r {
+                Sent::Unknown(m) => ("the kernel may have counted it", m),
+                Sent::Unsent(m) => ("it did not reach the kernel", m),
+                _ => unreachable!(),
+            };
             release();
             cfg.skip.add(&job.object, Reason::Unavailable);
             let m = i3cm_tickets::redact(&m);
-            say(format!("job: {} fail {}: {m}; not sent again (the kernel may have counted it), it rests", job.object, cfg.fail_type));
+            say(format!("job: {} fail {}: {m}; not sent again ({maybe}), it rests", job.object, cfg.fail_type));
             return Outcome::Infra(format!("fail {}: {m}", cfg.fail_type));
         }
         Sent::Refused(e) => e,
@@ -1754,6 +1761,7 @@ mod tests {
         assert_eq!(smtp_code("550 5.1.1 <a@b.example>: user unknown"), Some("550".into()));
         assert_eq!(smtp_code("server said: 451 4.7.1 try later"), Some("451".into()));
         assert_eq!(smtp_code("no connection to 10.0.0.1:1025"), None);
+        assert_eq!(smtp_code("connection to host:587 failed"), None);
         let f = Fail { error_id: "send.rejected".into(), description: "550 5.1.1 <ceo@example.org> mailbox unknown".into(), hint: None, retry: false, refusal_final: None };
         let dir = std::env::temp_dir().join(format!("job-smtp-msg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
