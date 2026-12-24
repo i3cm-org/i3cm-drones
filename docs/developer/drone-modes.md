@@ -783,6 +783,17 @@ listed only, as in a ZIP; a Windows reparse point is taken out like a file. A de
 256 MiB; the extraction child may take about 1.3 GiB for a 7z. A 7z inside another archive is a part like an inner ZIP and is
 unpacked as the next level.
 
+**Two contracts.** `--unpack-contract` (setting `unpackContract`) chooses how the drone talks to
+dms: `record` (the default, dms 0.5 and 0.6: unpacking records, see
+[Contract `record`](#contract-record-dms-05-and-06)) or `part` (dms 0.7.0 and later with kernel 0.13.0 and later: the work type
+at the archive, failures to the kernel, all or nothing; see
+[Contract `part`](#contract-part-dms-070-and-later) below). The two do not mix: a drone of one
+contract does not work against a dms of the other (its filter is unknown there). Switch the drone
+together with the module, and pause the unpacker (`paused` in its drone configuration) while
+`dms:upgradeStock` brings the stock over; the `record` contract stays for one release.
+
+### Contract `record` (dms 0.5 and 0.6)
+
 **Records, not archives.** The filter hands out unpacking records (`dms:UnpackRecord`, dms 0.5),
 objects of their own that name their archive in `documentId`. The drone locks the record, never
 the archive, and keeps that lock alive. Every operation names the archive as `id` and carries the
@@ -926,6 +937,101 @@ drone no longer touches that directory: it locks nothing for those files, sends 
 nothing, and names each file in a log line at start. Let the unpack jobs run out before the switch
 so that it is empty; for files left there, a clerk clears the archive with `dms:retry` (`what:
 "unpack"`) and the operator deletes the files.
+
+### Contract `part` (dms 0.7.0 and later)
+
+`--unpack-contract part`: the state of the unpacking lies at the archive. dms attaches the work
+type `dms:UnpackPending {sha256}` to an archive that is to be unpacked; the named filter
+`@dms:unpack` (default with this contract) hands out the archives themselves, locked through the
+work type: there is no record to read. A failed attempt goes to the kernel, which counts the
+attempts (three) and attaches `dms:UnpackPendingFailure` after the last one or at once for a
+final one; the failure is resolved in the kernel's failure list (`retry` or `discard`), not by the
+drone. The drone account needs the profile `dms:unpacker` (`write` on `dms:UnpackPending`,
+`derive` on the archive). At start the drone checks `GET /v1/version` as for `--fail-with
+kernel` (kernel 0.13.0 or later, else exit code 3); `--fail-with module` is refused, `--fail-type`
+defaults to `dms:UnpackPending`.
+
+**All or nothing.** dms cannot yet store the parts of one archive in one transaction, so the drone
+checks the whole package before it stores anything. Per archive, under its lock:
+
+1. **Read** `GET /v1/objects/{id}`: the `sha256` of the part type `dms:UnpackPending` must equal
+   `content.sha256`; `sha256:<lowercase hex>` of it is the `contentHash` of every call. No work
+   type (unpacked meanwhile, a filter that lags behind): nothing is sent, the archive rests for
+   10 minutes. No content: the same. A work type on other content than the archive has: new
+   content, handled as `dms.content_changed` below. A refused read is never reported.
+2. **Pre-check** in the work directory, before any call to dms. An archive larger than the disk
+   limit is not downloaded. The download is checked against the hash (another hash: as in the
+   `record` contract, three in a row list the archive for 4 hours). The child reads the whole
+   package within the operator's limits per package (below). Every business error of the
+   package goes to the kernel as `POST /v1/objects/{id}/fail {type: "dms:UnpackPending", message,
+   final: true, tool: "i3cm-unpack", toolVersion, log}` and nothing is stored:
+
+   | Code (the message starts with it) | Cause |
+   |---|---|
+   | `archive.too_large` | over an operator limit (disk, files, CPU time; "too large for this unpacker"), or one file larger than the core's upload limit of 16 GiB |
+   | `archive.encrypted` | an encrypted entry, or an encrypted 7z |
+   | `archive.unknown_method` | an entry packed with a method this unpacker does not read (PPMd, BZip2, …) |
+   | `archive.damaged` | a damaged entry (its checksum, a broken block) or a damaged archive |
+   | `archive.unsupported` | a format this unpacker does not read (RAR, bzip2, xz, not an archive at all) |
+   | `archive.document` | a document or program in archive form (OOXML, ODF, EPUB, JAR) |
+   | `unpack.crashed` | the reading child ended abnormally (out of memory under its limit, a parser fault) |
+
+   The message names no entry of the package (only counts); the entries concerned (at most 20)
+   go to the `log`. The drone's own trouble (the work directory not writable, the child not
+   started) gives the lock back without a report.
+3. **Parts** in groups of at most `--batch` (50). Each group is first a query (entries without
+   `ticket`: `{path, sha256, size, mediaType}`); only the files answered `needsUpload` are
+   uploaded and go in a second call with their tickets (`{ticket, mediaType, path, size,
+   sha256}`). A part kept from an earlier attempt (`kept: true`) is never uploaded again, so the
+   drone never provokes `dms.duplicate_part`; should dms answer it anyway, the named parts are
+   taken as stored with their ids (a warning) and the rest is sent again. `partsMore` repeats the
+   call under a new key. An archive among the files is a part like any other file: dms gives it
+   a work type of its own, and it is unpacked as its own archive later; nothing waits for the
+   outer one.
+4. **Finish** `{id, contentHash, outcome: "ok" | "empty", tool, toolVersion, total, md?,
+   notes?}`: `ok` with the table of contents as `md` once every file has a part; `empty` for an
+   archive without files. Links and other non-files are no parts: each is a note `{code:
+   "link.skipped", path}` (at most 99, then one note `link.skipped.more`). `partsMore` repeats the
+   finish; the lock goes after the last answer. A finish refused with `dms.unpack_payload` goes
+   once more without the table of contents.
+
+**After the first call to dms** (the first query) only passing failures can come: a time-out,
+a lost connection, a busy core, a lock. They go to the kernel without `final` (message
+`unpack.interrupted: …`, or the refusal's id), which counts the attempt and offers the archive
+again after its waiting time. A drone that dies in between leaves its lock to run out, which
+the kernel counts as an attempt as well. **No redo marker is kept**: dms offers the archive again
+as long as it carries the work type, and the next attempt queries first, so the parts stored
+before are confirmed (`kept`), not uploaded again; `finishUnpack` deletes the parts of earlier
+content that were neither kept nor replaced. The `fail` itself is sent once (see
+[Failures to the kernel](#failures-to-the-kernel)).
+
+Answers on either operation:
+
+| Answer | What the drone does |
+|---|---|
+| success with `done` (`document_gone`, `no_content`) | nothing more is sent; the lock is freed; with a mark other than `document_gone` the archive rests for 10 minutes |
+| `409 dms.content_changed` | the lock is freed without a report; the archive comes again with the new hash; three in a row list it for 4 hours |
+| `409 dms.unpack_closed`, `409 dms.failure_open` | nothing more is sent; done; the archive rests for 10 minutes |
+| `422 dms.not_an_archive` | left alone; listed for 24 hours |
+| `422 dms.too_deep`, `422 dms.container_chain` | a final failure to the kernel |
+| `403 rights.denied` | the drone stops (exit code 3): the account lacks the profile |
+| `400 dms.bad_params`, `422 dms.unpack_outcome`, `422 dms.unpack_payload` (after the second finish), `dms.md_inline_image` | the drone stops |
+| `ticket.invalid` | passing; on 20 archives in a row the drone stops |
+| anything else | passing: a failure without `final` to the kernel |
+
+**Operator limits per package** (flags, or settings of the drone account; generous defaults,
+raise them for a really large package):
+
+| Flag | Setting | Default | Meaning |
+|---|---|---|---|
+| `--unpack-disk-gib N` | `unpackDiskGiB` | 50 | bytes in the work directory: the archive and all it unpacks to |
+| `--unpack-files N` | `unpackFiles` | 100,000 | files in one package (headers read: four times that, at least 10,000) |
+| `--unpack-memory-mib N` | `unpackMemoryMiB` | 4096 | address space of the reading child |
+| `--unpack-cpu-minutes N` | `unpackCpuMinutes` | 60 | CPU time of the reading child (wall time: twice that plus 10 s) |
+
+One file at most the core's upload limit (16 GiB, or less when less disk is left). The reading
+stays in its child process with these limits on CPU time, address space and file size; the
+nesting depth is dms's and the kernel's (no limit of the drone).
 
 ## Skip list
 

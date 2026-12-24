@@ -8,6 +8,34 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Unpacker for dms 0.7.0: contract `part`** (`--unpack-contract part`, setting
+  `unpackContract`; kernel 0.13.0 or later, checked at start). The work list is the named filter
+  `@dms:unpack` (default with this contract) on the archives themselves, which carry the work type
+  `dms:UnpackPending {sha256}`; its hash is the `contentHash` of every call. All or nothing: the
+  whole package is downloaded and read in the work directory before anything is sent to dms; a
+  package that cannot be unpacked (encrypted, an unknown method, a damaged entry or archive, a
+  format not read, a document in archive form, over a limit: "too large for this unpacker") goes
+  to the kernel's `POST /v1/objects/{id}/fail` (type `dms:UnpackPending`, `final`, message with
+  counts only, the entries in the log), and nothing is stored. Each group of parts is first a
+  query; only files answered `needsUpload` are uploaded, so parts of an earlier attempt are never
+  sent again and `dms.duplicate_part` is not provoked. `finishUnpack` takes `ok` (with the table of
+  contents) or `empty`, links go as notes `link.skipped`. After the first call to dms only passing
+  failures can come; they go to the kernel without `final`, which counts the attempts and offers
+  the archive again; no redo markers. `dms.too_deep` and `dms.container_chain` are final,
+  `rights.denied` stops the drone. Inner archives are parts like any file and are unpacked as
+  their own archives later. The drone and dms switch together; pause the unpacker while
+  `dms:upgradeStock` runs. The default stays `record` (dms 0.5 and 0.6) for this release.
+- **Operator limits per package** for the contract `part`: `--unpack-disk-gib` (50),
+  `--unpack-files` (100000), `--unpack-memory-mib` (4096), `--unpack-cpu-minutes` (60), settings
+  `unpackDiskGiB`, `unpackFiles`, `unpackMemoryMiB`, `unpackCpuMinutes`; one file at most the
+  core's upload limit (16 GiB). The reading stays in its limited child process.
+- `i3cm-unpack`: `Report::package_failure()` names why a package is not to be stored at all
+  (`archive.too_large`, `archive.encrypted`, `archive.unknown_method`, `archive.damaged`,
+  `archive.unsupported`, `archive.document`) for callers that store all or nothing; the outcomes
+  `partial` and `skipped` stay for the `record` contract.
+- Manifest: the `unpack` kind suggests `droneConfig` for the contract `part` (filter
+  `dms:unpack`) and a data volume of 60 GiB.
+
 - **Failures to the kernel** (`--fail-with kernel --fail-type ns:Type`, settings `failWith`,
   `failType`; kernel 0.13.0 or later, checked at start with `GET /v1/version`, an older kernel
   ends the drone with exit code 3). The job mode can report a failed attempt to the kernel's
@@ -45,6 +73,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The extraction child's report is read up to 64 MiB, more for limits that allow more entries
+  (at most 1 GiB).
 - The core client is pinned to kernel 0.13.0-alpha.1 (8276f94); the drones work with kernel
   0.13.0 or later (the pre-release included).
 - Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's

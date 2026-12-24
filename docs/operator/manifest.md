@@ -56,7 +56,7 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `docling` | S | docling (L) | 1024 | 600 | `dms:renderer` | filters `dms:needsMdDocling`, `dms:needsMdDoclingAfter`, `dms:needsMdDoclingBacklog` |
 | `convert` | S | soffice (L) | 1024 | 300 | `dms:renderer` | filter `dms:needsMdConvert` |
 | `text` | M | none | 512 | 60 | `dms:renderer` | filter `dms:needsMdText` |
-| `unpack` | L | none | 8192 | 120 | `dms:unpacker` | |
+| `unpack` | L | none | 61440 | 120 | `dms:unpacker` | filter `dms:unpack`; settings `mode: unpack`, `unpackContract: part` (dms 0.7.0 and later) |
 | `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
 | `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiver` | filter `mail:readyToArchive`; settings for mail's archive tasks |
@@ -64,10 +64,15 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `mail-cut` | L | none | 4096 | 300 | `mail:cutter` | filter `mail:readyToCut`; events `mail:needsCut`; ops `mail:cutJob` / `mail:cutMail` / `mail:failCut`; at most 3 attempts (`cutTries`) |
 | `mail-recheck` | L | none | 4096 | 120 | `mail:cutter` | filter `mail:readyToRecheck`; events `mail:needsRecheck`; ops `mail:recheckJob` / `mail:recheckMail` / `mail:failRecheck`; reads only; the module counts the tries |
 
-The `unpack` drone reads every archive in a child process limited to 2 GiB of address space. For
-a 7z that child may take up to about 1.3 GiB (the four decoders of one block, each with a
-dictionary of up to 256 MiB plus its buffers, and the header): give the container at least 2 GiB
-of memory besides what the drone itself uses.
+The `unpack` drone reads every archive in a child process. With the contract `part` (the
+manifest's suggestion, for dms 0.7.0 and later) the operator sets the limits per package
+(`unpackDiskGiB` 50, `unpackFiles` 100000, `unpackMemoryMiB` 4096, `unpackCpuMinutes` 60 by
+default, see [configuration.md](configuration.md#unpack-mode)): the data volume of 60 GiB holds
+the default disk limit of 50 GiB; give the container at least the memory limit of the child
+(4 GiB) besides what the drone itself uses. Against dms 0.6 set `unpackContract: record` and the
+filter `dms:needsUnpack`: then the child is limited to 2 GiB of address space (a 7z may take up to
+about 1.3 GiB: the four decoders of one block, each with a dictionary of up to 256 MiB plus its
+buffers, and the header). Pause the unpacker while `dms:upgradeStock` runs.
 
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see
