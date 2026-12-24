@@ -674,13 +674,34 @@ fn precheck(client: &Client, cfg: &PartConfig, a: &Archive, dir: &Path) -> Resul
         let summary = match pf.code.as_str() {
             "archive.too_large" if pf.detail.iter().any(|n| n.contains("of memory")) => format!("too large for this unpacker: the reading needs more than {} MiB of memory", lim.memory >> 20),
             "archive.too_large" if pf.detail.iter().any(|n| n.contains("CPU time")) => format!("too large for this unpacker: the reading needs more than {} s of CPU time", lim.cpu.as_secs()),
-            "archive.too_large" => format!("{} ({})", pf.summary, lim.line()),
+            "archive.too_large" => exceeded(&r, &pf, lim, size),
             "unpack.crashed" => "the reading ended abnormally (a parser fault)".to_string(),
             _ => pf.summary.clone(),
         };
         return Err(package(&pf.code, summary, &pf.entries, &pf.detail));
     }
     Ok(r)
+}
+
+/// The one operator limit a package exceeded, for the message: fixed text
+/// and numbers only, read from the report's entries and notes.
+fn exceeded(r: &Report, pf: &i3cm_unpack::PackageFailure, lim: &PackageLimits, size: u64) -> String {
+    let ex = lim.extraction(size);
+    let has = |s: &str| pf.detail.iter().any(|n| n.contains(s));
+    let what = if r.entries.iter().any(|e| e.status == EntryStatus::TooLarge) || has("packed file is too large") || has("file size limit") {
+        format!("a file is larger than {} MiB (one file at most)", ex.max_entry >> 20)
+    } else if has("too many files") {
+        format!("more than {} files", ex.max_entries)
+    } else if has("too many entries") {
+        format!("more than {} entries (files, folders and links)", ex.max_headers)
+    } else if has("too many bytes") {
+        format!("more than {} MiB unpacked (the disk limit of {} MiB less the archive)", ex.max_total >> 20, lim.disk >> 20)
+    } else if has("ran out of time") || has("CPU time") {
+        format!("the reading needs more than {} s of CPU time", lim.cpu.as_secs())
+    } else {
+        "a limit of the package was reached".to_string()
+    };
+    format!("too large for this unpacker: {what}")
 }
 
 /// Works on one locked archive.
@@ -1195,7 +1216,9 @@ mod tests {
         fails_final(b"Rar!\x1a\x07\x01\0", "archive.unsupported", |_| {});
         // more files than the operator allows
         let k = fails_final(&two(), "archive.too_large", |c| c.limits.files = 1);
-        assert!(k["message"].as_str().unwrap().contains("too large for this unpacker"), "{k}");
+        let msg = k["message"].as_str().unwrap();
+        assert!(msg.contains("too large for this unpacker: more than 1 files"), "{k}");
+        assert!(!msg.contains("MiB") && !msg.contains("CPU"), "only the limit exceeded: {msg}");
     }
 
     #[test]
@@ -1220,7 +1243,9 @@ mod tests {
         let big = zip_of(&[("a.txt", &[b'x'; 4096])]);
         fails_final(&big, "archive.too_large", |c| c.limits.disk = big.len() as u64 + 100);
         // one file larger than the operator allows
-        fails_final(&big, "archive.too_large", |c| c.limits.max_entry = 1000);
+        let k = fails_final(&big, "archive.too_large", |c| c.limits.max_entry = 1000);
+        let msg = k["message"].as_str().unwrap();
+        assert!(msg.contains("one file at most") && !msg.contains("files,"), "{msg}");
     }
 
     #[test]
