@@ -574,6 +574,8 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
         // a broken connection without an answer stays a retry here, as before
         Sent::Transient(d) | Sent::Unclear(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true, refusal_final: None })),
         Sent::Permanent(d) => Err(Step::Fail(fail("send.rejected", d))),
+        // other refusals of the login stay refusals of the mail here, as before
+        Sent::Login(d) if !matches!(smtp_code(&d).as_deref(), Some("530" | "534" | "535")) => Err(Step::Fail(fail("send.rejected", d))),
         Sent::Login(d) => Err(Step::Infra(format!("SMTP login for mailbox {mailbox}: {d}"))),
         Sent::Journal(d) => Err(Step::Infra(format!("not sent: {d}"))),
     }

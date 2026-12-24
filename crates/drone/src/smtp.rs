@@ -14,8 +14,12 @@ use i3cm_core_client::Error;
 use i3cm_token::Client;
 use lettre::address::Envelope;
 use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
-use lettre::{Address, SmtpTransport, Transport};
+use lettre::transport::smtp::authentication::DEFAULT_MECHANISMS;
+use lettre::transport::smtp::client::{Certificate, SmtpConnection, TlsParameters};
+use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
+use lettre::transport::smtp::response::{Response, Severity};
+use lettre::Address;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -372,31 +376,28 @@ impl SmtpSender {
                 *e = after;
             }
         }
-        let tls = || {
-            let mut b = TlsParameters::builder(mb.host.clone());
-            if let Some(pem) = &self.ca {
-                b = b.add_root_certificate(Certificate::from_pem(pem).map_err(|e| e.to_string())?);
+        let tls = match mb.security {
+            Security::None => None,
+            _ => {
+                let mut b = TlsParameters::builder(mb.host.clone());
+                if let Some(pem) = &self.ca {
+                    match Certificate::from_pem(pem) {
+                        Ok(c) => b = b.add_root_certificate(c),
+                        Err(e) => return Sent::Permanent(format!("TLS: {e}")),
+                    }
+                }
+                match b.build_rustls() {
+                    Ok(p) => Some(p),
+                    Err(e) => return Sent::Permanent(format!("TLS: {e}")),
+                }
             }
-            b.build_rustls().map_err(|e| e.to_string())
         };
-        let builder = match mb.security {
-            Security::Tls => match tls() {
-                Ok(p) => SmtpTransport::builder_dangerous(&mb.host).tls(Tls::Wrapper(p)),
-                Err(e) => return Sent::Permanent(format!("TLS: {e}")),
-            },
-            Security::StartTls => match tls() {
-                Ok(p) => SmtpTransport::builder_dangerous(&mb.host).tls(Tls::Required(p)),
-                Err(e) => return Sent::Permanent(format!("TLS: {e}")),
-            },
-            Security::None => SmtpTransport::builder_dangerous(&mb.host),
-        };
-        let transport = builder.port(mb.port).credentials(Credentials::new(mb.account.clone(), password.clone())).timeout(Some(Duration::from_secs(60))).build();
         // Without a note of the send it does not go: a later holder could
         // not tell it went.
         if let Err(e) = self.write_entry(job, &Entry { message_id: message_id.into(), state: "taken".into(), attempt, ..Default::default() }) {
             return Sent::Journal(e);
         }
-        match transport.send_raw(&envelope, eml) {
+        match dialogue(mb, tls.as_ref(), &password, &envelope, eml) {
             Ok(r) => {
                 let response = format!("{} {}", r.code(), r.message().collect::<Vec<_>>().join(" "));
                 if let Err(e) = self.write_entry(job, &Entry { message_id: message_id.into(), state: "accepted".into(), response: response.clone(), attempt, copy: None, at: Some(now_rfc3339()) }) {
@@ -409,23 +410,97 @@ impl SmtpSender {
                 }
                 Sent::Accepted(response)
             }
-            Err(e) => {
-                let d = e.to_string();
-                let code = e.status().map(|c| c.to_string()).unwrap_or_default();
-                if code.starts_with("535") || code.starts_with("534") || code.starts_with("530") {
-                    Sent::Login(d)
-                } else if code.is_empty() && (e.is_response() || d.starts_with("network error")) {
-                    // connected, then broken or garbled without a status:
-                    // the data may have gone through
-                    Sent::Unclear(d)
-                } else if e.is_permanent() {
-                    Sent::Permanent(d)
-                } else {
-                    Sent::Transient(d)
-                }
-            }
+            Err(f) => f.sent(),
         }
     }
+}
+
+/// The step of the SMTP dialogue an error came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Connect, greeting, EHLO, STARTTLS.
+    Connect,
+    /// AUTH.
+    Auth,
+    /// MAIL, RCPT, DATA: the message is not on the wire yet.
+    Envelope,
+    /// The message and its end: the server may have taken it.
+    Message,
+}
+
+/// An error of the SMTP dialogue and the step it came in.
+#[derive(Debug)]
+struct Fault {
+    phase: Phase,
+    text: String,
+    /// The server's status, if it answered with one.
+    code: Option<String>,
+    permanent: bool,
+}
+
+impl Fault {
+    fn at(phase: Phase) -> impl Fn(lettre::transport::smtp::Error) -> Fault + Copy {
+        move |e| Fault { phase, text: e.to_string(), code: e.status().map(|c| c.to_string()), permanent: e.is_permanent() }
+    }
+
+    /// A positive answer of the wrong kind: out of step with the server.
+    fn unexpected(phase: Phase, r: &Response) -> Fault {
+        Fault { phase, text: format!("unexpected reply code {}", r.code()), code: None, permanent: false }
+    }
+
+    fn sent(self) -> Sent {
+        match self.phase {
+            // refused for good at the login: the mailbox's setup
+            Phase::Auth if self.permanent => Sent::Login(self.text),
+            // the message went over the wire, no status came back: the
+            // server may have taken it
+            Phase::Message if self.code.is_none() => Sent::Unclear(self.text),
+            _ if self.permanent => Sent::Permanent(self.text),
+            // before the message, a break without a status is a retry:
+            // the server cannot have taken the mail
+            _ => Sent::Transient(self.text),
+        }
+    }
+}
+
+/// The SMTP dialogue, step by step, so an error tells whether the message
+/// was on the wire.
+fn dialogue(mb: &Mailbox, tls: Option<&TlsParameters>, password: &str, envelope: &Envelope, eml: &[u8]) -> Result<Response, Fault> {
+    let timeout = Some(Duration::from_secs(60));
+    let hello = ClientId::default();
+    let wrapper = if mb.security == Security::Tls { tls } else { None };
+    let mut conn = SmtpConnection::connect((mb.host.as_str(), mb.port), timeout, &hello, wrapper, None).map_err(Fault::at(Phase::Connect))?;
+    let r = (|| {
+        if mb.security == Security::StartTls {
+            if let Some(p) = tls {
+                conn.starttls(p, &hello).map_err(Fault::at(Phase::Connect))?;
+            }
+        }
+        conn.auth(DEFAULT_MECHANISMS, &Credentials::new(mb.account.clone(), password.to_string())).map_err(Fault::at(Phase::Auth))?;
+        let mut options = vec![];
+        if envelope.from().into_iter().chain(envelope.to()).any(|a| !AsRef::<str>::as_ref(a).is_ascii()) {
+            options.push(MailParameter::SmtpUtfEight);
+        }
+        if !eml.is_ascii() && conn.server_info().supports_feature(Extension::EightBitMime) {
+            options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+        }
+        let env = Fault::at(Phase::Envelope);
+        conn.command(Mail::new(envelope.from().cloned(), options)).map_err(env)?;
+        for to in envelope.to() {
+            conn.command(Rcpt::new(to.clone(), vec![])).map_err(env)?;
+        }
+        let go = conn.command(Data).map_err(env)?;
+        if go.code().severity != Severity::PositiveIntermediate {
+            return Err(Fault::unexpected(Phase::Envelope, &go));
+        }
+        let done = conn.message(eml).map_err(Fault::at(Phase::Message))?;
+        if done.code().severity != Severity::PositiveCompletion {
+            return Err(Fault::unexpected(Phase::Message, &done));
+        }
+        Ok(done)
+    })();
+    conn.abort();
+    r
 }
 
 #[cfg(test)]
@@ -444,6 +519,16 @@ pub(crate) mod tests {
     pub struct Catcher {
         pub port: u16,
         pub mails: Caught,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// The catcher's thread ends with it, and its socket closes: the tests
+    /// of one process open many.
+    impl Drop for Catcher {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        }
     }
 
     pub fn catcher(reject: Option<&'static str>) -> Catcher {
@@ -451,10 +536,18 @@ pub(crate) mod tests {
         let port = l.local_addr().unwrap().port();
         let mails: Caught = Arc::default();
         let m = mails.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
         std::thread::spawn(move || {
             for c in l.incoming().flatten() {
+                if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let mut w = c.try_clone().unwrap();
                 let mut r = BufReader::new(c);
+                if reject == Some("drop-greeting") {
+                    continue;
+                }
                 let _ = write!(w, "220 catcher\r\n");
                 let (mut from, mut to) = (String::new(), Vec::new());
                 loop {
@@ -466,8 +559,8 @@ pub(crate) mod tests {
                     if up.starts_with("EHLO") {
                         let _ = write!(w, "250-catcher\r\n250 AUTH PLAIN LOGIN\r\n");
                     } else if up.starts_with("AUTH") {
-                        if reject == Some("535") {
-                            let _ = write!(w, "535 5.7.8 authentication failed\r\n");
+                        if let Some(code) = reject.filter(|c| ["530", "534", "535", "504", "538"].contains(c)) {
+                            let _ = write!(w, "{code} 5.7.8 authentication failed\r\n");
                         } else {
                             let _ = write!(w, "235 ok\r\n");
                         }
@@ -475,7 +568,10 @@ pub(crate) mod tests {
                         from = line[10..].trim().to_string();
                         let _ = write!(w, "250 ok\r\n");
                     } else if up.starts_with("RCPT TO") {
-                        match reject.filter(|c| *c != "535" && *c != "drop") {
+                        if reject == Some("drop-rcpt") {
+                            break;
+                        }
+                        match reject.filter(|c| c.len() == 3 && !["530", "534", "535", "504", "538"].contains(c)) {
                             Some(code) => {
                                 let _ = write!(w, "{code} no\r\n");
                             }
@@ -510,7 +606,7 @@ pub(crate) mod tests {
                 }
             }
         });
-        Catcher { port, mails }
+        Catcher { port, mails, stop }
     }
 
     fn sender(dir: &Path) -> SmtpSender {
@@ -649,6 +745,24 @@ pub(crate) mod tests {
         let mut nocred = mb(catcher(None).port);
         nocred.credential_ref = "missing".into();
         assert!(matches!(s.send("j5", &nocred, &rcpt, EML, "<m5@x>"), Sent::Login(_)));
+    }
+
+    #[test]
+    fn a_break_is_unclear_only_once_the_message_was_on_the_wire() {
+        let dir = std::env::temp_dir().join(format!("smtp-t3-{}", std::process::id()));
+        let s = sender(&dir);
+        let rcpt = vec!["a@example.org".to_string()];
+        // at the greeting, at RCPT: the server cannot have the mail
+        assert!(matches!(s.send("j1", &mb(catcher(Some("drop-greeting")).port), &rcpt, EML, "<m1@x>"), Sent::Transient(_)));
+        assert!(matches!(s.send("j2", &mb(catcher(Some("drop-rcpt")).port), &rcpt, EML, "<m2@x>"), Sent::Transient(_)));
+        // after the message: it may have it
+        let c = catcher(Some("drop"));
+        assert!(matches!(s.send("j3", &mb(c.port), &rcpt, EML, "<m3@x>"), Sent::Unclear(_)));
+        assert_eq!(c.mails.lock().unwrap().len(), 1);
+        // every refusal of the login for good is the login's
+        for code in ["535", "530", "504", "538"] {
+            assert!(matches!(s.send("j4", &mb(catcher(Some(code)).port), &rcpt, EML, "<m4@x>"), Sent::Login(ref d) if d.contains(code)), "{code}");
+        }
     }
 
     #[test]
