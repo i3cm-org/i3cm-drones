@@ -23,9 +23,25 @@ All notable changes to this project are documented here. The format follows
   `params.final: true` for refusals; `--retry-ids` keeps an attempt open. `failure.open`,
   `failure.not_attached` and any other refusal let the object rest, `failure.bad_message` and
   `failure.log_too_large` send once more shortened, `lock.held` passes, `failure.not_processing`
-  (a wrong `--fail-type`) stops the drone with exit code 3. `mail-cut` and `mail-recheck` refuse
-  the setting. The default stays `module`, so today's modules keep working. tpl 0.5's renderers
-  (`tpl:Rendering`) need it.
+  (a wrong `--fail-type`) stops the drone with exit code 3. The default stays `module`, so
+  today's modules keep working. tpl 0.5's renderers (`tpl:Rendering`) need it.
+- **Mail's order contract** for the TNEF, archive PDF, cutting and re-checking drones: the work
+  is an order on the object (`mail:TnefOrder`, `mail:ArchiveOrder`, the open `mail:ArchivePdf` of
+  a frozen mail, `mail:CutRecord`, `mail:RecheckOrder`, `mail:Recheck`), locked from mail's new
+  filters, and a failed attempt goes to the kernel's `fail` on that type, which counts (3
+  attempts); no module fail operation, no attempts attribute. Selected per kind with `failWith:
+  kernel` and `failType`; without them each executor keeps the earlier contract. New manifest
+  kinds `tnef-order`, `archive-pdf-order`, `archive-pdf-stock`, `mail-cut-order`,
+  `mail-recheck-order` and `mail-recheck-stock`; the earlier kinds stay. `mail-cut` and
+  `mail-recheck` now take `--fail-with kernel`: `failed` is final, `retry` is not, `restart` stays
+  with `mail:failCut` (which `mail-cut` then needs), a restart refused with
+  `mail.too_many_restarts` or `mail.report_to_kernel` goes to the kernel, and the mark of a cut
+  that died goes to the kernel at the next start. TNEF's `mail.no_progress` is the kernel's `fail`
+  without `final`. Work that the input operation names on another object than the one locked
+  (`archivePdf`/`archiveOrder` of `archiveJob`, another `task.id` of `recheckJob`) is released
+  unread and left to the filter that offers it.
+- **`--failed-ids` in the job mode** (setting `failedIds`), on the kernel's path only: module
+  refusals reported with `final: true` (mail's `mail.no_content`).
 - **Operations contract** in the `op` executor with `--fail-with kernel`: `stepX {id, tx?,
   portion}`, the answer's `tx` carried to the next portion, numbered after the `portion` the
   answer names (a resumed transaction goes on from the module's count), keys `op:<id>:<tx>:<portion>`,
@@ -80,6 +96,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- On the kernel's failure path a lost lock (`lock.expired`, `lock.unknown`, `lock.not_in_lock`)
+  is no longer reported to the kernel, and `drone.input_changed` is never final.
 - The core client is pinned to kernel 0.13.0-alpha.1 (8276f94); the drones work with kernel
   0.13.0 or later (the pre-release included).
 - The kernel's `fail` message of `smtp` finds the status code in the SMTP client's own error text

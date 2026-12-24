@@ -58,12 +58,22 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `text` | M | none | 512 | 60 | `dms:renderer` | filter `dms:needsMdText` |
 | `unpack` | L | none | 8192 | 120 | `dms:unpacker` | |
 | `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
+| `tnef-order` | L | none | 1024 | 120 | `mail:tnefReader` | mail's order contract: filter `mail:readyToTnef`; events `mail:needsTnef`; ops `mail:tnefJob` / `mail:addTnefParts`; failures to the kernel (`mail:TnefOrder`) |
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
 | `smtp-order` | S | none | 256 | 120 | `mail-smtp:dispatcher` | the order contract of mail 0.16 and later: filter `mail:readyToSend`; events `mail:needsSend`; ops `mail:sendJob` / `mail:beginAttempt` / `mail:recordAttempt`; failures to the kernel (`mail:SendOrder`); secret `smtp-credentials`; dynamic egress on 465 and 993 (the copy in the IMAP sent folder), at most 20 names each |
 | `archive-pdf` | M | soffice (L) | 1024 | 300 | `mail:archiver` | filter `mail:readyToArchive`; settings for mail's archive tasks |
+| `archive-pdf-order` | M | soffice (L) | 1024 | 300 | `mail:archiver` | mail's order contract: filter `mail:readyToArchive`; events `mail:needsArchivePdf`; ops `mail:archiveJob` / `mail:storeArchivePdf`; failures to the kernel (`mail:ArchiveOrder`); `mail.no_content` final |
+| `archive-pdf-stock` | M | soffice (L) | 1024 | 300 | `mail:archiver` | as `archive-pdf-order` for mails frozen before their PDF was made: filter (and events) `mail:needsArchiveStock`; failures to the kernel (`mail:ArchivePdf`) |
 | `massmail-prepare` | S | none | none | 60 | `massmail:preparer` | filter `massmail:readyToPrepare`; events `massmail:needsPrepare`; `--worker op` with `massmail:stepPrepare` / `massmail:failPrepare`; closed: `massmail.not_preparing`, `massmail.not_a_mailing`; failed at once: `massmail.bad_list`, `massmail.changed` |
 | `mail-cut` | L | none | 4096 | 300 | `mail:cutter` | filter `mail:readyToCut`; events `mail:needsCut`; ops `mail:cutJob` / `mail:cutMail` / `mail:failCut`; at most 3 attempts (`cutTries`) |
 | `mail-recheck` | L | none | 4096 | 120 | `mail:cutter` | filter `mail:readyToRecheck`; events `mail:needsRecheck`; ops `mail:recheckJob` / `mail:recheckMail` / `mail:failRecheck`; reads only; the module counts the tries |
+| `mail-cut-order` | L | none | 4096 | 300 | `mail:cutter` | mail's order contract: as `mail-cut`, failures to the kernel (`mail:CutRecord`), `mail:failCut` for restarts only; the kernel counts |
+| `mail-recheck-order` | L | none | 4096 | 120 | `mail:cutter` | mail's order contract: as `mail-recheck` without a fail operation; failures to the kernel (`mail:RecheckOrder`); `mail.no_content` final |
+| `mail-recheck-stock` | L | none | 4096 | 120 | `mail:cutter` | as `mail-recheck-order` for re-checks of frozen mails: filter (and events) `mail:needsRecheckStock`; failures to the kernel (`mail:Recheck`) |
+
+The `-order` and `-stock` kinds speak mail's order contract (work as orders on the object, failed
+attempts to the kernel, kernel 0.13.0 or later); the kinds without the suffix keep the earlier
+contract for one release. Run one or the other per tenant, matching the mail version. The stock kinds are needed only while mails frozen before remain.
 
 The `unpack` drone reads every archive in a child process limited to 2 GiB of address space. For
 a 7z that child may take up to about 1.3 GiB (the four decoders of one block, each with a
