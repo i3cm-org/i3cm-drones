@@ -592,6 +592,15 @@ fn unused(client: &Client, job: &mut Job, why: &str, ups: Vec<(usize, Up)>) {
     }
 }
 
+/// Inside a transaction, the answer of a call with tickets was lost (or
+/// its key is still running): whether the transaction took the tickets is
+/// not known, so they are not sent again; the entries are asked again.
+fn lost_answer(job: &mut Job, id: &str, n: usize, why: &str, asking: &mut Vec<usize>, ups: &mut Vec<(usize, Up)>) {
+    eprintln!("unpack: {id}: group {n}: the answer of the parts op was lost ({}); its {} entries asked again", redact(why), ups.len());
+    *asking = ups.iter().map(|(i, _)| *i).collect();
+    job.held.extend(std::mem::take(ups).into_iter().map(|(i, u)| (i, u, true)));
+}
+
 /// One group: the query, the uploads of what is missing, the parts op.
 /// Fills `ids` with the parts there. Inside a transaction a ticket used
 /// there belongs to it: after a lost answer of the parts op its entries
@@ -697,6 +706,8 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
             let res = crate::unpack::op_more_with(client, &job.op(&cfg.parts_op), &body, &key(job, "parts", round), &lock, false, &id, if job.tx.is_some() { 0 } else { 3 });
             // A refusal took no ticket (a busy answer neither, nor a `done`).
             let refused = matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") || matches!(&res, Err(e) if crate::unpack::not_run(e)) || done_mark(&res).is_some();
+            // the same key still running: its outcome is not known, as after a lost answer
+            let in_progress = matches!(&res, Err(e) if e.error_id() == "idempotency.in_progress");
             if let Some(params) = duplicate(&res) {
                 // dms refused the whole call: the named paths are left out, the rest goes again
                 let names: Vec<&str> = ups.iter().map(|(i, _)| r.entries[*i].name.as_str()).collect();
@@ -746,12 +757,11 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
                     return Err(e);
                 }
                 Err(End::Step(Step::Infra(m))) if job.tx.is_some() && pass == 0 => {
-                    // the answer was lost: whether the transaction took the
-                    // tickets is not known, so they are not sent again; the
-                    // entries are asked again
-                    eprintln!("unpack: {id}: group {n}: the answer of the parts op was lost ({}); its {} entries asked again", redact(&m), ups.len());
-                    asking = ups.iter().map(|(i, _)| *i).collect();
-                    job.held.extend(std::mem::take(&mut ups).into_iter().map(|(i, u)| (i, u, true)));
+                    lost_answer(job, &id, n, &m, &mut asking, &mut ups);
+                    break;
+                }
+                Err(_) if in_progress && job.tx.is_some() && pass == 0 => {
+                    lost_answer(job, &id, n, "idempotency.in_progress", &mut asking, &mut ups);
                     break;
                 }
                 Err(e) => {
@@ -1001,11 +1011,55 @@ fn own_holder(client: &Client, archive: &str, holder: &str) -> bool {
         && client.get(&format!("/v1/objects/{archive}/locks")).is_ok_and(|r| r.body["locks"].as_array().into_iter().flatten().any(|l| l["mine"].as_bool() == Some(true) && l["holder"].as_str() == Some(holder)))
 }
 
+/// Whether this drone's account has another transaction open besides the
+/// one rolled back (an undecided one noted in the work directory, or one
+/// the kernel lists open): a lock of the account may be that one's.
+fn own_tx_open(client: &Client, txc: &TxConfig) -> bool {
+    !unpack_tx::noted(&txc.memo).is_empty() || client.get("/v1/transactions?state=open").is_ok_and(|r| r.body["items"].as_array().is_some_and(|i| !i.is_empty()))
+}
+
+/// The paths dms keeps with other bytes, as noted before, checked again:
+/// a part that is gone or no longer frozen is dropped (the next query
+/// answers for its path as for any other). One not read stays.
+fn verify_kept(client: &Client, kept: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    kept.into_iter()
+        .filter(|(p, id)| {
+            let keep = is_id(id)
+                && match client.get(&format!("/v1/objects/{id}")) {
+                    Ok(o) => o.body["frozen"].as_bool() != Some(false),
+                    Err(Error::Refused { status: 404, .. }) => false,
+                    Err(_) => true,
+                };
+            if !keep {
+                eprintln!("unpack: the part kept at {p} is gone or no longer frozen; its path is asked again");
+            }
+            keep
+        })
+        .collect()
+}
+
+/// Settles the transactions noted for archive `a` (an undecided one of
+/// this run or an earlier one) before a new one begins: rolled back or
+/// committed, the note goes; still undecided, the archive rests again.
+fn settle_noted_for(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(), End> {
+    for (tx, archive) in unpack_tx::noted(&txc.memo) {
+        if archive != a.id {
+            continue;
+        }
+        let r = unpack_tx::settle(client, &tx);
+        if !unpack_tx::settle_noted(client, &txc.memo, &txc.kept, &tx, &archive, &r) {
+            return Err(End::Undecided(format!("transaction {tx} of an earlier attempt: {r:?}; its outcome is still not known"), u64::from(txc.ttl) + 60));
+        }
+        eprintln!("unpack: {}: transaction {tx} of an earlier attempt settled: {r:?}", a.id);
+    }
+    Ok(())
+}
+
 /// Opens the transaction of one round: `begin` with the archive's version
 /// expected, noted for a stop and a crash. It takes no locks of its own:
 /// the drone's lock by filter, presented by every call, keeps others off
 /// the archive.
-fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<String, End> {
+fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Instant), End> {
     let expect: Vec<(&str, u64)> = a.version.map(|v| vec![(a.id.as_str(), v)]).unwrap_or_default();
     let register = |tx: &str| crate::held::global().add_tx(client, tx);
     let t = match unpack_tx::begin(client, txc.route.as_deref(), txc.ttl, &expect, &register) {
@@ -1018,7 +1072,8 @@ fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<String, End> 
     let tx = t["id"].as_str().unwrap_or_default().to_string();
     unpack_tx::remember(&txc.memo, &tx, &a.id);
     eprintln!("unpack: {}: transaction {tx} open until {}", a.id, t["deadline"].as_str().unwrap_or("?"));
-    Ok(tx)
+    let lasts = unpack_tx::secs_until(&t["deadline"]).unwrap_or(u64::from(txc.ttl)).min(u64::from(txc.ttl) + 60);
+    Ok((tx, Instant::now() + Duration::from_secs(lasts)))
 }
 
 /// A parameter of a refusal, for a log.
@@ -1064,7 +1119,13 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
     if files.len() > txc.max_parts {
         return Err(package("archive.too_large", format!("{} files: more parts than one transaction takes ({} at most)", files.len(), txc.max_parts), &[], &[]));
     }
-    job.kept_ids = unpack_tx::load_kept(&txc.kept, &a.id, &a.hash);
+    settle_noted_for(client, txc, a)?;
+    let learnt = unpack_tx::load_kept(&txc.kept, &a.id, &a.hash);
+    let n = learnt.len();
+    job.kept_ids = verify_kept(client, learnt);
+    if job.kept_ids.len() < n {
+        unpack_tx::save_kept(&txc.kept, &a.id, &a.hash, &job.kept_ids);
+    }
     if !job.kept_ids.is_empty() {
         eprintln!("unpack: {}: {} paths dms keeps with other bytes, learnt before, are left out", a.id, job.kept_ids.len());
         job.kept_other = kept_notes(&job.kept_ids);
@@ -1077,7 +1138,7 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
         }
         // a round begins with nothing stored: only its own calls count
         job.sent = false;
-        let tx = match open_tx(client, txc, a) {
+        let (tx, tx_deadline) = match open_tx(client, txc, a) {
             Ok(t) => t,
             Err(e) => {
                 release_spare(client, job);
@@ -1101,6 +1162,11 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
             Ok(rp) => return Ok(committed(client, txc, job, a, &tx, rp)),
             Err(e) => e,
         };
+        // an end still running: its state is read until it settles
+        if reply.is_some() {
+            let stopping = || job.stop.load(Ordering::Relaxed) || crate::held::global().stopping();
+            unpack_tx::await_ending(client, &tx, tx_deadline, &stopping);
+        }
         let state = unpack_tx::state_line(client, &tx);
         match unpack_tx::settle(client, &tx) {
             unpack_tx::Rolled::Back => {
@@ -1116,9 +1182,10 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
             }
             other => {
                 // not known whether it becomes valid: nothing reported, the
-                // note stays for the next start, the tickets with it
+                // note stays for the next start or pick, the tickets with it
                 crate::held::global().tx_ended(&tx);
-                job.held.clear();
+                let tickets: Vec<(String, u64)> = job.held.drain(..).map(|(_, u, _)| (u.ticket.as_str().to_string(), u.size)).collect();
+                unpack_tx::note_tickets(&txc.memo, &tx, &tickets);
                 release_spare(client, job);
                 return Err(End::Undecided(format!("transaction {tx}: {other:?} after {}; its outcome is not known", redact(&end_line(&e))), undecided_rest));
             }
@@ -1132,6 +1199,11 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
                 unpack_tx::save_kept(&txc.kept, &a.id, &a.hash, &job.kept_ids);
                 release_spare(client, job);
                 return Err(End::Passing(Fail { hint: Some(redact(&why)), ..fail("unpack.interrupted", format!("{TX_ROUNDS} transactions refused; the next attempt goes on without the {} paths learnt", job.kept_ids.len())) }));
+            }
+            End::Held(holder, secs, why) if own_holder(client, &a.id, &holder) && own_tx_open(client, txc) => {
+                // another transaction of this account (an undecided one) may hold it
+                release_spare(client, job);
+                return Err(End::Held(holder, secs, format!("{why} (the drone's own account, which has another transaction open)")));
             }
             End::Held(holder, _, why) if own_holder(client, &a.id, &holder) => {
                 release_spare(client, job);
@@ -1330,7 +1402,8 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
     // and its open transactions no locks.
     clear_work(work);
     let memo = cfg.tx.as_ref().map(|t| t.memo.clone()).unwrap_or_else(|| TxConfig::new(work).memo);
-    unpack_tx::roll_back_left(client, &memo);
+    let kept = cfg.tx.as_ref().map(|t| t.kept.clone()).unwrap_or_else(|| TxConfig::new(work).kept);
+    unpack_tx::roll_back_left(client, &memo, &kept);
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         // Paused by the drone's configuration (while dms:upgradeStock runs):
         // no lock, no wait for events.
@@ -2256,7 +2329,9 @@ mod tests {
         let h = sha_hex(content);
         let body = format!(r#"{{"id":"arc","_version":7,"content":{{"size":{},"mediaType":"application/zip","sha256":"{h}"}},"types":[{{"type":"dms:Document"}},{{"type":"{PENDING}"}}],"parts":[{{"type":"dms:Document","attributes":{{}}}},{{"type":"{PENDING}","attributes":{{"sha256":"{h}"}}}}]}}"#, content.len());
         m.answer("GET /v1/objects/arc", 200, &body, false);
-        m.answer(BEGIN, 200, &json!({"id": TX, "state": "open", "deadline": "2026-12-25T12:00:00Z"}).to_string(), false);
+        // a deadline a second ahead: an end still `ending` is read until then
+        let deadline = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now() + Duration::from_secs(1)).to_rfc3339();
+        m.answer(BEGIN, 200, &json!({"id": TX, "state": "open", "deadline": deadline}).to_string(), false);
         m.answer(TEND, 200, r#"{"txn": 12, "dry_run": false}"#, false);
         m.answer(TBACK, 200, &json!({"id": TX, "state": "rolledBack"}).to_string(), false);
         m.answer(TSTATE, 200, &json!({"id": TX, "state": "open"}).to_string(), false);
@@ -2414,6 +2489,22 @@ mod tests {
         assert_eq!(m.bodies(TBACK).len(), 1);
         assert!(released(&m));
         let _ = std::fs::remove_dir_all(&work);
+        // the own account with another transaction open (an undecided one of a sibling): it rests
+        for noted in [false, true] {
+            let (m, c, cfg, work) = setup_tx(&z);
+            m.answer("GET /v1/objects/arc/locks", 200, locks, false);
+            m.queue(ADD, 409, &held("acc-me"));
+            if noted {
+                unpack_tx::remember(&work.join("tx-open"), "cccc-0007", "inner-1");
+                m.answer("POST /v1/transactions/cccc-0007/rollback", 409, r#"{"error_id":"tx.not_open","params":{"state":"ending"}}"#, false);
+            } else {
+                m.answer("GET /v1/transactions", 200, r#"{"items":[{"id":"cccc-0008","state":"open"}]}"#, false);
+            }
+            assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(ref s) if s.starts_with(RESTING)), "noted {noted}");
+            assert!(m.bodies(KFAIL).is_empty());
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::LockHeld));
+            let _ = std::fs::remove_dir_all(&work);
+        }
     }
 
     #[test]
@@ -2460,7 +2551,10 @@ mod tests {
         assert_eq!(json_bodies(&m, KFAIL)[0]["final"], false);
         let hash = format!("sha256:{}", sha_hex(&z));
         assert_eq!(unpack_tx::load_kept(&work.join("tx-kept"), "arc", &hash).len(), TX_ROUNDS);
-        // the next attempt leaves out what the last one learnt
+        // the next attempt leaves out what the last one learnt (still frozen)
+        for i in 0..TX_ROUNDS {
+            m.answer(&format!("GET /v1/objects/k{i}"), 200, r#"{"frozen": true}"#, false);
+        }
         missing_then_stored(&m, &["f.txt"], 9);
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         let adds = json_bodies(&m, ADD);
@@ -2469,6 +2563,40 @@ mod tests {
         assert_eq!(fin.len(), 1);
         assert_eq!(fin[0]["notes"].as_array().unwrap().iter().filter(|n| n["code"] == "part.kept_other_bytes").count(), TX_ROUNDS);
         assert!(unpack_tx::load_kept(&work.join("tx-kept"), "arc", &hash).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn kept_paths_noted_before_are_checked_again() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        let hash = format!("sha256:{}", sha_hex(&z));
+        let kept: BTreeMap<String, String> = [("a.txt", "pa"), ("b.txt", "pb"), ("c.txt", "pc")].iter().map(|(p, i)| (p.to_string(), i.to_string())).collect();
+        unpack_tx::save_kept(&work.join("tx-kept"), "arc", &hash, &kept);
+        m.answer("GET /v1/objects/pa", 200, r#"{"id":"pa","frozen":true}"#, false);
+        m.answer("GET /v1/objects/pb", 404, r#"{"error_id":"object.not_found"}"#, false);
+        m.answer("GET /v1/objects/pc", 200, r#"{"id":"pc","frozen":false}"#, false);
+        missing_then_stored(&m, &["b.txt", "c.txt"], 2);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let adds = json_bodies(&m, ADD);
+        assert_eq!(adds[0]["parts"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect::<Vec<_>>(), ["b.txt", "c.txt"]);
+        assert_eq!(json_bodies(&m, FIN)[0]["notes"], json!([{"code": "part.kept_other_bytes", "path": "a.txt", "id": "pa"}]));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_ticket_call_whose_key_is_still_running_is_asked_again_as_a_query() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+        for _ in 0..i3cm_core_client::RETRIES {
+            m.queue(ADD, 409, r#"{"error_id":"idempotency.in_progress"}"#);
+        }
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","id":"p1"}]}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let adds = json_bodies(&m, ADD);
+        assert!(adds.last().unwrap()["parts"].as_array().unwrap().iter().all(is_query));
+        assert!(m.bodies(TBACK).is_empty() && m.bodies(KFAIL).is_empty(), "no rollback, nothing counted");
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -2506,6 +2634,17 @@ mod tests {
         assert!(released(&m));
         assert_eq!(cfg.skip.reason("arc"), Some(Reason::Unavailable));
         assert!(m.bodies("POST /v1/tickets/release").is_empty(), "the tickets stay with the transaction");
+        assert!(work.join("tx-open").join(format!("{TX}.tickets")).exists(), "noted beside it");
+        assert!(m.bodies(TSTATE).len() > 2, "the ending one was read until its deadline");
+        // the next pick of the archive settles it first: aborted now, its tickets released
+        m.answer(TBACK, 409, r#"{"error_id":"tx.not_open","params":{"state":"aborted"}}"#, false);
+        m.answer("POST /v1/tickets/release", 200, r#"{"released": true}"#, false);
+        m.answer(TEND, 200, r#"{"txn": 12}"#, false);
+        missing_then_stored(&m, &["a.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let rel = m.bodies("POST /v1/tickets/release");
+        assert!(rel.iter().any(|b| String::from_utf8_lossy(b).contains("\"ticket\"")), "{rel:?}");
+        assert!(memo_empty(&work) && !work.join("tx-open").join(format!("{TX}.tickets")).exists());
         let _ = std::fs::remove_dir_all(&work);
         // the end lost, the rollback says committed: done after all
         let (m, c, cfg, work) = setup_tx(&z);

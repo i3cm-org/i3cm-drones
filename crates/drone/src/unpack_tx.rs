@@ -443,34 +443,126 @@ pub fn forget(dir: &Path, tx: &str) {
     }
 }
 
+/// The file of the tickets an undecided transaction `tx` may hold.
+fn tickets_file(dir: &Path, tx: &str) -> PathBuf {
+    dir.join(format!("{tx}.tickets"))
+}
+
+/// Notes the tickets (`ticket`, bytes) an undecided transaction `tx` may
+/// hold, next to its note: valid again once it is rolled back or aborted,
+/// they are released then.
+pub fn note_tickets(dir: &Path, tx: &str, tickets: &[(String, u64)]) {
+    if !is_tx_id(tx) || tickets.is_empty() {
+        return;
+    }
+    let v: Vec<Value> = tickets.iter().map(|(t, n)| json!({"ticket": t, "size": n})).collect();
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| i3cm_core_client::write_private(&tickets_file(dir, tx), Value::Array(v).to_string().as_bytes())) {
+        eprintln!("unpack: WARNING: the tickets of transaction {tx} not noted in {}: {e}; they expire", dir.display());
+    }
+}
+
+/// Releases the tickets noted for `tx` (it is rolled back or aborted) and
+/// deletes the note; `release` false only deletes it (committed: used).
+fn settle_tickets(client: &Client, dir: &Path, tx: &str, release: bool) {
+    let f = tickets_file(dir, tx);
+    let Ok(t) = std::fs::read_to_string(&f) else { return };
+    if release {
+        let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+        let (mut n, mut bytes, mut other) = (0u64, 0u64, 0u64);
+        for e in v.as_array().into_iter().flatten() {
+            let Some(ticket) = e["ticket"].as_str() else { continue };
+            match client.release_ticket(ticket) {
+                Ok(true) => {
+                    n += 1;
+                    bytes += e["size"].as_u64().unwrap_or(0);
+                }
+                _ => other += 1,
+            }
+        }
+        eprintln!("unpack: transaction {tx}: {n} tickets ({bytes} bytes) it held released{}", if other > 0 { format!(", {other} gone already or not reached (they expire)") } else { String::new() });
+    }
+    let _ = std::fs::remove_file(f);
+}
+
+/// The note of `tx` goes by the outcome `rolled`, with its tickets (valid
+/// again after a rollback) and, after a commit, the paths noted for its
+/// archive in `kept`. True when it is settled.
+pub fn settle_noted(client: &Client, dir: &Path, kept: &Path, tx: &str, archive: &str, rolled: &Rolled) -> bool {
+    match rolled {
+        Rolled::Back => settle_tickets(client, dir, tx, true),
+        Rolled::Committed => {
+            settle_tickets(client, dir, tx, false);
+            if !archive.is_empty() {
+                drop_kept(kept, archive);
+            }
+        }
+        Rolled::Ending(_) | Rolled::Unreached(_) => return false,
+    }
+    forget(dir, tx);
+    true
+}
+
+/// The transactions noted in `dir` (by an earlier run, or one whose
+/// outcome was not known), with their archives.
+pub fn noted(dir: &Path) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| {
+            let name = f.file_name().to_string_lossy().to_string();
+            is_tx_id(&name).then(|| (name, std::fs::read_to_string(f.path()).unwrap_or_default().trim().chars().take(64).collect()))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 /// Rolls back the transactions an earlier run of this drone left open (a
 /// crash, a kill, an outcome not known): those noted in `dir`. Answers
 /// how many were rolled back or found ended; one not decided stays noted.
-pub fn roll_back_left(client: &Client, dir: &Path) -> usize {
+pub fn roll_back_left(client: &Client, dir: &Path, kept: &Path) -> usize {
     let mut n = 0;
-    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = f.file_name().to_string_lossy().to_string();
-        if !is_tx_id(&name) {
-            continue;
+    for (name, archive) in noted(dir) {
+        let r = rollback(client, &name);
+        if settle_noted(client, dir, kept, &name, &archive, &r) {
+            n += 1;
         }
-        let archive = std::fs::read_to_string(f.path()).unwrap_or_default();
-        let archive = archive.trim().chars().take(64).collect::<String>();
-        match rollback(client, &name) {
-            Rolled::Back => {
-                n += 1;
-                forget(dir, &name);
-                eprintln!("unpack: transaction {name} of an earlier run (archive {archive}) rolled back");
-            }
-            Rolled::Committed => {
-                n += 1;
-                forget(dir, &name);
-                eprintln!("unpack: transaction {name} of an earlier run (archive {archive}) was committed");
-            }
+        match r {
+            Rolled::Back => eprintln!("unpack: transaction {name} of an earlier run (archive {archive}) rolled back"),
+            Rolled::Committed => eprintln!("unpack: transaction {name} of an earlier run (archive {archive}) was committed"),
             Rolled::Ending(s) => eprintln!("unpack: transaction {name} of an earlier run (archive {archive}) is {s}; noted for the next start"),
             Rolled::Unreached(e) => eprintln!("unpack: transaction {name} of an earlier run not rolled back: {e}; noted for the next start, else its deadline ends it"),
         }
     }
     n
+}
+
+/// After an end that did not come through: while the transaction reads
+/// `ending`, its state is read again every few seconds, until `until`
+/// (its deadline) or `stopping`. Answers the last state read, if any.
+pub fn await_ending(client: &Client, tx: &str, until: Instant, stopping: &dyn Fn() -> bool) -> Option<String> {
+    let mut last = None;
+    let mut said = false;
+    loop {
+        last = match client.get(&format!("/v1/transactions/{tx}")) {
+            Ok(st) => st.body["state"].as_str().map(String::from),
+            Err(_) => last,
+        };
+        if last.as_deref() != Some("ending") || Instant::now() >= until || stopping() {
+            return last;
+        }
+        if !said {
+            eprintln!("unpack: transaction {tx} is ending; its state is read until it settles (at most until its deadline)");
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 5000 }).min(until.saturating_duration_since(Instant::now())));
+    }
+}
+
+/// Seconds from now until an RFC 3339 `deadline`, if it is one.
+pub fn secs_until(deadline: &Value) -> Option<u64> {
+    epoch(deadline).map(|t| (t - secs(SystemTime::now())).max(0) as u64)
 }
 
 /// The file of the paths dms keeps with other bytes for `archive`.
@@ -646,6 +738,18 @@ mod tests {
         let t = Instant::now();
         assert!(end(&c, Some(&r), "t7", Instant::now() + Duration::from_millis(1500)).is_err());
         assert!(t.elapsed() < Duration::from_millis(3500), "{:?}", t.elapsed());
+        // an ending one is read until it settles, bounded by its deadline and a stop
+        m.queue("GET /v1/transactions/t8", 200, r#"{"state": "ending"}"#);
+        m.queue("GET /v1/transactions/t8", 200, r#"{"state": "ending"}"#);
+        m.answer("GET /v1/transactions/t8", 200, r#"{"state": "committed"}"#, false);
+        assert_eq!(await_ending(&c, "t8", far, &|| false).as_deref(), Some("committed"));
+        m.answer("GET /v1/transactions/t9", 200, r#"{"state": "ending"}"#, false);
+        let t = Instant::now();
+        assert_eq!(await_ending(&c, "t9", Instant::now() + Duration::from_millis(200), &|| false).as_deref(), Some("ending"));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(await_ending(&c, "t9", far, &|| true).as_deref(), Some("ending"), "a stop ends the wait");
+        assert_eq!(secs_until(&json!("1999-01-01T00:00:00Z")), Some(0));
+        assert!(secs_until(&json!(null)).is_none());
     }
 
     #[test]
@@ -678,7 +782,18 @@ mod tests {
         }
         remember(&dir, "../x", "arc");
         std::fs::write(dir.join("README"), "not a transaction").unwrap();
-        assert_eq!(roll_back_left(&c, &dir), 4);
+        // the committed one's kept paths go with it; tickets noted for an aborted one are released
+        let kept = dir.join("kept");
+        save_kept(&kept, "arc", "sha256:aa", &[("a.txt".to_string(), "p1".to_string())].into());
+        note_tickets(&dir, "bbbb2222", &[("tk-1".to_string(), 3)]);
+        note_tickets(&dir, "eeee5555", &[("tk-2".to_string(), 4)]);
+        m.answer("POST /v1/tickets/release", 200, r#"{"released": true}"#, false);
+        assert_eq!(roll_back_left(&c, &dir, &kept), 4);
+        assert!(load_kept(&kept, "arc", "sha256:aa").is_empty(), "the committed archive's paths are dropped");
+        let rel = m.bodies("POST /v1/tickets/release");
+        assert_eq!(rel.len(), 1, "only the aborted one's tickets");
+        assert!(String::from_utf8_lossy(&rel[0]).contains("tk-1"));
+        std::fs::remove_dir_all(&kept).unwrap();
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().to_string()).collect();
         left.sort();
         assert_eq!(left, ["README", "dddd4444", "ffff6666"], "the undecided ones stay noted");

@@ -19,13 +19,18 @@ All notable changes to this project are documented here. The format follows
   transaction back first, and only a rollback the kernel confirms (`rolledBack`, `aborted`) leads
   to the kernel's `fail`, so a failed attempt leaves nothing stored; a rollback that finds the
   transaction committed is a success, and an outcome that stays unknown (an end still `ending`,
-  no answer) reports nothing: the archive rests, the note stays for the next start. Tickets a
+  no answer; one still `ending` is read until its deadline) reports nothing: the archive rests,
+  the note and the tickets it may hold stay, and the next pick of the archive or the next start
+  settles it (releasing the tickets once it is rolled back or aborted). Tickets a
   rollback made valid again are used in the next round, not uploaded again; a call with tickets
-  whose answer was lost is asked again as a query, never with the same tickets.
+  whose answer was lost (or whose key is still running) is asked again as a query, never with
+  the same tickets.
   `dms.duplicate_part` on a query starts a new transaction without the paths named, and a refused
   table of contents one without `md` (at most five per attempt); the kept paths are noted in
-  `<out>/work/tx-kept/` for the next attempt. Someone else's `lock.held` rolls back without
-  counting; `lock.held` naming the drone's own account stops the drone. `tx.too_large`, and an
+  `<out>/work/tx-kept/` for the next attempt, which reads each such part again first (gone or no
+  longer frozen: dropped). Someone else's `lock.held` rolls back without counting; `lock.held`
+  naming the drone's own account stops the drone, unless the account has another transaction
+  open (then it rests the same way). `tx.too_large`, and an
   archive with more than 20,000 files before anything is sent, are final `archive.too_large`;
   `tx.expired` and a refused end are failures without `final` (`unpack.timeout`, the refusal's
   id); `tx.unsupported` stops the drone. A lost answer of the begin rolls back the one open
