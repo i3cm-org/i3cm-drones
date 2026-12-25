@@ -173,8 +173,10 @@ All notable changes to this project are documented here. The format follows
     grant that still arrives is released), begin no new effect (no SMTP dialogue starts) and
     report nothing: no module operation and no kernel `fail` goes out, so a child killed by the
     group's signal (the runner's `killpg`, Ctrl-C) is not reported (`cut.crashed`,
-    `unpack.crashed`). A child ended by SIGTERM or SIGINT is in any case the machine's matter
-    (infrastructure), never the mail's or the package's.
+    `unpack.crashed`): a child ended by SIGTERM or SIGINT while the drone itself stops (within
+    0.3 s) is the machine's matter (infrastructure). Without a stop of the drone (an operator, a
+    userspace OOM killer) such a child stays a crash and is counted, so a poison input still
+    reaches the failure list.
   - A lock under a send that has begun (`smtp`, both contracts) is not released by a stop, so no
     other drone can take the order while the dialogue runs: it is left to expire, and the kernel
     counts that attempt. Its report (sent, retry, failed) still goes out if the dialogue ends in

@@ -168,9 +168,10 @@ fn child(kind: Kind, input: &Path, out: &Path, limits: Limits, cpu: Duration, me
         (Some(s), _) if s.success() => Report::failed(fam, "unpack.crashed", "no report from the extraction"),
         (_, Some(24)) => Report::skipped(fam, &format!("{fam}.limit"), "the extraction ran out of CPU time"),
         (_, Some(25)) => Report::skipped(fam, &format!("{fam}.limit"), "an entry exceeded the file size limit"),
-        // SIGTERM or SIGINT: the drone's group was stopped; the machine's
-        // matter (`unpack.start`), never the package's.
-        (_, Some(sig @ (2 | 15))) => Report::failed(fam, "unpack.start", format!("the extraction was stopped by signal {sig}")),
+        // SIGTERM or SIGINT with the drone's own stop: its group was
+        // stopped; the machine's matter (`unpack.start`), never the
+        // package's. Without a stop of the drone it stays a crash.
+        (_, Some(sig @ (2 | 15))) if crate::held::stopped_with_the_drone(Some(sig)) => Report::failed(fam, "unpack.start", format!("the extraction was stopped by signal {sig}")),
         (_, Some(9)) if precise => Report::failed(fam, "unpack.killed", format!("the extraction was killed (signal 9: the machine's OOM killer or an operator){detail}")),
         (_, Some(_)) if precise && out_of_memory(&stderr) => Report::skipped(fam, &format!("{fam}.limit"), format!("the extraction needs more than {} MiB of memory{detail}", memory >> 20)),
         (_, Some(sig)) => Report::failed(fam, "unpack.crashed", format!("the extraction ended on signal {sig} (out of memory or a parser fault){detail}")),

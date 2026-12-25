@@ -845,7 +845,8 @@ after a success.
 | `mail.unparsable`, `mail.no_date` from the reader | `failed` with that id | failed |
 | over the reader's limits | `failed`, `mail.too_many_parts` | failed |
 | original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
-| the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
+| the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description); SIGTERM or SIGINT counts so too unless the drone itself stops within 0.3 s (an operator, a userspace OOM killer) | retry |
+| the child ended by SIGTERM or SIGINT while the drone stops (the group's signal: the runner, Ctrl-C) | nothing; the lock is released with the stop | infrastructure (no attempt counted) |
 | an internal stop (before reading, or between groups; a running cut is finished) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
 | the drone is stopped by SIGTERM or SIGINT during a cut | nothing, also when the signal went to the whole group and killed the cutting child (that child is not reported as `cut.crashed`); the mark is removed on the signal, the lock is released (at most 5 s, then the process ends), the groups stored stay | no attempt counted when the release gets through; if it does not (the core not reachable within 5 s, a second signal), the lock expires and the kernel counts that as a failed attempt on the kernel's path |
 | the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed`; when that report stops the drone (on the earlier contract against a module of the order contract) the mark stays and the drone ends with exit code 3 before it takes work | retry |
@@ -931,7 +932,8 @@ under the same key and gets the same answer.
 | `mail.unparsable`, `mail.no_date`, over the limits the task names (`mail.too_many_parts`) | `failed` with that id (no report) | failed |
 | `limits` missing or not `"module"` or `"cut"` | `failed`, `drone.bad_task` (nothing read) | failed |
 | original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
-| the child died (signal, memory, time) | `retry`, `recheck.crashed` | retry |
+| the child died (signal, memory, time; SIGTERM or SIGINT only without a stop of the drone) | `retry`, `recheck.crashed` | retry |
+| the child ended by SIGTERM or SIGINT while the drone stops | nothing | infrastructure |
 | the original's sha256 differs from the input's | `retry`, `drone.input_changed` | retry |
 | `mail.content_changed` on the report | `retry` with that id (the next job names the current original) | retry |
 | a lost answer (network, 5xx, `idempotency.in_progress`, `tenant.busy`); `lock.held`, `order.retry`, `version.changed` (each first sent once more at once) | nothing more now; the next run sends the same report under the same key | infrastructure |
@@ -1343,7 +1345,8 @@ bounded names, notes (at most 200 kept) and body (at most 2 MiB).
 |---|---|
 | out of CPU time or wall clock | `skipped`, `tnef.limit` or `archive.limit` |
 | an entry over the file size limit | `skipped`, `*.limit` |
-| on another signal (memory, parser fault) | `failed`, `unpack.crashed` |
+| SIGTERM or SIGINT while the drone itself stops (within 0.3 s) | `unpack.start`: infrastructure, nothing reported |
+| on another signal (memory, parser fault; SIGTERM or SIGINT without a stop of the drone) | `failed`, `unpack.crashed` |
 | report not usable | `failed`, `unpack.crashed` |
 | did not start | `unpack.start`: infrastructure, nothing reported |
 

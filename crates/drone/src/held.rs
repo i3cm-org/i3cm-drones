@@ -159,6 +159,39 @@ impl Held {
         true
     }
 
+    /// The effect under `lock` did not begin after all (no dialogue ran):
+    /// the lock is noted again for `ttl` seconds, so a stop releases it;
+    /// once a stop has begun it is released at once.
+    pub fn end_effect(&self, client: &Client, lock: &str, ttl: u32) {
+        {
+            let mut i = self.inner();
+            if i.effects.remove(lock).is_none() {
+                return;
+            }
+            if !Self::is_stopping(&i) {
+                i.locks.insert(lock.to_string(), Entry { client: client.clone(), until: Instant::now() + Duration::from_secs(ttl as u64) });
+                return;
+            }
+        }
+        let _ = client.release_lock(lock);
+    }
+
+    /// True when a stop has begun or begins within `wait`: a child ended by
+    /// SIGTERM or SIGINT was stopped with the drone's group only then (the
+    /// stop thread may wake a little after the child died).
+    pub fn stopping_within(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            if self.stopping() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The locks held now (whose time has not passed).
     #[cfg(test)]
     pub fn locks(&self) -> Vec<String> {
@@ -260,6 +293,17 @@ impl Held {
         }
         r
     }
+}
+
+/// How long a child's SIGTERM or SIGINT waits for the drone's own stop.
+pub const STOP_SEEN: Duration = Duration::from_millis(300);
+
+/// A child that ended on `signal` was stopped with the drone (SIGTERM or
+/// SIGINT while the drone stops): the machine's matter, never the input's.
+/// The same signal without a stop of the drone (an operator, a userspace
+/// OOM killer) stays a crash, so a poison input is still counted.
+pub fn stopped_with_the_drone(signal: Option<i32>) -> bool {
+    matches!(signal, Some(2 | 15)) && global().stopping_within(STOP_SEEN)
 }
 
 /// The drone's registry.
@@ -426,6 +470,52 @@ mod tests {
     }
 
     #[test]
+    fn an_effect_that_did_not_begin_is_noted_again() {
+        let m = crate::job::test_mock();
+        m.answer("DELETE /v1/locks/F1", 200, "{}", false);
+        m.answer("DELETE /v1/locks/F2", 200, "{}", false);
+        let c = client(&m);
+        let h = Held::default();
+        h.add(&c, &[grant("o1", "F1"), grant("o2", "F2")], 600);
+        assert!(h.begin_effect("F1") && h.begin_effect("F2"));
+        assert!(h.locks().is_empty());
+        // a stale attempt: no dialogue ran
+        h.end_effect(&c, "F1", 600);
+        assert_eq!(h.locks(), ["F1"]);
+        // a lock without an effect is left alone
+        h.end_effect(&c, "F9", 600);
+        assert_eq!(h.locks(), ["F1"]);
+        assert_eq!(h.stop(Instant::now() + STOP_GRACE), Released { released: 1, refused: 0, unanswered: 0 });
+        assert_eq!(deletes(&m), ["F1"], "F2's send runs: left to expire");
+        // after the stop an ended effect is released at once
+        h.end_effect(&c, "F2", 600);
+        assert_eq!(deletes(&m), ["F1", "F2"]);
+        assert!(h.locks().is_empty());
+    }
+
+    #[test]
+    fn a_child_signal_counts_as_the_stop_only_with_a_stop() {
+        let h = Arc::new(Held::default());
+        let t0 = Instant::now();
+        assert!(!h.stopping_within(Duration::from_millis(100)), "no stop");
+        assert!(t0.elapsed() >= Duration::from_millis(100));
+        // the stop thread wakes a little after the child died
+        let h2 = h.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            h2.begin_stop();
+        });
+        assert!(h.stopping_within(STOP_SEEN));
+        t.join().unwrap();
+        // the drone's own: only SIGTERM and SIGINT, only while it stops
+        assert!(!stopped_with_the_drone(Some(15)) && !stopped_with_the_drone(Some(9)) && !stopped_with_the_drone(None));
+        stopping_in_this_thread(true);
+        let seen = (stopped_with_the_drone(Some(15)), stopped_with_the_drone(Some(2)), stopped_with_the_drone(Some(9)));
+        stopping_in_this_thread(false);
+        assert_eq!(seen, (true, true, false));
+    }
+
+    #[test]
     fn stop_keeps_to_its_deadline() {
         let m = crate::job::test_mock();
         m.answer("DELETE /v1/locks/U1", 200, "{}", false);
@@ -442,8 +532,9 @@ mod tests {
 
     #[test]
     fn a_release_that_does_not_reach_the_core_is_unanswered_not_gone() {
-        // nothing listens on port 1
-        let mut c = Client::new("http://127.0.0.1:1", "t");
+        // a port that was bound and closed again: nothing listens there
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut c = Client::new(&format!("http://127.0.0.1:{port}"), "t");
         c.backoff = Duration::ZERO;
         let h = Held::default();
         h.add(&c, &[grant("o1", "V1")], 600);

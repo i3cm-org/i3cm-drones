@@ -486,6 +486,10 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
             return Next::Over(not_noted(client, cfg, job, &d));
         }
         if let Err(next) = begin(client, cfg, ops, sender, job, attempt) {
+            // a stale attempt: no dialogue ran, the lock is an ordinary one again
+            if matches!(next, Next::Again(_)) {
+                crate::held::global().end_effect(client, &job.lock, cfg.ttl);
+            }
             return next;
         }
         let noted = |state: &str, response: &str| warn_unnoted(job, sender.note(&job.object, &Entry { message_id: j.message_id.clone(), state: state.into(), response: cut(response, MAX_TEXT), attempt: Some(attempt), ..Default::default() }));
