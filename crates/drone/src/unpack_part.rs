@@ -186,6 +186,7 @@ fn fail_config(skip: Arc<SkipList>) -> JobConfig {
         fail_with: FailWith::Kernel,
         fail_type: PENDING.into(),
         fail_route: None,
+        failed_ids: vec![],
     }
 }
 
