@@ -163,6 +163,12 @@ configuration from the core (no `--mode` flag, see [Common flags](#common-flags)
 unpack` on the command line give the contract and the limits as flags too. Upgrade dms to 0.7.0
 first, pause the unpacker (`paused`) while `dms:upgradeStock` runs, then switch the contract.
 
+**Upgrade order for dms 0.7.0-alpha.11: the drone first.** From that version `finishUnpack`
+of a large archive answers `{more: true, next}`; a drone that does not know it takes the first
+answer as done, releases the lock, and the archive comes back again and again without a failure
+the kernel counts. Update the unpacking drones to this version (which knows `more` and `next`,
+and works with older dms as before), then update dms.
+
 ### Environment
 
 | Variable | Meaning |

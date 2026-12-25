@@ -343,6 +343,9 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         return Err(End::Settled(Outcome::Skipped(format!("{}{op}: {eid}", crate::job::GONE)), format!("{op}: {eid}: the archive is gone (done)"), Some(Reason::Gone)));
     }
     Err(match eid.as_str() {
+        // dms 0.7.0-alpha.11: more parts than its detach checks within the
+        // kernel's 10 s; every repeat fails the same way
+        LAST_TIMEOUT => package("archive.too_large", format!("{op}: module.timeout on the last call: more parts than dms takes in one archive"), &[], &[]),
         CONTENT_CHANGED => End::ContentChanged(format!("{CONTENT_CHANGED}: {op}")),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
         "dms.not_an_archive" => End::Settled(Outcome::Skipped(eid.clone()), format!("{op}: {eid}"), Some(Reason::Unreadable)),
@@ -836,8 +839,19 @@ fn parts_limit(client: &Client, cfg: &PartConfig, files: usize) -> Result<(), En
     }
 }
 
+/// What the done op's `module.timeout` on its last call becomes inside the
+/// drone: the final `archive.too_large` (dms contract 9.4).
+const LAST_TIMEOUT: &str = "module.timeout.last_finish";
+
 /// The parts dms counts per call of the done op (since 0.7.0-alpha.11).
 pub const FINISH_STEP: usize = 5000;
+
+/// Whether the call after `counted` of `files` parts were counted is the
+/// last one of the finish (it takes the rest, at most [`FINISH_STEP`]): the
+/// one that writes the log and detaches the work type.
+fn is_last_call(files: usize, counted: usize) -> bool {
+    files.saturating_sub(counted) <= FINISH_STEP
+}
 
 /// The done op, over several calls where dms counts the parts in steps
 /// (since 0.7.0-alpha.11): an answer `{more: true, next}` asks for the same
@@ -853,6 +867,8 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
     let mut res = op_more(client, op, &b, key, lock, false, id);
     let mut calls = 1;
     let mut restarted = false;
+    // the parts dms counted so far: the call that takes the rest is the last
+    let mut counted = 0usize;
     loop {
         // `next` refused (not of the archive's current content): once more
         // from the start without it; a second time is passing
@@ -867,7 +883,17 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
             }
             res = op_more(client, op, &b, &format!("{key}-again"), lock, false, id);
             calls = 1;
+            counted = 0;
             continue;
+        }
+        // `module.timeout` on the last call (the detach checks every part):
+        // the archive is too large for dms, every repeat fails the same way
+        if is_last_call(files, counted) {
+            if let Err(Error::Refused { status, error_id, description, params, hint }) = &res {
+                if error_id == "module.timeout" {
+                    return Err(Error::Refused { status: *status, error_id: LAST_TIMEOUT.into(), description: description.clone(), params: params.clone(), hint: hint.clone() });
+                }
+            }
         }
         let Ok(r) = &res else { break };
         if r.body["more"].as_bool() != Some(true) {
@@ -880,6 +906,7 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
         if calls >= bound {
             return Err(Error::Infra(format!("{op}: still more after {calls} calls ({} counted)", r.body["counted"])));
         }
+        counted = r.body["counted"].as_u64().map_or(counted, |n| n as usize);
         eprintln!("unpack: {id}: {op}: {} parts counted; once more with next", r.body["counted"]);
         b["next"] = next;
         let tag = if restarted { "-again-next" } else { "-next" };
@@ -1675,6 +1702,36 @@ mod tests {
         let k = json_bodies(&m, KFAIL);
         assert_eq!((k[0]["final"].as_bool(), k[0]["message"].as_str().map(|s| s.starts_with("unpack.interrupted"))), (Some(false), Some(true)));
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_module_timeout_on_the_last_finish_call_is_a_final_too_large() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let timeout = r#"{"error_id":"module.timeout"}"#;
+        // the only call (up to 5,000 parts): final
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 400, timeout, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!(k[0]["final"], true);
+        assert_eq!(m.bodies(FIN).len(), 1, "not repeated");
+        let _ = std::fs::remove_dir_all(&work);
+        // the last step after more: final as well
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
+        m.answer(FIN, 400, timeout, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn only_the_call_that_takes_the_rest_is_the_last_one() {
+        assert!(is_last_call(1, 0) && is_last_call(FINISH_STEP, 0));
+        assert!(!is_last_call(FINISH_STEP + 1, 0), "a counting call: its timeout stays passing");
+        assert!(is_last_call(12_000, 10_000) && !is_last_call(12_000, 5_000));
+        assert!(is_last_call(25_000, 20_000));
     }
 
     #[test]

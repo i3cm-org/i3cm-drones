@@ -1228,7 +1228,13 @@ checks the whole package before it stores anything. Per archive, under its lock:
    At most `ceil(files / 5000) + 2` calls; beyond that a failure without `final`
    (`unpack.interrupted`). A `next` refused with `dms.bad_params` (`param: "next"`: not of the
    archive's current content) starts the finish again once without it; refused a second time,
-   a failure without `final` (`unpack.interrupted`). An older dms answers in one call, as before. A finish refused with
+   a failure without `final` (`unpack.interrupted`). `module.timeout` on the last call (the one
+   that takes the rest of the count: with no `next` for up to 5,000 parts, else the step after
+   the last `counted`) is a final `archive.too_large` (dms contract 9.4: the detach checks every
+   part, and every repeat fails the same way); on a counting call before it, it stays passing.
+   The drone never reads `count.partial` (gone since dms 0.7.0-alpha.11). The HTTP client waits
+   600 s for every call (the last one took 33 s at 30,000 parts). An older dms answers in one
+   call, as before. A finish refused with
    `dms.unpack_payload` goes once more without the table of contents. Empty folders are not
    listed (the table lists files and links).
 
