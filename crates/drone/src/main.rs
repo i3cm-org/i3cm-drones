@@ -1104,6 +1104,9 @@ const DMS_READ_PAUSE: Duration = Duration::from_secs(5);
 fn parts_line(a: &Args, dms: &dms_version::Reading) -> String {
     let not_read = matches!(dms, dms_version::Reading::Unanswered(_));
     match (a.unpack_max_parts, unpack_max_parts(a, dms.version())) {
+        (Some(n), _) if n as usize > dms_version::NEW_DMS_MAX_PARTS && dms.version().is_some_and(|v| dms_version::at_least(v, dms_version::MANY_PARTS_DMS)) => {
+            format!("at most {n} files per archive (set; WARNING: above dms's limit of {}; a timeout of the last finish is then final)", dms_version::NEW_DMS_MAX_PARTS)
+        }
         (Some(n), _) => format!("at most {n} files per archive (set)"),
         (None, Some(n)) if not_read => format!("at most {n} files per archive until the version of dms is read (an archive over it rests, no failure)"),
         (None, Some(n)) if n == dms_version::OLD_DMS_MAX_PARTS => format!("at most {n} files per archive (dms before {}; read again every 10 minutes)", dms_version::MANY_PARTS_DMS),
@@ -1652,6 +1655,10 @@ mod tests {
         assert!(parts_line(&a, &dms_version::Reading::Unanswered("502".into())).contains("rests, no failure"));
         assert_eq!(parts_line(&a, &dms_version::Reading::Version("0.7.0".into())), "at most 25000 files per archive (dms's own limit; read again every 10 minutes)");
         assert_eq!(parts_line(&b, &dms_version::Reading::Unanswered("502".into())), "at most 40 files per archive (set)");
+        let mut big = defaults();
+        big.unpack_max_parts = Some(30_000);
+        assert!(parts_line(&big, &dms_version::Reading::Version("0.7.0-alpha.11".into())).contains("WARNING: above dms's limit of 25000; a timeout of the last finish is then final"));
+        assert_eq!(parts_line(&big, &dms_version::Reading::Version("0.7.0-alpha.10".into())), "at most 30000 files per archive (set)");
         // without one: the record contract, its filter, the default limits
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));

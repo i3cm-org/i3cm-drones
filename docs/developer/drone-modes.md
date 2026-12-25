@@ -697,7 +697,10 @@ portion has its own lock it is 1, and it rises only when a re-lock gives the sam
 its key; the next portion, under its new lock, gets a new one. The lock is part of the key, so a
 step done again later never meets a key whose 2xx answer the core still keeps. The lock is renewed
 while a portion runs (every half of `--lock-ttl`); a refresh refused with `lock.expired`,
-`lock.unknown` or `lock.not_in_lock` ends the chain. There is no time limit per object, but after
+`lock.unknown` or `lock.not_in_lock` ends the chain. A refresh that fails otherwise (a time-out,
+a busy core) is tried again after 5 s, then 10 s, 20 s, … at most half the lock time, until one
+is through; then the normal cadence again (the same for every mode that holds a lock while it
+works: jobs, steps, unpackers). There is no time limit per object, but after
 100,000 portions in one run (across its re-locks), or when the drone's run time (`--max-minutes`)
 is over, the run ends between portions without a re-lock. An object offered again after its step
 was done is worked again at once; when its step is then done again within two minutes of the last
@@ -1230,8 +1233,11 @@ checks the whole package before it stores anything. Per archive, under its lock:
    archive's current content) starts the finish again once without it; refused a second time,
    a failure without `final` (`unpack.interrupted`). `module.timeout` on the last call (the one
    that takes the rest of the count: with no `next` for up to 5,000 parts, else the step after
-   the last `counted`) is a final `archive.too_large` (dms contract 9.4: the detach checks every
-   part, and every repeat fails the same way); on a counting call before it, it stays passing.
+   the last `counted`) of an archive past dms's limit of 25,000 parts (let through only by an
+   `unpackMaxParts` set higher) is a final `archive.too_large` (dms contract 9.4: the detach
+   checks every part, and every repeat fails the same way). Within the limit, and on a counting
+   call before it, a `module.timeout` stays a passing failure the kernel counts. The drone warns
+   at start when `unpackMaxParts` is set above 25,000 against dms 0.7.0-alpha.11 or later.
    The drone never reads `count.partial` (gone since dms 0.7.0-alpha.11). The HTTP client waits
    600 s for every call (the last one took 33 s at 30,000 parts). An older dms answers in one
    call, as before. A finish refused with

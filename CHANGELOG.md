@@ -20,8 +20,11 @@ All notable changes to this project are documented here. The format follows
   counted}` of `finishUnpack` is followed by the same call with `next`, unchanged, until one
   without `more` (at most `ceil(files / 5000) + 2` calls, then a failure without `final`). A
   `next` refused (`dms.bad_params`, `param: "next"`) starts the finish again once without it;
-  a second time is a failure without `final`. `module.timeout` on the last call is a final
-  `archive.too_large` (dms contract 9.4). An older dms answers in one call as before.
+  a second time is a failure without `final`. `module.timeout` on the last call of an archive
+  past dms's limit of 25,000 (an `unpackMaxParts` set higher, warned about at start) is a final
+  `archive.too_large` (dms contract 9.4); within the limit it stays passing.
+- **A lock refresh that failed passing is tried again soon** (5 s, 10 s, … up to half the lock
+  time), not only at the next cadence, so a short outage does not leave the lock to expire. An older dms answers in one call as before.
   **Upgrade order: update the unpacking drones before dms 0.7.0-alpha.11**; a drone without
   `more` takes its first answer as done and the archive comes back without end.
 
