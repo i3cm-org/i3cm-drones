@@ -160,17 +160,28 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- **A stop gives back the locks.** On SIGTERM or SIGINT the drone (every mode) removes the cut's
-  mark as before, then releases every lock it holds, in parallel, and ends with 128 + signal when
-  the releases are answered, at the latest after 5 s; a second signal ends it at once. Before, it
-  ended at once and left its locks to expire, and kernel 0.13 counts an expired lock taken through
-  a filter on a processing type as a failed attempt: on the kernel's path (`--fail-with kernel`,
-  the `part` unpacker, `mail-cut` on the order contract) each stop during work cost one attempt,
-  so `failCut restart` reached the failure list after fewer restarts than counted, with the
-  kernel's wait before the next round. A released lock is not counted; a lock whose release does
-  not get through in time (the core not reachable) still expires and is counted. The signals are
-  taken by a thread of their own (`sigwait`), not in a signal handler; children (extraction,
-  cut, flattening) are unaffected. `stopGrace` from 5 s on stays an upper bound.
+- **A stop gives back the locks.** On SIGTERM or SIGINT the drone (every mode) first marks itself
+  as stopping, removes the cut's mark as before, then releases every lock it holds, in parallel,
+  and ends with 128 + signal when the releases are answered, at the latest after 5 s; a second
+  signal ends it at once. Before, it ended at once and left its locks to expire, and kernel 0.13
+  counts an expired lock taken through a filter on a processing type as a failed attempt: on the
+  kernel's path (`--fail-with kernel`, the `part` unpacker, `mail-cut` on the order contract) each
+  stop during work cost one attempt, so `failCut restart` reached the failure list after fewer
+  restarts than counted, with the kernel's wait before the next round. A lock released before it
+  expires is not counted.
+  - While stopping, workers may go on for up to 5 s on released locks, but they take no lock (a
+    grant that still arrives is released), begin no new effect (no SMTP dialogue starts) and
+    report nothing: no module operation and no kernel `fail` goes out, so a child killed by the
+    group's signal (the runner's `killpg`, Ctrl-C) is not reported (`cut.crashed`,
+    `unpack.crashed`). A child ended by SIGTERM or SIGINT is in any case the machine's matter
+    (infrastructure), never the mail's or the package's.
+  - A lock under a send that has begun (`smtp`, both contracts) is not released by a stop, so no
+    other drone can take the order while the dialogue runs: it is left to expire, and the kernel
+    counts that attempt. Its report (sent, retry, failed) still goes out if the dialogue ends in
+    time.
+  - A lock whose release does not get through in time (the core not reachable) still expires and
+    is counted. The signals are taken by a thread of their own (`sigwait`), not in a signal
+    handler. `stopGrace` from 5 s on stays an upper bound.
 - Log: the pause of an `smtp` lane says "nothing reported to the kernel" (the module may have got
   `not_sent`), and its mails rest on the skip list with their own reason, "mailbox paused for a
   fault of its setup", instead of "step operation unavailable". A crash mark reported at start is

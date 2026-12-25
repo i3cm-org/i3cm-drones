@@ -122,10 +122,13 @@ Common rules of every mode:
   ([decision 0013](decisions/0013-pickup-tickets-without-dual-mode.md)).
 * **Locks are kept alive** at half their time while the work runs, and released by the module
   operation that commits the result (`I3cm-Lock-Release: true`).
-* **On SIGTERM or SIGINT the drone gives back its locks and ends** (exit 128 + signal): the cut's
-  mark goes, every lock it holds is released (in parallel, at most 5 s), and a second signal ends
-  it at once. The kernel counts an expired lock taken through a filter on a processing type as a
-  failed attempt, a released one not. It is still built to be killed at any point; see
+* **On SIGTERM or SIGINT the drone gives back its locks and ends** (exit 128 + signal): from the
+  signal on it takes no lock, begins no effect and reports nothing (so a child killed by the
+  group's signal is not reported); the cut's mark goes, every lock it holds is released (in
+  parallel, at most 5 s), and a second signal ends it at once. Workers may go on for those
+  seconds on released locks without effect. A lock under a begun send is not released but left
+  to expire, so no other drone sends the mail meanwhile. The kernel counts an expired lock taken
+  through a filter on a processing type as a failed attempt, one released before it expires not. It is still built to be killed at any point; see
   [decision 0010](decisions/0010-built-to-be-killed.md).
 
 ## The runner and its isolation

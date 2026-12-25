@@ -13,8 +13,9 @@ minutes. A drone that needs a graceful shutdown makes every stop slow and every 
 1. The drone ends on SIGTERM and SIGINT, with exit code 128 plus the signal, without finishing
    the work in hand. After 0.4.0 it first releases the locks it holds, within at most 5 s (a
    second signal ends it at once): the kernel counts an expired lock taken through a filter on a
-   processing type as a failed attempt, and a stop is no failure. Nothing else waits for the
-   stop.
+   processing type as a failed attempt, and a stop is no failure. From the signal on nothing
+   new begins and nothing is reported; a lock under a send that has begun is left to expire
+   (counted), so no other drone sends meanwhile. Nothing else waits for the stop.
 2. All state needed to continue lives in the core (locks, objects, results) or in files written
    atomically in the drone's data volume (SMTP journal, unpack redo markers).
 3. Every write is idempotent ([0006](0006-idempotency-from-business-facts.md)). A lock that its

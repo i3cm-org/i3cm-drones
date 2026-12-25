@@ -375,6 +375,8 @@ fn ended_short(e: &Ended, stderr: &str) -> Option<Outcome> {
     }
     Some(match (e.signal, e.code) {
         (Some(24), _) => Outcome::Crashed(format!("timeout: the reading ran out of {} s of CPU time", TIME.as_secs())),
+        // SIGTERM or SIGINT: the drone's group was stopped, not the mail's fault.
+        (Some(sig @ (2 | 15)), _) => Outcome::Infra(format!("the cutting child was stopped by signal {sig}")),
         (Some(sig), _) => Outcome::Crashed(format!("the cutting child ended on signal {sig} (out of memory or a parser fault){detail}")),
         // 2: usage or limits not set; 3: the drone was gone before the limits held.
         (None, Some(2 | 3)) => Outcome::Infra(format!("the cutting child did not start{detail}")),
@@ -767,6 +769,9 @@ mod tests {
         assert!(matches!(judge(&Ended { timed_out: true, ..e(Some(9), None, false) }, "", "", &out, S), Outcome::Crashed(m) if m.starts_with("timeout")));
         assert!(matches!(judge(&e(Some(24), None, false), "", "", &out, S), Outcome::Crashed(m) if m.starts_with("timeout")));
         assert!(matches!(judge(&e(Some(9), None, false), "", "", &out, S), Outcome::Crashed(m) if m.contains("signal 9")));
+        // the group was stopped (SIGTERM, SIGINT): the machine's matter, no crash of the mail
+        assert!(matches!(judge(&e(Some(15), None, false), "", "", &out, S), Outcome::Infra(m) if m.contains("stopped by signal 15")));
+        assert!(matches!(judge(&e(Some(2), None, false), "", "", &out, S), Outcome::Infra(_)));
         assert!(matches!(judge(&e(None, Some(2), false), "", "no reader", &out, S), Outcome::Infra(_)));
         assert!(matches!(judge(&e(None, Some(101), false), "", "panic", &out, S), Outcome::Crashed(_)));
         assert!(matches!(judge(&e(None, Some(0), true), "not json", "", &out, S), Outcome::Crashed(_)));

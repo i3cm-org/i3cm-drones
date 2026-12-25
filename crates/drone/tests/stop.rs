@@ -22,14 +22,24 @@ fn stopped(m: &Mock, name: &str, again: Option<Duration>) -> (std::process::Exit
     let pid = Arc::new(AtomicI32::new(0));
     let p = pid.clone();
     m.before("POST /v1/modules/tpl/ops/jobInput", move || {
+        // The drone's pid, never 0 (that would signal this test's group).
+        let t0 = Instant::now();
+        let pid = loop {
+            match p.load(Ordering::SeqCst) {
+                0 if t0.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(5)),
+                0 => return,
+                pid => break pid,
+            }
+        };
         // SAFETY: signals to the drone started by this test.
         unsafe {
-            libc::kill(p.load(Ordering::SeqCst), libc::SIGTERM);
+            libc::kill(pid, libc::SIGTERM);
         }
         if let Some(d) = again {
             std::thread::sleep(d);
+            // SAFETY: as above.
             unsafe {
-                libc::kill(p.load(Ordering::SeqCst), libc::SIGTERM);
+                libc::kill(pid, libc::SIGTERM);
             }
         }
         std::thread::sleep(Duration::from_secs(30));

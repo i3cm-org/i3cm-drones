@@ -458,7 +458,7 @@ impl Executor for Smtp<'_> {
         true
     }
     fn result(&self, client: &Client, _cfg: &JobConfig, job: &Granted, input: &Value, _dir: &Path, base: Map<String, Value>, _tickets: &mut Vec<u64>) -> Result<Value, Step> {
-        smtp_result(client, self.0, &job.object, input, base)
+        smtp_result(client, self.0, job, input, base)
     }
     fn forget(&self, object: &str) {
         self.0.forget(object);
@@ -561,7 +561,8 @@ fn wasm_result(client: &Client, cfg: &JobConfig, wk: &WasmWorker, tools: Arc<dyn
 }
 
 /// The result of a send for the done op.
-fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, input: &Value, base: Map<String, Value>) -> Result<Value, Step> {
+fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, granted: &Granted, input: &Value, base: Map<String, Value>) -> Result<Value, Step> {
+    let job = granted.object.as_str();
     use crate::smtp::Sent;
     use base64::Engine;
     let eml = input["eml"].as_str().and_then(|e| base64::engine::general_purpose::STANDARD.decode(e).ok()).ok_or_else(|| Step::Fail(fail("send.bad_job", "no eml (base64) in the job")))?;
@@ -584,6 +585,12 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
         mb.rate = Some(r);
     }
     let mut body = base;
+    // From here the lock is left to expire if the drone ends: a stop must
+    // not free the order while the dialogue runs. While stopping nothing
+    // is sent.
+    if !crate::held::global().begin_effect(&granted.lock) {
+        return Err(Step::Infra(format!("{}; not sent", crate::held::STOPS)));
+    }
     match sender.send(job, &mb, &rcpt, &eml, &message_id) {
         Sent::Accepted(response) => {
             body.insert("smtpResponse".into(), json!(response.chars().take(2000).collect::<String>()));
@@ -1145,6 +1152,12 @@ pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Exec
     let release = || {
         let _ = client.release_lock_held(&job.lock);
     };
+    // A stop is no failure: what it broke (a child killed by the group's
+    // signal) is not counted. A begun effect (a send) is still reported.
+    if crate::held::global().stops_for(Some(&job.lock)) {
+        release();
+        return Outcome::Infra(format!("{}: {}; not reported", f.error_id, crate::held::STOPS));
+    }
     let Some(route) = &cfg.fail_route else {
         release();
         return Outcome::Stop("--fail-with kernel without a route to the kernel".into());
@@ -1766,6 +1779,25 @@ pub(crate) mod tests {
 
     fn kernel_answer(failed: bool) -> String {
         json!({"attempts": 1, "retries": 3, "failed": failed, "counted": true, "failureType": "tpl:RenderingFailure", "retryAfter": "2026-12-24T10:00:00Z"}).to_string()
+    }
+
+    #[test]
+    fn while_stopping_no_failure_goes_to_the_kernel() {
+        let m = crate::job::test_mock();
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        let client = Client::new(&m.base(), "t");
+        let cfg = kernel_cfg("tnef", &m);
+        let ex = Tnef(crate::container::Extractor::InProcess);
+        crate::held::stopping_in_this_thread(true);
+        let o = report_to_kernel(&client, &cfg, &ex, &job(), &fail("cut.crashed", "the cutting child ended on signal 15"), false);
+        crate::held::stopping_in_this_thread(false);
+        assert!(matches!(&o, Outcome::Infra(m) if m.contains(crate::held::STOPS)), "{o:?}");
+        assert!(m.bodies(KFAIL).is_empty(), "not reported");
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "the lock released");
+        // not stopping: reported
+        assert_eq!(report_to_kernel(&client, &cfg, &ex, &job(), &fail("cut.crashed", "x"), false), Outcome::Retry("cut.crashed".into()));
+        assert_eq!(m.bodies(KFAIL).len(), 1);
     }
 
     #[test]

@@ -1234,6 +1234,10 @@ fn take_stop_signals() {
                 thread::park();
             }
         }
+        // First: nothing new begins (no lock, no report, no effect), so
+        // what the signal broke (children killed by a group signal) is
+        // never reported, and no cut mark is written after the removal.
+        held::global().begin_stop();
         cut::unmark_on_term();
         let deadline = Instant::now() + held::STOP_GRACE;
         let _ = thread::Builder::new().name("stop-release".into()).spawn(move || {

@@ -472,6 +472,13 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
         return Next::Over(setup_fault(client, cfg, ops, job, &lane, "setup.secret", &d));
     }
     for _ in 0..SENDS {
+        // From here the lock is left to expire if the drone ends (a stop must
+        // not free the order while the dialogue runs); while stopping nothing
+        // is begun and the job goes back.
+        if !crate::held::global().begin_effect(&job.lock) {
+            release(client, job);
+            return Next::Over(Outcome::Infra(format!("{}: {}; not sent", job.object, crate::held::STOPS)));
+        }
         // Without the note nothing is begun: a later holder would take an
         // attempt it cannot tell for one that never reached a server.
         let begun = Entry { message_id: j.message_id.clone(), state: "begun".into(), attempt: Some(attempt), ..Default::default() };
@@ -834,6 +841,22 @@ mod tests {
 
     fn kernel_answer(failed: bool) -> String {
         json!({"attempts": 1, "retries": 5, "failed": failed, "counted": true, "failureType": "mail:SendOrderFailure"}).to_string()
+    }
+
+    #[test]
+    fn while_stopping_nothing_is_begun_and_the_job_goes_back() {
+        let e = env("stopping");
+        let s = catcher(None);
+        e.m.answer(JOB, 200, &send_job_answer(1, s.port).to_string(), false);
+        e.m.answer(BEGIN, 200, r#"{"mail": "o1", "attempt": 1}"#, false);
+        let v = send_job(&e.c, &e.cfg, &e.sender, &job(), 0).unwrap_or_else(|o| panic!("the send job: {o:?}"));
+        crate::held::stopping_in_this_thread(true);
+        let o = run(&e.c, &e.cfg, &ops(), &e.sender, &job(), v);
+        crate::held::stopping_in_this_thread(false);
+        assert!(matches!(&o, Outcome::Infra(m) if m.contains(crate::held::STOPS)), "{o:?}");
+        assert!(s.mails.lock().unwrap().is_empty(), "not sent");
+        assert!(bodies(&e.m, BEGIN).is_empty() && e.sender.noted("o1").is_none(), "nothing begun");
+        assert!(released(&e.m) && e.m.bodies(KFAIL).is_empty());
     }
 
     #[test]

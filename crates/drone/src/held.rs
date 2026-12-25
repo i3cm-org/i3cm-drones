@@ -3,40 +3,58 @@
 //!
 //! The kernel counts a lock that expires on an object taken through a
 //! filter on a processing type as a failed attempt ("the lock expired before
-//! the work was done"); a lock released is not counted. Every lock the drone
-//! takes goes through [`HeldExt`] and is noted here; it leaves when it is
-//! released, on a module operation that releases it, on a refresh the core refuses, and at the
-//! latest when its time has passed. On a stop [`Held::stop`] releases what is left,
-//! in parallel and within a deadline; a lock that was already gone is
-//! refused by the core and does no harm.
+//! the work was done"); a lock released before it expires is not counted.
+//! Every lock the drone takes goes through [`HeldExt`] and is noted here; it
+//! leaves when it is released, on a module operation that releases it, on a
+//! refresh the core refuses, when an effect outside the kernel begins under
+//! it ([`Held::begin_effect`]), and at the latest when its time has passed.
+//!
+//! A stop sets the stopping mark first ([`Held::begin_stop`]); from then on
+//! no lock is taken (a grant that still arrives is released), no module
+//! operation and no failure report goes out except under a lock whose
+//! effect has begun, and no new effect begins. Then [`Held::stop`] releases
+//! what is noted, in parallel and within a deadline; a lock that was already
+//! gone is refused by the core and does no harm.
 
 use i3cm_core_client::{Error, Granted, Reply};
 use i3cm_token::Client;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long a stop waits for the releases at most.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Releases running at once on a stop.
 const PARALLEL: usize = 8;
+/// What a call refused while stopping says.
+pub const STOPS: &str = "the drone stops";
+/// Locks with a begun effect are forgotten after this at the latest.
+const EFFECT_MAX: Duration = Duration::from_secs(24 * 3600);
 
 struct Entry {
     client: Client,
     until: Instant,
 }
 
+#[derive(Default)]
+struct Inner {
+    locks: HashMap<String, Entry>,
+    /// Locks under which an effect outside the kernel began (an SMTP
+    /// dialogue): never released by a stop, their reports still go out.
+    effects: HashMap<String, Instant>,
+    stopping: bool,
+}
+
 /// A registry of held locks.
 #[derive(Default)]
 pub struct Held {
-    locks: Mutex<HashMap<String, Entry>>,
-    stopping: AtomicBool,
+    inner: Mutex<Inner>,
 }
 
-/// What a stop did: locks released, refused (already gone) or not
-/// answered in time.
+/// What a stop did: locks released, refused by the core (already gone),
+/// or not answered in time or not reached (a network error).
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub struct Released {
     pub released: usize,
@@ -44,45 +62,108 @@ pub struct Released {
     pub unanswered: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the drone counts as stopping in this thread.
+    static STOPPING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: let this thread see the drone as stopping.
+#[cfg(test)]
+pub fn stopping_in_this_thread(on: bool) {
+    STOPPING_HERE.with(|s| s.set(on));
+}
+
 impl Held {
-    /// Notes granted locks for `ttl` seconds. Once a stop has begun, they are
-    /// released at once instead.
-    pub fn add(&self, client: &Client, grants: &[Granted], ttl: u32) {
-        if grants.is_empty() {
-            return;
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_stopping(i: &Inner) -> bool {
+        #[cfg(test)]
+        if STOPPING_HERE.with(|s| s.get()) {
+            return true;
         }
-        if self.stopping.load(Ordering::SeqCst) {
-            for g in grants {
-                let _ = client.release_lock(&g.lock);
-            }
-            return;
+        i.stopping
+    }
+
+    /// The stop has begun: nothing new from here on.
+    pub fn begin_stop(&self) {
+        self.inner().stopping = true;
+    }
+
+    /// True once a stop has begun.
+    pub fn stopping(&self) -> bool {
+        Self::is_stopping(&self.inner())
+    }
+
+    /// True when a call under `lock` must not go out: the drone stops and
+    /// no effect began under that lock.
+    pub fn stops_for(&self, lock: Option<&str>) -> bool {
+        let i = self.inner();
+        Self::is_stopping(&i) && !lock.is_some_and(|l| i.effects.contains_key(l))
+    }
+
+    /// Notes granted locks for `ttl` seconds; false once a stop has begun,
+    /// and then the grants are released at once.
+    pub fn add(&self, client: &Client, grants: &[Granted], ttl: u32) -> bool {
+        if grants.is_empty() {
+            return !self.stopping();
         }
         let now = Instant::now();
-        let until = now + Duration::from_secs(ttl as u64);
-        let mut m = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        m.retain(|_, e| e.until > now);
-        for g in grants {
-            m.insert(g.lock.clone(), Entry { client: client.clone(), until });
+        {
+            let mut i = self.inner();
+            if !Self::is_stopping(&i) {
+                let until = now + Duration::from_secs(ttl as u64);
+                i.locks.retain(|_, e| e.until > now);
+                for g in grants {
+                    i.locks.insert(g.lock.clone(), Entry { client: client.clone(), until });
+                }
+                return true;
+            }
         }
+        for g in grants {
+            let _ = client.release_lock(&g.lock);
+        }
+        false
     }
 
     /// A refresh the core took: the lock lasts `ttl` seconds from now.
     pub fn refreshed(&self, lock: &str, ttl: u32) {
-        if let Some(e) = self.locks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(lock) {
+        if let Some(e) = self.inner().locks.get_mut(lock) {
             e.until = Instant::now() + Duration::from_secs(ttl as u64);
         }
     }
 
     /// The lock is no longer the drone's.
     pub fn gone(&self, lock: &str) {
-        self.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(lock);
+        let mut i = self.inner();
+        i.locks.remove(lock);
+        i.effects.remove(lock);
+    }
+
+    /// An effect outside the kernel begins under `lock` (an SMTP dialogue):
+    /// false once a stop has begun, and then nothing may begin. Otherwise the
+    /// lock leaves the registry, so a stop does not release it while the
+    /// effect runs: if the drone ends before its report, the lock expires
+    /// and the kernel counts that attempt, as it should.
+    pub fn begin_effect(&self, lock: &str) -> bool {
+        let mut i = self.inner();
+        if Self::is_stopping(&i) {
+            return false;
+        }
+        i.locks.remove(lock);
+        let now = Instant::now();
+        i.effects.retain(|_, t| now.duration_since(*t) < EFFECT_MAX);
+        i.effects.insert(lock.to_string(), now);
+        true
     }
 
     /// The locks held now (whose time has not passed).
     #[cfg(test)]
     pub fn locks(&self) -> Vec<String> {
         let now = Instant::now();
-        let mut v: Vec<String> = self.locks.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, e)| e.until > now).map(|(l, _)| l.clone()).collect();
+        let mut v: Vec<String> = self.inner().locks.iter().filter(|(_, e)| e.until > now).map(|(l, _)| l.clone()).collect();
         v.sort();
         v
     }
@@ -90,9 +171,12 @@ impl Held {
     /// Releases every lock held, at most until `deadline`; locks granted
     /// after this call are released as they come.
     pub fn stop(&self, deadline: Instant) -> Released {
-        self.stopping.store(true, Ordering::SeqCst);
         let now = Instant::now();
-        let todo: Vec<(String, Client)> = self.locks.lock().unwrap_or_else(|e| e.into_inner()).drain().filter(|(_, e)| e.until > now).map(|(l, e)| (l, e.client)).collect();
+        let todo: Vec<(String, Client)> = {
+            let mut i = self.inner();
+            i.stopping = true;
+            i.locks.drain().filter(|(_, e)| e.until > now).map(|(l, e)| (l, e.client)).collect()
+        };
         let total = todo.len();
         if total == 0 {
             return Released::default();
@@ -107,9 +191,15 @@ impl Held {
                 // No pauses between retries: the stop has a deadline.
                 client.backoff = Duration::ZERO;
                 match client.release_lock(&lock) {
-                    Ok(()) => released.fetch_add(1, Ordering::SeqCst),
-                    Err(_) => refused.fetch_add(1, Ordering::SeqCst),
-                };
+                    Ok(()) => {
+                        released.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // not reached: counted as unanswered
+                    Err(Error::Infra(_)) => {}
+                    Err(_) => {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
                 let _ = tx.send(());
             });
         }
@@ -125,6 +215,51 @@ impl Held {
         let (released, refused) = (released.load(Ordering::SeqCst), refused.load(Ordering::SeqCst));
         Released { released, refused, unanswered: total.saturating_sub(released + refused) }
     }
+
+    fn lock_object(&self, client: &Client, object: &str, ttl: u32) -> Result<Vec<Granted>, Error> {
+        if self.stopping() {
+            return Ok(Vec::new());
+        }
+        let g = client.lock_object(object, ttl)?;
+        Ok(if self.add(client, &g, ttl) { g } else { Vec::new() })
+    }
+
+    fn lock_by_filter(&self, client: &Client, filter: &str, limit: u32, ttl: u32) -> Result<Vec<Granted>, Error> {
+        if self.stopping() {
+            return Ok(Vec::new());
+        }
+        let g = client.lock_by_filter(filter, limit, ttl)?;
+        Ok(if self.add(client, &g, ttl) { g } else { Vec::new() })
+    }
+
+    fn refresh_lock(&self, client: &Client, lock: &str, ttl: u32) -> Result<(), Error> {
+        let r = client.refresh_lock(lock, ttl);
+        match &r {
+            Ok(()) => self.refreshed(lock, ttl),
+            Err(Error::Infra(_)) => {}
+            Err(_) => self.gone(lock),
+        }
+        r
+    }
+
+    fn release_lock(&self, client: &Client, lock: &str) -> Result<(), Error> {
+        let r = client.release_lock(lock);
+        if !matches!(r, Err(Error::Infra(_))) {
+            self.gone(lock);
+        }
+        r
+    }
+
+    fn module_op(&self, client: &Client, module: &str, op: &str, body: &Value, key: &str, lock: Option<(&str, bool)>) -> Result<Reply, Error> {
+        if self.stops_for(lock.map(|(l, _)| l)) {
+            return Err(Error::Infra(format!("{module}:{op}: {STOPS}")));
+        }
+        let r = client.module_op(module, op, body, key, lock);
+        if let (Ok(_), Some((l, true))) = (&r, lock) {
+            self.gone(l);
+        }
+        r
+    }
 }
 
 /// The drone's registry.
@@ -136,9 +271,10 @@ pub fn global() -> &'static Held {
 /// The calls of [`Client`] that take, keep or give back a lock, noting
 /// them in the drone's registry.
 pub trait HeldExt {
-    /// [`Client::lock_object`], noting what was granted.
+    /// [`Client::lock_object`], noting what was granted; nothing while
+    /// stopping (a grant that arrives then is released).
     fn lock_object_held(&self, object: &str, ttl: u32) -> Result<Vec<Granted>, Error>;
-    /// [`Client::lock_by_filter`], noting what was granted.
+    /// [`Client::lock_by_filter`], as [`HeldExt::lock_object_held`].
     fn lock_by_filter_held(&self, filter: &str, limit: u32, ttl: u32) -> Result<Vec<Granted>, Error>;
     /// [`Client::refresh_lock`]; a refusal means the lock is no longer the
     /// drone's.
@@ -147,51 +283,30 @@ pub trait HeldExt {
     /// so that a stop tries once more.
     fn release_lock_held(&self, lock: &str) -> Result<(), Error>;
     /// [`Client::module_op`]; a successful operation that releases the lock
-    /// takes it off the registry.
+    /// takes it off the registry. While stopping it is not sent (an
+    /// infrastructure error), unless an effect began under its lock.
     fn module_op_held(&self, module: &str, op: &str, body: &Value, key: &str, lock: Option<(&str, bool)>) -> Result<Reply, Error>;
 }
 
 impl HeldExt for Client {
     fn lock_object_held(&self, object: &str, ttl: u32) -> Result<Vec<Granted>, Error> {
-        let r = self.lock_object(object, ttl);
-        if let Ok(g) = &r {
-            global().add(self, g, ttl);
-        }
-        r
+        global().lock_object(self, object, ttl)
     }
 
     fn lock_by_filter_held(&self, filter: &str, limit: u32, ttl: u32) -> Result<Vec<Granted>, Error> {
-        let r = self.lock_by_filter(filter, limit, ttl);
-        if let Ok(g) = &r {
-            global().add(self, g, ttl);
-        }
-        r
+        global().lock_by_filter(self, filter, limit, ttl)
     }
 
     fn refresh_lock_held(&self, lock: &str, ttl: u32) -> Result<(), Error> {
-        let r = self.refresh_lock(lock, ttl);
-        match &r {
-            Ok(()) => global().refreshed(lock, ttl),
-            Err(Error::Infra(_)) => {}
-            Err(_) => global().gone(lock),
-        }
-        r
+        global().refresh_lock(self, lock, ttl)
     }
 
     fn release_lock_held(&self, lock: &str) -> Result<(), Error> {
-        let r = self.release_lock(lock);
-        if !matches!(r, Err(Error::Infra(_))) {
-            global().gone(lock);
-        }
-        r
+        global().release_lock(self, lock)
     }
 
     fn module_op_held(&self, module: &str, op: &str, body: &Value, key: &str, lock: Option<(&str, bool)>) -> Result<Reply, Error> {
-        let r = self.module_op(module, op, body, key, lock);
-        if let (Ok(_), Some((l, true))) = (&r, lock) {
-            global().gone(l);
-        }
-        r
+        global().module_op(self, module, op, body, key, lock)
     }
 }
 
@@ -262,21 +377,78 @@ mod tests {
         let c = client(&m);
         let h = Held::default();
         assert_eq!(h.stop(Instant::now() + STOP_GRACE), Released::default());
-        h.add(&c, &[grant("o1", "T1")], 600);
+        assert!(!h.add(&c, &[grant("o1", "T1")], 600));
         assert!(h.locks().is_empty());
         assert_eq!(deletes(&m), ["T1"]);
     }
 
     #[test]
+    fn while_stopping_no_lock_is_taken_and_a_late_grant_is_released() {
+        let m = crate::job::test_mock();
+        let c = client(&m);
+        let h = Arc::new(Held::default());
+        let body = json!({"lock": "G1", "mode": "write", "objects": ["g1"], "expires": "t"}).to_string();
+        m.answer("POST /v1/locks", 200, &body, false);
+        m.answer("DELETE /v1/locks/G1", 200, "{}", false);
+        // the stop begins while the lock is asked for: the grant arrives late
+        let h2 = h.clone();
+        m.before("POST /v1/locks", move || h2.begin_stop());
+        assert!(h.lock_by_filter(&c, "@tpl:open", 1, 600).unwrap().is_empty());
+        assert_eq!(deletes(&m), ["G1"], "the late grant is released");
+        assert!(h.locks().is_empty());
+        // once stopping, the core is not even asked
+        let asked = m.log().iter().filter(|l| l.starts_with("POST /v1/locks")).count();
+        assert!(h.lock_object(&c, "g1", 600).unwrap().is_empty());
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("POST /v1/locks")).count(), asked);
+    }
+
+    #[test]
+    fn while_stopping_module_ops_go_out_only_under_a_begun_effect() {
+        let m = crate::job::test_mock();
+        m.answer("POST /v1/modules/tpl/ops/done", 200, "{}", false);
+        m.answer("DELETE /v1/locks/E2", 200, "{}", false);
+        let c = client(&m);
+        let h = Held::default();
+        h.add(&c, &[grant("o1", "E1"), grant("o2", "E2")], 600);
+        assert!(h.begin_effect("E1"), "not stopping: the effect may begin");
+        assert_eq!(h.locks(), ["E2"], "a lock under an effect is not released by a stop");
+        let r = h.stop(Instant::now() + STOP_GRACE);
+        assert_eq!(r, Released { released: 1, refused: 0, unanswered: 0 });
+        assert_eq!(deletes(&m), ["E2"], "E1 is left to expire");
+        assert!(!h.begin_effect("E2"), "no new effect while stopping");
+        assert!(h.stops_for(Some("E2")) && h.stops_for(None) && !h.stops_for(Some("E1")));
+        let e = h.module_op(&c, "tpl", "done", &json!({"id": "o2"}), "k2", Some(("E2", true))).unwrap_err();
+        assert!(matches!(&e, Error::Infra(m) if m.contains(STOPS)), "{e:?}");
+        assert!(m.bodies("POST /v1/modules/tpl/ops/done").is_empty(), "not sent");
+        // the report of the begun effect still goes out
+        h.module_op(&c, "tpl", "done", &json!({"id": "o1"}), "k1", Some(("E1", true))).unwrap();
+        assert_eq!(m.bodies("POST /v1/modules/tpl/ops/done").len(), 1);
+    }
+
+    #[test]
     fn stop_keeps_to_its_deadline() {
         let m = crate::job::test_mock();
+        m.answer("DELETE /v1/locks/U1", 200, "{}", false);
+        // the core does not answer the release in time
+        m.before("DELETE /v1/locks/U1", || std::thread::sleep(Duration::from_secs(10)));
         let c = client(&m);
         let h = Held::default();
         h.add(&c, &[grant("o1", "U1")], 600);
         let t0 = Instant::now();
-        let r = h.stop(t0);
-        assert!(t0.elapsed() < Duration::from_secs(2));
-        assert_eq!(r.released + r.refused + r.unanswered, 1);
+        let r = h.stop(t0 + Duration::from_millis(300));
+        assert!(t0.elapsed() >= Duration::from_millis(250) && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1 });
+    }
+
+    #[test]
+    fn a_release_that_does_not_reach_the_core_is_unanswered_not_gone() {
+        // nothing listens on port 1
+        let mut c = Client::new("http://127.0.0.1:1", "t");
+        c.backoff = Duration::ZERO;
+        let h = Held::default();
+        h.add(&c, &[grant("o1", "V1")], 600);
+        let r = h.stop(Instant::now() + STOP_GRACE);
+        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1 });
     }
 
     #[test]

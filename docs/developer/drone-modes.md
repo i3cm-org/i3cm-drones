@@ -526,6 +526,10 @@ mail once, when the send is released, and stores it.
   At most `--smtp-connections` (4) connections are open and `--smtp-held` (500) jobs locked at
   once; one thread keeps all leases. A lease is renewed right before its send; a job whose lease
   was lost is not sent.
+* **A stop (SIGTERM, SIGINT)** begins no send (the job is given back), and a stop does not release
+  the lock of a send that has begun (both contracts): no other drone can take the job while the
+  dialogue runs. That lock is left to expire, and on the kernel's path the kernel counts the
+  attempt; the report of the send still goes out if it ends within the stop's 5 s.
 * The contract above (`--send-contract mail`, the default) stores no copy of the sent mail; the
   order contract below does, when the job asks for it.
 
@@ -723,7 +727,7 @@ portion's key taken or a ticket refused comes from a fault, and a resend would m
 | any other refusal (also `idempotency.conflict`, `ticket.invalid`) | `failX` with `retry`: the module keeps the counter and gives up at its limit (`--retry-ids` is accepted with the same meaning) | retry |
 | `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row |
 | the drone reaches the end of its runtime between portions | nothing; the lock is released | infrastructure; the step goes on in a later run |
-| SIGTERM or SIGINT | the locks held are released (at most 5 s), then the process ends (ADR 0010); a second signal ends it at once | infrastructure: a released lock is not counted by the kernel, and the step goes on in a later run; a lock whose release did not get through stays until it expires (`--lock-ttl`, 600 s by default), and the kernel counts an expired lock taken through a filter on a processing type as a failed attempt |
+| SIGTERM or SIGINT | nothing: from the signal on no lock is taken, no operation and no failure is reported; the locks held are released (at most 5 s), then the process ends (ADR 0010); a second signal ends it at once | infrastructure: a lock released before it expires is not counted by the kernel, and the step goes on in a later run; a lock whose release did not get through stays until it expires (`--lock-ttl`, 600 s by default), and the kernel counts an expired lock taken through a filter on a processing type as a failed attempt |
 
 **The operations contract (`--fail-with kernel`).** With the kernel's failure path the executor
 follows the operations contract of the modules (transactions in portions); without it everything
@@ -843,7 +847,7 @@ after a success.
 | original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
 | the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
 | an internal stop (before reading, or between groups; a running cut is finished) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
-| the drone is stopped by SIGTERM or SIGINT during a cut | nothing; the mark is removed on the signal, the lock is released (at most 5 s, then the process ends), the groups stored stay | no attempt counted when the release gets through; if it does not (the core not reachable within 5 s, a second signal), the lock expires and the kernel counts that as a failed attempt on the kernel's path |
+| the drone is stopped by SIGTERM or SIGINT during a cut | nothing, also when the signal went to the whole group and killed the cutting child (that child is not reported as `cut.crashed`); the mark is removed on the signal, the lock is released (at most 5 s, then the process ends), the groups stored stay | no attempt counted when the release gets through; if it does not (the core not reachable within 5 s, a second signal), the lock expires and the kernel counts that as a failed attempt on the kernel's path |
 | the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed`; when that report stops the drone (on the earlier contract against a module of the order contract) the mark stays and the drone ends with exit code 3 before it takes work | retry |
 | the original's sha256 differs | `retry`, `drone.input_changed` | retry |
 | network, uploads, staging limits | nothing | infrastructure |

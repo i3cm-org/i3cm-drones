@@ -389,6 +389,13 @@ pub fn run_one(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, j
         let _ = client.release_lock_held(&job.lock);
         return Outcome::Infra(format!("mark of the cut: {e}"));
     }
+    // A stop sets its mark before it removes the cut's: a mark written after
+    // that removal is seen here and goes again.
+    if crate::held::global().stopping() {
+        let _ = std::fs::remove_file(&marker);
+        let _ = client.release_lock_held(&job.lock);
+        return Outcome::Infra(format!("{}; not cut", crate::held::STOPS));
+    }
     let dir = work.join(format!("cut-{}", job.object));
     let _ = std::fs::remove_dir_all(&dir);
     let r = cut(client, cfg, cutter, work, &dir, job);
