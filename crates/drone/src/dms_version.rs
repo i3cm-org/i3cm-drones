@@ -3,6 +3,8 @@
 
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The first dms whose `finishUnpack` takes archives of many parts within
 /// the kernel's `module.timeout` (D-27); older ones get at most
@@ -80,6 +82,144 @@ pub fn default_max_parts(dms: Option<&str>) -> Option<usize> {
     }
 }
 
+/// What reading the version of dms gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reading {
+    /// dms names this version.
+    Version(String),
+    /// The modules were read, but they list no dms or no version of it.
+    Unlisted(String),
+    /// `GET /v1/modules` was not answered (a time-out, a busy core, a
+    /// refusal): the version is not known for now.
+    Unanswered(String),
+}
+
+impl Reading {
+    /// A line for the log.
+    pub fn line(&self) -> String {
+        match self {
+            Reading::Version(v) => format!("dms {v}"),
+            Reading::Unlisted(why) => format!("dms version not listed ({})", i3cm_tickets::redact(why)),
+            Reading::Unanswered(why) => format!("dms version not read ({})", i3cm_tickets::redact(why)),
+        }
+    }
+
+    /// The version, when known.
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Reading::Version(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the version of dms once (`GET /v1/modules`).
+pub fn read(client: &i3cm_token::Client) -> Reading {
+    match client.get("/v1/modules") {
+        Ok(r) => match of_dms(&r.body) {
+            Ok(v) => Reading::Version(v),
+            Err(why) => Reading::Unlisted(why),
+        },
+        Err(e) => Reading::Unanswered(e.to_string()),
+    }
+}
+
+/// Reads the version of dms at start: one not read is asked again up to
+/// `tries` times in all, pausing `pause`, twice as long each time.
+pub fn read_at_start(client: &i3cm_token::Client, tries: u32, pause: Duration) -> Reading {
+    let mut r = read(client);
+    for n in 1..tries {
+        if !matches!(r, Reading::Unanswered(_)) {
+            break;
+        }
+        std::thread::sleep(pause * 2u32.pow(n - 1));
+        r = read(client);
+    }
+    r
+}
+
+/// How often the version is read again during a run, so that an update of
+/// dms is noticed.
+pub const REFRESH: Duration = Duration::from_secs(600);
+
+/// The version of dms during a run: read at start, again every
+/// [`REFRESH`], and at once before a limit that depends on it is applied
+/// while it is not read.
+#[derive(Debug)]
+pub struct Watch {
+    state: Mutex<(Reading, Instant)>,
+    every: Duration,
+}
+
+/// The parts per archive the default allows: none, or at most `max`, and
+/// whether that rests on a version read (`sure`); a limit from a version
+/// not read never leads to a final failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub max: usize,
+    pub sure: bool,
+}
+
+impl Watch {
+    pub fn new(r: Reading) -> Self {
+        Watch { state: Mutex::new((r, Instant::now())), every: REFRESH }
+    }
+
+    /// Tests: how often it is read again.
+    #[cfg(test)]
+    pub fn every(mut self, d: Duration) -> Self {
+        self.every = d;
+        self
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Reading, Instant)> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What was read last.
+    pub fn last(&self) -> Reading {
+        self.lock().0.clone()
+    }
+
+    /// The version, read again when the last reading is older than the
+    /// refresh time (a reading not answered keeps the one before, unless
+    /// that was not read either).
+    pub fn now(&self, client: &i3cm_token::Client) -> Reading {
+        let stale = self.lock().1.elapsed() >= self.every;
+        if stale {
+            self.reread(client)
+        } else {
+            self.last()
+        }
+    }
+
+    /// Reads the version again at once.
+    pub fn reread(&self, client: &i3cm_token::Client) -> Reading {
+        let r = read(client);
+        let mut st = self.lock();
+        let before = st.0.clone();
+        st.1 = Instant::now();
+        if matches!(r, Reading::Unanswered(_)) && !matches!(before, Reading::Unanswered(_)) {
+            return before;
+        }
+        if r != before {
+            eprintln!("i3cm-drone: {} (before: {})", r.line(), before.line());
+        }
+        st.0 = r.clone();
+        r
+    }
+
+    /// The default limit of parts for `files` files: read again at once
+    /// when the version is not read and the limit would refuse them.
+    pub fn limit(&self, client: &i3cm_token::Client, files: usize) -> Option<Limit> {
+        let mut r = self.now(client);
+        if matches!(r, Reading::Unanswered(_)) && default_max_parts(None).is_some_and(|m| files > m) {
+            r = self.reread(client);
+        }
+        default_max_parts(r.version()).map(|max| Limit { max, sure: !matches!(r, Reading::Unanswered(_)) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +238,43 @@ mod tests {
         assert_eq!(default_max_parts(None), Some(OLD_DMS_MAX_PARTS));
         assert_eq!(default_max_parts(Some("0.7.0-alpha.11")), None);
         assert_eq!(default_max_parts(Some("0.7.0")), None);
+    }
+
+    #[test]
+    fn a_version_not_read_is_asked_again_and_never_sure() {
+        let m = crate::job::test_mock();
+        let mut c = i3cm_token::Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        // not read at start: asked again; then answered
+        for _ in 0..i3cm_core_client::RETRIES {
+            m.queue("GET /v1/modules", 502, "bad gateway");
+        }
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.10"}]"#, false);
+        assert_eq!(read_at_start(&c, 3, Duration::ZERO), Reading::Version("0.7.0-alpha.10".into()));
+        // listed without a version: read, the default limit is sure
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms"}]"#, false);
+        assert!(matches!(read(&c), Reading::Unlisted(_)));
+        let w = Watch::new(read(&c));
+        assert_eq!(w.limit(&c, 5000), Some(Limit { max: OLD_DMS_MAX_PARTS, sure: true }));
+        // not read: below the limit nothing is asked; above it, asked again at once
+        let m = crate::job::test_mock();
+        let mut c = i3cm_token::Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        m.answer("GET /v1/modules", 503, r#"{"error_id": "server.busy"}"#, false);
+        let w = Watch::new(read_at_start(&c, 2, Duration::ZERO));
+        assert!(matches!(w.last(), Reading::Unanswered(_)));
+        let n = m.log().len();
+        assert_eq!(w.limit(&c, 10), Some(Limit { max: OLD_DMS_MAX_PARTS, sure: false }));
+        assert_eq!(m.log().len(), n, "nothing asked below the limit");
+        assert_eq!(w.limit(&c, 5000), Some(Limit { max: OLD_DMS_MAX_PARTS, sure: false }), "never sure while not read");
+        assert!(m.log().len() > n);
+        // dms answers again, updated: no limit of its own
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.11"}]"#, false);
+        assert_eq!(w.limit(&c, 5000), None);
+        // a refresh after its time notices an update; one not answered keeps the version before
+        let w = Watch::new(Reading::Version("0.7.0-alpha.10".into())).every(Duration::ZERO);
+        assert_eq!(w.limit(&c, 5000), None);
+        m.answer("GET /v1/modules", 503, r#"{"error_id": "server.busy"}"#, false);
+        assert_eq!(w.now(&c), Reading::Version("0.7.0-alpha.11".into()));
     }
 }

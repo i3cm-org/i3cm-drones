@@ -218,10 +218,42 @@ pub(crate) fn is_stop(e: &Error) -> bool {
 /// 404 `object.not_found` from `render`, `addParts` or `finishUnpack` on a
 /// work-list item (dms 0.7.0-alpha.10: the same answer for an unknown id and
 /// one the caller cannot read; a drone with its profile reads every
-/// document): the item is gone, so done, when the refusal names no id or one
-/// of `items` (the work item, its document or archive).
+/// document): the item is gone, so done, when `params.id` names one of
+/// `items` (the work item, its document or archive). dms's answer always
+/// names the id; one without an id is not taken as gone (the kernel answers
+/// so for a missing link target, too).
 pub(crate) fn gone_404(e: &Error, items: &[&str]) -> bool {
-    matches!(e, Error::Refused { status: 404, error_id, params, .. } if error_id == "object.not_found" && params["id"].as_str().is_none_or(|id| id.is_empty() || items.contains(&id)))
+    matches!(e, Error::Refused { status: 404, error_id, params, .. } if error_id == "object.not_found" && params["id"].as_str().is_some_and(|id| !id.is_empty() && items.contains(&id)))
+}
+
+/// Gone answers in a row, with no success between, at which the drone
+/// stops: a drone on an account without the profile reads nothing, and
+/// every item answers gone.
+pub const MAX_GONE_IN_A_ROW: usize = 20;
+
+/// The start of an outcome's text for an item settled as gone (404).
+pub const GONE: &str = "gone: ";
+
+/// Why the drone stops after [`MAX_GONE_IN_A_ROW`] gone answers.
+pub fn gone_stop_line() -> String {
+    format!("every item answers gone ({MAX_GONE_IN_A_ROW} in a row with no success between, 404 object.not_found): check the account's profile")
+}
+
+/// Gone answers in a row per drone; a success resets it. A gone answer
+/// is no success: it resets neither this count nor that of denials.
+#[derive(Debug, Default)]
+pub struct GoneStreak(std::sync::atomic::AtomicUsize);
+
+impl GoneStreak {
+    /// Counts one gone answer; true at [`MAX_GONE_IN_A_ROW`] in a row.
+    pub fn seen(&self) -> bool {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 >= MAX_GONE_IN_A_ROW
+    }
+
+    /// A success: the count starts again.
+    pub fn reset(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {

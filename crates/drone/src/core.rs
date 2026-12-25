@@ -188,6 +188,8 @@ pub struct Ladder {
     /// reaching the limit stops the drone; of them, refusals on `render`.
     denials: i3cm_core_client::Denials,
     render_denied: std::sync::atomic::AtomicUsize,
+    /// Gone answers of `render` in a row (no success between).
+    gone: crate::job::GoneStreak,
     pub timing: Timing,
 }
 
@@ -203,6 +205,7 @@ impl Ladder {
             switch: Mutex::new((0, None, None)),
             denials: Default::default(),
             render_denied: Default::default(),
+            gone: Default::default(),
             timing,
         })
     }
@@ -223,6 +226,7 @@ impl Ladder {
     fn success(&self, record: &str) {
         self.denials.ok();
         self.render_denied.store(0, Ordering::Relaxed);
+        self.gone.reset();
         TICKETS.ok(record);
     }
 
@@ -1411,9 +1415,13 @@ impl Sink for CoreSink {
             if crate::job::gone_404(e, &[document.as_str(), record]) {
                 drop_uploads(&id, &mut uploaded);
                 free(&format!("dms:render: {id}: {document} is gone (done)"));
-                self.ladder.success(record);
+                // no success: the counts of refusals go on
                 self.ladder.settled(record);
                 skip.add(record, Reason::Gone);
+                if self.ladder.gone.seen() {
+                    say(format!("core: {}; stopping", crate::job::gone_stop_line()));
+                    self.stop.store(true, Ordering::Relaxed);
+                }
                 return Ok(());
             }
             match id.as_str() {
@@ -2112,23 +2120,52 @@ mod tests {
     }
 
     #[test]
-    fn a_404_of_render_naming_the_document_or_nothing_is_done() {
-        for params in ["", r#","params":{"id":"d-q1"}"#] {
+    fn a_404_of_render_naming_the_document_is_done() {
+        for id in ["d-q1", "q1"] {
             let m = crate::job::test_mock();
-            m.answer(RENDER, 404, &format!(r#"{{"error_id":"object.not_found"{params}}}"#), false);
+            m.answer(RENDER, 404, &format!(r#"{{"error_id":"object.not_found","params":{{"id":"{id}"}}}}"#), false);
             m.answer("DELETE /v1/locks/l", 200, "{}", false);
             let s = sink(&m);
             s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
-            assert_eq!(freed(&m, "l"), 1, "{params}");
-            assert_eq!(s.ladder.skip(0).reason("q1"), Some(Reason::Gone), "{params}");
+            assert_eq!(freed(&m, "l"), 1, "{id}");
+            assert_eq!(s.ladder.skip(0).reason("q1"), Some(Reason::Gone), "{id}");
             assert!(!s.stop.load(Ordering::Relaxed));
         }
-        // another object: a refusal as before, not gone
+        // another object, or none named: a refusal as before, not gone
+        for other in [r#"{"error_id":"object.not_found","params":{"id":"img-1"}}"#, r#"{"error_id":"object.not_found"}"#] {
+            let m = crate::job::test_mock();
+            m.answer(RENDER, 404, other, false);
+            let s = sink(&m);
+            s.write(&record("q2", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+            assert_ne!(s.ladder.skip(0).reason("q2"), Some(Reason::Gone), "{other}");
+        }
+    }
+
+    #[test]
+    fn gone_renders_in_a_row_stop_the_drone_and_are_no_success() {
         let m = crate::job::test_mock();
-        m.answer(RENDER, 404, r#"{"error_id":"object.not_found","params":{"id":"img-1"}}"#, false);
+        m.answer(RENDER, 404, r#"{"error_id":"object.not_found","params":{"id":"d-q1"}}"#, false);
+        m.answer("DELETE /v1/locks/l", 200, "{}", false);
         let s = sink(&m);
-        s.write(&record("q2", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
-        assert_ne!(s.ladder.skip(0).reason("q2"), Some(Reason::Gone));
+        // denials before: a gone answer does not reset their count
+        for i in 1..i3cm_core_client::MAX_DENIED_IN_A_ROW {
+            assert!(!s.ladder.denials.denied(&format!("x{i}")));
+        }
+        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
+            s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+        }
+        assert!(!s.stop.load(Ordering::Relaxed));
+        s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+        assert!(s.stop.load(Ordering::Relaxed), "stopped at the limit");
+        assert!(s.ladder.denials.denied("x-last"), "gone is no success for the denials");
+        // a success starts the count again
+        let s = sink(&m);
+        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
+            s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+        }
+        s.ladder.success("q9");
+        s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+        assert!(!s.stop.load(Ordering::Relaxed));
     }
 
     #[test]

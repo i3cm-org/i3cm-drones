@@ -138,9 +138,14 @@ pub struct PartConfig {
     /// The kernel's failure path (type `dms:UnpackPending`, its route):
     /// the job mode's, reused.
     pub fail: JobConfig,
-    /// The files of an archive taken at most (`None`: no limit of its
-    /// own): more is a final `archive.too_large` before anything is sent.
+    /// The files of an archive taken at most, as set (`--unpack-max-parts`):
+    /// more is a final `archive.too_large` before anything is sent.
     pub max_parts: Option<usize>,
+    /// Without one set: the version of dms, whose default limit applies
+    /// (none without either).
+    pub dms: Option<Arc<crate::dms_version::Watch>>,
+    /// Gone answers in a row.
+    pub gone: Arc<crate::job::GoneStreak>,
 }
 
 impl PartConfig {
@@ -159,6 +164,8 @@ impl PartConfig {
             skip: skip.clone(),
             fail: fail_config(skip),
             max_parts: None,
+            dms: None,
+            gone: Default::default(),
         }
     }
 
@@ -333,7 +340,7 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
     let eid = e.error_id().to_string();
     // dms 0.7.0-alpha.10: a gone archive answers 404 object.not_found; done
     if crate::job::gone_404(&e, &[id]) {
-        return Err(End::Settled(Outcome::Done, format!("{op}: {eid}: the archive is gone"), Some(Reason::Gone)));
+        return Err(End::Settled(Outcome::Skipped(format!("{}{op}: {eid}", crate::job::GONE)), format!("{op}: {eid}: the archive is gone (done)"), Some(Reason::Gone)));
     }
     Err(match eid.as_str() {
         CONTENT_CHANGED => End::ContentChanged(format!("{CONTENT_CHANGED}: {op}")),
@@ -773,9 +780,7 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
     }
     let out = dir.join("out");
     let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
-    if let Some(max) = cfg.max_parts.filter(|m| files.len() > *m) {
-        return Err(package("archive.too_large", format!("{} files: more parts than this unpacker takes per archive ({max} at most)", files.len()), &[], &[]));
-    }
+    parts_limit(client, cfg, files.len())?;
     let mut ids = BTreeMap::new();
     for (n, group) in groups(&r, &files, cfg.batch, cfg.limits.group_bytes).iter().enumerate() {
         send_group(client, cfg, job, &r, &out, group, n, &mut ids)?;
@@ -810,6 +815,27 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
     }
 }
 
+/// How long an archive rests that the default limit of parts would refuse
+/// while the version of dms is not read.
+pub const NOT_READ_REST: u64 = 600;
+
+/// The limit of files per archive, before anything is sent: the one set,
+/// else the default by the version of dms. Over it, a final
+/// `archive.too_large`; over a default whose version is not read (read
+/// again at once), the archive rests without a report.
+fn parts_limit(client: &Client, cfg: &PartConfig, files: usize) -> Result<(), End> {
+    let limit = match (cfg.max_parts, &cfg.dms) {
+        (Some(max), _) => Some(crate::dms_version::Limit { max, sure: true }),
+        (None, Some(w)) => w.limit(client, files),
+        (None, None) => None,
+    };
+    match limit {
+        Some(l) if files > l.max && !l.sure => Err(End::Rest(Reason::Unavailable, NOT_READ_REST, format!("{files} files, more than {} while the version of dms is not read; no failure", l.max))),
+        Some(l) if files > l.max => Err(package("archive.too_large", format!("{files} files: more parts than this unpacker takes per archive ({} at most)", l.max), &[], &[])),
+        _ => Ok(()),
+    }
+}
+
 /// The parts dms counts per call of the done op (since 0.7.0-alpha.11).
 pub const FINISH_STEP: usize = 5000;
 
@@ -826,7 +852,24 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
     let mut b = body.clone();
     let mut res = op_more(client, op, &b, key, lock, false, id);
     let mut calls = 1;
-    while let Ok(r) = &res {
+    let mut restarted = false;
+    loop {
+        // `next` refused (not of the archive's current content): once more
+        // from the start without it; a second time is passing
+        if b.get("next").is_some() && matches!(&res, Err(Error::Refused { error_id, params, .. }) if error_id == "dms.bad_params" && params["param"].as_str() == Some("next")) {
+            if restarted {
+                return Err(Error::Infra(format!("{op}: next refused again after a new start (dms.bad_params)")));
+            }
+            restarted = true;
+            eprintln!("unpack: {id}: {op}: next refused (dms.bad_params); the finish starts again without it");
+            if let Some(o) = b.as_object_mut() {
+                o.remove("next");
+            }
+            res = op_more(client, op, &b, &format!("{key}-again"), lock, false, id);
+            calls = 1;
+            continue;
+        }
+        let Ok(r) = &res else { break };
         if r.body["more"].as_bool() != Some(true) {
             break;
         }
@@ -839,7 +882,8 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
         }
         eprintln!("unpack: {id}: {op}: {} parts counted; once more with next", r.body["counted"]);
         b["next"] = next;
-        res = op_more(client, op, &b, &format!("{key}-next{calls}"), lock, false, id);
+        let tag = if restarted { "-again-next" } else { "-next" };
+        res = op_more(client, op, &b, &format!("{key}{tag}{calls}"), lock, false, id);
         calls += 1;
     }
     if release && res.is_ok() && done_mark(&res).is_none() {
@@ -907,6 +951,9 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             }
             if !why.is_empty() {
                 eprintln!("unpack: {id}: settled ({}); nothing more sent", redact(&why));
+            }
+            if matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)) && cfg.gone.seen() {
+                return Outcome::Stop(crate::job::gone_stop_line());
             }
             o
         }
@@ -1039,6 +1086,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             Outcome::Done => {
                 done += 1;
                 denials.ok();
+                cfg.gone.reset();
                 eprintln!("unpack: {} done {:.1}s", job.object, t.elapsed().as_secs_f64());
             }
             Outcome::Skipped(why) => eprintln!("unpack: {} left alone: {why}", job.object),
@@ -1465,33 +1513,57 @@ mod tests {
     #[test]
     fn a_gone_archive_answers_404_and_is_done_without_a_report() {
         let z = zip_of(&[("a.txt", b"a")]);
-        // on the query, on the upload, on the finish: params without an id or naming the archive
-        for (stage, params) in [(0, ""), (1, r#","params":{"id":"arc"}"#), (2, r#","params":{"id":"arc"}"#)] {
+        let gone = r#"{"error_id":"object.not_found","params":{"id":"arc"}}"#;
+        // on the query, on the upload, on the finish: params naming the archive
+        for stage in 0..3 {
             let (m, c, cfg, work) = setup(&z);
-            let gone = format!(r#"{{"error_id":"object.not_found"{params}}}"#);
             match stage {
-                0 => m.answer(ADD, 404, &gone, false),
+                0 => m.answer(ADD, 404, gone, false),
                 1 => {
                     m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
-                    m.answer(ADD, 404, &gone, false);
+                    m.answer(ADD, 404, gone, false);
                 }
                 _ => {
                     missing_then_stored(&m, &["a.txt"], 1);
-                    m.answer(FIN, 404, &gone, false);
+                    m.answer(FIN, 404, gone, false);
                 }
             }
-            assert_eq!(go(&c, &cfg, &work), Outcome::Done, "stage {stage}");
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)), "stage {stage}: {o:?}");
             assert!(m.bodies(KFAIL).is_empty(), "nothing reported, stage {stage}");
             assert!(released(&m));
             assert_eq!(cfg.skip.reason("arc"), Some(Reason::Gone));
             let _ = std::fs::remove_dir_all(&work);
         }
-        // another object not found: as before, a failure to the kernel
+        // another object not found, or none named (the kernel's answer for a
+        // missing link target, too): as before, a failure to the kernel
+        for other in [r#"{"error_id":"object.not_found","params":{"id":"other"}}"#, r#"{"error_id":"object.not_found"}"#, r#"{"error_id":"object.not_found","params":{}}"#] {
+            let (m, c, cfg, work) = setup(&z);
+            missing_then_stored(&m, &["a.txt"], 1);
+            m.answer(FIN, 404, other, false);
+            go(&c, &cfg, &work);
+            assert_eq!(m.bodies(KFAIL).len(), 1, "{other}");
+            assert_ne!(cfg.skip.reason("arc"), Some(Reason::Gone), "{other}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+
+    #[test]
+    fn gone_answers_in_a_row_stop_the_drone_and_a_success_starts_the_count_again() {
+        let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
-        missing_then_stored(&m, &["a.txt"], 1);
-        m.answer(FIN, 404, r#"{"error_id":"object.not_found","params":{"id":"other"}}"#, false);
-        go(&c, &cfg, &work);
-        assert_eq!(m.bodies(KFAIL).len(), 1);
+        m.answer(ADD, 404, r#"{"error_id":"object.not_found","params":{"id":"arc"}}"#, false);
+        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
+            assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(_)));
+        }
+        // a success between: the count starts again
+        cfg.gone.reset();
+        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
+            assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(_)));
+        }
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(&o, Outcome::Stop(w) if w.contains("check the account's profile")), "{o:?}");
+        assert!(m.bodies(KFAIL).is_empty());
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -1509,6 +1581,37 @@ mod tests {
         cfg.max_parts = Some(2);
         missing_then_stored(&m, &["a.txt", "b.txt"], 1);
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn the_default_limit_with_a_version_not_read_rests_the_archive_never_fails_it() {
+        use crate::dms_version::{Reading, Watch, OLD_DMS_MAX_PARTS};
+        let names: Vec<String> = (0..=OLD_DMS_MAX_PARTS).map(|i| format!("f{i}.txt")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x" as &[u8])).collect();
+        let z = zip_of(&files);
+        // not read at start, and not answered when read again: the archive rests
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.dms = Some(Arc::new(Watch::new(Reading::Unanswered("502".into()))));
+        m.answer("GET /v1/modules", 503, r#"{"error_id":"server.busy"}"#, false);
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(&o, Outcome::Infra(w) if w.starts_with(RESTING) && w.contains("not read")), "{o:?}");
+        assert!(m.log().iter().any(|l| l.starts_with("GET /v1/modules")), "read again before the limit");
+        assert!(m.bodies(KFAIL).is_empty() && m.bodies(ADD).is_empty());
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Unavailable));
+        let _ = std::fs::remove_dir_all(&work);
+        // read again: an old dms, the limit is sure, a final failure
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.dms = Some(Arc::new(Watch::new(Reading::Unanswered("502".into()))));
+        m.answer("GET /v1/modules", 200, r#"[{"name":"dms","version":"0.7.0-alpha.10"}]"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], true);
+        let _ = std::fs::remove_dir_all(&work);
+        // listed without a version: sure, a final failure without reading again
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.dms = Some(Arc::new(Watch::new(Reading::Unlisted("dms is not listed".into()))));
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/modules")));
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -1549,6 +1652,36 @@ mod tests {
         m.answer(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":9},"counted":5000}"#, false);
         go(&c, &cfg, &work);
         assert_eq!(m.bodies(FIN).len(), 3, "ceil(1 / 5000) + 2 calls at most");
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!((k[0]["final"].as_bool(), k[0]["message"].as_str().map(|s| s.starts_with("unpack.interrupted"))), (Some(false), Some(true)));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_refused_next_starts_the_finish_again_once_then_is_passing() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let bad = r#"{"error_id":"dms.bad_params","params":{"param":"next"}}"#;
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
+        m.queue(FIN, 400, bad);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin.len(), 3);
+        assert!(fin[2].get("next").is_none(), "started again without next");
+        assert!(m.bodies(KFAIL).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+        // refused a second time: a failure without final
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
+        m.queue(FIN, 400, bad);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
+        m.queue(FIN, 400, bad);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(o, Outcome::Retry(_)), "{o:?}");
+        assert_eq!(m.bodies(FIN).len(), 4);
         let k = json_bodies(&m, KFAIL);
         assert_eq!((k[0]["final"].as_bool(), k[0]["message"].as_str().map(|s| s.starts_with("unpack.interrupted"))), (Some(false), Some(true)));
         let _ = std::fs::remove_dir_all(&work);

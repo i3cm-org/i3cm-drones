@@ -1095,12 +1095,19 @@ fn package_limits(a: &Args) -> unpack_part::PackageLimits {
     l
 }
 
-/// The version of dms the kernel names, read once at start (`None`: not
-/// known), with a line for the log.
-fn dms_version(client: &i3cm_token::Client) -> (Option<String>, String) {
-    match client.get("/v1/modules").map_err(|e| e.to_string()).and_then(|r| dms_version::of_dms(&r.body)) {
-        Ok(v) => (Some(v.clone()), format!("dms {v}")),
-        Err(why) => (None, format!("dms version not known ({})", i3cm_tickets::redact(&why))),
+/// Reads at start of the version of dms: in all, and the first pause
+/// (twice as long each time) while it is not answered.
+const DMS_READS: u32 = 4;
+const DMS_READ_PAUSE: Duration = Duration::from_secs(5);
+
+/// The line for the start log on the limit of files per archive.
+fn parts_line(a: &Args, dms: &dms_version::Reading) -> String {
+    let not_read = matches!(dms, dms_version::Reading::Unanswered(_));
+    match (a.unpack_max_parts, unpack_max_parts(a, dms.version())) {
+        (Some(n), _) => format!("at most {n} files per archive (set)"),
+        (None, Some(n)) if not_read => format!("at most {n} files per archive until the version of dms is read (an archive over it rests, no failure)"),
+        (None, Some(n)) => format!("at most {n} files per archive (dms before {}; read again every 10 minutes)", dms_version::MANY_PARTS_DMS),
+        (None, None) => "no limit of files per archive (dms read again every 10 minutes)".into(),
     }
 }
 
@@ -1145,14 +1152,15 @@ fn unpack_part_mode(url: &str, a: &Args) -> ! {
     if let Some(note) = frozen_switch_note(&a.mode, &a.unpack_contract, a.work_on_frozen) {
         eprintln!("{note}");
     }
-    let (dms, dms_line) = dms_version(&client);
-    cfg.max_parts = unpack_max_parts(a, dms.as_deref());
+    let dms = dms_version::read_at_start(&client, DMS_READS, DMS_READ_PAUSE);
+    let dms_line = dms.line();
+    cfg.max_parts = a.unpack_max_parts.map(|n| n as usize);
+    if cfg.max_parts.is_none() {
+        cfg.dms = Some(Arc::new(dms_version::Watch::new(dms.clone())));
+    }
     cfg.set_skip(open_skip(&client, &work, &cfg.filter, "unpack-part", false));
     let stop = AtomicBool::new(false);
-    let parts_line = match cfg.max_parts {
-        Some(n) => format!("at most {n} files per archive"),
-        None => "no limit of files per archive".into(),
-    };
+    let parts_line = parts_line(a, &dms);
     eprintln!("i3cm-drone: unpack mode (contract part), filter {}, ops {} / {}, failures to the kernel (type {}), {} {}; {dms_line}, {parts_line}; limits: {}", cfg.filter, cfg.parts_op, cfg.done_op, cfg.fail.fail_type, container::TOOL, container::TOOL_VERSION, cfg.limits.line());
     let (done, failed, infra) = unpack_part::run(&client, &cfg, &work, run_until(), &stop);
     eprintln!("i3cm-drone: unpack mode done: {done} done, {failed} failed, {infra} infrastructure errors");
@@ -1637,7 +1645,12 @@ mod tests {
         assert_eq!(unpack_max_parts(&b, None), Some(40), "the flag wins");
         let m = job::test_mock();
         m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.10"}]"#, false);
-        assert_eq!(dms_version(&i3cm_token::Client::new(&m.base(), "t")).0.as_deref(), Some("0.7.0-alpha.10"));
+        let r = dms_version::read(&i3cm_token::Client::new(&m.base(), "t"));
+        assert_eq!(r.version(), Some("0.7.0-alpha.10"));
+        assert!(parts_line(&a, &r).starts_with("at most 1000 files per archive (dms before"));
+        assert!(parts_line(&a, &dms_version::Reading::Unanswered("502".into())).contains("rests, no failure"));
+        assert!(parts_line(&a, &dms_version::Reading::Version("0.7.0".into())).starts_with("no limit"));
+        assert_eq!(parts_line(&b, &dms_version::Reading::Unanswered("502".into())), "at most 40 files per archive (set)");
         // without one: the record contract, its filter, the default limits
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));
