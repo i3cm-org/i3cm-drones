@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn an_original_whose_content_answers_404_naming_it_is_gone_and_nothing_is_reported() {
-        // kernel 0.13.0-alpha.4: an original the account cannot read answers
+        // kernel 0.13.0-alpha.4: an original the account cannot see answers
         // its content so, as one that is gone
         let m = setup(stored());
         m.answer_bytes("GET /v1/objects/m1/content", 404, br#"{"error_id":"object.not_found","params":{"id":"m1"}}"#);

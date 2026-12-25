@@ -750,14 +750,17 @@ fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive
     let release = || {
         let _ = client.release_lock_held(&job.lock);
     };
+    // A metadata read answering 404 naming the record or its archive counts
+    // towards the stop at MAX_GONE_IN_A_ROW (an account that sees nothing).
+    let counted = |e: &Error, o: Outcome, items: &[&str]| if crate::job::gone_404(e, items) && cfg.gone.seen(&job.object) { Outcome::Stop(crate::job::gone_stop_line()) } else { o };
     let rec = match client.get(&format!("/v1/objects/{}", job.object)) {
         Ok(r) => r.body,
-        Err(Error::Refused { status: 404, .. }) => {
+        Err(e @ Error::Refused { status: 404, .. }) => {
             release();
             eprintln!("unpack: record {} is gone", job.object);
             // A filter that lags behind would hand it out again at once.
             cfg.skip.add(&job.object, Reason::Gone);
-            return Err(Outcome::Skipped("record gone".into()));
+            return Err(counted(&e, Outcome::Skipped("record gone".into()), &[job.object.as_str()]));
         }
         Err(e) => {
             release();
@@ -775,11 +778,11 @@ fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive
     };
     let meta = match client.get(&format!("/v1/objects/{id}")) {
         Ok(r) => r.body,
-        Err(Error::Refused { status: 404, .. }) => {
+        Err(e @ Error::Refused { status: 404, .. }) => {
             release();
             eprintln!("unpack: record {}: archive {id} deleted or not readable (read right?)", job.object);
             cfg.skip.add(&job.object, Reason::Unreadable);
-            return Err(Outcome::Skipped("document deleted or not readable".into()));
+            return Err(counted(&e, Outcome::Skipped("document deleted or not readable".into()), &[job.object.as_str(), id.as_str()]));
         }
         Err(e) => {
             release();
@@ -882,7 +885,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
                 return Ok(done_body(&job.archive, &r, &BTreeMap::new()));
             }
             // kernel 0.13.0-alpha.4: 404 naming the archive for one the
-            // account cannot read, as for one that is gone; nothing sent yet
+            // account cannot see, as for one that is gone; nothing sent yet
             if matches!(&res, Err(e) if crate::job::gone_404(e, &[record, job.archive.as_str()])) {
                 let _ = std::fs::remove_file(&input);
                 return Err(End::Gone(format!("{}content: object.not_found", crate::job::GONE), true));
@@ -1949,8 +1952,33 @@ mod tests {
     }
 
     #[test]
+    fn metadata_404s_naming_the_record_or_its_archive_count_towards_the_gone_stop() {
+        // the safeguard for an account that sees nothing; the rest the same
+        let z = zip_of(&[("a.txt", b"a")]);
+        for (route, id, reason) in [("GET /v1/objects/rec", "rec", Reason::Gone), ("GET /v1/objects/arc", "arc", Reason::Unreadable)] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer(route, 404, &format!(r#"{{"error_id":"object.not_found","params":{{"id":"{id}"}}}}"#), false);
+            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)), "{route}");
+            assert_eq!(cfg.skip.reason("rec"), Some(reason), "{route}");
+            cfg.gone.reset();
+            for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+                assert!(!cfg.gone.seen(&format!("other-{i}")));
+            }
+            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Stop(w) if w.contains("check the account's profile")), "{route}");
+            // without the id: not counted
+            cfg.gone.reset();
+            for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+                assert!(!cfg.gone.seen(&format!("other-{i}")));
+            }
+            m.answer(route, 404, r#"{"error_id":"object.not_found"}"#, false);
+            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)), "{route}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+
+    #[test]
     fn a_download_answering_404_naming_the_archive_ends_the_record_as_gone() {
-        // kernel 0.13.0-alpha.4: an archive the account cannot read answers
+        // kernel 0.13.0-alpha.4: an archive the account cannot see answers
         // its content so, as one that is gone; nothing sent yet
         let z = zip_of(&[("a.txt", b"a")]);
         for id in ["arc", "rec"] {

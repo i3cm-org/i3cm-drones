@@ -346,15 +346,29 @@ pub(crate) fn log_warnings(job: &str, op: &str, answer: &Value) {
 
 /// A refused read of an input's content or text. Kernel 0.13.0-alpha.4
 /// answers 404 `object.not_found` naming the object for one the account
-/// cannot read as for one that is gone: the job ends as gone (nothing
-/// reported, the lock freed, counted towards [`MAX_GONE_IN_A_ROW`]).
+/// cannot see at all, as for one that is gone: the outcome gone (see
+/// [`finish`]), counted towards [`MAX_GONE_IN_A_ROW`] by the input's id.
 /// Without the id, or naming another one, it stays a refusal.
 pub(crate) fn read_step(e: Error, object: &str, what: &str) -> Step {
     if gone_404(&e, &[object]) {
-        return Step::Infra(format!("{GONE}{}: object.not_found", i3cm_tickets::redact(what)));
+        return Step::Infra(format!("{GONE}{GONE_INPUT}{object}: {}: object.not_found", i3cm_tickets::redact(what)));
     }
     infra_or_fail(e, what)
 }
+
+/// After [`GONE`] in an outcome: the input object that answered gone.
+const GONE_INPUT: &str = "input ";
+
+/// The id a gone outcome counts by: the input object it names, else the
+/// job itself.
+fn gone_key<'a>(why: &'a str, job: &'a str) -> &'a str {
+    why.strip_prefix(GONE).and_then(|r| r.strip_prefix(GONE_INPUT)).and_then(|r| r.split(':').next()).filter(|id| !id.is_empty()).unwrap_or(job)
+}
+
+/// Jobs whose input answered gone on an earlier offer (in memory: a
+/// restart forgets them). A job outlives its input: the first time it
+/// rests, the next time it fails as before.
+static INPUT_GONE_BEFORE: std::sync::LazyLock<crate::record::Streak> = std::sync::LazyLock::new(Default::default);
 
 /// Reads the inputs the input op named into `dir`.
 fn fetch_inputs(client: &Client, list: &[Value], dir: &Path) -> Result<Vec<Input>, Step> {
@@ -904,7 +918,16 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
     let forget = || exec.forget(&job.object);
     if r.is_ok() {
         NO_MAILBOX_IN_A_ROW.clear(&job.object);
+        INPUT_GONE_BEFORE.clear(&job.object);
     }
+    // An input gone a second time for this job: reported as before.
+    let r = match r {
+        Err(Step::Infra(m)) if m.starts_with(GONE) && INPUT_GONE_BEFORE.bump(&job.object) > 1 => {
+            INPUT_GONE_BEFORE.clear(&job.object);
+            Err(Step::Fail(Fail { error_id: "object.not_found".into(), description: format!("{}; gone on an earlier offer, too", &m[GONE.len()..]), hint: None, retry: false, refusal_final: Some(false) }))
+        }
+        r => r,
+    };
     let r = match r {
         Ok(body) => {
             let res = report(&cfg.done_op, &body);
@@ -963,13 +986,14 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
             say(format!("job: {} closed already ({}); nothing reported", job.object, &m[CLOSED.len()..]));
             Outcome::Done
         }
-        // An input gone or not readable (404 naming it): nothing reported,
-        // the job rests; many in a row stop the drone (the run's tally).
+        // An input gone or not visible (404 naming it), the first time for
+        // this job: nothing reported, the job rests; many different inputs
+        // in a row stop the drone (the run's tally).
         Err(Step::Infra(m)) if m.starts_with(GONE) => {
             let _ = client.release_lock_held(&job.lock);
             forget();
             cfg.skip.add(&job.object, Reason::Gone);
-            say(format!("job: {} {m}: an input is gone or not readable by this account; nothing reported, it rests", job.object));
+            say(format!("job: {} {m}: an input is gone or not visible to this account; nothing reported, it rests (on the next offer it fails)", job.object));
             Outcome::Skipped(m)
         }
         // The account cannot use the mailbox: nothing reported, the mail
@@ -1436,7 +1460,7 @@ impl Tally {
             }
             Outcome::Skipped(why) => {
                 eprintln!("job: {} left alone: {why}", job.object);
-                if why.starts_with(GONE) && self.gone.seen(&job.object) {
+                if why.starts_with(GONE) && self.gone.seen(gone_key(&why, &job.object)) {
                     say(format!("job: {}; stopping", gone_stop_line()));
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -2772,53 +2796,71 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_input_read_answering_404_naming_it_is_gone_and_nothing_is_reported() {
-        // kernel 0.13.0-alpha.4: an object the account cannot read answers
+    fn an_input_read_answering_404_naming_it_rests_the_job_once_then_fails_it() {
+        // kernel 0.13.0-alpha.4: an object the account cannot see answers
         // its content and texts so, as one that is gone
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
         let work = std::env::temp_dir().join(format!("job-test-gone-{}", std::process::id()));
-        for (text, route) in [(None, "GET /v1/objects/o1/content"), (Some("md"), "GET /v1/objects/o1/texts/md")] {
-            let input = |o: &str| {
-                let mut i = json!({"name": "template", "object": o});
+        for (n, (text, route)) in [(None, "GET /v1/objects/o1/content"), (Some("md"), "GET /v1/objects/o1/texts/md")].into_iter().enumerate() {
+            let input = || {
+                let mut i = json!({"name": "template", "object": "o1"});
                 if let Some(t) = text {
                     i["text"] = json!(t);
                 }
                 json!({"worker": name, "task": "blobs:1", "inputs": [i]}).to_string()
             };
+            // its own job id: the memory of an earlier offer is the process's
+            let j = Granted { object: format!("jgone{n}"), lock: "L1".into(), expires_at: String::new() };
             let m = crate::job::test_mock();
-            m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &input("o1"), false);
+            m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &input(), false);
             m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "text/plain"}}"#, false);
             m.answer_bytes(route, 404, br#"{"error_id":"object.not_found","params":{"id":"o1"}}"#);
             m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
             let client = Client::new(&m.base(), "t");
             let c = cfg(&name);
-            let (out, lines) = said(|| run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &job()));
-            assert!(matches!(&out, Outcome::Skipped(w) if w.starts_with(GONE)), "{route}: {out:?}");
+            // the first offer: it rests, nothing reported
+            let (out, lines) = said(|| run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &j));
+            assert!(matches!(&out, Outcome::Skipped(w) if w.starts_with(GONE) && gone_key(w, &j.object) == "o1"), "{route}: {out:?}");
             assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty() && m.bodies("POST /v1/modules/tpl/ops/store").is_empty(), "{route}: nothing reported");
             assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "{route}: the lock goes back");
-            assert_eq!(c.skip.reason("j1"), Some(Reason::Gone), "{route}");
-            assert!(lines.iter().any(|l| l.contains("gone or not readable")), "{lines:?}");
-            // another object named, or none: a refusal as before (reported)
-            for other in [&br#"{"error_id":"object.not_found","params":{"id":"o2"}}"#[..], br#"{"error_id":"object.not_found"}"#] {
+            assert_eq!(c.skip.reason(&j.object), Some(Reason::Gone), "{route}");
+            assert!(lines.iter().any(|l| l.contains("gone or not visible")), "{lines:?}");
+            // the next offer (after its rest): reported as before
+            let out = run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &j);
+            assert_eq!(out, Outcome::Failed("object.not_found".into()), "{route}");
+            let f = body(&m, "POST /v1/modules/tpl/ops/fail");
+            assert_eq!((f["status"].as_str(), f["errorId"].as_str()), (Some("failed"), Some("object.not_found")), "{route}");
+            // another object named, or none: a refusal as before, at once
+            for (k, other) in [&br#"{"error_id":"object.not_found","params":{"id":"o2"}}"#[..], br#"{"error_id":"object.not_found"}"#].into_iter().enumerate() {
+                let j = Granted { object: format!("jnotgone{n}{k}"), lock: "L1".into(), expires_at: String::new() };
                 let m = crate::job::test_mock();
-                m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &input("o1"), false);
+                m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &input(), false);
                 m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "text/plain"}}"#, false);
                 m.answer_bytes(route, 404, other);
                 m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
                 let client = Client::new(&m.base(), "t");
                 let c = cfg(&name);
-                let out = run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &job());
+                let out = run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &j);
                 assert_eq!(out, Outcome::Failed("object.not_found".into()), "{route}");
                 assert_eq!(m.bodies("POST /v1/modules/tpl/ops/fail").len(), 1, "{route}");
-                assert_ne!(c.skip.reason("j1"), Some(Reason::Gone), "{route}");
+                assert_ne!(c.skip.reason(&j.object), Some(Reason::Gone), "{route}");
             }
         }
+        // a success in between forgets the earlier offer
+        INPUT_GONE_BEFORE.bump("jgone-ok");
+        let m = crate::job::test_mock();
+        m.answer("POST /v1/modules/tpl/ops/store", 200, "{}", false);
+        let client = Client::new(&m.base(), "t");
+        let j = Granted { object: "jgone-ok".into(), lock: "L1".into(), expires_at: String::new() };
+        assert_eq!(finish(&client, &cfg(&name), &Wasm(&wk, Arc::new(NoTools)), &j, Ok(json!({"id": "jgone-ok"})), &[]), Outcome::Done);
+        assert_eq!(INPUT_GONE_BEFORE.bump("jgone-ok"), 1);
         let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn a_drone_whose_account_reads_no_content_stops_on_gone_and_reports_no_failure() {
+    fn gone_inputs_count_by_the_input_and_twenty_different_ones_stop_the_drone() {
+        // the safeguard for an account that sees no input at all
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
         let work = std::env::temp_dir().join(format!("job-test-noread-{}", std::process::id()));
@@ -2826,40 +2868,40 @@ pub(crate) mod tests {
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
         let c = cfg(&name);
-        let tally = Tally::default();
-        let stop = AtomicBool::new(false);
-        let gone_job = |n: usize| {
-            let o = format!("o{n}");
+        let run = |tally: &Tally, stop: &AtomicBool, jn: &str, o: &str| {
             m.queue("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": [{"name": "template", "object": o}]}).to_string());
             m.answer(&format!("GET /v1/objects/{o}"), 200, r#"{"content": {"mediaType": "text/plain"}}"#, false);
             m.answer_bytes(&format!("GET /v1/objects/{o}/content"), 404, json!({"error_id": "object.not_found", "params": {"id": o}}).to_string().as_bytes());
-            let j = Granted { object: format!("j{n}"), lock: "L1".into(), expires_at: String::new() };
+            let j = Granted { object: jn.into(), lock: "L1".into(), expires_at: String::new() };
             let out = run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &j);
-            tally.note(&j, out, Instant::now(), Instant::now(), &stop);
+            tally.note(&j, out, Instant::now(), Instant::now(), stop);
         };
-        // one job gone again and again counts once
-        for _ in 0..2 * MAX_GONE_IN_A_ROW {
-            gone_job(0);
+        // 2 × 20 different jobs sharing one deleted input: no stop
+        let (tally, stop) = (Tally::default(), AtomicBool::new(false));
+        for n in 0..2 * MAX_GONE_IN_A_ROW {
+            run(&tally, &stop, &format!("jshare{n}"), "oshared");
         }
-        assert!(!stop.load(Ordering::Relaxed), "one item never stops the drone");
-        for n in 1..MAX_GONE_IN_A_ROW - 1 {
-            gone_job(n);
+        assert!(!stop.load(Ordering::Relaxed), "one input never stops the drone");
+        // 20 different inputs (each of its own job): the drone stops
+        let (tally, stop) = (Tally::default(), AtomicBool::new(false));
+        for n in 0..MAX_GONE_IN_A_ROW - 1 {
+            run(&tally, &stop, &format!("jsees{n}"), &format!("osees{n}"));
         }
         assert!(!stop.load(Ordering::Relaxed), "19 different ones");
-        let (_, lines) = said(|| gone_job(99));
-        assert!(stop.load(Ordering::Relaxed), "stopped at 20 different items");
+        let (_, lines) = said(|| run(&tally, &stop, "jsees99", "osees99"));
+        assert!(stop.load(Ordering::Relaxed), "stopped at 20 different inputs");
         assert!(lines.iter().any(|l| l.contains("check the account's profile")), "{lines:?}");
         assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty(), "no failure reported");
         assert_eq!(tally.get(), (0, 0, 0), "neither a failure nor infrastructure");
         // a success (or a failure reported) starts the count again
-        let stop = AtomicBool::new(false);
-        let tally = Tally::default();
+        let (tally, stop) = (Tally::default(), AtomicBool::new(false));
         for n in 0..MAX_GONE_IN_A_ROW - 1 {
             assert!(!tally.gone.seen(&format!("x{n}")));
         }
         tally.note(&job(), Outcome::Done, Instant::now(), Instant::now(), &stop);
-        tally.note(&Granted { object: "x99".into(), lock: "L".into(), expires_at: String::new() }, Outcome::Skipped(format!("{GONE}content")), Instant::now(), Instant::now(), &stop);
+        tally.note(&Granted { object: "x99".into(), lock: "L".into(), expires_at: String::new() }, Outcome::Skipped(format!("{GONE}{GONE_INPUT}o99: content")), Instant::now(), Instant::now(), &stop);
         assert!(!stop.load(Ordering::Relaxed));
+        assert_eq!((gone_key(&format!("{GONE}{GONE_INPUT}o7: x"), "j"), gone_key(&format!("{GONE}content of o1"), "j")), ("o7", "j"));
         let _ = std::fs::remove_dir_all(&work);
     }
 

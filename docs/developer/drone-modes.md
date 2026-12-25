@@ -111,10 +111,13 @@ mismatch leaves the record (lock freed, no render); three in a row list it for 4
 that is gone, not readable, or has no valid `sha256` (64 hex characters) lists the record for 24
 hours with a line; a record that is gone is freed; a refusal of rights counts towards the stop
 after 20. The download answering `404 object.not_found` whose `params.id` names the document or
-the record (kernel 0.13.0-alpha.4 answers so for content the account cannot read, as for an
-unknown object) is gone, as below for `render`: the lock is freed, nothing is run or reported, the
-record rests 10 minutes and counts towards the stop after 20 different ones gone in a row;
-without the id, or naming another object, it stays a refusal. A record without `documentId` from a dms filter means a dms older than 0.5.0 or a
+the record (kernel 0.13.0-alpha.4 answers so for an object the account cannot see at all, as for
+an unknown one; one it sees without the content right answers `rights.denied`, counted as
+above) is gone, as below for `render`: the lock is freed, nothing is run or reported, the record
+rests 10 minutes; without the id, or naming another object, it stays a refusal. Gone answers
+(this one, the record's or the document's read answering so, and `render`'s) count towards a
+safeguard for an account that sees nothing: 20 different records in a row with no success between
+stop the drone. The reads keep their rest (a document listed for 24 hours, a record freed). A record without `documentId` from a dms filter means a dms older than 0.5.0 or a
 missing read right: the lock is freed and the drone stops (exit code 3); from a filter of another
 module the record is listed for 24 hours. A content above 2 GiB is not downloaded; dms gets
 `skipped`.
@@ -305,7 +308,7 @@ step has an idempotency key from the job, its lock and the step.
 | closed already | the input or the done operation answered with an id in `--closed-id`; with one set, also `object.not_found` from the input operation whose `params.id` (or `params.object`) is the job itself (the module deleted the job after a success); a bare `object.not_found` stays a failure | no fail operation, lock released, one log line with the job and the id; counts as done; the job rests for 10 minutes (in memory), so a filter that still offers it is not taken at once |
 | failed | the worker, the executor or a module refusal (4xx) of the input or done operation failed the job | fail operation with `status: "failed"` |
 | retry | `send.transient`, an id in `--retry-ids`, a TNEF extraction that crashed, `ticket.invalid` on the done operation for the second time in a row (`drone.ticket_invalid`; the job is also listed) | fail operation with `status: "retry"`; the job stays in the filter; 10 s pause |
-| gone | reading an input's content or text (also the cut's and the re-check's original) answered `404 object.not_found` naming that input | lock released, nothing reported, one line; the job rests 10 minutes. No success and no failure: after 20 different jobs gone in a row with no done, failed or retry between (one gone again counts once) the drone stops ("every item answers gone: check the account's profile"), as on an account that reads no content |
+| gone | reading an input's content or text answered `404 object.not_found` naming that input, the first time for the job (in memory; a restart forgets it); the cut's and the re-check's original so, every time | lock released, nothing reported, one line; the job rests 10 minutes; a job's input answering so again on a later offer fails the job as before (`object.not_found`). No success and no failure. A safeguard for an account that sees nothing: 20 different items gone in a row with no done, failed or retry between stop the drone ("every item answers gone: check the account's profile"); an input counts by its own id (jobs sharing one deleted input count once), the cut's and the re-check's by the job |
 | left alone | TNEF: the job's object is frozen (read before the input, or `object.frozen` on the done operation) | lock released, no extraction, no upload, no operation; the object is listed |
 | infrastructure | network, 5xx, 408, 429, busy answers, and the passing refusals `lock.held`, `order.retry`, `version.changed`, `tenant.busy`, `idempotency.in_progress`, `idempotency.conflict`, `ticket.invalid`; a rights refusal on this job, `mail.not_a_mailbox` and `mail.no_sender` included (the job also rests, 30 minutes growing to 8 hours) | lock released, nothing written; 10 s pause (60 s for the account's upload limits) |
 | stop | a refusal for every job (token, module, `mail.kernel_too_old`, `upload.kernel_too_old`, `upload.bad_address`, any refusal of the filter itself), rights refused on 20 distinct jobs without a success between, or `ticket.invalid` on 20 jobs in a row | lock released, nothing written, exit code 3 |
@@ -322,8 +325,9 @@ comes from the drone's entry only when the drone reads it: with `--filter`, `--w
 `--input-op`, `--done-op` and `--mode` all given as flags it does not, and the flags must name the
 ids as well. Reading an input's content or text answered with `404 object.not_found` whose
 `params.id` names the input (kernel 0.13.0-alpha.4 answers so for an object the account cannot
-read, as for an unknown one) is the outcome gone; without the id, or naming another object, it
-stays the job's failure.
+see at all, as for an unknown one; without the content right it answers `rights.denied`) is the
+outcome gone the first time for a job; on a later offer of the same job it fails as before
+(`object.not_found`). Without the id, or naming another object, it stays the job's failure.
 
 **Warnings.** When the done or the fail operation answers with `warnings` (for example mail's
 `mail.cannot_freeze` on `addTnefParts` or `failTnef`), each is logged in one line with the job and
@@ -1043,7 +1047,9 @@ Per record, under its lock:
    (`containerOf`) and `record_end` (`unpackRecord`).
 2. **Extract** in a child process (below), after the download is checked against `content.sha256`
    as read (a download answering `404 object.not_found` naming the archive or the record is gone,
-   as on the parts operation: nothing sent, the lock freed, counted towards the stop after 20);
+   as on the parts operation: nothing sent, the lock freed; with the record's and the archive's
+   reads answering so (their rest unchanged) it counts towards the safeguard for an account that
+   sees nothing, 20 different records in a row);
    when it differs, the content changed in between; the lock is freed without an
    operation (infrastructure). Three times in a row on the same record lists it for 4 hours, with
    a log line that names its size; any other ending of a job on the record starts the count again.
@@ -1193,10 +1199,12 @@ so the drone checks the whole package before it stores anything. Per archive, un
    limit; the bytes downloaded (not the size the object names) count against it. Content with
    another hash than the work names is a failure without `final` (`archive.hash_mismatch`;
    nothing is stored yet). A download answering `404 object.not_found` naming the archive
-   (kernel 0.13.0-alpha.4: also for an archive the account cannot read) is gone: nothing is
-   reported, no transaction is begun, the lock is freed, the archive rests and counts towards the
-   stop after 20 different ones; without the id, or naming another object, it stays
-   `unpack.read_refused`. The child reads the whole package within the operator's limits per
+   (kernel 0.13.0-alpha.4: also for an archive the account cannot see at all; one it sees without
+   the content right answers `rights.denied`) is gone: nothing is reported, no transaction is
+   begun, the lock is freed, the archive rests; without the id, or naming another object, it
+   stays `unpack.read_refused`. This, the archive's read answering so (its rest unchanged) and the
+   gone answers of dms count towards the safeguard for an account that sees nothing (20
+   different archives in a row). The child reads the whole package within the operator's limits per
    package (below). Every business error of the package goes to the kernel as `POST
    /v1/objects/{id}/fail {type: "dms:UnpackPending", message, final: true, tool: "i3cm-unpack",
    toolVersion, log}` and nothing is stored:

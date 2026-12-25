@@ -323,8 +323,11 @@ const TX_ROUNDS: usize = 5;
 
 /// A read of the archive or its content refused: gone (404 of the
 /// archive) is settled; any other refusal is a failure without `final`.
-fn read_refused(e: Error, what: &str, gone_ok: bool) -> End {
+fn read_refused(e: Error, what: &str, gone_ok: bool, id: &str) -> End {
     match e {
+        // naming the archive: counted towards the stop at MAX_GONE_IN_A_ROW
+        // (an account that sees nothing); the rest the same
+        ref e @ Error::Refused { status: 404, .. } if gone_ok && crate::job::gone_404(e, &[id]) => End::Settled(Outcome::Skipped(format!("{}{what}: object.not_found", crate::job::GONE)), format!("{what} gone or not readable"), Some(Reason::Gone)),
         Error::Refused { status: 404, .. } if gone_ok => End::Settled(Outcome::Skipped(format!("{what} gone or not readable")), String::new(), Some(Reason::Gone)),
         e => match infra_or_fail(e, what) {
             Step::Fail(f) => End::Passing(Fail { hint: Some(format!("{}: {}", f.error_id, f.description)), ..fail("unpack.read_refused", format!("reading the {what} was refused ({})", f.error_id)) }),
@@ -863,12 +866,12 @@ fn precheck(client: &Client, cfg: &PartConfig, a: &Archive, dir: &Path) -> Resul
             return Err(package("archive.too_large", format!("too large for this unpacker: the archive is larger than the disk limit of {} MiB", lim.disk >> 20), &[], &[]));
         }
         // kernel 0.13.0-alpha.4: 404 naming the archive for one the account
-        // cannot read, as for one that is gone; before any transaction
+        // cannot see, as for one that is gone; before any transaction
         if matches!(&res, Err(e) if crate::job::gone_404(e, &[a.id.as_str()])) {
             let _ = std::fs::remove_file(&input);
-            return Err(End::Settled(Outcome::Skipped(format!("{}content: object.not_found", crate::job::GONE)), "content: object.not_found: the archive is gone or not readable by this account (done)".into(), Some(Reason::Gone)));
+            return Err(End::Settled(Outcome::Skipped(format!("{}content: object.not_found", crate::job::GONE)), "content: object.not_found: the archive is gone or not visible to this account (done)".into(), Some(Reason::Gone)));
         }
-        res.map_err(|e| read_refused(e, "content", false))?;
+        res.map_err(|e| read_refused(e, "content", false, &a.id))?;
         let got = format!("sha256:{}", i3cm_unpack::hex(&sha2::Digest::finalize(w.hash)));
         if a.hash != got {
             // nothing stored yet: counted, the archive comes again
@@ -932,7 +935,7 @@ fn exceeded(r: &Report, pf: &i3cm_unpack::PackageFailure, lim: &PackageLimits, s
 /// Works on one locked archive.
 fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Result<Reply, End> {
     let id = job.grant.object.clone();
-    let o = client.get(&format!("/v1/objects/{id}")).map_err(|e| read_refused(e, "archive", true))?.body;
+    let o = client.get(&format!("/v1/objects/{id}")).map_err(|e| read_refused(e, "archive", true, &id))?.body;
     let Some(want) = pending_sha(&o).map(String::from) else {
         // Unpacked meanwhile, or a filter that lags behind.
         return Err(End::Settled(Outcome::Done, format!("no {PENDING}: not up for unpacking"), Some(Reason::Closed)));
@@ -2116,8 +2119,36 @@ mod tests {
     }
 
     #[test]
+    fn the_archive_read_answering_404_naming_it_counts_towards_the_gone_stop() {
+        // the safeguard for an account that sees nothing; the rest the same
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer("GET /v1/objects/arc", 404, r#"{"error_id":"object.not_found","params":{"id":"arc"}}"#, false);
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)), "{o:?}");
+        assert!(m.bodies(KFAIL).is_empty() && !m.log().iter().any(|l| l.contains("/content")));
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Gone));
+        cfg.gone.reset();
+        for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+            assert!(!cfg.gone.seen(&format!("other-{i}")));
+        }
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(&o, Outcome::Stop(w) if w.contains("check the account's profile")), "{o:?}");
+        // without the id: left alone as before, not counted
+        cfg.gone.reset();
+        for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+            assert!(!cfg.gone.seen(&format!("other-{i}")));
+        }
+        m.answer("GET /v1/objects/arc", 404, r#"{"error_id":"object.not_found"}"#, false);
+        let o = go(&c, &cfg, &work);
+        assert_eq!(o, Outcome::Skipped("archive gone or not readable".into()));
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Gone));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn a_download_answering_404_naming_the_archive_is_gone_before_anything_is_sent() {
-        // kernel 0.13.0-alpha.4: an archive the account cannot read answers
+        // kernel 0.13.0-alpha.4: an archive the account cannot see answers
         // its content so, as one that is gone
         let z = zip_of(&[("a.txt", b"a")]);
         for tx in [false, true] {

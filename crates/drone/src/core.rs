@@ -547,6 +547,9 @@ impl CoreSource {
             Err(e) if gone(&e) => {
                 self.free(record);
                 say(format!("core: record {record} is gone ({}); lock released", e.error_id()));
+                if crate::job::gone_404(&e, &[record]) {
+                    self.gone_seen(record);
+                }
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -579,6 +582,9 @@ impl CoreSource {
                 self.free(record);
                 say(format!("core: {record}: document {document} deleted or not readable (read right?); left out for a day"));
                 skip.add(record, Reason::Unreadable);
+                if crate::job::gone_404(&e, &[document.as_str(), record]) {
+                    self.gone_seen(record);
+                }
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -678,16 +684,13 @@ impl CoreSource {
         if let Err(e) = got {
             let _ = std::fs::remove_file(&path);
             // kernel 0.13.0-alpha.4: 404 naming the document for one the
-            // account cannot read, as for one that is gone: done, no success
+            // account cannot see, as for one that is gone: done, no success
             if crate::job::gone_404(&e, &[document.as_str(), record]) {
                 self.free(record);
                 self.ladder.settled(record);
                 skip.add(record, Reason::Gone);
-                say(format!("core: {record}: the content of {document} is gone or not readable by this account (404 object.not_found); lock released, nothing run"));
-                if self.ladder.gone.seen(record) {
-                    say(format!("core: {}; stopping", crate::job::gone_stop_line()));
-                    self.stop.store(true, Ordering::Relaxed);
-                }
+                say(format!("core: {record}: the content of {document} is gone or not visible to this account (404 object.not_found); lock released, nothing run"));
+                self.gone_seen(record);
                 return Ok(None);
             }
             return Err(e);
@@ -951,6 +954,16 @@ impl CoreSource {
             if let Err(e) = self.client.release_lock_held(l) {
                 eprintln!("core: release {l}: {e} (expires by itself)", e = i3cm_tickets::redact(&e.to_string()));
             }
+        }
+    }
+
+    /// A gone answer for `record` (404 `object.not_found` naming it or
+    /// its document, on a read): counted; at [`crate::job::MAX_GONE_IN_A_ROW`]
+    /// different ones in a row the drone stops.
+    fn gone_seen(&self, record: &str) {
+        if self.ladder.gone.seen(record) {
+            say(format!("core: {}; stopping", crate::job::gone_stop_line()));
+            self.stop.store(true, Ordering::Relaxed);
         }
     }
 
@@ -2224,7 +2237,7 @@ mod tests {
 
     #[test]
     fn a_content_read_answering_404_naming_the_document_is_gone() {
-        // kernel 0.13.0-alpha.4: a document the account cannot read answers
+        // kernel 0.13.0-alpha.4: a document the account cannot see answers
         // its content so, as one that is gone: done, nothing run or sent
         for id in ["d1", "r1"] {
             let m = crate::job::test_mock();
@@ -2237,7 +2250,7 @@ mod tests {
             assert_eq!((r.taken, r.tried), (0, 1), "{id}");
             assert_eq!(freed(&m, "lck_r1"), 1, "{id}");
             assert_eq!(src.ladder().skip(0).reason("r1"), Some(Reason::Gone), "{id}");
-            assert!(said.iter().any(|l| l.contains("gone or not readable by this account")), "{said:?}");
+            assert!(said.iter().any(|l| l.contains("gone or not visible to this account")), "{said:?}");
             assert!(m.bodies(RENDER).is_empty() && !src.stop.load(Ordering::Relaxed), "{id}");
         }
         // another object named, or none: refused as before (counted, not listed)
@@ -2269,6 +2282,42 @@ mod tests {
         }
         assert!(m.bodies(RENDER).is_empty(), "nothing reported");
         assert!(!m.log().iter().any(|l| l.contains("/fail")), "no failure");
+    }
+
+    #[test]
+    fn metadata_404s_naming_the_record_or_its_document_count_towards_the_gone_stop() {
+        // the safeguard for an account that sees nothing: 20 different ones stop
+        for doc in [false, true] {
+            let m = crate::job::test_mock();
+            nothing(&m);
+            let src = source(&m, &[FIRST], "docling", 1);
+            for i in 0..crate::job::MAX_GONE_IN_A_ROW {
+                let (r, d) = (format!("r{i}"), format!("d{i}"));
+                if doc {
+                    pdf_job(&m, &r, &d);
+                    m.answer(&format!("GET /v1/objects/{d}"), 404, &json!({"error_id": "object.not_found", "params": {"id": d}}).to_string(), false);
+                } else {
+                    m.answer(&format!("GET /v1/objects/{r}"), 404, &json!({"error_id": "object.not_found", "params": {"id": r}}).to_string(), false);
+                }
+                grant(&m, &r);
+                src.take_more().unwrap();
+                assert_eq!(src.stop.load(Ordering::Relaxed), i + 1 == crate::job::MAX_GONE_IN_A_ROW, "doc {doc}: {i}");
+            }
+            // the cadence stays: a document listed for a day, a record only freed
+            assert_eq!(src.ladder().skip(0).reason("r0"), doc.then_some(Reason::Unreadable), "doc {doc}");
+            assert!(m.bodies(RENDER).is_empty());
+        }
+        // without the id: not counted
+        let m = crate::job::test_mock();
+        nothing(&m);
+        let src = source(&m, &[FIRST], "docling", 1);
+        for i in 0..crate::job::MAX_GONE_IN_A_ROW + 1 {
+            let r = format!("r{i}");
+            m.answer(&format!("GET /v1/objects/{r}"), 404, r#"{"error_id":"object.not_found"}"#, false);
+            grant(&m, &r);
+            src.take_more().unwrap();
+        }
+        assert!(!src.stop.load(Ordering::Relaxed));
     }
 
     #[test]

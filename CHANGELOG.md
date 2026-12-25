@@ -223,18 +223,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- **A content the account cannot read is gone** (kernel 0.13.0-alpha.4, which answers `GET
+- **A content the account cannot see is gone** (kernel 0.13.0-alpha.4, which answers `GET
   /v1/objects/{id}/content` and `/texts/{type}` with `404 object.not_found` naming the object for
-  one the account cannot read, as for an unknown one). Every download of the drones takes such an
-  answer whose `params.id` names the work item's own object as gone: the renderer's document,
-  the unpackers' archive (before any transaction is begun), the cut's and the re-check's original,
-  and a job's input. The lock is freed, nothing is reported, the item rests 10 minutes and counts
-  towards the stop after 20 different items gone in a row; it is neither a failure nor an
-  infrastructure error. Before, the renderer counted it as a refusal, the job mode, the cut, the
-  re-check and the record unpacker reported a failure, and the part unpacker a failure without
-  `final` (`unpack.read_refused`). A 404 without the id, or naming another object, is handled as
-  before. An account that reads no content stops the drone so, as before through the refusals of
-  rights.
+  one the caller cannot see at all, as for an unknown one; an object it sees without the content
+  right still answers `rights.denied`, handled as before). Every download of the drones takes
+  such an answer whose `params.id` names the work item's own object as gone: the renderer's
+  document, the unpackers' archive (before any transaction is begun), the cut's and the
+  re-check's original. The lock is freed, nothing is reported, the item rests 10 minutes; it is
+  neither a failure nor an infrastructure error. Before, the renderer counted it as a refusal, the
+  cut, the re-check and the record unpacker reported a failure, and the part unpacker a failure
+  without `final` (`unpack.read_refused`). A job's input is not the job: the first such answer
+  for an input rests the job (nothing reported), the next one on a later offer fails it as before
+  (`object.not_found` through the fail operation); the drone keeps that in memory only, a restart
+  forgets it. The renderer's and the unpackers' metadata reads answering so (the record, the
+  document, the archive) keep their rest and are counted, too. A 404 without the id, or naming
+  another object, is handled as before.
+  Gone items count towards the existing safeguard for an account that sees nothing: 20 different
+  ones in a row with no success between stop the drone (a job's input counts by the input's id,
+  so jobs sharing one deleted input count once).
 
 - **A gone document or archive is done** (dms 0.7.0-alpha.10): `404 object.not_found` from
   `render`, `addParts` or `finishUnpack` whose `params.id` names the work item (the document,

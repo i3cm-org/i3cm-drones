@@ -492,7 +492,7 @@ fn download(client: &Client, cfg: &JobConfig, object: &str, sha256: &str, sha_he
         return Err(too_large(&format!("more than {max}"), max));
     }
     // kernel 0.13.0-alpha.4: 404 naming the original for one the account
-    // cannot read, as for one that is gone
+    // cannot see, as for one that is gone
     r.map_err(|e| if job::gone_404(&e, &[object]) { End::Gone(format!("{}content of {object}: object.not_found", job::GONE)) } else { refusal(cfg, e, &format!("content of {object}")) })?;
     let got = child::hex(&w.h.finalize());
     let n = w.n;
@@ -740,7 +740,7 @@ fn settle(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work: &Pat
         Err(End::Gone(m)) => {
             release();
             cfg.skip.add(&job.object, Reason::Gone);
-            job::say(format!("job: {} {m}: the original is gone or not readable by this account; nothing reported, it rests", job.object));
+            job::say(format!("job: {} {m}: the original is gone or not visible to this account; nothing reported, it rests", job.object));
             Outcome::Skipped(m)
         }
         Err(End::Rests(reason, m)) => {
