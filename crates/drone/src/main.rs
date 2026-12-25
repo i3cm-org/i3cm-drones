@@ -1130,7 +1130,7 @@ fn package_limits(a: &Args) -> unpack_part::PackageLimits {
 /// (`off` by default): `on` needs the kernel's feature `module-transactions`
 /// (else the drone ends with exit code 3), `auto` takes it when the kernel
 /// lists it and `GET /v1/modules` names dms 0.7.0-alpha.9 or later.
-fn unpack_tx_config(a: &Args, modules: &Result<serde_json::Value, String>, version: &serde_json::Value, work: &std::path::Path, route: Option<Arc<job::FailRoute>>) -> Option<unpack_tx::TxConfig> {
+fn unpack_tx_config(a: &Args, dms: &dms_version::Reading, version: &serde_json::Value, work: &std::path::Path, route: Option<Arc<job::FailRoute>>) -> Option<unpack_tx::TxConfig> {
     let mode = unpack_tx::Mode::parse(&a.unpack_transaction).unwrap_or_default();
     let has = unpack_tx::kernel_has(version);
     let on = match mode {
@@ -1144,7 +1144,7 @@ fn unpack_tx_config(a: &Args, modules: &Result<serde_json::Value, String>, versi
             eprintln!("i3cm-drone: --unpack-transaction auto: the kernel does not list {}; no transactions", unpack_tx::FEATURE);
             false
         }
-        unpack_tx::Mode::Auto => match modules.clone().and_then(|m| unpack_tx::dms_fits(&m)) {
+        unpack_tx::Mode::Auto => match unpack_tx::dms_fits(dms) {
             Ok(v) => {
                 eprintln!("i3cm-drone: --unpack-transaction auto: the kernel lists {}, dms {v}; transactions", unpack_tx::FEATURE);
                 true
@@ -1165,17 +1165,19 @@ fn unpack_tx_config(a: &Args, modules: &Result<serde_json::Value, String>, versi
     })
 }
 
-/// The modules the kernel lists (`GET /v1/modules`), read once at start.
-fn read_modules(client: &i3cm_token::Client) -> Result<serde_json::Value, String> {
-    client.get("/v1/modules").map(|r| r.body).map_err(|e| e.to_string())
-}
+/// Reads at start of the version of dms: in all, and the first pause
+/// (twice as long each time) while it is not answered.
+const DMS_READS: u32 = 4;
+const DMS_READ_PAUSE: Duration = Duration::from_secs(5);
 
-/// The version of dms in the modules read at start (`None`: not known),
-/// with a line for the log.
-fn dms_version(modules: &Result<serde_json::Value, String>) -> (Option<String>, String) {
-    match modules.clone().and_then(|m| dms_version::of_dms(&m)) {
-        Ok(v) => (Some(v.clone()), format!("dms {v}")),
-        Err(why) => (None, format!("dms version not known ({})", i3cm_tickets::redact(&why))),
+/// The line for the start log on the limit of files per archive.
+fn parts_line(a: &Args, dms: &dms_version::Reading) -> String {
+    let not_read = matches!(dms, dms_version::Reading::Unanswered(_));
+    match (a.unpack_max_parts, unpack_max_parts(a, dms.version())) {
+        (Some(n), _) => format!("at most {n} files per archive (set)"),
+        (None, Some(n)) if not_read => format!("at most {n} files per archive until the version of dms is read (an archive over it rests, no failure)"),
+        (None, Some(n)) => format!("at most {n} files per archive (dms before {}; read again every 10 minutes)", dms_version::MANY_PARTS_DMS),
+        (None, None) => "no limit of files per archive (dms read again every 10 minutes)".into(),
     }
 }
 
@@ -1217,23 +1219,25 @@ fn unpack_part_mode(url: &str, a: &Args) -> ! {
     let version = kernel_route(url, a, &client, &mut cfg.fail);
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
-    let modules = read_modules(&client);
-    cfg.tx = unpack_tx_config(a, &modules, &version, &work, cfg.fail.fail_route.clone());
+    // the version of dms, read once at start: transactions (auto) and the
+    // default limit of parts take it; the limit reads it again in the run
+    let dms = dms_version::read_at_start(&client, DMS_READS, DMS_READ_PAUSE);
+    cfg.tx = unpack_tx_config(a, &dms, &version, &work, cfg.fail.fail_route.clone());
     if let Some(note) = frozen_switch_note(&a.mode, &a.unpack_contract, a.work_on_frozen) {
         eprintln!("{note}");
     }
-    let (dms, dms_line) = dms_version(&modules);
-    cfg.max_parts = unpack_max_parts(a, dms.as_deref());
+    let dms_line = dms.line();
+    cfg.max_parts = a.unpack_max_parts.map(|n| n as usize);
+    if cfg.max_parts.is_none() {
+        cfg.dms = Some(Arc::new(dms_version::Watch::new(dms.clone())));
+    }
     cfg.set_skip(open_skip(&client, &work, &cfg.filter, "unpack-part", false));
     let stop = AtomicBool::new(false);
     let tx_line = match &cfg.tx {
         Some(t) => format!("each archive in one transaction (deadline {} s)", t.ttl),
         None => "no transactions".to_string(),
     };
-    let parts_line = match cfg.max_parts {
-        Some(n) => format!("at most {n} files per archive"),
-        None => "no limit of files per archive".into(),
-    };
+    let parts_line = parts_line(a, &dms);
     eprintln!("i3cm-drone: unpack mode (contract part), filter {}, ops {} / {}, failures to the kernel (type {}), {} {}; {tx_line}; {dms_line}, {parts_line}; limits: {}", cfg.filter, cfg.parts_op, cfg.done_op, cfg.fail.fail_type, container::TOOL, container::TOOL_VERSION, cfg.limits.line());
     let (done, failed, infra) = unpack_part::run(&client, &cfg, &work, run_until(), &stop);
     eprintln!("i3cm-drone: unpack mode done: {done} done, {failed} failed, {infra} infrastructure errors");
@@ -1718,7 +1722,12 @@ mod tests {
         assert_eq!(unpack_max_parts(&b, None), Some(40), "the flag wins");
         let m = job::test_mock();
         m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.10"}]"#, false);
-        assert_eq!(dms_version(&read_modules(&i3cm_token::Client::new(&m.base(), "t"))).0.as_deref(), Some("0.7.0-alpha.10"));
+        let r = dms_version::read(&i3cm_token::Client::new(&m.base(), "t"));
+        assert_eq!(r.version(), Some("0.7.0-alpha.10"));
+        assert!(parts_line(&a, &r).starts_with("at most 1000 files per archive (dms before"));
+        assert!(parts_line(&a, &dms_version::Reading::Unanswered("502".into())).contains("rests, no failure"));
+        assert!(parts_line(&a, &dms_version::Reading::Version("0.7.0".into())).starts_with("no limit"));
+        assert_eq!(parts_line(&b, &dms_version::Reading::Unanswered("502".into())), "at most 40 files per archive (set)");
         // without one: the record contract, its filter, the default limits
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));
@@ -1746,13 +1755,13 @@ mod tests {
         assert_eq!((a.unpack_transaction.as_str(), a.unpack_tx_minutes), ("on", Some(90)));
         // off (the default): no transactions
         let work = std::path::Path::new("/nonexistent-work");
-        let mods = |v: &str| Ok(json!([{"name": "dms", "version": v}]));
+        let mods = |v: &str| dms_version::Reading::Version(v.into());
         let mut a = defaults();
         assert!(unpack_tx_config(&a, &mods("0.7.0-alpha.11"), &json!({"features": ["module-transactions"]}), work, None).is_none());
         // on: the deadline as set
         a.unpack_transaction = "on".into();
         a.unpack_tx_minutes = Some(20);
-        let t = unpack_tx_config(&a, &Err("not read".into()), &json!({"features": ["module-transactions"]}), work, None).unwrap();
+        let t = unpack_tx_config(&a, &dms_version::Reading::Unanswered("not read".into()), &json!({"features": ["module-transactions"]}), work, None).unwrap();
         assert_eq!((t.ttl, t.memo.clone(), t.kept.clone()), (1200, work.join("tx-open"), work.join("tx-kept")));
         // auto: the kernel's feature and dms 0.7.0-alpha.9 or later, from the modules read once
         a.unpack_transaction = "auto".into();
@@ -1760,7 +1769,7 @@ mod tests {
         for (v, on) in [("0.6.4", false), ("0.7.0-alpha.8", false), ("0.7.0-alpha.9", true), ("0.7.0-alpha.11", true)] {
             assert_eq!(unpack_tx_config(&a, &mods(v), &json!({"features": ["module-transactions"]}), work, None).is_some(), on, "{v}");
         }
-        assert!(unpack_tx_config(&a, &Err("502".into()), &json!({"features": ["module-transactions"]}), work, None).is_none());
+        assert!(unpack_tx_config(&a, &dms_version::Reading::Unanswered("502".into()), &json!({"features": ["module-transactions"]}), work, None).is_none());
     }
 
     #[test]

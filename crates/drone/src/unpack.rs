@@ -105,6 +105,8 @@ pub struct UnpackConfig {
     /// Whether the module answers queries in the parts op (dms 0.6.0-alpha.5
     /// and later); found out with the first call, kept for the process.
     pub asks: std::sync::Arc<Asks>,
+    /// Gone answers in a row.
+    pub gone: std::sync::Arc<crate::job::GoneStreak>,
 }
 
 /// Whether the parts op takes queries (entries without a ticket): unknown
@@ -159,6 +161,7 @@ impl UnpackConfig {
             tree_bytes: 4 << 30,
             skip: Default::default(),
             asks: Default::default(),
+            gone: Default::default(),
         }
     }
 }
@@ -420,7 +423,7 @@ fn settled(r: &Result<Reply, Error>, items: &[&str]) -> Option<Settled> {
     }
     match r {
         // dms 0.7.0-alpha.10: the archive (or the record) is gone; done, it rests
-        Err(e) if crate::job::gone_404(e, items) => Some(Settled::Gone("object.not_found: gone".into(), true)),
+        Err(e) if crate::job::gone_404(e, items) => Some(Settled::Gone(format!("{}object.not_found", crate::job::GONE), true)),
         Err(e) if e.error_id() == "dms.no_content" => Some(Settled::Gone("dms.no_content".into(), false)),
         // dms 0.5.4: a repeat after `done: "no_content"`. Settled; it rests,
         // so a record the filter still offers is not taken on every poll.
@@ -942,7 +945,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
                 cfg.skip.add(record, Reason::Gone);
             }
             eprintln!("unpack: {record}: archive {} settled ({why}); nothing more sent", job.archive);
-            return (Outcome::Done, false);
+            return (gone_outcome(cfg, why), false);
         }
         Err(End::Rest(reason, why)) => {
             // After `lock.held`, the redo marker stays for later.
@@ -1047,7 +1050,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
                 cfg.skip.add(record, Reason::Gone);
             }
             eprintln!("unpack: {record}: archive {} settled on {} ({why})", job.archive, cfg.done_op);
-            return (Outcome::Done, false);
+            return (gone_outcome(cfg, why), false);
         }
         Some(Settled::Stale) => {
             drop_pending(work, record);
@@ -1305,6 +1308,19 @@ impl<W: std::io::Write> std::io::Write for Capped<W> {
     }
 }
 
+/// The outcome of a record settled by `why`: done, or for a gone
+/// archive (404) left alone, no success; the drone stops at
+/// [`crate::job::MAX_GONE_IN_A_ROW`] of them in a row.
+fn gone_outcome(cfg: &UnpackConfig, why: String) -> Outcome {
+    if !why.starts_with(crate::job::GONE) {
+        return Outcome::Done;
+    }
+    if cfg.gone.seen() {
+        return Outcome::Stop(crate::job::gone_stop_line());
+    }
+    Outcome::Skipped(why)
+}
+
 /// Works on records until the deadline or `stop`. Answers (done, failed,
 /// infrastructure errors).
 pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
@@ -1319,6 +1335,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 Outcome::Done => {
                     done += 1;
                     denials.ok();
+                    cfg.gone.reset();
                 }
                 Outcome::Failed(_) | Outcome::Retry(_) => failed += 1,
                 Outcome::Stop(m) => {
@@ -1375,6 +1392,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
             Outcome::Done => {
                 done += 1;
                 denials.ok();
+                cfg.gone.reset();
                 TICKETS.ok(&job.object);
                 eprintln!("unpack: {} done {:.1}s", job.object, t.elapsed().as_secs_f64());
             }
@@ -1885,22 +1903,36 @@ mod tests {
     }
 
     #[test]
-    fn a_404_naming_the_archive_or_nothing_ends_the_record_as_done() {
+    fn a_404_naming_the_archive_ends_the_record_as_gone() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
-        for params in ["", r#","params":{"id":"arc"}"#, r#","params":{"id":"rec"}"#] {
+        for id in ["arc", "rec"] {
             let (m, c, cfg, work) = setup(&z);
-            m.answer("POST /v1/modules/dms/ops/addParts", 404, &format!(r#"{{"error_id":"object.not_found"{params}}}"#), false);
+            m.answer("POST /v1/modules/dms/ops/addParts", 404, &format!(r#"{{"error_id":"object.not_found","params":{{"id":"{id}"}}}}"#), false);
             m.answer("DELETE /v1/locks/lk", 200, "{}", false);
-            assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done, "{params}");
+            let o = run_one(&c, &cfg, &work, &job());
+            assert!(matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)), "{id}: {o:?}");
             assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
             assert!(released(&m, "lk"));
             assert_eq!(cfg.skip.reason("rec"), Some(Reason::Gone));
             let _ = std::fs::remove_dir_all(&work);
         }
-        // another object: not settled as done
+        // another object, or none named: not settled as gone
+        for other in [r#"{"error_id":"object.not_found","params":{"id":"other"}}"#, r#"{"error_id":"object.not_found"}"#] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer("POST /v1/modules/dms/ops/addParts", 404, other, false);
+            let o = run_one(&c, &cfg, &work, &job());
+            assert!(!matches!(&o, Outcome::Done | Outcome::Skipped(_)), "{other}: {o:?}");
+            assert_ne!(cfg.skip.reason("rec"), Some(Reason::Gone));
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        // gone in a row: the drone stops
         let (m, c, cfg, work) = setup(&z);
-        m.answer("POST /v1/modules/dms/ops/addParts", 404, r#"{"error_id":"object.not_found","params":{"id":"other"}}"#, false);
-        assert_ne!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        m.answer("POST /v1/modules/dms/ops/addParts", 404, r#"{"error_id":"object.not_found","params":{"id":"arc"}}"#, false);
+        m.answer("DELETE /v1/locks/lk", 200, "{}", false);
+        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
+            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)));
+        }
+        assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Stop(w) if w.contains("check the account's profile")));
         let _ = std::fs::remove_dir_all(&work);
     }
 

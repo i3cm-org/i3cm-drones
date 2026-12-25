@@ -125,12 +125,12 @@ pub fn kernel_has(version: &Value) -> bool {
 /// The version of dms from `GET /v1/modules` (a list, or one under
 /// `modules` or `items`), when it is [`MIN_DMS`] or later; `Err` with why
 /// not.
-pub fn dms_fits(modules: &Value) -> Result<String, String> {
-    let v = crate::dms_version::of_dms(modules)?;
-    if crate::dms_version::at_least(&v, MIN_DMS) {
-        Ok(v)
-    } else {
-        Err(format!("dms {v} is older than {MIN_DMS}"))
+pub fn dms_fits(dms: &crate::dms_version::Reading) -> Result<String, String> {
+    use crate::dms_version::Reading;
+    match dms {
+        Reading::Version(v) if crate::dms_version::at_least(v, MIN_DMS) => Ok(v.clone()),
+        Reading::Version(v) => Err(format!("dms {v} is older than {MIN_DMS}")),
+        Reading::Unlisted(why) | Reading::Unanswered(why) => Err(why.clone()),
     }
 }
 
@@ -578,14 +578,14 @@ mod tests {
         assert!(!kernel_has(&json!({"features": ["failures"]})));
         assert!(!kernel_has(&json!({"version": "0.13.0-alpha.1"})));
         for ok in ["0.7.0-alpha.9", "0.7.0-alpha.10", "0.7.0-beta.1", "0.7.0", "v0.7.1", "0.8.1+build.3"] {
-            assert_eq!(dms_fits(&json!([{"name": "dms", "version": ok}])), Ok(ok.into()), "{ok}");
+            assert_eq!(dms_fits(&crate::dms_version::of_modules(&json!([{"name": "dms", "version": ok}]))), Ok(ok.into()), "{ok}");
         }
         for old in ["0.7.0-alpha.8", "0.7.0-alpha", "0.6.9", "0.6.99"] {
-            assert!(dms_fits(&json!([{"name": "dms", "version": old}])).unwrap_err().contains("older"), "{old}");
+            assert!(dms_fits(&crate::dms_version::of_modules(&json!([{"name": "dms", "version": old}]))).unwrap_err().contains("older"), "{old}");
         }
-        assert_eq!(dms_fits(&json!({"modules": [{"name": "base"}, {"name": "dms", "version": "0.8.1"}]})), Ok("0.8.1".into()));
-        assert!(dms_fits(&json!([{"name": "mail", "version": "0.16.0"}])).is_err());
-        assert!(dms_fits(&json!([{"name": "dms", "version": null}])).is_err());
+        assert_eq!(dms_fits(&crate::dms_version::of_modules(&json!({"modules": [{"name": "base"}, {"name": "dms", "version": "0.8.1"}]}))), Ok("0.8.1".into()));
+        assert!(dms_fits(&crate::dms_version::of_modules(&json!([{"name": "mail", "version": "0.16.0"}]))).is_err());
+        assert!(dms_fits(&crate::dms_version::of_modules(&json!([{"name": "dms", "version": null}]))).is_err());
         assert_eq!(op_in("dms:addParts", "0f1e"), "dms:addParts?transaction=0f1e");
         assert!(is_tx_id("6f1c2d3e-0000-4000-8000-0123456789ab"));
         assert!(!is_tx_id("../etc") && !is_tx_id("ab"));
