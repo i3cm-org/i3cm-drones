@@ -976,6 +976,9 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
     let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
     parts_limit(client, cfg, files.len())?;
     if let Some(txc) = &cfg.tx {
+        // a transaction noted for this archive (an earlier attempt) is
+        // settled first, whichever path this one takes
+        settle_noted_for(client, txc, &a)?;
         if files.len() <= txc.max_parts {
             return in_transaction(client, cfg, txc, job, &a, &r, &out, &files);
         }
@@ -1160,7 +1163,6 @@ fn committed(client: &Client, txc: &TxConfig, job: &mut Job, a: &Archive, tx: &s
 /// [`End::Undecided`]: nothing is reported.
 #[allow(clippy::too_many_arguments)]
 fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut Job, a: &Archive, r: &Report, out: &Path, files: &[usize]) -> Result<Reply, End> {
-    settle_noted_for(client, txc, a)?;
     let learnt = unpack_tx::load_kept(&txc.kept, &a.id, &a.hash);
     let n = learnt.len();
     job.kept_ids = verify_kept(client, learnt);
@@ -1394,9 +1396,11 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
             counted = 0;
             continue;
         }
-        // `module.timeout` on the last call (the detach checks every part):
-        // the archive is too large for dms, every repeat fails the same way
-        if is_last_call(files, counted) {
+        // `module.timeout` on the last call of an archive past dms's limit
+        // (let through by an unpackMaxParts set higher): the detach checks
+        // every part, every repeat fails the same way. Within the limit a
+        // timeout stays passing.
+        if files > crate::dms_version::NEW_DMS_MAX_PARTS && is_last_call(files, counted) {
             if let Err(Error::Refused { status, error_id, description, params, hint }) = &res {
                 if error_id == "module.timeout" {
                     return Err(Error::Refused { status: *status, error_id: LAST_TIMEOUT.into(), description: description.clone(), params: params.clone(), hint: hint.clone() });
@@ -2234,24 +2238,42 @@ mod tests {
     }
 
     #[test]
-    fn a_module_timeout_on_the_last_finish_call_is_a_final_too_large() {
-        let z = zip_of(&[("a.txt", b"a")]);
+    fn a_module_timeout_on_the_last_finish_of_an_archive_past_dms_s_limit_is_final() {
+        // 25,001 files (an unpackMaxParts set above dms's limit let it through)
+        let m = crate::job::test_mock();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
         let timeout = r#"{"error_id":"module.timeout"}"#;
-        // the only call (up to 5,000 parts): final
+        let files = crate::dms_version::NEW_DMS_MAX_PARTS + 1;
+        for _ in 0..5 {
+            m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
+        }
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":6},"counted":25000}"#);
+        m.answer(FIN, 400, timeout, false);
+        let body = json!({"id": "arc", "contentHash": "sha256:00", "outcome": "ok"});
+        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", files, false);
+        assert!(matches!(refusal("arc", "dms:finishUnpack", res), Err(End::Package(f)) if f.error_id == "archive.too_large"));
+        assert_eq!(m.bodies(FIN).len(), 7, "not repeated");
+        // a counting call of it: passing
+        let m = crate::job::test_mock();
+        let mut c = Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        m.answer(FIN, 400, timeout, false);
+        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", files, false);
+        assert!(!matches!(refusal("arc", "dms:finishUnpack", res), Err(End::Package(_))));
+    }
+
+    #[test]
+    fn a_module_timeout_on_the_finish_of_a_small_archive_stays_passing() {
+        let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         missing_then_stored(&m, &["a.txt"], 1);
-        m.answer(FIN, 400, timeout, false);
-        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        m.answer(FIN, 400, r#"{"error_id":"module.timeout"}"#, false);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(o, Outcome::Retry(_)), "{o:?}");
         let k = json_bodies(&m, KFAIL);
-        assert_eq!(k[0]["final"], true);
-        assert_eq!(m.bodies(FIN).len(), 1, "not repeated");
-        let _ = std::fs::remove_dir_all(&work);
-        // the last step after more: final as well
-        let (m, c, cfg, work) = setup(&z);
-        missing_then_stored(&m, &["a.txt"], 1);
-        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
-        m.answer(FIN, 400, timeout, false);
-        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        assert_eq!(k[0]["final"], false, "counted by the kernel, not final");
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -2881,14 +2903,16 @@ mod tests {
     }
 
     #[test]
-    fn in_a_transaction_a_module_timeout_on_the_last_finish_rolls_back_then_is_final() {
+    fn in_a_transaction_a_module_timeout_on_the_finish_of_a_small_archive_rolls_back_then_is_passing() {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup_tx(&z);
         missing_then_stored(&m, &["a.txt"], 1);
         m.answer(FIN, 400, r#"{"error_id":"module.timeout"}"#, false);
-        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(o, Outcome::Retry(_)), "{o:?}");
         let k = json_bodies(&m, KFAIL);
-        assert_eq!(k[0]["final"], true);
+        assert_eq!(k[0]["final"], false, "within dms's limit: passing");
         let log = m.log();
         assert!(at(&log, TBACK) < at(&log, KFAIL), "rolled back first: {log:?}");
         assert!(m.bodies(TEND).is_empty() && m.bodies(FIN).len() == 1);
@@ -3207,6 +3231,23 @@ mod tests {
         assert!(m.bodies(KFAIL).is_empty(), "the first round was rolled back, the second stored nothing");
         assert_eq!(m.bodies(TBACK).len(), 1);
         assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_noted_transaction_is_settled_also_before_the_path_without_one() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, mut cfg, work) = setup_tx(&z);
+        // more files than one transaction takes: the path without one
+        cfg.tx.as_mut().unwrap().max_parts = 1;
+        unpack_tx::remember(&work.join("tx-open"), "cccc-4444", "arc");
+        m.answer("POST /v1/transactions/cccc-4444/rollback", 200, r#"{"state":"rolledBack"}"#, false);
+        missing_then_stored(&m, &["a.txt", "b.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let log = m.log();
+        assert!(at(&log, "POST /v1/transactions/cccc-4444/rollback") < at(&log, ADD), "settled first: {log:?}");
+        assert!(m.bodies(BEGIN).is_empty());
+        assert!(memo_empty(&work));
         let _ = std::fs::remove_dir_all(&work);
     }
 

@@ -383,30 +383,54 @@ pub(crate) struct Keeper {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The first pause after a lock refresh that failed passing (then 10 s,
+/// 20 s, … up to half the lock time).
+const KEEP_RETRY: Duration = Duration::from_secs(5);
+
 /// Refusals that say the drone's lock is gone (ran out, unknown, or the
 /// object is no longer under it).
 pub const LOCK_LOST: &[&str] = &["lock.expired", "lock.unknown", "lock.not_in_lock"];
 
 impl Keeper {
     pub(crate) fn start(client: Client, lock: String, ttl: u32) -> Keeper {
+        Self::start_with(client, lock, ttl, KEEP_RETRY)
+    }
+
+    /// [`Keeper::start`] with the first pause after a refresh that failed
+    /// passing: `retry`, twice as long each time, at most the normal
+    /// cadence (half the lock time); after a success the normal cadence.
+    pub(crate) fn start_with(client: Client, lock: String, ttl: u32, retry: Duration) -> Keeper {
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let lost = Arc::new(AtomicBool::new(false));
         let l = lost.clone();
         let handle = std::thread::spawn(move || {
             let every = Duration::from_secs((ttl / 2).max(1) as u64);
-            let mut last = Instant::now();
+            let tick = Duration::from_millis(200).min(retry);
+            let mut next = Instant::now() + every;
+            let mut fails = 0u32;
             while !s.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
-                if last.elapsed() >= every {
-                    if let Err(e) = client.refresh_lock_held(&lock, ttl) {
-                        if LOCK_LOST.contains(&e.error_id()) {
-                            eprintln!("job: lock lost on refresh: {}", e.error_id());
-                            l.store(true, Ordering::Relaxed);
-                            return;
-                        }
+                std::thread::sleep(tick);
+                if Instant::now() < next {
+                    continue;
+                }
+                match client.refresh_lock_held(&lock, ttl) {
+                    Ok(()) => {
+                        fails = 0;
+                        next = Instant::now() + every;
                     }
-                    last = Instant::now();
+                    Err(e) if LOCK_LOST.contains(&e.error_id()) => {
+                        eprintln!("job: lock lost on refresh: {}", e.error_id());
+                        l.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    // passing: again soon, not only at the next cadence
+                    Err(e) => {
+                        let pause = retry.saturating_mul(1u32 << fails.min(16)).min(every);
+                        fails += 1;
+                        eprintln!("job: lock refresh failed ({}); again in {} s", i3cm_tickets::redact(&e.to_string()), pause.as_secs_f32());
+                        next = Instant::now() + pause;
+                    }
                 }
             }
         });
@@ -3257,5 +3281,27 @@ mod upload_name_tests {
         assert!(g.seen("last"));
         g.reset();
         assert!(!g.seen("last"));
+    }
+
+    #[test]
+    fn a_refresh_that_failed_passing_is_tried_again_soon() {
+        use crate::job::Keeper;
+        use std::time::Duration;
+        let m = crate::job::test_mock();
+        let mut c = i3cm_token::Client::new(&m.base(), "t");
+        c.backoff = Duration::ZERO;
+        // the first refresh fails (with the client's own repeats), the next one is through
+        for _ in 0..i3cm_core_client::RETRIES {
+            m.queue("POST /v1/locks/lk/refresh", 503, r#"{"error_id":"server.busy"}"#);
+        }
+        m.answer("POST /v1/locks/lk/refresh", 200, "{}", false);
+        let k = Keeper::start_with(c, "lk".into(), 2, Duration::from_millis(100));
+        // the cadence is 1 s: the first refresh at 1 s fails, the retry at
+        // about 1.1 s is through; the next comes only at about 2.1 s
+        std::thread::sleep(Duration::from_millis(1600));
+        let n = m.log().iter().filter(|l| l.starts_with("POST /v1/locks/lk/refresh")).count();
+        assert_eq!(n, i3cm_core_client::RETRIES as usize + 1, "retried soon, then the normal cadence");
+        assert!(!k.lost());
+        drop(k);
     }
 }
