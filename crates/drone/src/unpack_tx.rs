@@ -10,31 +10,65 @@
 //! transaction (download, hash, the whole package read in the child); then
 //! `begin` (with the archive's version as expected version), the id noted
 //! in the drone's registry ([`crate::held`]) and in a file of the work
-//! directory, write locks for the transaction on the archive and its rooms,
-//! the groups of parts and `finishUnpack` inside it, and `end`. Every other
-//! way out rolls the transaction back before anything is reported to the
-//! kernel, so a failed attempt leaves nothing behind. A crash leaves the
-//! file: the next start rolls back what it names; otherwise the kernel
-//! aborts the transaction at its deadline.
+//! directory, the groups of parts and `finishUnpack` inside it, and `end`.
+//! The transaction takes no locks of its own: the archive stays under the
+//! drone's lock by filter, which every call presents. Every other way out
+//! rolls the transaction back before anything is reported to the kernel,
+//! so a failed attempt leaves nothing behind; one whose outcome stays
+//! unknown (an end still running, a rollback not answered) is not reported
+//! at all. A crash leaves the file: the next start rolls back what it
+//! names; otherwise the kernel aborts the transaction at its deadline.
+//!
+//! `begin` takes no `Idempotency-Key` in this kernel: it is sent once, and
+//! after a lost answer the account's open transactions are read and the
+//! one this begin opened (by its time and its deadline) is rolled back.
 
-use i3cm_core_client::{Error, Reply};
+use crate::job::{FailRoute, Sent};
+use i3cm_core_client::Error;
 use i3cm_token::Client;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The kernel's feature for module operations inside a transaction.
 pub const FEATURE: &str = "module-transactions";
 /// The deadline asked for by default, in seconds (the tenant's default
 /// limit; a tenant with a lower one answers `tx.bad_ttl` with its `max`).
 pub const TTL: u32 = 3600;
-/// The oldest dms whose unpack calls may run in a transaction (drone
-/// contract 9.2: "without a change of these calls"); its pre-releases count.
-pub const MIN_DMS: (u64, u64, u64) = (0, 7, 0);
+/// The oldest dms whose unpack calls run in a transaction as the drone
+/// needs them (every error of dms aborts it, a ticket used in it belongs
+/// to it): 0.7.0-alpha.9.
+pub const MIN_DMS: &str = "0.7.0-alpha.9";
 /// Tries of `end` at most (a lock it ran into, a lost answer).
 const END_TRIES: u32 = 10;
+/// The longest wait for the answer of one `end`; the whole end keeps to
+/// the deadline its caller gives.
+const END_READ: Duration = Duration::from_secs(60);
+/// The wait for the answer of `begin`.
+const BEGIN_READ: Duration = Duration::from_secs(60);
+/// Tries of a rollback at most, with growing pauses (1, 2, 4 s).
+const ROLLBACK_TRIES: u32 = 4;
+/// A lost `begin` matches an open transaction created this long before
+/// its send or after its answer (the clocks of drone and kernel differ).
+const BEGIN_SKEW: i64 = 120;
+
+/// The objects one transaction of a tenant takes by default
+/// (`tx.too_large` beyond).
+pub const TENANT_OBJECTS: usize = 100_000;
+/// The objects one part takes in a transaction, about (the part and its
+/// presentation record).
+pub const OBJECTS_PER_PART: usize = 2;
+/// The parts of an archive one transaction takes at most: two fifths of
+/// the tenant's limit, so dms's own writes and a lower limit leave room.
+/// More is a final `archive.too_large` before anything is sent.
+pub const MAX_PARTS: usize = TENANT_OBJECTS * 2 / 5 / OBJECTS_PER_PART;
+
+/// One `begin` at a time in this process, until its transaction is in the
+/// registry: a search for the transaction of a lost answer meets no begin
+/// of another thread halfway.
+static BEGINS: Mutex<()> = Mutex::new(());
 
 /// Whether the unpacker works in transactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,20 +98,22 @@ impl Mode {
 pub struct TxConfig {
     /// The deadline asked for at `begin`, in seconds.
     pub ttl: u32,
-    /// Write locks for the transaction on the archive's rooms as well (the
-    /// archive itself is always locked).
-    pub lock_rooms: bool,
     /// Where open transactions are noted (one file per id), for a start
     /// after a crash.
     pub memo: PathBuf,
-    /// The kernel refused a lock of a transaction on rooms (other than
-    /// `lock.held`): rooms are no longer locked in this run.
-    pub rooms_refused: Arc<AtomicBool>,
+    /// Where the paths dms keeps with other bytes are noted per archive,
+    /// for the next round and the next attempt.
+    pub kept: PathBuf,
+    /// `begin` and `end` sent once each, with a bounded wait: the kernel's
+    /// route of the drone (`None`: through the client, tests only).
+    pub route: Option<std::sync::Arc<FailRoute>>,
+    /// The files of an archive one transaction takes at most.
+    pub max_parts: usize,
 }
 
 impl TxConfig {
     pub fn new(work: &Path) -> TxConfig {
-        TxConfig { ttl: TTL, lock_rooms: true, memo: work.join("tx-open"), rooms_refused: Arc::default() }
+        TxConfig { ttl: TTL, memo: work.join("tx-open"), kept: work.join("tx-kept"), route: None, max_parts: MAX_PARTS }
     }
 }
 
@@ -86,12 +122,41 @@ pub fn kernel_has(version: &Value) -> bool {
     version["features"].as_array().is_some_and(|f| f.iter().any(|x| x.as_str() == Some(FEATURE)))
 }
 
-/// `major.minor.patch` of a version text (`v` and a pre-release or build
-/// suffix ignored).
-fn triple(v: &str) -> Option<(u64, u64, u64)> {
-    let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
+/// A version text as `major.minor.patch` and its pre-release identifiers
+/// (`v` and a build suffix ignored).
+fn semver(v: &str) -> Option<((u64, u64, u64), Vec<String>)> {
+    let v = v.trim().trim_start_matches('v').split('+').next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, p.split('.').map(String::from).collect()),
+        None => (v, Vec::new()),
+    };
     let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+    Some(((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)), pre))
+}
+
+/// Semantic-version order: a release after its pre-releases, numeric
+/// identifiers by number and before alphanumeric ones.
+fn version_cmp(a: &((u64, u64, u64), Vec<String>), b: &((u64, u64, u64), Vec<String>)) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    a.0.cmp(&b.0).then_with(|| match (a.1.is_empty(), b.1.is_empty()) {
+        (true, true) => Equal,
+        (true, false) => Greater,
+        (false, true) => Less,
+        (false, false) => {
+            for (x, y) in a.1.iter().zip(&b.1) {
+                let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(m), Ok(n)) => m.cmp(&n),
+                    (Ok(_), Err(_)) => Less,
+                    (Err(_), Ok(_)) => Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if o != Equal {
+                    return o;
+                }
+            }
+            a.1.len().cmp(&b.1.len())
+        }
+    })
 }
 
 /// The version of dms from `GET /v1/modules` (a list, or one under
@@ -103,9 +168,10 @@ pub fn dms_fits(modules: &Value) -> Result<String, String> {
         return Err("dms is not listed".into());
     };
     let v = dms["version"].as_str().unwrap_or("");
-    match triple(v) {
-        Some(t) if t >= MIN_DMS => Ok(v.to_string()),
-        Some(_) => Err(format!("dms {v} is older than {}.{}.{}", MIN_DMS.0, MIN_DMS.1, MIN_DMS.2)),
+    let min = semver(MIN_DMS).expect("MIN_DMS is a version");
+    match semver(v) {
+        Some(t) if version_cmp(&t, &min).is_ge() => Ok(v.to_string()),
+        Some(_) => Err(format!("dms {v} is older than {MIN_DMS}")),
         None => Err(format!("dms names no version ({v:?})")),
     }
 }
@@ -122,47 +188,162 @@ pub fn is_tx_id(s: &str) -> bool {
     (8..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
+/// One `POST`, never repeated after it may have reached the kernel: through
+/// the drone's route with a bounded wait, else through the client.
+fn post_once(client: &Client, route: Option<&FailRoute>, path: &str, body: &Value, read: Duration) -> Sent {
+    if let Some(r) = route {
+        return r.post_once(path, body, None, read);
+    }
+    match client.post(path, body, None) {
+        Ok(r) => Sent::Answer(r.body),
+        Err(Error::Infra(m)) => Sent::Unknown(m),
+        Err(e) => Sent::Refused(e),
+    }
+}
+
+/// What came of `begin`.
+#[derive(Debug)]
+pub enum Begun {
+    /// Open and in the registry: the transaction as answered.
+    Open(Value),
+    /// A stop began meanwhile: rolled back again.
+    Stopping,
+}
+
 /// Opens a transaction with deadline `ttl` seconds and the expected
 /// versions `expect`; a tenant whose limit is lower (`tx.bad_ttl`) gets its
-/// `max`. Answers the transaction.
-pub fn begin(client: &Client, ttl: u32, expect: &[(&str, u64)]) -> Result<Value, Error> {
+/// `max`. `register` notes it (false: a stop has begun). A lost answer is
+/// an infrastructure error, after the transaction it may have opened is
+/// rolled back ([`roll_back_lost`]).
+pub fn begin(client: &Client, route: Option<&FailRoute>, ttl: u32, expect: &[(&str, u64)], register: &dyn Fn(&str) -> bool) -> Result<Begun, Error> {
+    let _one = BEGINS.lock().unwrap_or_else(|e| e.into_inner());
     let mut body = json!({"ttl": ttl});
     if !expect.is_empty() {
         body["expect"] = Value::Object(expect.iter().map(|(id, v)| (id.to_string(), json!(v))).collect());
     }
-    let r = match client.post("/v1/transactions", &body, None) {
-        Err(Error::Refused { error_id, params, .. }) if error_id == "tx.bad_ttl" && params["max"].as_u64().is_some_and(|m| m >= 1 && m < u64::from(ttl)) => {
-            let max = params["max"].as_u64().unwrap_or(1);
-            eprintln!("unpack: the tenant's transactions last at most {max} s (asked {ttl} s); taking {max} s");
-            body["ttl"] = json!(max);
-            client.post("/v1/transactions", &body, None)
+    let mut asked = ttl;
+    let mut tries = 0;
+    let t = loop {
+        tries += 1;
+        let sent = SystemTime::now();
+        match post_once(client, route, "/v1/transactions", &body, BEGIN_READ) {
+            Sent::Answer(v) => break v,
+            Sent::Refused(Error::Refused { error_id, params, .. }) if error_id == "tx.bad_ttl" && tries == 1 && params["max"].as_u64().is_some_and(|m| m >= 1 && m < u64::from(ttl)) => {
+                let max = params["max"].as_u64().unwrap_or(1);
+                eprintln!("unpack: the tenant's transactions last at most {max} s (asked {ttl} s); taking {max} s");
+                asked = max as u32;
+                body["ttl"] = json!(max);
+            }
+            Sent::Refused(e) => return Err(e),
+            Sent::Unsent(m) => return Err(Error::Infra(format!("begin not sent: {m}"))),
+            Sent::Unknown(m) => {
+                let n = roll_back_lost(client, sent, SystemTime::now(), asked);
+                return Err(Error::Infra(format!("the answer of begin was lost ({}); {n}", i3cm_tickets::redact(&m))));
+            }
         }
-        r => r,
-    }?;
-    match r.body["id"].as_str() {
-        Some(id) if is_tx_id(id) => Ok(r.body),
-        _ => Err(Error::Infra(format!("POST /v1/transactions answered no transaction id ({})", r.body.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default()))),
+    };
+    let Some(id) = t["id"].as_str().filter(|id| is_tx_id(id)) else {
+        return Err(Error::Infra(format!("POST /v1/transactions answered no transaction id ({})", t.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default())));
+    };
+    if !register(id) {
+        let _ = rollback(client, id);
+        return Ok(Begun::Stopping);
+    }
+    Ok(Begun::Open(t))
+}
+
+/// Seconds since the epoch of an RFC 3339 time.
+fn epoch(v: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|t| t.timestamp())
+}
+
+fn secs(t: SystemTime) -> i64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// After a lost answer of `begin` (sent at `sent`, given up at `back`, for
+/// `ttl` seconds): the account's open transactions that no part of this
+/// drone holds, created within [`BEGIN_SKEW`] of that time with that
+/// deadline and not by module code. Exactly one is the lost one and is
+/// rolled back; more than one may be another drone's on the same account
+/// and are left to their deadlines. Answers a line for the log.
+pub fn roll_back_lost(client: &Client, sent: SystemTime, back: SystemTime, ttl: u32) -> String {
+    let list = match client.get("/v1/transactions?state=open") {
+        Ok(r) => r.body,
+        Err(e) => return format!("the open transactions not read ({}); the one it may have opened ends at its deadline", i3cm_tickets::redact(&e.to_string())),
+    };
+    let (from, to) = (secs(sent) - BEGIN_SKEW, secs(back) + BEGIN_SKEW);
+    let found: Vec<String> = list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["state"].as_str().is_none_or(|s| s == "open"))
+        .filter(|t| t["module"].as_str().is_none_or(str::is_empty))
+        .filter_map(|t| {
+            let id = t["id"].as_str().filter(|id| is_tx_id(id))?;
+            let created = epoch(&t["created"])?;
+            let lasts = epoch(&t["deadline"])? - created;
+            ((from..=to).contains(&created) && (lasts - i64::from(ttl)).abs() <= 5 && !crate::held::global().has_tx(id)).then(|| id.to_string())
+        })
+        .collect();
+    match found.as_slice() {
+        [] => "no transaction of it found open".into(),
+        [one] => match rollback(client, one) {
+            Rolled::Back => format!("transaction {one} it opened rolled back"),
+            r => format!("transaction {one} it opened not rolled back ({r:?}); it ends at its deadline"),
+        },
+        more => format!("{} open transactions match it (another drone on the same account?); left to their deadlines", more.len()),
     }
 }
 
-/// Write locks of transaction `tx` on `objects`.
-pub fn lock(client: &Client, tx: &str, objects: &[String]) -> Result<Reply, Error> {
-    client.post(&format!("/v1/transactions/{tx}/locks"), &json!({"objects": objects, "mode": "write"}), None)
+/// What a rollback came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rolled {
+    /// Rolled back, or ended without becoming valid (`rolledBack`,
+    /// `aborted`), or unknown to the kernel: nothing of it is valid, its
+    /// tickets are valid again.
+    Back,
+    /// It was committed (an end whose answer was lost went through).
+    Committed,
+    /// Its end runs (`ending`), or another state: not decided yet.
+    Ending(String),
+    /// Not answered, or refused for another reason: not known.
+    Unreached(String),
 }
 
-/// Whether the transaction is still open (`resume` changes nothing).
-pub fn still_open(client: &Client, tx: &str) -> bool {
-    client.post(&format!("/v1/transactions/{tx}/resume"), &json!({}), None).is_ok_and(|r| r.body["state"].as_str().is_none_or(|s| s == "open"))
+/// The outcome of a transaction by its state.
+fn by_state(state: Option<&str>) -> Rolled {
+    match state {
+        None | Some("rolledBack" | "aborted") => Rolled::Back,
+        Some("committed") => Rolled::Committed,
+        Some(s) => Rolled::Ending(s.to_string()),
+    }
 }
 
-/// Rolls transaction `tx` back; one that is no longer open (aborted,
-/// rolled back, committed) or unknown is fine as it is.
-pub fn rollback(client: &Client, tx: &str) -> Result<(), Error> {
+/// Rolls transaction `tx` back, once. One that is no longer open counts by
+/// the state the kernel names: only none, `rolledBack` and `aborted` are
+/// rolled back.
+pub fn rollback(client: &Client, tx: &str) -> Rolled {
     match client.post(&format!("/v1/transactions/{tx}/rollback"), &json!({}), None) {
-        Ok(_) => Ok(()),
-        Err(Error::Refused { error_id, .. }) if error_id == "tx.not_open" || error_id == "tx.not_found" => Ok(()),
-        Err(e) => Err(e),
+        Ok(r) => by_state(r.body["state"].as_str()),
+        Err(Error::Refused { error_id, .. }) if error_id == "tx.not_found" => Rolled::Back,
+        Err(Error::Refused { error_id, params, .. }) if error_id == "tx.not_open" => by_state(params["state"].as_str()),
+        Err(e) => Rolled::Unreached(i3cm_tickets::redact(&e.to_string())),
     }
+}
+
+/// [`rollback`] up to [`ROLLBACK_TRIES`] times while it is not decided,
+/// with pauses of 1, 2 and 4 s.
+pub fn settle(client: &Client, tx: &str) -> Rolled {
+    let mut r = rollback(client, tx);
+    for n in 1..ROLLBACK_TRIES {
+        if matches!(r, Rolled::Back | Rolled::Committed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 1000 << (n - 1) }));
+        r = rollback(client, tx);
+    }
+    r
 }
 
 /// The refusal that stands for a transaction that ended without the drone
@@ -170,7 +351,7 @@ pub fn rollback(client: &Client, tx: &str) -> Result<(), Error> {
 fn ended(state: &Value) -> Error {
     let s = state["state"].as_str().unwrap_or("?");
     let cause = state["cause"].as_str().unwrap_or("");
-    let inner = state["error"]["error_id"].as_str().unwrap_or("");
+    let inner = state["error"]["error_id"].as_str().or(state["error"].as_str()).unwrap_or("");
     // the deadline and the limit of objects keep their own ids
     let id = match (cause, inner) {
         ("expired", _) => "tx.expired",
@@ -186,41 +367,55 @@ fn ended(state: &Value) -> Error {
     }
 }
 
-/// Ends transaction `tx`: its parts become valid. A lock the end ran into
-/// (`order.retry`, the transaction stays open) and a lost answer are
-/// settled by reading the transaction: `committed` is done, `open` repeats
-/// the end, `ending` waits; any other state is the refusal of [`ended`].
-/// A refusal of the end itself aborted the transaction and is answered.
-pub fn end(client: &Client, tx: &str, deadline: Instant) -> Result<Value, Error> {
+/// Ends transaction `tx`: its parts become valid. Each `end` is sent once
+/// and waits at most [`END_READ`] (and never past `deadline`). A lock the
+/// end ran into (`order.retry`, the transaction stays open) is sent again;
+/// a lost answer is settled by reading the transaction: `committed` is
+/// done, `open` and `ending` go on, `rolledBack` and `aborted` are the
+/// refusal of [`ended`]. A refusal of the end itself is answered as it
+/// is. Any `Err` leaves the outcome to the caller's [`settle`]: only that
+/// says whether the transaction is rolled back, committed or undecided.
+pub fn end(client: &Client, route: Option<&FailRoute>, tx: &str, deadline: Instant) -> Result<Value, Error> {
     let path = format!("/v1/transactions/{tx}/end");
     let pause = |n: u32| std::thread::sleep(Duration::from_millis(if cfg!(test) { 2 } else { 1000 } * u64::from(n.min(5))).min(deadline.saturating_duration_since(Instant::now())));
-    let mut last = Error::Infra("the end was not sent".into());
+    let mut last = String::from("the end was not sent");
     for n in 1..=END_TRIES {
-        match client.post(&path, &json!({}), None) {
-            Ok(r) => return Ok(r.body),
-            // a repeat after a lost answer meets the ended transaction
-            Err(e) if matches!(e, Error::Infra(_)) || e.error_id() == "tx.not_open" => {
-                last = e;
-                match client.get(&format!("/v1/transactions/{tx}")) {
-                    Ok(st) => match st.body["state"].as_str() {
-                        Some("committed") => return Ok(st.body),
-                        Some("open" | "ending") => {
-                            eprintln!("unpack: transaction {tx}: end not through yet ({}); again", i3cm_tickets::redact(&last.to_string()));
-                        }
-                        _ => return Err(ended(&st.body)),
-                    },
-                    Err(Error::Infra(_)) => {}
-                    Err(e) => return Err(e),
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                pause(n);
-            }
-            Err(e) => return Err(e),
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
         }
+        let lost = match post_once(client, route, &path, &json!({}), left.min(END_READ).max(Duration::from_secs(1))) {
+            Sent::Answer(v) => return Ok(v),
+            // the core did not take it (busy, a lock it ran into): again
+            Sent::Refused(Error::Infra(m)) | Sent::Unsent(m) => {
+                last = m;
+                false
+            }
+            // a repeat after a lost answer meets the ended transaction
+            Sent::Refused(e) if e.error_id() == "tx.not_open" => {
+                last = e.to_string();
+                true
+            }
+            Sent::Refused(e) => return Err(e),
+            Sent::Unknown(m) => {
+                last = m;
+                true
+            }
+        };
+        if lost {
+            match client.get(&format!("/v1/transactions/{tx}")) {
+                Ok(st) => match st.body["state"].as_str() {
+                    Some("committed") => return Ok(st.body),
+                    Some("open" | "ending") => eprintln!("unpack: transaction {tx}: end not through yet ({}); again", i3cm_tickets::redact(&last)),
+                    _ => return Err(ended(&st.body)),
+                },
+                Err(Error::Infra(m)) => last = format!("{last}; the state not read: {m}"),
+                Err(e) => return Err(e),
+            }
+        }
+        pause(n);
     }
-    Err(Error::Infra(format!("the end of transaction {tx} did not come through ({})", i3cm_tickets::redact(&last.to_string()))))
+    Err(Error::Infra(format!("the end of transaction {tx} did not come through ({})", i3cm_tickets::redact(&last))))
 }
 
 /// The state of a transaction that went away under the drone, for a log.
@@ -249,8 +444,8 @@ pub fn forget(dir: &Path, tx: &str) {
 }
 
 /// Rolls back the transactions an earlier run of this drone left open (a
-/// crash, a kill): those noted in `dir`. Answers how many were rolled back
-/// or found ended; one the kernel did not answer stays noted.
+/// crash, a kill, an outcome not known): those noted in `dir`. Answers
+/// how many were rolled back or found ended; one not decided stays noted.
 pub fn roll_back_left(client: &Client, dir: &Path) -> usize {
     let mut n = 0;
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -259,26 +454,71 @@ pub fn roll_back_left(client: &Client, dir: &Path) -> usize {
             continue;
         }
         let archive = std::fs::read_to_string(f.path()).unwrap_or_default();
+        let archive = archive.trim().chars().take(64).collect::<String>();
         match rollback(client, &name) {
-            Ok(()) => {
+            Rolled::Back => {
                 n += 1;
                 forget(dir, &name);
-                eprintln!("unpack: transaction {name} of an earlier run (archive {}) rolled back", archive.trim().chars().take(64).collect::<String>());
+                eprintln!("unpack: transaction {name} of an earlier run (archive {archive}) rolled back");
             }
-            Err(e) => eprintln!("unpack: transaction {name} of an earlier run not rolled back: {}; its deadline ends it", i3cm_tickets::redact(&e.to_string())),
+            Rolled::Committed => {
+                n += 1;
+                forget(dir, &name);
+                eprintln!("unpack: transaction {name} of an earlier run (archive {archive}) was committed");
+            }
+            Rolled::Ending(s) => eprintln!("unpack: transaction {name} of an earlier run (archive {archive}) is {s}; noted for the next start"),
+            Rolled::Unreached(e) => eprintln!("unpack: transaction {name} of an earlier run not rolled back: {e}; noted for the next start, else its deadline ends it"),
         }
     }
     n
 }
 
+/// The file of the paths dms keeps with other bytes for `archive`.
+fn kept_file(dir: &Path, archive: &str) -> PathBuf {
+    dir.join(i3cm_core_client::idempotency_key(&["tx-kept", archive]))
+}
+
+/// The paths (with the ids of the parts) dms keeps with other bytes for
+/// `archive` at content `hash`, as learnt by earlier rounds and attempts.
+pub fn load_kept(dir: &Path, archive: &str, hash: &str) -> BTreeMap<String, String> {
+    let Ok(t) = std::fs::read_to_string(kept_file(dir, archive)) else { return BTreeMap::new() };
+    let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+    if v["archive"].as_str() != Some(archive) || v["hash"].as_str() != Some(hash) {
+        return BTreeMap::new();
+    }
+    v["kept"].as_object().map(|o| o.iter().filter_map(|(p, id)| Some((p.clone(), id.as_str()?.to_string()))).collect()).unwrap_or_default()
+}
+
+/// Notes the paths dms keeps with other bytes for `archive` at `hash`.
+pub fn save_kept(dir: &Path, archive: &str, hash: &str, kept: &BTreeMap<String, String>) {
+    let v = json!({"archive": archive, "hash": hash, "kept": kept});
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(kept_file(dir, archive), v.to_string())) {
+        eprintln!("unpack: WARNING: the paths dms keeps for {archive} not noted in {}: {e}", dir.display());
+    }
+}
+
+/// The archive is through (or its content changed): its note goes.
+pub fn drop_kept(dir: &Path, archive: &str) {
+    let _ = std::fs::remove_file(kept_file(dir, archive));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::FailToken;
 
     fn client(m: &i3cm_core_client::mock::Mock) -> Client {
         let mut c = Client::new(&m.base(), "tok");
         c.backoff = Duration::ZERO;
         c
+    }
+
+    fn route(m: &i3cm_core_client::mock::Mock) -> FailRoute {
+        FailRoute { base: m.base(), token: FailToken::Fixed("tok".into()), idempotent: false }
+    }
+
+    fn at(t: SystemTime) -> String {
+        chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()
     }
 
     #[test]
@@ -287,9 +527,13 @@ mod tests {
         assert!(kernel_has(&json!({"features": ["failures", "module-transactions"]})));
         assert!(!kernel_has(&json!({"features": ["failures"]})));
         assert!(!kernel_has(&json!({"version": "0.13.0-alpha.1"})));
-        assert_eq!(dms_fits(&json!([{"name": "dms", "version": "0.7.0-alpha.8"}])), Ok("0.7.0-alpha.8".into()));
+        for ok in ["0.7.0-alpha.9", "0.7.0-alpha.10", "0.7.0-beta.1", "0.7.0", "v0.7.1", "0.8.1+build.3"] {
+            assert_eq!(dms_fits(&json!([{"name": "dms", "version": ok}])), Ok(ok.into()), "{ok}");
+        }
+        for old in ["0.7.0-alpha.8", "0.7.0-alpha", "0.6.9", "0.6.99"] {
+            assert!(dms_fits(&json!([{"name": "dms", "version": old}])).unwrap_err().contains("older"), "{old}");
+        }
         assert_eq!(dms_fits(&json!({"modules": [{"name": "base"}, {"name": "dms", "version": "0.8.1"}]})), Ok("0.8.1".into()));
-        assert!(dms_fits(&json!([{"name": "dms", "version": "0.6.9"}])).unwrap_err().contains("older"));
         assert!(dms_fits(&json!([{"name": "mail", "version": "0.16.0"}])).is_err());
         assert!(dms_fits(&json!([{"name": "dms", "version": null}])).is_err());
         assert_eq!(op_in("dms:addParts", "0f1e"), "dms:addParts?transaction=0f1e");
@@ -298,69 +542,161 @@ mod tests {
     }
 
     #[test]
-    fn begin_takes_the_tenants_deadline_when_lower() {
+    fn begin_takes_the_tenants_deadline_when_lower_and_registers() {
         let m = crate::job::test_mock();
         let c = client(&m);
         m.queue("POST /v1/transactions", 400, r#"{"error_id": "tx.bad_ttl", "params": {"min": 1, "max": 900}}"#);
         m.queue("POST /v1/transactions", 200, r#"{"id": "aaaa-bbbb-cccc", "state": "open"}"#);
-        let t = begin(&c, 3600, &[("arc", 7)]).unwrap();
-        assert_eq!(t["id"], "aaaa-bbbb-cccc");
+        let r = route(&m);
+        let noted = std::cell::RefCell::new(Vec::new());
+        let t = begin(&c, Some(&r), 3600, &[("arc", 7)], &|id| {
+            noted.borrow_mut().push(id.to_string());
+            true
+        })
+        .unwrap();
+        assert!(matches!(t, Begun::Open(ref t) if t["id"] == "aaaa-bbbb-cccc"));
+        assert_eq!(*noted.borrow(), ["aaaa-bbbb-cccc"]);
         let b: Vec<Value> = m.bodies("POST /v1/transactions").iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
         assert_eq!(b, [json!({"ttl": 3600, "expect": {"arc": 7}}), json!({"ttl": 900, "expect": {"arc": 7}})]);
+        assert!(m.log().iter().filter(|l| l.starts_with("POST /v1/transactions ")).all(|l| l.contains(" idem= ")), "begin carries no key: {:?}", m.log());
         // an answer without an id is no transaction
         m.answer("POST /v1/transactions", 200, r#"{"state": "open"}"#, false);
-        assert!(matches!(begin(&c, 60, &[]), Err(Error::Infra(_))));
+        assert!(matches!(begin(&c, Some(&r), 60, &[], &|_| true), Err(Error::Infra(_))));
+        // a stop meanwhile: rolled back at once
+        let m = crate::job::test_mock();
+        m.answer("POST /v1/transactions", 200, r#"{"id": "eeee-0001", "state": "open"}"#, false);
+        m.answer("POST /v1/transactions/eeee-0001/rollback", 200, r#"{"state": "rolledBack"}"#, false);
+        assert!(matches!(begin(&client(&m), Some(&route(&m)), 60, &[], &|_| false), Ok(Begun::Stopping)));
+        assert!(m.log().iter().any(|l| l.starts_with("POST /v1/transactions/eeee-0001/rollback")));
+    }
+
+    #[test]
+    fn a_lost_begin_rolls_back_the_one_transaction_it_opened() {
+        let now = SystemTime::now();
+        let open = |id: &str, created: SystemTime, ttl: u64| json!({"id": id, "state": "open", "owner": "acc", "created": at(created), "deadline": at(created + Duration::from_secs(ttl))});
+        let m = crate::job::test_mock();
+        m.answer("POST /v1/transactions", 502, "bad gateway", false);
+        m.answer(
+            "GET /v1/transactions",
+            200,
+            &json!({"items": [
+                open("ffff-0001", now, 3600),
+                // older, another deadline, by module code, held by this drone: not it
+                open("ffff-0002", now - Duration::from_secs(3000), 3600),
+                open("ffff-0003", now, 600),
+                {"id": "ffff-0004", "state": "open", "module": "dms", "created": at(now), "deadline": at(now + Duration::from_secs(3600))},
+                open("ffff-0005", now, 3600),
+            ]})
+            .to_string(),
+            false,
+        );
+        m.answer("POST /v1/transactions/ffff-0001/rollback", 200, r#"{"state": "rolledBack"}"#, false);
+        let c = client(&m);
+        assert!(crate::held::global().add_tx(&c, "ffff-0005"));
+        let e = begin(&c, Some(&route(&m)), 3600, &[("arc", 7)], &|_| true).unwrap_err();
+        crate::held::global().tx_ended("ffff-0005");
+        assert!(matches!(e, Error::Infra(ref s) if s.contains("ffff-0001 it opened rolled back")), "{e:?}");
+        assert_eq!(m.bodies("POST /v1/transactions").len(), 1, "begin is sent once");
+        let log = m.log();
+        assert_eq!(log.iter().filter(|l| l.contains("/rollback")).count(), 1, "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("GET /v1/transactions?state=open")), "{log:?}");
+        // two that match: another drone on the account, none rolled back
+        let m = crate::job::test_mock();
+        m.answer("GET /v1/transactions", 200, &json!({"items": [open("ffff-0011", now, 900), open("ffff-0012", now, 900)]}).to_string(), false);
+        assert!(roll_back_lost(&client(&m), now, now, 900).contains("2 open transactions match"));
+        assert!(!m.log().iter().any(|l| l.contains("/rollback")));
     }
 
     #[test]
     fn end_settles_a_retry_and_a_lost_answer_by_the_state() {
         let m = crate::job::test_mock();
         let c = client(&m);
+        let r = route(&m);
         let far = Instant::now() + Duration::from_secs(60);
         // committed at once
         m.queue("POST /v1/transactions/t1/end", 200, r#"{"txn": 9}"#);
-        assert_eq!(end(&c, "t1", far).unwrap()["txn"], 9);
-        // a lock the end ran into: open again, repeated, then committed
-        m.answer("POST /v1/transactions/t2/end", 409, r#"{"error_id": "order.retry"}"#, false);
-        m.queue("GET /v1/transactions/t2", 200, r#"{"state": "open"}"#);
-        m.queue("GET /v1/transactions/t2", 200, r#"{"state": "committed", "txn": 10}"#);
-        assert_eq!(end(&c, "t2", far).unwrap()["state"], "committed");
-        // a repeat after a lost answer meets the committed transaction
-        m.answer("POST /v1/transactions/t3/end", 409, r#"{"error_id": "tx.not_open", "params": {"state": "committed"}}"#, false);
+        assert_eq!(end(&c, Some(&r), "t1", far).unwrap()["txn"], 9);
+        // a lock the end ran into: the core did not take it, again
+        m.queue("POST /v1/transactions/t2/end", 409, r#"{"error_id": "order.retry"}"#);
+        m.queue("POST /v1/transactions/t2/end", 200, r#"{"txn": 10}"#);
+        assert_eq!(end(&c, Some(&r), "t2", far).unwrap()["txn"], 10);
+        assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/transactions/t2")));
+        // a lost answer: the state says committed
+        m.queue("POST /v1/transactions/t3/end", 502, "bad gateway");
         m.answer("GET /v1/transactions/t3", 200, r#"{"state": "committed"}"#, false);
-        assert!(end(&c, "t3", far).is_ok());
+        assert!(end(&c, Some(&r), "t3", far).is_ok());
+        assert_eq!(m.bodies("POST /v1/transactions/t3/end").len(), 1);
         // aborted meanwhile at its deadline
         m.answer("POST /v1/transactions/t4/end", 409, r#"{"error_id": "tx.not_open"}"#, false);
         m.answer("GET /v1/transactions/t4", 200, r#"{"state": "aborted", "cause": "expired"}"#, false);
-        assert_eq!(end(&c, "t4", far).unwrap_err().error_id(), "tx.expired");
+        assert_eq!(end(&c, Some(&r), "t4", far).unwrap_err().error_id(), "tx.expired");
         // a refusal of the end (a hook) is answered as it is
         m.answer("POST /v1/transactions/t5/end", 409, r#"{"error_id": "dms.archive_earlier_parts"}"#, false);
-        assert_eq!(end(&c, "t5", far).unwrap_err().error_id(), "dms.archive_earlier_parts");
+        assert_eq!(end(&c, Some(&r), "t5", far).unwrap_err().error_id(), "dms.archive_earlier_parts");
         assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/transactions/t5")));
+        // lost every time, the transaction still open: it gives up after END_TRIES
+        m.answer("POST /v1/transactions/t6/end", 502, "bad gateway", false);
+        m.answer("GET /v1/transactions/t6", 200, r#"{"state": "ending"}"#, false);
+        assert!(matches!(end(&c, Some(&r), "t6", far), Err(Error::Infra(ref s)) if s.contains("did not come through")));
+        assert_eq!(m.bodies("POST /v1/transactions/t6/end").len(), END_TRIES as usize);
+        // one end that hangs is cut at the deadline
+        m.before("POST /v1/transactions/t7/end", || std::thread::sleep(Duration::from_secs(4)));
+        m.answer("POST /v1/transactions/t7/end", 200, r#"{"txn": 11}"#, false);
+        m.answer("GET /v1/transactions/t7", 200, r#"{"state": "open"}"#, false);
+        let t = Instant::now();
+        assert!(end(&c, Some(&r), "t7", Instant::now() + Duration::from_millis(1500)).is_err());
+        assert!(t.elapsed() < Duration::from_millis(3500), "{:?}", t.elapsed());
     }
 
     #[test]
-    fn rollback_takes_an_ended_transaction_as_it_is_and_a_start_rolls_back_what_a_crash_left() {
+    fn rollback_counts_by_the_state_and_a_start_rolls_back_what_a_crash_left() {
         let m = crate::job::test_mock();
         let c = client(&m);
         m.answer("POST /v1/transactions/aaaa1111/rollback", 200, r#"{"state": "rolledBack"}"#, false);
         m.answer("POST /v1/transactions/bbbb2222/rollback", 409, r#"{"error_id": "tx.not_open", "params": {"state": "aborted"}}"#, false);
         m.answer("POST /v1/transactions/cccc3333/rollback", 404, r#"{"error_id": "tx.not_found"}"#, false);
         m.answer("POST /v1/transactions/dddd4444/rollback", 503, r#"{"error_id": "server.busy"}"#, false);
-        assert!(rollback(&c, "aaaa1111").is_ok() && rollback(&c, "bbbb2222").is_ok() && rollback(&c, "cccc3333").is_ok());
-        assert!(rollback(&c, "dddd4444").is_err());
+        m.answer("POST /v1/transactions/eeee5555/rollback", 409, r#"{"error_id": "tx.not_open", "params": {"state": "committed"}}"#, false);
+        m.answer("POST /v1/transactions/ffff6666/rollback", 409, r#"{"error_id": "tx.not_open", "params": {"state": "ending"}}"#, false);
+        m.answer("POST /v1/transactions/abab7777/rollback", 409, r#"{"error_id": "tx.not_open"}"#, false);
+        for t in ["aaaa1111", "bbbb2222", "cccc3333", "abab7777"] {
+            assert_eq!(rollback(&c, t), Rolled::Back, "{t}");
+        }
+        assert!(matches!(rollback(&c, "dddd4444"), Rolled::Unreached(_)));
+        assert_eq!(rollback(&c, "eeee5555"), Rolled::Committed);
+        assert_eq!(rollback(&c, "ffff6666"), Rolled::Ending("ending".into()));
+        // settle tries again while it is undecided
+        m.queue("POST /v1/transactions/cdcd8888/rollback", 409, r#"{"error_id": "tx.not_open", "params": {"state": "ending"}}"#);
+        m.queue("POST /v1/transactions/cdcd8888/rollback", 503, r#"{"error_id": "server.busy"}"#);
+        m.answer("POST /v1/transactions/cdcd8888/rollback", 409, r#"{"error_id": "tx.not_open", "params": {"state": "committed"}}"#, false);
+        assert_eq!(settle(&c, "cdcd8888"), Rolled::Committed);
+        assert!(matches!(settle(&c, "dddd4444"), Rolled::Unreached(_)));
         let dir = std::env::temp_dir().join(format!("i3cm-tx-memo-{}-{}", std::process::id(), m.base().rsplit(':').next().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
-        for t in ["aaaa1111", "bbbb2222", "cccc3333", "dddd4444"] {
+        for t in ["aaaa1111", "bbbb2222", "cccc3333", "dddd4444", "eeee5555", "ffff6666"] {
             remember(&dir, t, "arc");
         }
         remember(&dir, "../x", "arc");
         std::fs::write(dir.join("README"), "not a transaction").unwrap();
-        assert_eq!(roll_back_left(&c, &dir), 3);
+        assert_eq!(roll_back_left(&c, &dir), 4);
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().to_string()).collect();
         left.sort();
-        assert_eq!(left, ["README", "dddd4444"], "the one not answered stays noted");
-        forget(&dir, "dddd4444");
+        assert_eq!(left, ["README", "dddd4444", "ffff6666"], "the undecided ones stay noted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_paths_dms_keeps_are_noted_per_archive_and_content() {
+        let dir = std::env::temp_dir().join(format!("i3cm-tx-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_kept(&dir, "arc", "sha256:aa").is_empty());
+        let kept: BTreeMap<String, String> = [("a.txt".to_string(), "p1".to_string())].into();
+        save_kept(&dir, "arc", "sha256:aa", &kept);
+        assert_eq!(load_kept(&dir, "arc", "sha256:aa"), kept);
+        assert!(load_kept(&dir, "arc", "sha256:bb").is_empty(), "other content");
+        assert!(load_kept(&dir, "arc2", "sha256:aa").is_empty(), "another archive");
+        drop_kept(&dir, "arc");
+        assert!(load_kept(&dir, "arc", "sha256:aa").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -153,9 +153,8 @@ reported for its mails (no connection or a refused login only takes the begun at
 | `--unpack-cpu-minutes N` | setting `unpackCpuMinutes`, else 60 | `part` only: CPU time of the reading child, 1 to 10080 |
 | `--unpack-max-entry-gib N` | setting `unpackMaxEntryGiB`, else 8 | `part` only: one file at most, 1 to 16 (the account's staging space in the core is 8 GiB) |
 | `--unpack-group-mib N` | setting `unpackGroupMiB`, else 2048 | `part` only: bytes uploaded per group of parts at most, 1 to 8192 (a larger file goes alone) |
-| `--unpack-transaction off\|on\|auto` | setting `unpackTransaction`, else `off` | `part` only: each archive in one explicit transaction of the kernel (kernel 0.13.0-alpha.2, feature `module-transactions`): nothing of an attempt becomes valid before its end, a failed attempt is rolled back. `on` with a kernel without the feature ends the drone with exit code 3; `auto` takes it when the kernel lists the feature and dms is 0.7.0 or later. See [drone-modes.md](../developer/drone-modes.md#in-one-transaction) |
+| `--unpack-transaction off\|on\|auto` | setting `unpackTransaction`, else `off` | `part` only: each archive in one explicit transaction of the kernel (kernel 0.13.0-alpha.2, feature `module-transactions`): nothing of an attempt becomes valid before its end, a failed attempt is rolled back. `on` with a kernel without the feature ends the drone with exit code 3; `auto` takes it when the kernel lists the feature and dms is 0.7.0-alpha.9 or later. See [drone-modes.md](../developer/drone-modes.md#in-one-transaction) |
 | `--unpack-tx-minutes N` | setting `unpackTxMinutes`, else 60 | the deadline asked for a transaction, 1 to 1440; a tenant whose limit is lower (by default 1 hour) gets its limit |
-| `--unpack-tx-room-locks on\|off` | setting `unpackTxRoomLocks` (`true`/`false`), else on | also lock the archive's rooms for the transaction (name, description, delete); the archive itself is always locked |
 
 With `--unpack-contract part` a package over one of these limits fails as a whole ("too large
 for this unpacker", a final failure in the kernel's failure list); nothing of it is stored. Raise
@@ -166,13 +165,18 @@ unpack` on the command line give the contract and the limits as flags too. Upgra
 first, pause the unpacker (`paused`) while `dms:upgradeStock` runs, then switch the contract.
 
 With a transaction the tenant's limits of transactions apply as well: the deadline (at most 1
-hour by default) and the objects written per transaction (100,000 by default). An archive beyond
-them fails without `final` and, after the last attempt, is in the kernel's failure list: raise
-the tenant's limit (columns of `tenant` in the kernel's database; the kernel offers no API for
-them yet) and retry it there. Download and reading do not count against the deadline: they run
-before the transaction is opened. Open transactions an unpacker leaves after a crash are noted in
-`<out>/work/tx-open/`; the next start rolls them back. Keep that directory on the drone's data
-volume.
+hour by default) and the objects written per transaction (100,000 by default). An archive past
+the deadline fails without `final` (`unpack.timeout`); one with more objects fails at once with a
+final `archive.too_large`, and so does one with more than 20,000 files, before anything is
+stored. Such an archive is in the kernel's failure list: raise the tenant's limit (columns of
+`tenant` in the kernel's database; the kernel offers no API for them yet) or unpack it with
+`--unpack-transaction off`, and retry it there. Download and reading do not count against the
+deadline: they run before the transaction is opened. Open transactions an unpacker leaves after
+a crash, or whose outcome it could not learn, are noted in `<out>/work/tx-open/`; the next start
+rolls them back. Paths dms keeps with other bytes are noted per archive in `<out>/work/tx-kept/`.
+Keep both directories on the drone's data volume. Run at most one drone that unpacks in
+transactions per drone account: a lost answer of a transaction's begin is matched among the
+account's open transactions by time.
 
 ### Environment
 

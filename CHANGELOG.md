@@ -11,21 +11,30 @@ All notable changes to this project are documented here. The format follows
 - **Unpacker: each archive in one transaction** (`--unpack-transaction off|on|auto`, setting
   `unpackTransaction`, default `off`; contract `part` only; kernel 0.13.0-alpha.2 or later with
   the feature `module-transactions`). After the pre-check the drone opens an explicit transaction
-  of the kernel (`POST /v1/transactions`, the archive's version expected, deadline
-  `--unpack-tx-minutes` 60 or the tenant's lower limit), write-locks the archive and its rooms
-  for it (`--unpack-tx-room-locks`), sends `dms:addParts` and `dms:finishUnpack` inside it
-  (`?transaction=<id>`, keys holding its id) and ends it: the parts become valid at once. Every
-  other way out rolls the transaction back and releases the tickets it held before the kernel's
-  `fail` goes out, so a failed attempt leaves nothing stored. A lock at the start held by someone
-  else rolls back without counting (the archive rests until that lock expires);
-  `dms.duplicate_part` on a query starts a new transaction without the paths named (at most
-  three); `tx.expired` and `tx.too_large` (the tenant's limits) and a refused end are failures
-  without `final` (`unpack.timeout`, `archive.too_large`, the refusal's id); `tx.unsupported`
-  stops the drone. `on` without the kernel's feature ends the drone with exit code 3; `auto`
-  takes transactions when the kernel lists it and dms is 0.7.0 or later. Open transactions are
-  noted in `<out>/work/tx-open/`, and a start rolls back what a crash left there. Without the
-  switch the unpacker works as before (each call an order of its own, the whole package checked
-  first); the `record` contract is unchanged.
+  of the kernel (`POST /v1/transactions`, sent once, the archive's version expected, deadline
+  `--unpack-tx-minutes` 60 or the tenant's lower limit), sends `dms:addParts` and
+  `dms:finishUnpack` inside it (`?transaction=<id>`, keys holding its id, the lock by filter with
+  every call; the transaction takes no locks of its own) and ends it (each `end` sent once with a
+  bounded wait, 2 minutes in all): the parts become valid at once. Every other way out rolls the
+  transaction back first, and only a rollback the kernel confirms (`rolledBack`, `aborted`) leads
+  to the kernel's `fail`, so a failed attempt leaves nothing stored; a rollback that finds the
+  transaction committed is a success, and an outcome that stays unknown (an end still `ending`,
+  no answer) reports nothing: the archive rests, the note stays for the next start. Tickets a
+  rollback made valid again are used in the next round, not uploaded again; a call with tickets
+  whose answer was lost is asked again as a query, never with the same tickets.
+  `dms.duplicate_part` on a query starts a new transaction without the paths named, and a refused
+  table of contents one without `md` (at most five per attempt); the kept paths are noted in
+  `<out>/work/tx-kept/` for the next attempt. Someone else's `lock.held` rolls back without
+  counting; `lock.held` naming the drone's own account stops the drone. `tx.too_large`, and an
+  archive with more than 20,000 files before anything is sent, are final `archive.too_large`;
+  `tx.expired` and a refused end are failures without `final` (`unpack.timeout`, the refusal's
+  id); `tx.unsupported` stops the drone. A lost answer of the begin rolls back the one open
+  transaction of the account that matches it by time and deadline. A begin refused in a later
+  round is not counted. `on` without the kernel's feature ends the drone with exit code 3; `auto`
+  takes transactions when the kernel lists it and dms is 0.7.0-alpha.9 or later. Open
+  transactions are noted in `<out>/work/tx-open/`, and a start rolls back what a crash left
+  there. Without the switch the unpacker works as before (each call an order of its own, the
+  whole package checked first); the `record` contract is unchanged.
 
 - **Unpacker for dms 0.7.0: contract `part`** (`--unpack-contract part`, setting
   `unpackContract`; kernel 0.13.0 or later, checked at start). The work list is the named filter
@@ -95,8 +104,9 @@ All notable changes to this project are documented here. The format follows
   counts the attempts; `--attempts-attr` and `--max-attempts` are ignored with a warning.
   Every `fail` carries an `Idempotency-Key` (object, lock, processing type); after a lost answer
   it goes once more with the same key, but only on a kernel that lists the feature `failures`
-  (0.13.0-alpha.2, which honours the key: a repeat is the same attempt); on 0.13.0-alpha.1 it is
-  still sent once.
+  (0.13.0-alpha.2, which honours the key: a repeat is the same attempt) or `fail-idempotency`;
+  on 0.13.0-alpha.1 it is still sent once. That repeat comes on top of at most three sends that
+  provably did not arrive; `idempotency.in_progress` on it is an unknown outcome, not a refusal.
   `final` follows the drone's own classification for worker and executor failures and
   `params.final: true` for refusals; `--retry-ids` keeps an attempt open. `failure.open`,
   `failure.not_attached` and any other refusal let the object rest, `failure.bad_message` and
@@ -192,7 +202,8 @@ All notable changes to this project are documented here. The format follows
   stop during work cost one attempt, so `failCut restart` reached the failure list after fewer
   restarts than counted, with the kernel's wait before the next round. A lock released before it
   expires is not counted. Open transactions of the unpacker are rolled back by the stop within
-  the same 5 s, beside the releases (the log line counts them).
+  the same 5 s, beside the releases (the log line counts them, and apart from them those found
+  committed or still ending).
   - While stopping, workers may go on for up to 5 s on released locks, but they take no lock (a
     grant that still arrives is released), begin no new effect (no SMTP dialogue starts) and
     report nothing: no module operation and no kernel `fail` goes out, so a child killed by the

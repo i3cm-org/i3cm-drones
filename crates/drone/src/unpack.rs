@@ -294,8 +294,9 @@ pub(crate) fn not_run(e: &Error) -> bool {
 /// An op under the record's lock; `version.changed`, `order.retry` and
 /// `tenant.busy`
 /// (siblings of a nested archive write the outermost one too) are repeated
-/// under the same lock, a few times.
-fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool) -> Result<Reply, Error> {
+/// under the same lock, a few times; a lost answer up to `lost_repeats`
+/// times with the same key.
+fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool, lost_repeats: u64) -> Result<Reply, Error> {
     let (m, op) = split_op(op_name);
     let (mut n, mut lost) = (0u64, 0u64);
     let mut k = key.to_string();
@@ -316,7 +317,7 @@ fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str
                 std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 5000 } * n));
             }
             // A lost answer: the same key, so a done op is not done twice.
-            Err(Error::Infra(_)) if lost < 3 => {
+            Err(Error::Infra(_)) if lost < lost_repeats => {
                 lost += 1;
                 std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 2000 } * lost));
             }
@@ -354,10 +355,21 @@ const MORE_CALLS: u64 = 400;
 /// (those release on their own way). The parts deleted on the way, and kept
 /// (`partsKept`), are logged.
 pub(crate) fn op_more(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool, record: &str) -> Result<Reply, Error> {
+    op_more_with(client, op_name, body, key, lock, release, record, LOST_REPEATS)
+}
+
+/// A lost answer of an op is sent again this often with the same key.
+const LOST_REPEATS: u64 = 3;
+
+/// As [`op_more`], with a lost answer sent again `lost_repeats` times (0:
+/// never, for a call with tickets inside a transaction, which a ticket
+/// belongs to after its first use).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn op_more_with(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool, record: &str, lost_repeats: u64) -> Result<Reply, Error> {
     let (mut deleted, mut calls) = (0u64, 0u64);
     loop {
         let k = if calls == 0 { key.to_string() } else { format!("{key}-more{calls}") };
-        let res = op_locked(client, op_name, body, &k, lock, false);
+        let res = op_locked(client, op_name, body, &k, lock, false, lost_repeats);
         let more = matches!(&res, Ok(r) if r.body["partsMore"].as_bool() == Some(true));
         if let Ok(r) = &res {
             deleted += r.body["partsDeleted"].as_u64().unwrap_or(0);

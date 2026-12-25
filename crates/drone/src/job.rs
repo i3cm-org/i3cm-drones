@@ -1048,14 +1048,16 @@ pub struct FailRoute {
 }
 
 /// The kernel's feature that comes with `fail` honouring `Idempotency-Key`
-/// (0.13.0-alpha.2, K-72 and K-73 together; the kernel names no feature of
-/// its own for the key).
+/// (0.13.0-alpha.2, K-72 and K-73 together; confirmed by the kernel as the
+/// sign of K-73 until its own feature comes with K-136).
 pub const IDEMPOTENT_FAIL_FEATURE: &str = "failures";
+/// The kernel's own feature for it, from K-136 (0.13.0-alpha.5) on.
+pub const IDEMPOTENT_FAIL_FEATURE_K136: &str = "fail-idempotency";
 
 /// Whether the kernel's `fail` honours `Idempotency-Key`: its
 /// `GET /v1/version` lists [`IDEMPOTENT_FAIL_FEATURE`].
 pub fn kernel_fail_idempotent(answer: &Value) -> bool {
-    answer["features"].as_array().is_some_and(|f| f.iter().any(|x| x.as_str() == Some(IDEMPOTENT_FAIL_FEATURE)))
+    answer["features"].as_array().is_some_and(|f| f.iter().any(|x| [IDEMPOTENT_FAIL_FEATURE, IDEMPOTENT_FAIL_FEATURE_K136].contains(&x.as_str().unwrap_or(""))))
 }
 
 #[derive(Clone)]
@@ -1076,21 +1078,27 @@ impl std::fmt::Debug for FailToken {
     }
 }
 
-/// What came of one send of `fail`.
+/// What came of one send of `fail` (or of another request sent once
+/// through the route, such as the begin and the end of a transaction).
 #[derive(Debug)]
-enum Sent {
+pub(crate) enum Sent {
     Answer(Value),
     /// A refusal or a busy answer of the core: nothing was counted.
     Refused(Error),
     /// Not sent at all (name resolution, connection refused).
     Unsent(String),
     /// Sent, the outcome unknown (time-out, broken connection, 5xx, a
-    /// proxy's 502/504): the attempt may have been counted.
+    /// proxy's 502/504, `idempotency.in_progress`): the attempt may have
+    /// been counted.
     Unknown(String),
 }
 
+/// The read timeout of a `fail`.
+const FAIL_READ: Duration = Duration::from_secs(120);
+
 impl FailRoute {
-    fn send(&self, path: &str, body: &Value, key: &str) -> Sent {
+    /// One `POST` to the kernel, never repeated: what came of it.
+    pub(crate) fn post_once(&self, path: &str, body: &Value, key: Option<&str>, read: Duration) -> Sent {
         let token = match &self.token {
             FailToken::Fixed(t) => t.clone(),
             FailToken::File(p) => match std::fs::read_to_string(p) {
@@ -1098,9 +1106,13 @@ impl FailRoute {
                 Err(e) => return Sent::Unsent(format!("token file: {e}")),
             },
         };
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(120)).redirects(0).build();
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(read).redirects(0).build();
         let url = format!("{}{path}", self.base.trim_end_matches('/'));
-        match agent.post(&url).set("Authorization", &format!("Bearer {token}")).set("Idempotency-Key", key).send_json(body.clone()) {
+        let mut req = agent.post(&url).set("Authorization", &format!("Bearer {token}"));
+        if let Some(k) = key {
+            req = req.set("Idempotency-Key", k);
+        }
+        match req.send_json(body.clone()) {
             Ok(r) if (300..400).contains(&r.status()) => Sent::Unknown(format!("HTTP {} redirect not followed", r.status())),
             Ok(r) => match r.into_string() {
                 Ok(t) => Sent::Answer(serde_json::from_str(&t).unwrap_or(Value::Null)),
@@ -1111,6 +1123,8 @@ impl FailRoute {
                 match &e {
                     Error::Infra(m) if NOT_TAKEN.iter().any(|id| m.contains(id)) => Sent::Refused(e),
                     Error::Infra(m) => Sent::Unknown(m.clone()),
+                    // the same key still running: its outcome is not known
+                    e @ Error::Refused { .. } if e.error_id() == "idempotency.in_progress" => Sent::Unknown(e.to_string()),
                     _ => Sent::Refused(e),
                 }
             }
@@ -1120,25 +1134,27 @@ impl FailRoute {
     }
 
     /// Sends until the kernel answers, but again only while it provably
-    /// did not take the request; after a lost answer once more with the
-    /// same key, when the kernel honours it (`idempotent`).
+    /// did not take the request (at most [`SENDS`] sends of that kind);
+    /// after a lost answer once more with the same key, when the kernel
+    /// honours it (`idempotent`, at most [`LOST_REPEATS`] besides).
     fn send_once(&self, path: &str, body: &Value, key: &str) -> Sent {
-        let (mut n, mut lost) = (0, 0);
+        let (mut plain, mut lost) = (0, 0);
         loop {
-            n += 1;
-            let r = self.send(path, body, key);
-            let again = matches!(&r, Sent::Unsent(_) | Sent::Refused(Error::Infra(_)));
+            plain += 1;
+            let r = self.post_once(path, body, Some(key), FAIL_READ);
+            let again = matches!(&r, Sent::Unsent(_) | Sent::Refused(Error::Infra(_))) && plain < SENDS;
             let repeat = self.idempotent && lost < LOST_REPEATS && matches!(&r, Sent::Unknown(_));
             if repeat {
                 lost += 1;
+                plain -= 1;
                 if let Sent::Unknown(m) = &r {
                     say(format!("job: fail: the answer was lost ({}); once more with the same key", i3cm_tickets::redact(m)));
                 }
             }
-            if !(again || repeat) || n >= SENDS + LOST_REPEATS {
+            if !(again || repeat) {
                 return r;
             }
-            std::thread::sleep(Duration::from_millis(if cfg!(test) { 0 } else { 2000 * u64::from(n) }));
+            std::thread::sleep(Duration::from_millis(if cfg!(test) { 0 } else { 2000 * u64::from(plain + lost) }));
         }
     }
 }
@@ -2048,7 +2064,30 @@ pub(crate) mod tests {
         run(&m, &kernel_cfg(&name, &m));
         assert!(m.log().iter().filter(|l| l.starts_with(KFAIL)).all(|l| !l.contains(" idem= ")), "{:?}", m.log());
         assert!(kernel_fail_idempotent(&json!({"version": "0.13.0-alpha.2", "features": ["failures", "module-transactions"]})));
+        assert!(kernel_fail_idempotent(&json!({"version": "0.13.0-alpha.5", "features": ["fail-idempotency"]})));
         assert!(!kernel_fail_idempotent(&json!({"version": "0.13.0-alpha.1"})));
+        // busy all the time: SENDS sends, no more (with or without the key)
+        for with_key in [false, true] {
+            let m = crate::job::test_mock();
+            m.answer(KFAIL, 503, r#"{"error_id": "server.busy"}"#, false);
+            let c = if with_key { idem(&m) } else { kernel_cfg(&name, &m) };
+            assert!(matches!(run(&m, &c), Outcome::Infra(_)));
+            assert_eq!(m.bodies(KFAIL).len(), SENDS as usize, "busy only, key {with_key}");
+        }
+        // a lost answer, then busy: the repeat comes on top of the SENDS
+        let m = crate::job::test_mock();
+        m.queue(KFAIL, 502, "bad gateway");
+        m.answer(KFAIL, 503, r#"{"error_id": "server.busy"}"#, false);
+        assert!(matches!(run(&m, &idem(&m)), Outcome::Infra(_)));
+        assert_eq!(m.bodies(KFAIL).len(), (SENDS + LOST_REPEATS) as usize);
+        // the same key still running at the repeat: an unknown outcome, not a refusal
+        let m = crate::job::test_mock();
+        m.queue(KFAIL, 502, "bad gateway");
+        m.answer(KFAIL, 409, r#"{"error_id": "idempotency.in_progress"}"#, false);
+        let c = idem(&m);
+        assert!(matches!(run(&m, &c), Outcome::Infra(_)));
+        assert_eq!(m.bodies(KFAIL).len(), 2);
+        assert_eq!(c.skip.reason("j1"), Some(Reason::Unavailable), "rests as an unknown outcome");
         // a bad message first, then an unknown outcome: two POSTs, no third
         let m = crate::job::test_mock();
         m.queue(KFAIL, 400, r#"{"error_id": "failure.bad_message"}"#);

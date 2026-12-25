@@ -37,9 +37,16 @@
 //! done op run inside one explicit transaction of the kernel, opened after
 //! the pre-check: nothing of an attempt becomes valid before its `end`, and
 //! every other way out rolls the transaction back before the kernel hears
-//! of the failure. A refusal inside the transaction aborts it there; the
-//! one refusal a new round avoids (`dms.duplicate_part`, a kept part with
-//! other bytes) starts the transaction once more without those paths.
+//! of the failure; one whose outcome stays unknown (an end still running,
+//! a rollback not answered) is not reported at all, the archive rests.
+//! Every refusal inside the transaction aborts it there; the refusals a
+//! new round avoids (`dms.duplicate_part` on a query, a kept part with
+//! other bytes; the table of contents refused) start the transaction once
+//! more without those paths, or without the table. The paths are noted in
+//! the work directory for the next attempt; tickets a rollback made valid
+//! again are used in the next round instead of a new upload. An archive
+//! with more files than one transaction takes ([`unpack_tx::MAX_PARTS`]) fails
+//! with a final `archive.too_large` before anything is sent.
 
 use crate::container::{Extractor, TOOL, TOOL_VERSION};
 use crate::job::{fail, infra_or_fail, is_stop, Executor, Fail, FailWith, JobConfig, Keeper, Outcome, Step, Up, LOCK_LOST};
@@ -229,6 +236,9 @@ enum End {
     /// Not counted: the lock goes back, nothing is reported, the archive
     /// rests this long (someone else's lock).
     Rest(Reason, u64, String),
+    /// `lock.held` from a call to dms: as [`End::Rest`] for
+    /// [`Reason::LockHeld`], with the holder the kernel names.
+    Held(String, u64, String),
     /// The account's staging space is full: as [`End::Rest`], but the
     /// third time in a row it is reported (without `final`).
     StagingFull(String),
@@ -255,8 +265,14 @@ enum End {
     /// New content: the lock goes back, nothing is reported.
     ContentChanged(String),
     /// Inside a transaction: a refusal aborted it that a new round of the
-    /// transaction avoids (`dms.duplicate_part`).
+    /// transaction avoids (`dms.duplicate_part` on a query, the table of
+    /// contents refused).
     Redo(String),
+    /// Inside a transaction: whether it became valid is not known (its end
+    /// still running, the rollback not answered). Nothing is reported, the
+    /// lock goes back, the archive rests this long; the transaction stays
+    /// noted for the next start.
+    Undecided(String, u64),
 }
 
 impl From<Step> for End {
@@ -283,17 +299,15 @@ struct Archive {
     hash: String,
     /// Its version, the expected version of a transaction.
     version: Option<u64>,
-    /// The rooms it lies in (those the drone reads), locked with it in a
-    /// transaction.
-    rooms: Vec<String>,
 }
 
 /// The rest after `tx.too_many` (the account's open transactions).
 const TX_BUSY_REST: u64 = 300;
 
-/// Rounds of one transaction at most (`dms.duplicate_part` starts a new
-/// one without the paths it named).
-const TX_ROUNDS: usize = 3;
+/// Transactions of one attempt at most: each new one leaves out what
+/// the last one learnt (a path dms keeps with other bytes, the table of
+/// contents). The paths learnt are kept for the next attempt as well.
+const TX_ROUNDS: usize = 5;
 
 
 /// A read of the archive or its content refused: gone (404 of the
@@ -371,12 +385,13 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
                 Error::Refused { params, .. } => params.clone(),
                 _ => Value::Null,
             };
-            End::Rest(Reason::LockHeld, until_expires(&params), format!("{op}: lock.held"))
+            let holder = params["holder"].as_str().unwrap_or("").chars().take(64).collect::<String>();
+            End::Held(holder, until_expires(&params), format!("{op}: lock.held"))
         }
         l if LOCK_LOST.contains(&l) => End::Lost(format!("{op}: {eid}")),
         // Inside a transaction (kernel 0.13.0-alpha.2): it is aborted.
         "tx.expired" => End::Passing(Fail { hint: Some(format!("{op}: {eid}")), ..fail("unpack.timeout", "the transaction ran past its deadline (the tenant's limit)") }),
-        "tx.too_large" => End::Passing(Fail { hint: Some(format!("{op}: {eid}: {}", redact(&e.to_string()))), ..fail("archive.too_large", "the archive needs more objects than one transaction of the tenant takes") }),
+        "tx.too_large" => package("archive.too_large", "the archive needs more objects than one transaction of the tenant takes", &[], &[format!("{op}: {eid}: {}", redact(&e.to_string()))]),
         "tx.not_open" | "tx.not_found" => End::Passing(Fail { hint: Some(format!("{op}: {}", redact(&e.to_string()))), ..fail("unpack.interrupted", "the transaction ended under the drone") }),
         // What dms writes cannot be written in a transaction: so for every archive.
         "tx.unsupported" => End::Halt("unpack.interrupted".into(), format!("{op}: tx.unsupported ({}): the unpacking cannot run in a transaction of this kernel; set unpackTransaction off", redact(&e.to_string()))),
@@ -409,13 +424,20 @@ struct Job<'a> {
     kept_other: Vec<Value>,
     /// The open transaction the calls go into, if any.
     tx: Option<String>,
-    /// Tickets the transaction holds (attached by a parts op inside it): a
-    /// rollback gives them back, so they are released then.
-    held: Vec<Up>,
+    /// Tickets the transaction holds (attached by a parts op inside it, or
+    /// sent with a call whose answer was lost: `true`), by entry: a
+    /// rollback makes them valid again.
+    held: Vec<(usize, Up, bool)>,
+    /// Valid tickets by entry, for the next round of the transaction (no
+    /// upload again); released when the attempt ends.
+    spare: BTreeMap<usize, Up>,
     /// Paths a query answered with `dms.duplicate_part` inside a
     /// transaction (which that aborted), with the part dms keeps: left out
-    /// of the next round.
+    /// of the next round and the next attempt.
     kept_ids: BTreeMap<String, String>,
+    /// The done op without the table of contents (dms refused it inside
+    /// a transaction).
+    no_md: bool,
 }
 
 impl Job<'_> {
@@ -484,21 +506,30 @@ fn duplicates(job: &mut Job, params: &Value, ids: &mut BTreeMap<String, String>,
 /// Gives tickets no op took back to the core, so they stop counting
 /// against the account's staging space.
 fn release_tickets<'u>(client: &Client, why: &str, ups: impl Iterator<Item = &'u Up>) {
-    let (mut n, mut bytes, mut failed) = (0u64, 0u64, 0u64);
+    let (mut n, mut bytes, mut gone, mut failed) = (0u64, 0u64, 0u64, 0u64);
     for u in ups {
         match client.release_ticket(u.ticket.as_str()) {
-            Ok(_) => {
+            Ok(true) => {
                 n += 1;
                 bytes += u.size;
             }
+            // attached (a transaction that took it), released or expired
+            Ok(false) => gone += 1,
             Err(_) => {
                 failed += 1;
                 i3cm_tickets::forgotten("unpack", why, u.size);
             }
         }
     }
-    if n > 0 || failed > 0 {
-        eprintln!("unpack: {n} tickets ({bytes} bytes) released ({why}){}", if failed > 0 { format!(", {failed} not released (they expire)") } else { String::new() });
+    if n > 0 || gone > 0 || failed > 0 {
+        let mut tail = String::new();
+        if gone > 0 {
+            tail.push_str(&format!(", {gone} gone already (used or expired)"));
+        }
+        if failed > 0 {
+            tail.push_str(&format!(", {failed} not released (they expire)"));
+        }
+        eprintln!("unpack: {n} tickets ({bytes} bytes) released ({why}){tail}");
     }
 }
 
@@ -551,134 +582,193 @@ fn groups(r: &Report, files: &[usize], batch: usize, budget: u64) -> Vec<Vec<usi
     out
 }
 
+/// Tickets no op took: inside a transaction kept for its next round (they
+/// stay valid), else given back to the core.
+fn unused(client: &Client, job: &mut Job, why: &str, ups: Vec<(usize, Up)>) {
+    if job.tx.is_some() {
+        job.spare.extend(ups);
+    } else {
+        release_tickets(client, why, ups.iter().map(|(_, u)| u));
+    }
+}
+
 /// One group: the query, the uploads of what is missing, the parts op.
-/// Fills `ids` with the parts there.
+/// Fills `ids` with the parts there. Inside a transaction a ticket used
+/// there belongs to it: after a lost answer of the parts op its entries
+/// are asked again as a query (once), the tickets never sent again.
 #[allow(clippy::too_many_arguments)]
 fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out: &Path, group: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<(), End> {
     let id = job.grant.object.clone();
     let lock = job.grant.lock.clone();
+    let ns = n.to_string();
     // The query: which of these files does the archive have already?
     let mut asking: Vec<usize> = group.to_vec();
-    let mut to_upload: Vec<usize> = Vec::new();
-    for round in 0..3 {
-        if asking.is_empty() {
-            break;
-        }
-        job.go_on()?;
-        let parts = asking.iter().map(|&i| {
-            let e = &r.entries[i];
-            json!({"path": e.name, "sha256": e.sha256.as_deref().unwrap_or("").to_ascii_lowercase(), "size": e.size, "mediaType": e.media_type})
-        });
-        let body = job.body(parts.collect());
-        job.sent = true;
-        let res = op_more(client, &job.op(&cfg.parts_op), &body, &job.key(&["ask", &n.to_string(), &round.to_string()]), &lock, false, &id);
-        if let Some(params) = duplicate(&res) {
-            let names: Vec<&str> = asking.iter().map(|&i| r.entries[i].name.as_str()).collect();
-            let known = duplicates(job, &params, ids, &names, &cfg.parts_op, true)?;
-            if job.tx.is_some() {
-                // the refusal aborted the transaction: a new one without these paths
-                for p in known.iter().filter(|p| names.contains(&p.as_str())) {
-                    job.kept_ids.insert(p.clone(), ids.get(p).cloned().unwrap_or_default());
+    for pass in 0..2 {
+        let key = |job: &Job, what: &str, round: usize| {
+            let rs = round.to_string();
+            let mut k = vec![what, ns.as_str(), rs.as_str()];
+            if pass > 0 {
+                k.push("again");
+            }
+            job.key(&k)
+        };
+        let mut to_upload: Vec<usize> = Vec::new();
+        for round in 0..3 {
+            if asking.is_empty() {
+                break;
+            }
+            job.go_on()?;
+            let parts = asking.iter().map(|&i| {
+                let e = &r.entries[i];
+                json!({"path": e.name, "sha256": e.sha256.as_deref().unwrap_or("").to_ascii_lowercase(), "size": e.size, "mediaType": e.media_type})
+            });
+            let body = job.body(parts.collect());
+            job.sent = true;
+            let res = op_more(client, &job.op(&cfg.parts_op), &body, &key(job, "ask", round), &lock, false, &id);
+            if let Some(params) = duplicate(&res) {
+                let names: Vec<&str> = asking.iter().map(|&i| r.entries[i].name.as_str()).collect();
+                let known = duplicates(job, &params, ids, &names, &cfg.parts_op, true)?;
+                if job.tx.is_some() {
+                    // the refusal aborted the transaction: a new one without these paths
+                    for p in known.iter().filter(|p| names.contains(&p.as_str())) {
+                        job.kept_ids.insert(p.clone(), ids.get(p).cloned().unwrap_or_default());
+                    }
+                    return Err(End::Redo(format!("{}: dms.duplicate_part on a query", cfg.parts_op)));
                 }
-                return Err(End::Redo(format!("{}: dms.duplicate_part on a query", cfg.parts_op)));
+                asking.retain(|&i| !known.contains(&r.entries[i].name));
+                continue;
             }
-            asking.retain(|&i| !known.contains(&r.entries[i].name));
-            continue;
-        }
-        let reply = refusal(&id, &cfg.parts_op, res)?;
-        let mut there = std::collections::BTreeSet::new();
-        for p in reply.body["parts"].as_array().into_iter().flatten() {
-            let (Some(path), Some(pid)) = (p["path"].as_str(), p["id"].as_str()) else { continue };
-            if p["needsUpload"].as_bool() != Some(true) && asking.iter().any(|&i| r.entries[i].name == path) {
-                ids.insert(path.into(), pid.into());
-                there.insert(path.to_string());
+            let reply = refusal(&id, &cfg.parts_op, res)?;
+            let mut there = std::collections::BTreeSet::new();
+            for p in reply.body["parts"].as_array().into_iter().flatten() {
+                let (Some(path), Some(pid)) = (p["path"].as_str(), p["id"].as_str()) else { continue };
+                if p["needsUpload"].as_bool() != Some(true) && asking.iter().any(|&i| r.entries[i].name == path) {
+                    ids.insert(path.into(), pid.into());
+                    there.insert(path.to_string());
+                }
             }
+            // needsUpload, and (defensively) any file the answer left out
+            to_upload.extend(asking.iter().filter(|&&i| !there.contains(&r.entries[i].name)));
+            if !there.is_empty() {
+                eprintln!("unpack: {id}: group {n}: {} parts there already, {} to upload", there.len(), to_upload.len());
+            }
+            asking.clear();
         }
-        // needsUpload, and (defensively) any file the answer left out
-        to_upload.extend(asking.iter().filter(|&&i| !there.contains(&r.entries[i].name)));
-        if !there.is_empty() {
-            eprintln!("unpack: {id}: group {n}: {} parts there already, {} to upload", there.len(), to_upload.len());
+        if !asking.is_empty() {
+            return Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))).into());
         }
-        asking.clear();
-    }
-    if !asking.is_empty() {
-        return Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))).into());
-    }
-    if to_upload.is_empty() {
-        return Ok(());
-    }
-    let mut ups = upload(client, r, out, &to_upload)?;
-    for round in 0..3 {
-        if ups.is_empty() {
+        if to_upload.is_empty() {
             return Ok(());
         }
-        if let Err(e) = job.go_on() {
-            release_tickets(client, "the work stopped before the parts op", ups.iter().map(|(_, u)| u));
-            return Err(e);
-        }
-        let parts = ups.iter().map(|(i, u)| {
-            let e = &r.entries[*i];
-            json!({"ticket": u.ticket.as_str(), "mediaType": e.media_type, "path": e.name, "size": e.size, "sha256": e.sha256.as_deref().unwrap_or("").to_ascii_lowercase()})
-        });
-        let body = job.body(parts.collect());
-        let res = op_more(client, &job.op(&cfg.parts_op), &body, &job.key(&["parts", &n.to_string(), &round.to_string()]), &lock, false, &id);
-        // A refusal took no ticket (a busy answer neither, nor a `done`).
-        let refused = matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") || matches!(&res, Err(e) if crate::unpack::not_run(e)) || done_mark(&res).is_some();
-        if let Some(params) = duplicate(&res) {
-            // dms refused the whole call: the named paths are left out, the rest goes again
-            let names: Vec<&str> = ups.iter().map(|(i, _)| r.entries[*i].name.as_str()).collect();
-            let known = match duplicates(job, &params, ids, &names, &cfg.parts_op, false) {
-                Ok(k) => k,
-                Err(e) => {
-                    release_tickets(client, "dms.duplicate_part outside the group", ups.iter().map(|(_, u)| u));
-                    return Err(e);
-                }
-            };
-            if job.tx.is_some() {
-                // the refusal aborted the transaction, and with it what this
-                // run stored: the next round stores all of it again
-                release_tickets(client, "dms.duplicate_part aborted the transaction", ups.iter().map(|(_, u)| u));
-                return Err(End::Redo(format!("{}: dms.duplicate_part on an upload", cfg.parts_op)));
+        // tickets a rolled-back transaction gave back go first
+        let mut ups: Vec<(usize, Up)> = Vec::new();
+        let mut fresh: Vec<usize> = Vec::new();
+        for i in to_upload {
+            match job.spare.remove(&i) {
+                Some(u) => ups.push((i, u)),
+                None => fresh.push(i),
             }
-            let (dup, rest): (Vec<_>, Vec<_>) = ups.into_iter().partition(|(i, _)| known.contains(&r.entries[*i].name));
-            release_tickets(client, "dms.duplicate_part", dup.iter().map(|(_, u)| u));
-            ups = rest;
-            continue;
         }
-        match refusal(&id, &cfg.parts_op, res) {
-            Ok(reply) => {
-                let mut kept = std::collections::BTreeSet::new();
-                for p in reply.body["parts"].as_array().into_iter().flatten() {
-                    if let (Some(path), Some(pid)) = (p["path"].as_str(), p["id"].as_str()) {
-                        ids.insert(path.into(), pid.into());
-                        if p["kept"].as_bool() == Some(true) {
-                            kept.insert(path.to_string());
-                        }
-                    }
-                }
-                release_tickets(client, "the parts op kept the part of earlier content", ups.iter().filter(|(i, _)| kept.contains(&r.entries[*i].name)).map(|(_, u)| u));
-                if job.tx.is_some() {
-                    // held by the transaction until its end
-                    job.held.extend(ups.iter().filter(|(i, _)| !kept.contains(&r.entries[*i].name)).map(|(_, u)| u.clone()));
-                }
-                if let Some(n) = reply.body["replaced"].as_u64().filter(|n| *n > 0) {
-                    eprintln!("unpack: {id}: {n} parts of earlier content replaced");
-                }
-                return Ok(());
-            }
+        if !ups.is_empty() {
+            eprintln!("unpack: {id}: group {n}: {} tickets of the rolled-back transaction used again", ups.len());
+        }
+        match upload(client, r, out, &fresh) {
+            Ok(u) => ups.extend(u),
             Err(e) => {
-                if refused {
-                    release_tickets(client, "the parts op refused", ups.iter().map(|(_, u)| u));
-                } else if job.tx.is_some() {
-                    // taken or not: the rollback gives them back, then they go
-                    job.held.extend(ups.into_iter().map(|(_, u)| u));
-                }
+                unused(client, job, "another upload of the group failed", ups);
                 return Err(e);
             }
         }
+        for round in 0..3 {
+            if ups.is_empty() {
+                return Ok(());
+            }
+            if let Err(e) = job.go_on() {
+                unused(client, job, "the work stopped before the parts op", ups);
+                return Err(e);
+            }
+            let parts = ups.iter().map(|(i, u)| {
+                let e = &r.entries[*i];
+                json!({"ticket": u.ticket.as_str(), "mediaType": e.media_type, "path": e.name, "size": e.size, "sha256": e.sha256.as_deref().unwrap_or("").to_ascii_lowercase()})
+            });
+            let body = job.body(parts.collect());
+            // inside a transaction a lost answer is not sent again: its
+            // tickets belong to the transaction from their first use
+            let res = crate::unpack::op_more_with(client, &job.op(&cfg.parts_op), &body, &key(job, "parts", round), &lock, false, &id, if job.tx.is_some() { 0 } else { 3 });
+            // A refusal took no ticket (a busy answer neither, nor a `done`).
+            let refused = matches!(&res, Err(e @ (Error::Refused { .. } | Error::Auth { .. })) if e.error_id() != "idempotency.in_progress") || matches!(&res, Err(e) if crate::unpack::not_run(e)) || done_mark(&res).is_some();
+            if let Some(params) = duplicate(&res) {
+                // dms refused the whole call: the named paths are left out, the rest goes again
+                let names: Vec<&str> = ups.iter().map(|(i, _)| r.entries[*i].name.as_str()).collect();
+                let known = match duplicates(job, &params, ids, &names, &cfg.parts_op, false) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        unused(client, job, "dms.duplicate_part outside the group", ups);
+                        return Err(e);
+                    }
+                };
+                if job.tx.is_some() {
+                    // the refusal took no ticket and aborted the transaction,
+                    // and with it what this round stored: the next round
+                    // stores it again, with these tickets
+                    unused(client, job, "", ups);
+                    return Err(End::Redo(format!("{}: dms.duplicate_part on an upload", cfg.parts_op)));
+                }
+                let (dup, rest): (Vec<_>, Vec<_>) = ups.into_iter().partition(|(i, _)| known.contains(&r.entries[*i].name));
+                release_tickets(client, "dms.duplicate_part", dup.iter().map(|(_, u)| u));
+                ups = rest;
+                continue;
+            }
+            match refusal(&id, &cfg.parts_op, res) {
+                Ok(reply) => {
+                    let mut kept = std::collections::BTreeSet::new();
+                    for p in reply.body["parts"].as_array().into_iter().flatten() {
+                        if let (Some(path), Some(pid)) = (p["path"].as_str(), p["id"].as_str()) {
+                            ids.insert(path.into(), pid.into());
+                            if p["kept"].as_bool() == Some(true) {
+                                kept.insert(path.to_string());
+                            }
+                        }
+                    }
+                    let (k, used): (Vec<_>, Vec<_>) = ups.into_iter().partition(|(i, _)| kept.contains(&r.entries[*i].name));
+                    release_tickets(client, "the parts op kept the part of earlier content", k.iter().map(|(_, u)| u));
+                    if job.tx.is_some() {
+                        // held by the transaction until its end
+                        job.held.extend(used.into_iter().map(|(i, u)| (i, u, false)));
+                    }
+                    if let Some(n) = reply.body["replaced"].as_u64().filter(|n| *n > 0) {
+                        eprintln!("unpack: {id}: {n} parts of earlier content replaced");
+                    }
+                    return Ok(());
+                }
+                Err(e) if refused => {
+                    unused(client, job, "the parts op refused", ups);
+                    return Err(e);
+                }
+                Err(End::Step(Step::Infra(m))) if job.tx.is_some() && pass == 0 => {
+                    // the answer was lost: whether the transaction took the
+                    // tickets is not known, so they are not sent again; the
+                    // entries are asked again
+                    eprintln!("unpack: {id}: group {n}: the answer of the parts op was lost ({}); its {} entries asked again", redact(&m), ups.len());
+                    asking = ups.iter().map(|(i, _)| *i).collect();
+                    job.held.extend(std::mem::take(&mut ups).into_iter().map(|(i, u)| (i, u, true)));
+                    break;
+                }
+                Err(e) => {
+                    if job.tx.is_some() {
+                        // taken or not: the rollback gives them back
+                        job.held.extend(ups.into_iter().map(|(i, u)| (i, u, true)));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if asking.is_empty() {
+            unused(client, job, "repeated duplicates", ups);
+            return Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))).into());
+        }
     }
-    release_tickets(client, "repeated duplicates", ups.iter().map(|(_, u)| u));
-    Err(Step::Fail(fail("dms.duplicate_part", format!("{}: duplicates in three rounds", cfg.parts_op))).into())
+    Err(Step::Infra(format!("{}: the answer was lost twice", cfg.parts_op)).into())
 }
 
 /// The notes of the done op: parts kept with other bytes, then links and
@@ -709,7 +799,7 @@ fn done_body(job: &Job, r: &Report, ids: &BTreeMap<String, String>, files: usize
     if !n.is_empty() {
         b["notes"] = Value::Array(n);
     }
-    if outcome == "ok" {
+    if outcome == "ok" && !job.no_md {
         b["md"] = json!(crate::container::toc(r, &|name| ids.get(name).cloned()));
     }
     b
@@ -833,8 +923,7 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
         // The work type is not yet on the new content.
         return Err(End::ContentChanged(format!("{CONTENT_CHANGED}: {PENDING} names other content than the archive has")));
     }
-    let rooms = o["rooms"].as_array().map(|r| r.iter().filter_map(Value::as_str).filter(|r| is_id(r)).map(String::from).collect()).unwrap_or_default();
-    let a = Archive { id: id.clone(), hash: job.hash.clone(), version: o["_version"].as_u64(), rooms };
+    let a = Archive { id: id.clone(), hash: job.hash.clone(), version: o["_version"].as_u64() };
     let r = precheck(client, cfg, &a, dir)?;
     if !r.notes.is_empty() {
         let n: Vec<String> = r.notes.iter().take(20).map(|x| redact(x)).collect();
@@ -886,9 +975,14 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
     job.sent = true;
     let res = op_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id);
     match refusal(&id, &cfg.done_op, res) {
-        // The table of contents refused: once more without it (outside a
-        // transaction only: inside, the refusal aborted it).
-        Err(End::Halt(code, m)) if body.get("md").is_some() && code == "dms.unpack_payload" && job.tx.is_none() => {
+        // The table of contents refused inside a transaction: the refusal
+        // aborted it, a new round goes without it.
+        Err(End::Halt(code, m)) if body.get("md").is_some() && code == "dms.unpack_payload" && job.tx.is_some() => {
+            job.no_md = true;
+            Err(End::Redo(format!("{} refused the table of contents ({})", cfg.done_op, redact(&m))))
+        }
+        // Outside a transaction: once more without it.
+        Err(End::Halt(code, m)) if body.get("md").is_some() && code == "dms.unpack_payload" => {
             eprintln!("unpack: {id}: {} refused with the table of contents ({}); once more without it", cfg.done_op, redact(&m));
             if let Some(o) = body.as_object_mut() {
                 o.remove("md");
@@ -900,77 +994,30 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
     }
 }
 
-/// How a refused lock of the transaction ends the attempt (nothing was
-/// written yet): someone else's lock rests the archive until it expires,
-/// a refusal of rights stops the drone, anything else lets the lock go
-/// back; nothing is counted.
-fn tx_lock_refused(e: Error, what: &str) -> End {
-    match e {
-        Error::Refused { ref error_id, ref params, .. } if error_id == "lock.held" => {
-            let holder = params["holder"].as_str().unwrap_or("?").chars().take(64).collect::<String>();
-            End::Rest(Reason::LockHeld, until_expires(params), format!("transaction lock on the {what}: lock.held (holder {holder}, mode {})", params["mode"].as_str().unwrap_or("?")))
-        }
-        Error::Infra(m) => End::Step(Step::Infra(format!("transaction lock on the {what}: {m}"))),
-        e if i3cm_core_client::is_denied(&e) => End::Step(Step::Stop(format!("transaction lock on the {what} refused: {}", redact(&e.to_string())))),
-        e => End::Step(Step::Infra(format!("transaction lock on the {what} refused: {}", redact(&e.to_string())))),
-    }
-}
-
-/// The transaction is over for the drone: rolled back (`roll`), or ended
-/// by the kernel. A rollback not answered keeps the note in the work
-/// directory, so the next start tries it again (else its deadline ends it).
-fn close_tx(client: &Client, txc: &TxConfig, tx: &str, roll: bool) {
-    if roll {
-        if let Err(e) = unpack_tx::rollback(client, tx) {
-            eprintln!("unpack: transaction {tx} not rolled back: {}; the kernel aborts it at its deadline", redact(&e.to_string()));
-            crate::held::global().tx_ended(tx);
-            return;
-        }
-    }
-    crate::held::global().tx_ended(tx);
-    unpack_tx::forget(&txc.memo, tx);
+/// Whether `holder` of a `lock.held` on `archive` is this drone's own
+/// account: the holder of a lock on it the kernel marks as the caller's.
+fn own_holder(client: &Client, archive: &str, holder: &str) -> bool {
+    !holder.is_empty()
+        && client.get(&format!("/v1/objects/{archive}/locks")).is_ok_and(|r| r.body["locks"].as_array().into_iter().flatten().any(|l| l["mine"].as_bool() == Some(true) && l["holder"].as_str() == Some(holder)))
 }
 
 /// Opens the transaction of one round: `begin` with the archive's version
-/// expected, noted for a stop and a crash, then the write locks of the
-/// transaction on the archive and its rooms.
+/// expected, noted for a stop and a crash. It takes no locks of its own:
+/// the drone's lock by filter, presented by every call, keeps others off
+/// the archive.
 fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<String, End> {
     let expect: Vec<(&str, u64)> = a.version.map(|v| vec![(a.id.as_str(), v)]).unwrap_or_default();
-    let t = match unpack_tx::begin(client, txc.ttl, &expect) {
-        Ok(t) => t,
+    let register = |tx: &str| crate::held::global().add_tx(client, tx);
+    let t = match unpack_tx::begin(client, txc.route.as_deref(), txc.ttl, &expect, &register) {
+        Ok(unpack_tx::Begun::Open(t)) => t,
+        Ok(unpack_tx::Begun::Stopping) => return Err(End::Interrupted),
         Err(e) if e.error_id() == "tx.too_many" => return Err(End::Rest(Reason::Unavailable, TX_BUSY_REST, format!("begin: tx.too_many: the account has {} transactions open", e_param(&e, "max")))),
         Err(e) if i3cm_core_client::is_denied(&e) && !matches!(e, Error::Infra(_)) => return Err(End::Step(Step::Stop(format!("begin of a transaction refused: {}", redact(&e.to_string()))))),
         Err(e) => return Err(End::Step(Step::Infra(format!("begin of a transaction: {}", redact(&e.to_string()))))),
     };
     let tx = t["id"].as_str().unwrap_or_default().to_string();
-    if !crate::held::global().add_tx(client, &tx) {
-        let _ = unpack_tx::rollback(client, &tx);
-        return Err(End::Interrupted);
-    }
     unpack_tx::remember(&txc.memo, &tx, &a.id);
     eprintln!("unpack: {}: transaction {tx} open until {}", a.id, t["deadline"].as_str().unwrap_or("?"));
-    if let Err(e) = unpack_tx::lock(client, &tx, std::slice::from_ref(&a.id)) {
-        close_tx(client, txc, &tx, true);
-        return Err(tx_lock_refused(e, "archive"));
-    }
-    if txc.lock_rooms && !a.rooms.is_empty() && !txc.rooms_refused.load(Ordering::Relaxed) {
-        match unpack_tx::lock(client, &tx, &a.rooms) {
-            Ok(_) => {}
-            Err(e) if e.error_id() == "lock.held" || matches!(e, Error::Infra(_)) => {
-                close_tx(client, txc, &tx, true);
-                return Err(tx_lock_refused(e, "rooms"));
-            }
-            Err(e) if unpack_tx::still_open(client, &tx) => {
-                txc.rooms_refused.store(true, Ordering::Relaxed);
-                eprintln!("unpack: WARNING: the kernel refuses locks of a transaction on rooms ({}); rooms are not locked in this run, the archive is", redact(&e.to_string()));
-            }
-            Err(e) => {
-                close_tx(client, txc, &tx, true);
-                txc.rooms_refused.store(true, Ordering::Relaxed);
-                return Err(End::Step(Step::Infra(format!("transaction lock on the rooms refused and the transaction closed: {}", redact(&e.to_string())))));
-            }
-        }
-    }
     Ok(tx)
 }
 
@@ -982,54 +1029,141 @@ fn e_param(e: &Error, k: &str) -> String {
     }
 }
 
-/// The parts and the done op inside one transaction, then its end; a
-/// refusal that a new round avoids (`dms.duplicate_part`) starts another
+/// The notes for the done op of the paths dms keeps with other bytes, as
+/// learnt by an earlier attempt.
+fn kept_notes(kept: &BTreeMap<String, String>) -> Vec<Value> {
+    kept.iter().map(|(p, id)| json!({"code": "part.kept_other_bytes", "path": p, "id": id})).collect()
+}
+
+/// The transaction is committed: its tickets are used, the note goes, the
+/// lock by filter goes back (the done op detached the work type).
+fn committed(client: &Client, txc: &TxConfig, job: &mut Job, a: &Archive, tx: &str, reply: Reply) -> Reply {
+    crate::held::global().tx_ended(tx);
+    unpack_tx::forget(&txc.memo, tx);
+    unpack_tx::drop_kept(&txc.kept, &a.id);
+    eprintln!("unpack: {}: transaction {tx} committed", a.id);
+    let doubtful: Vec<Up> = job.held.drain(..).filter(|(_, _, d)| *d).map(|(_, u, _)| u).collect();
+    release_tickets(client, "sent with a call whose answer was lost", doubtful.iter());
+    let spare: Vec<Up> = std::mem::take(&mut job.spare).into_values().collect();
+    release_tickets(client, "not needed in the last round", spare.iter());
+    if let Err(e) = client.release_lock_held(&job.grant.lock) {
+        eprintln!("unpack: {}: lock not released after the end: {}", a.id, redact(&e.to_string()));
+    }
+    reply
+}
+
+/// The parts and the done op inside one transaction, then its end. A
+/// refusal that a new round avoids ([`End::Redo`]) starts another
 /// transaction, up to [`TX_ROUNDS`]. Every way out other than a committed
-/// end rolls the transaction back (and releases the tickets it held)
-/// before the caller reports anything.
+/// end rolls the transaction back first; only when the kernel says it is
+/// rolled back (or aborted) does the attempt end as it would without a
+/// transaction. One whose outcome stays unknown ends as
+/// [`End::Undecided`]: nothing is reported.
 #[allow(clippy::too_many_arguments)]
 fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut Job, a: &Archive, r: &Report, out: &Path, files: &[usize]) -> Result<Reply, End> {
+    if files.len() > txc.max_parts {
+        return Err(package("archive.too_large", format!("{} files: more parts than one transaction takes ({} at most)", files.len(), txc.max_parts), &[], &[]));
+    }
+    job.kept_ids = unpack_tx::load_kept(&txc.kept, &a.id, &a.hash);
+    if !job.kept_ids.is_empty() {
+        eprintln!("unpack: {}: {} paths dms keeps with other bytes, learnt before, are left out", a.id, job.kept_ids.len());
+        job.kept_other = kept_notes(&job.kept_ids);
+    }
+    let undecided_rest = u64::from(txc.ttl) + 60;
     for round in 1..=TX_ROUNDS {
-        job.go_on()?;
-        let tx = open_tx(client, txc, a)?;
-        job.tx = Some(tx.clone());
-        let res = (|| -> Result<Reply, End> {
-            let mut ids = job.kept_ids.clone();
-            store(client, cfg, job, r, out, files, &mut ids, false)?;
-            let reply = finish(client, cfg, job, r, &ids, files.len(), false)?;
-            // a stop before the end: rolled back, nothing becomes valid
-            job.go_on()?;
-            match unpack_tx::end(client, &tx, Instant::now() + Duration::from_secs(120)) {
-                Ok(_) => Ok(reply),
-                Err(e) => refusal(&a.id, "end", Err(e)).map(|_| reply),
-            }
-        })();
-        job.tx = None;
-        match res {
-            Ok(reply) => {
-                close_tx(client, txc, &tx, false);
-                job.held.clear();
-                eprintln!("unpack: {}: transaction {tx} committed", a.id);
-                // the done op detached the work type; the lock goes back
-                if let Err(e) = client.release_lock_held(&job.grant.lock) {
-                    eprintln!("unpack: {}: lock not released after the end: {}", a.id, redact(&e.to_string()));
-                }
-                return Ok(reply);
-            }
+        if let Err(e) = job.go_on() {
+            release_spare(client, job);
+            return Err(e);
+        }
+        // a round begins with nothing stored: only its own calls count
+        job.sent = false;
+        let tx = match open_tx(client, txc, a) {
+            Ok(t) => t,
             Err(e) => {
-                eprintln!("unpack: {}: transaction {tx} rolled back ({})", a.id, unpack_tx::state_line(client, &tx));
-                close_tx(client, txc, &tx, true);
-                release_tickets(client, "the transaction was rolled back", job.held.iter());
+                release_spare(client, job);
+                return Err(e);
+            }
+        };
+        job.tx = Some(tx.clone());
+        let mut ids = job.kept_ids.clone();
+        let mut reply = None;
+        let mut res = store(client, cfg, job, r, out, files, &mut ids, false).and_then(|_| finish(client, cfg, job, r, &ids, files.len(), false));
+        if let Ok(rp) = res {
+            reply = Some(rp.clone());
+            // a stop before the end: rolled back, nothing becomes valid
+            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, Instant::now() + Duration::from_secs(120)) {
+                Ok(_) => Ok(rp),
+                Err(e) => refusal(&a.id, "end", Err(e)).map(|_| Reply { status: 200, body: Value::Null, replay: false }),
+            });
+        }
+        job.tx = None;
+        let e = match res {
+            Ok(rp) => return Ok(committed(client, txc, job, a, &tx, rp)),
+            Err(e) => e,
+        };
+        let state = unpack_tx::state_line(client, &tx);
+        match unpack_tx::settle(client, &tx) {
+            unpack_tx::Rolled::Back => {
+                crate::held::global().tx_ended(&tx);
+                unpack_tx::forget(&txc.memo, &tx);
+                eprintln!("unpack: {}: transaction {tx} rolled back ({state})", a.id);
+                // valid again: kept for the next round
+                job.spare.extend(job.held.drain(..).map(|(i, u, _)| (i, u)));
+            }
+            unpack_tx::Rolled::Committed if reply.is_some() => {
+                eprintln!("unpack: {}: transaction {tx}: the end went through after all", a.id);
+                return Ok(committed(client, txc, job, a, &tx, reply.unwrap_or(Reply { status: 200, body: Value::Null, replay: false })));
+            }
+            other => {
+                // not known whether it becomes valid: nothing reported, the
+                // note stays for the next start, the tickets with it
+                crate::held::global().tx_ended(&tx);
                 job.held.clear();
-                match e {
-                    End::Redo(why) if round < TX_ROUNDS => eprintln!("unpack: {}: {why}; a new transaction without the {} paths dms keeps with other bytes (round {})", a.id, job.kept_ids.len(), round + 1),
-                    End::Redo(why) => return Err(Step::Fail(fail("dms.duplicate_part", format!("{why} in {TX_ROUNDS} transactions"))).into()),
-                    e => return Err(e),
+                release_spare(client, job);
+                return Err(End::Undecided(format!("transaction {tx}: {other:?} after {}; its outcome is not known", redact(&end_line(&e))), undecided_rest));
+            }
+        }
+        match e {
+            End::Redo(why) if round < TX_ROUNDS => {
+                unpack_tx::save_kept(&txc.kept, &a.id, &a.hash, &job.kept_ids);
+                eprintln!("unpack: {}: {why}; a new transaction without the {} paths dms keeps with other bytes{} (round {})", a.id, job.kept_ids.len(), if job.no_md { " and without the table of contents" } else { "" }, round + 1);
+            }
+            End::Redo(why) => {
+                unpack_tx::save_kept(&txc.kept, &a.id, &a.hash, &job.kept_ids);
+                release_spare(client, job);
+                return Err(End::Passing(Fail { hint: Some(redact(&why)), ..fail("unpack.interrupted", format!("{TX_ROUNDS} transactions refused; the next attempt goes on without the {} paths learnt", job.kept_ids.len())) }));
+            }
+            End::Held(holder, _, why) if own_holder(client, &a.id, &holder) => {
+                release_spare(client, job);
+                return Err(End::Step(Step::Stop(format!("{why}: the holder is this drone's own account, whose lock the call presented; the kernel does not take it inside the transaction (set unpackTransaction off)"))));
+            }
+            e => {
+                if matches!(e, End::Settled(..) | End::Package(_) | End::ContentChanged(_)) {
+                    unpack_tx::drop_kept(&txc.kept, &a.id);
                 }
+                release_spare(client, job);
+                return Err(e);
             }
         }
     }
-    Err(Step::Fail(fail("dms.duplicate_part", format!("duplicates in {TX_ROUNDS} transactions"))).into())
+    release_spare(client, job);
+    Err(Step::Infra(format!("{TX_ROUNDS} transactions without an end")).into())
+}
+
+/// The tickets kept for a next round go back: the attempt ends.
+fn release_spare(client: &Client, job: &mut Job) {
+    let spare: Vec<Up> = std::mem::take(&mut job.spare).into_values().collect();
+    release_tickets(client, "the attempt ended", spare.iter());
+}
+
+/// A short line for what ended a round, for a log.
+fn end_line(e: &End) -> String {
+    match e {
+        End::Settled(_, w, _) | End::Rest(_, _, w) | End::Held(_, _, w) | End::StagingFull(w) | End::Machine(w) | End::Halt(_, w) | End::Lost(w) | End::ContentChanged(w) | End::Redo(w) | End::Undecided(w, _) => w.clone(),
+        End::Package(f) | End::Passing(f) | End::Step(Step::Fail(f)) => f.error_id.clone(),
+        End::Step(Step::Infra(m)) | End::Step(Step::Stop(m)) => m.clone(),
+        End::Interrupted => "a stop".into(),
+    }
 }
 
 /// Clears what earlier runs left in the work directory.
@@ -1057,7 +1191,7 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
     let keeper = Keeper::start(client.clone(), grant.lock.clone(), cfg.ttl);
     let dir = work.join(format!("unpack-{id}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut job = Job { grant, keeper: &keeper, stop, hash: String::new(), sent: false, kept_other: Vec::new(), tx: None, held: Vec::new(), kept_ids: BTreeMap::new() };
+    let mut job = Job { grant, keeper: &keeper, stop, hash: String::new(), sent: false, kept_other: Vec::new(), tx: None, held: Vec::new(), spare: BTreeMap::new(), kept_ids: BTreeMap::new(), no_md: false };
     let r = attempt(client, cfg, &mut job, &dir);
     let sent = job.sent;
     drop(job);
@@ -1096,6 +1230,18 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             release();
             cfg.skip.add_exactly(id, reason, secs);
             eprintln!("unpack: {id}: {why}; not counted, it rests {secs} s");
+            Outcome::Infra(format!("{RESTING}{why}"))
+        }
+        Err(End::Held(holder, secs, why)) => {
+            release();
+            cfg.skip.add_exactly(id, Reason::LockHeld, secs);
+            eprintln!("unpack: {id}: {why} (holder {}); not counted, it rests {secs} s", if holder.is_empty() { "?" } else { &holder });
+            Outcome::Infra(format!("{RESTING}{why}"))
+        }
+        Err(End::Undecided(why, secs)) => {
+            release();
+            cfg.skip.add_exactly(id, Reason::Unavailable, secs);
+            eprintln!("unpack: {id}: {why}; nothing reported, it rests {secs} s (the next start or its deadline settles it)");
             Outcome::Infra(format!("{RESTING}{why}"))
         }
         Err(End::StagingFull(why)) => {
@@ -2098,20 +2244,22 @@ mod tests {
 
     const TX: &str = "aaaa-1111";
     const BEGIN: &str = "POST /v1/transactions";
-    const TLOCK: &str = "POST /v1/transactions/aaaa-1111/locks";
     const TEND: &str = "POST /v1/transactions/aaaa-1111/end";
     const TBACK: &str = "POST /v1/transactions/aaaa-1111/rollback";
+    const TSTATE: &str = "GET /v1/transactions/aaaa-1111";
 
     fn setup_tx(content: &[u8]) -> (Mock, Client, PartConfig, std::path::PathBuf) {
         let (m, c, mut cfg, work) = setup(content);
-        cfg.tx = Some(TxConfig::new(&work));
+        let mut t = TxConfig::new(&work);
+        t.route = cfg.fail.fail_route.clone();
+        cfg.tx = Some(t);
         let h = sha_hex(content);
-        let body = format!(r#"{{"id":"arc","_version":7,"rooms":["room1"],"content":{{"size":{},"mediaType":"application/zip","sha256":"{h}"}},"types":[{{"type":"dms:Document"}},{{"type":"{PENDING}"}}],"parts":[{{"type":"dms:Document","attributes":{{}}}},{{"type":"{PENDING}","attributes":{{"sha256":"{h}"}}}}]}}"#, content.len());
+        let body = format!(r#"{{"id":"arc","_version":7,"content":{{"size":{},"mediaType":"application/zip","sha256":"{h}"}},"types":[{{"type":"dms:Document"}},{{"type":"{PENDING}"}}],"parts":[{{"type":"dms:Document","attributes":{{}}}},{{"type":"{PENDING}","attributes":{{"sha256":"{h}"}}}}]}}"#, content.len());
         m.answer("GET /v1/objects/arc", 200, &body, false);
         m.answer(BEGIN, 200, &json!({"id": TX, "state": "open", "deadline": "2026-12-25T12:00:00Z"}).to_string(), false);
-        m.answer(TLOCK, 200, &json!({"lock": "tx_aaaa1111", "mode": "write", "objects": ["arc"], "expires": "2026-12-25T12:00:00Z"}).to_string(), false);
         m.answer(TEND, 200, r#"{"txn": 12, "dry_run": false}"#, false);
         m.answer(TBACK, 200, &json!({"id": TX, "state": "rolledBack"}).to_string(), false);
+        m.answer(TSTATE, 200, &json!({"id": TX, "state": "open"}).to_string(), false);
         (m, c, cfg, work)
     }
 
@@ -2130,10 +2278,10 @@ mod tests {
         missing_then_stored(&m, &["a.txt", "b.txt"], 1);
         missing_then_stored(&m, &["c.txt"], 3);
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
-        // begun with the archive's version expected, locked: archive, then its rooms
+        // begun once, with the archive's version expected; no locks of its own
         assert_eq!(json_bodies(&m, BEGIN), [json!({"ttl": unpack_tx::TTL, "expect": {"arc": 7}})]);
-        assert_eq!(json_bodies(&m, TLOCK), [json!({"objects": ["arc"], "mode": "write"}), json!({"objects": ["room1"], "mode": "write"})]);
         let log = m.log();
+        assert!(!log.iter().any(|l| l.contains("/locks ") && l.contains("/v1/transactions/")), "{log:?}");
         let ops: Vec<&String> = log.iter().filter(|l| l.starts_with("POST /v1/modules/dms/ops/")).collect();
         assert_eq!(ops.len(), 5);
         for l in &ops {
@@ -2164,7 +2312,7 @@ mod tests {
         assert!(m.bodies(TEND).is_empty() && m.bodies(FIN).is_empty());
         assert!(memo_empty(&work));
         let _ = std::fs::remove_dir_all(&work);
-        // passing: the answer of an upload lost; its ticket goes back after the rollback
+        // passing: the parts op busy all the time; its ticket goes back after the rollback
         let (m, c, cfg, work) = setup_tx(&z);
         m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
         m.answer(ADD, 503, r#"{"error_id":"server.busy"}"#, false);
@@ -2179,22 +2327,50 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_answer_of_a_ticket_call_is_asked_again_as_a_query_never_with_the_ticket() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true},{"path":"b.txt","needsUpload":true}]}"#);
+        // the core client repeats a lost answer itself; then the drone gives it up
+        for _ in 0..i3cm_core_client::RETRIES {
+            m.queue(ADD, 502, "bad gateway");
+        }
+        // asked again: the transaction took a.txt, b.txt needs its upload
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","id":"p1"},{"path":"b.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"b.txt","id":"p2"}]}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let adds = json_bodies(&m, ADD);
+        let n = adds.len();
+        assert!(adds[n - 2]["parts"].as_array().unwrap().iter().all(is_query), "asked again as a query: {}", adds[n - 2]);
+        let first: Vec<&str> = adds[1]["parts"].as_array().unwrap().iter().map(|p| p["ticket"].as_str().unwrap()).collect();
+        let last: Vec<&str> = adds[n - 1]["parts"].as_array().unwrap().iter().map(|p| p["ticket"].as_str().unwrap()).collect();
+        assert_eq!(last.len(), 1);
+        assert!(!first.contains(&last[0]), "a new ticket for b.txt, the old one is not sent again");
+        assert_eq!(uploads(&m), 3);
+        assert!(m.bodies(TBACK).is_empty() && m.bodies(KFAIL).is_empty());
+        // the tickets of the lost call go back after the end (used ones are gone)
+        assert!(at(&m.log(), TEND) < at(&m.log(), "POST /v1/tickets/release"));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn a_refused_end_and_the_limits_of_the_transaction_count_an_attempt() {
         let z = zip_of(&[("a.txt", b"a")]);
-        for (status, body, code) in [
-            (409, r#"{"error_id":"tx.too_large","params":{"max":100000,"objects":100001}}"#, "archive.too_large"),
-            (409, r#"{"error_id":"tx.expired"}"#, "unpack.timeout"),
-            (409, r#"{"error_id":"dms.archive_earlier_parts"}"#, "dms.archive_earlier_parts"),
+        for (status, body, code, fin) in [
+            (409, r#"{"error_id":"tx.too_large","params":{"max":100000,"objects":100001}}"#, "archive.too_large", true),
+            (409, r#"{"error_id":"tx.expired"}"#, "unpack.timeout", false),
+            (409, r#"{"error_id":"dms.archive_earlier_parts"}"#, "dms.archive_earlier_parts", false),
         ] {
             let (m, c, cfg, work) = setup_tx(&z);
             missing_then_stored(&m, &["a.txt"], 1);
             m.answer(TEND, status, body, false);
             m.answer(TBACK, 409, r#"{"error_id":"tx.not_open","params":{"state":"aborted"}}"#, false);
-            m.answer(KFAIL, 200, &kernel_answer(false), false);
-            assert_eq!(go(&c, &cfg, &work), Outcome::Retry(code.into()), "{body}");
+            m.answer(KFAIL, 200, &kernel_answer(fin), false);
+            let o = go(&c, &cfg, &work);
+            assert_eq!(o, if fin { Outcome::Failed(code.into()) } else { Outcome::Retry(code.into()) }, "{body}");
             let k = json_bodies(&m, KFAIL);
             assert_eq!(k.len(), 1);
-            assert_eq!(k[0]["final"], false, "{body}");
+            assert_eq!(k[0]["final"], fin, "{body}");
             assert!(k[0]["message"].as_str().unwrap().starts_with(&format!("{code}: ")), "{}", k[0]);
             let log = m.log();
             assert!(at(&log, TBACK) < at(&log, KFAIL));
@@ -2203,29 +2379,40 @@ mod tests {
             assert!(memo_empty(&work));
             let _ = std::fs::remove_dir_all(&work);
         }
+        // more files than one transaction takes: final, before anything is sent
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        let (m, c, mut cfg, work) = setup_tx(&z);
+        cfg.tx.as_mut().unwrap().max_parts = 2;
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], true);
+        assert!(m.bodies(BEGIN).is_empty() && m.bodies(ADD).is_empty());
+        assert_eq!(unpack_tx::MAX_PARTS, 20_000);
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
-    fn someone_elses_lock_at_the_start_of_the_transaction_rolls_back_and_rests_uncounted() {
+    fn a_lock_held_inside_the_transaction_rests_and_the_drones_own_stops() {
         let z = zip_of(&[("a.txt", b"a")]);
+        let held = |holder: &str| json!({"error_id": "lock.held", "params": {"id": "arc", "holder": holder, "expires": "2999-01-01T00:00:00Z"}}).to_string();
+        let locks = r#"{"locks":[{"mode":"write","holder":"acc-me","mine":true,"expires":"2999-01-01T00:00:00Z"}]}"#;
+        // someone else's: rolled back, not counted, it rests
         let (m, c, cfg, work) = setup_tx(&z);
-        m.queue(TLOCK, 409, r#"{"error_id":"lock.held","params":{"id":"arc","holder":"acc-9","mode":"write","expires":"2999-01-01T00:00:00Z"}}"#);
+        m.answer("GET /v1/objects/arc/locks", 200, locks, false);
+        m.queue(ADD, 409, &held("acc-9"));
         assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(m) if m.starts_with(RESTING)));
         assert!(m.bodies(KFAIL).is_empty(), "not counted");
-        assert!(m.bodies(ADD).is_empty() && uploads(&m) == 0);
         let log = m.log();
         assert!(at(&log, TBACK) < at(&log, "DELETE /v1/locks/lk "));
         assert_eq!(cfg.skip.reason("arc"), Some(Reason::LockHeld));
         let _ = std::fs::remove_dir_all(&work);
-        // a refused lock on the rooms other than lock.held: the archive alone
+        // the drone's own account: the kernel does not take its lock in the transaction
         let (m, c, cfg, work) = setup_tx(&z);
-        m.answer("POST /v1/transactions/aaaa-1111/resume", 200, r#"{"state":"open"}"#, false);
-        m.queue(TLOCK, 200, r#"{"lock":"tx_aaaa1111","mode":"write"}"#);
-        m.queue(TLOCK, 404, r#"{"error_id":"object.not_found"}"#);
-        missing_then_stored(&m, &["a.txt"], 1);
-        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
-        assert!(m.bodies(TBACK).is_empty());
-        assert!(cfg.tx.as_ref().unwrap().rooms_refused.load(Ordering::Relaxed), "rooms are not locked again in this run");
+        m.answer("GET /v1/objects/arc/locks", 200, locks, false);
+        m.queue(ADD, 409, &held("acc-me"));
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Stop(ref s) if s.contains("own account")));
+        assert!(m.bodies(KFAIL).is_empty());
+        assert_eq!(m.bodies(TBACK).len(), 1);
+        assert!(released(&m));
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -2235,7 +2422,6 @@ mod tests {
         let (m, c, cfg, work) = setup_tx(&z);
         m.queue(BEGIN, 200, &json!({"id": TX, "state": "open"}).to_string());
         m.queue(BEGIN, 200, &json!({"id": "bbbb-2222", "state": "open"}).to_string());
-        m.answer("POST /v1/transactions/bbbb-2222/locks", 200, r#"{"lock":"tx_bbbb2222","mode":"write"}"#, false);
         m.answer("POST /v1/transactions/bbbb-2222/end", 200, r#"{"txn": 13}"#, false);
         m.queue(ADD, 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"a.txt","id":"pa"}]}}"#);
         missing_then_stored(&m, &["b.txt"], 2);
@@ -2253,6 +2439,119 @@ mod tests {
         // keys differ per transaction: no replay of the aborted one's answers
         let keys: Vec<String> = m.log().iter().filter(|l| l.starts_with("POST /v1/modules/dms/ops/addParts")).map(|l| l.split(" idem=").nth(1).unwrap_or("").split(' ').next().unwrap_or("").to_string()).collect();
         assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len(), "{keys:?}");
+        // through: the note of the kept paths is gone
+        assert!(unpack_tx::load_kept(&work.join("tx-kept"), "arc", &format!("sha256:{}", sha_hex(&z))).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn kept_parts_in_more_groups_than_rounds_go_on_in_the_next_attempt() {
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"];
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, n.as_bytes())).collect();
+        let z = zip_of(&files);
+        let (m, c, mut cfg, work) = setup_tx(&z);
+        cfg.batch = 1;
+        for (i, n) in names.iter().take(TX_ROUNDS).enumerate() {
+            m.queue(ADD, 409, &json!({"error_id": "dms.duplicate_part", "params": {"existing": [{"path": n, "id": format!("k{i}")}]}}).to_string());
+        }
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Retry("unpack.interrupted".into()));
+        assert_eq!((m.bodies(BEGIN).len(), m.bodies(TBACK).len()), (TX_ROUNDS, TX_ROUNDS));
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], false);
+        let hash = format!("sha256:{}", sha_hex(&z));
+        assert_eq!(unpack_tx::load_kept(&work.join("tx-kept"), "arc", &hash).len(), TX_ROUNDS);
+        // the next attempt leaves out what the last one learnt
+        missing_then_stored(&m, &["f.txt"], 9);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let adds = json_bodies(&m, ADD);
+        assert_eq!(adds[TX_ROUNDS]["parts"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect::<Vec<_>>(), ["f.txt"]);
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin.len(), 1);
+        assert_eq!(fin[0]["notes"].as_array().unwrap().iter().filter(|n| n["code"] == "part.kept_other_bytes").count(), TX_ROUNDS);
+        assert!(unpack_tx::load_kept(&work.join("tx-kept"), "arc", &hash).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_refused_table_of_contents_goes_in_a_new_round_without_it_and_without_a_new_upload() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 422, r#"{"error_id":"dms.unpack_payload"}"#);
+        missing_then_stored(&m, &["a.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin.len(), 2);
+        assert!(fin[0].get("md").is_some() && fin[1].get("md").is_none(), "{fin:?}");
+        assert_eq!((m.bodies(BEGIN).len(), m.bodies(TBACK).len(), m.bodies(TEND).len()), (2, 1, 1));
+        assert_eq!(uploads(&m), 1, "the ticket the rollback gave back is used again");
+        let adds = json_bodies(&m, ADD);
+        assert_eq!(adds[1]["parts"][0]["ticket"], adds[3]["parts"][0]["ticket"]);
+        assert!(m.bodies(KFAIL).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn an_end_or_a_rollback_without_an_outcome_reports_nothing_and_keeps_the_note() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        // the end lost every time, the transaction ending: not decided
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(TEND, 502, "bad gateway", false);
+        m.answer(TSTATE, 200, &json!({"id": TX, "state": "ending"}).to_string(), false);
+        m.answer(TBACK, 409, r#"{"error_id":"tx.not_open","params":{"state":"ending"}}"#, false);
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(ref s) if s.starts_with(RESTING) && s.contains("not known")));
+        assert!(m.bodies(KFAIL).is_empty(), "no failure while it may become valid");
+        assert!(!memo_empty(&work), "noted for the next start");
+        assert!(released(&m));
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Unavailable));
+        assert!(m.bodies("POST /v1/tickets/release").is_empty(), "the tickets stay with the transaction");
+        let _ = std::fs::remove_dir_all(&work);
+        // the end lost, the rollback says committed: done after all
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(TEND, 502, "bad gateway", false);
+        m.answer(TSTATE, 200, r#"{"state":"ending"}"#, false);
+        m.answer(TBACK, 409, r#"{"error_id":"tx.not_open","params":{"state":"committed"}}"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert!(m.bodies(KFAIL).is_empty() && memo_empty(&work));
+        let _ = std::fs::remove_dir_all(&work);
+        // a final refusal, the rollback not answered: no failure either
+        let (m, c, cfg, work) = setup_tx(&z);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 422, r#"{"error_id":"dms.container_chain"}"#);
+        m.answer(TBACK, 503, r#"{"error_id":"server.busy"}"#, false);
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(ref s) if s.starts_with(RESTING)));
+        assert!(m.bodies(KFAIL).is_empty());
+        assert!(m.bodies(TBACK).len() >= 4, "tried a few times");
+        assert!(!memo_empty(&work));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_begin_refused_in_a_later_round_is_not_counted() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        m.queue(BEGIN, 200, &json!({"id": TX, "state": "open"}).to_string());
+        m.answer(BEGIN, 503, r#"{"error_id":"server.busy"}"#, false);
+        m.queue(ADD, 409, r#"{"error_id":"dms.duplicate_part","params":{"existing":[{"path":"a.txt","id":"pa"}]}}"#);
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Infra(_)));
+        assert!(m.bodies(KFAIL).is_empty(), "the first round was rolled back, the second stored nothing");
+        assert_eq!(m.bodies(TBACK).len(), 1);
+        assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_start_rolls_back_what_an_earlier_run_left_open() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        unpack_tx::remember(&work.join("tx-open"), "cccc-3333", "arc");
+        m.answer("POST /v1/transactions/cccc-3333/rollback", 200, r#"{"state":"rolledBack"}"#, false);
+        let stop = AtomicBool::new(true);
+        run(&c, &cfg, &work, Instant::now() + Duration::from_secs(5), &stop);
+        assert_eq!(m.bodies("POST /v1/transactions/cccc-3333/rollback").len(), 1);
+        assert!(memo_empty(&work));
         let _ = std::fs::remove_dir_all(&work);
     }
 
