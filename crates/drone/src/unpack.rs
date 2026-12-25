@@ -1439,7 +1439,7 @@ mod tests {
     }
 
     fn setup_as(content: &[u8], media_type: &str) -> (Mock, Client, UnpackConfig, std::path::PathBuf) {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let mut c = Client::new(&m.base(), "tok");
         c.backoff = Duration::ZERO;
         let mut cfg = UnpackConfig::new("@dms:needsUnpack");

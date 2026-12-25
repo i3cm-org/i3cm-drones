@@ -70,6 +70,9 @@
 //!                   or mail-recheck (mail's recheckJob / recheckMail / failRecheck: a mail stored
 //!                    from a stripped copy, compared once with its original read in the same
 //!                    limited child; reads only, [--max-mail-size MiB]).
+//!                   With --fail-with kernel (mail's order contract) tnef, mail-cut and
+//!                   mail-recheck report failed attempts to the kernel; mail-cut keeps --fail-op
+//!                   for its restarts; --failed-ids ID,ID: refusals reported with final.
 //!        --mode unpack (with --core): unpacking records of --filter (default @dms:needsUnpack):
 //!                   the files of each record's archive become parts through --parts-op
 //!                   (dms:addParts, --batch N parts per call, at most 50), closed by --done-op
@@ -843,10 +846,9 @@ fn kernel_route(url: &str, a: &Args, client: &i3cm_token::Client, cfg: &mut job:
     if cfg.fail_with != job::FailWith::Kernel {
         return;
     }
-    for w in [cut::WORKER, cut::recheck::WORKER] {
-        if a.worker == w || a.worker == format!("worker:{w}") {
-            die(&format!("--worker {w} reports through its own operations: --fail-with kernel is not for it"));
-        }
+    // The cutter's restart stays the module's: it needs the fail operation.
+    if (a.worker == cut::WORKER || a.worker == format!("worker:{}", cut::WORKER)) && a.fail_op.is_empty() {
+        die("--worker mail-cut with --fail-with kernel needs --fail-op (mail:failCut): a new round of the cut is the module's");
     }
     let v = match until_up_every("GET /v1/version", START_PAUSE, Some(run_until()), || client.get("/v1/version")) {
         Ok(r) => r.body,
@@ -858,6 +860,34 @@ fn kernel_route(url: &str, a: &Args, client: &i3cm_token::Client, cfg: &mut job:
         std::process::exit(STOPPED);
     }
     cfg.fail_route = Some(Arc::new(job::FailRoute { base: url.to_string(), token: job::FailToken::File(a.token_file.clone()) }));
+}
+
+/// `, failures to the kernel (ns:Type)` for the start line, when so.
+fn kernel_note(cfg: &job::JobConfig) -> String {
+    if cfg.fail_with == job::FailWith::Kernel {
+        format!(", failures to the kernel ({})", cfg.fail_type)
+    } else {
+        String::new()
+    }
+}
+
+/// Whether the drone takes a change of `failedIds` over while running: the
+/// job frame on the kernel's failure path reads it at each job; the
+/// operations executor keeps its own from the start, the `smtp` lanes keep
+/// every setting, and elsewhere it is not used.
+fn failed_ids_live(a: &Args) -> bool {
+    let w = a.worker.strip_prefix("worker:").unwrap_or(&a.worker);
+    a.mode == "job" && fail_with(a) == job::FailWith::Kernel && w != op::WORKER && w != "smtp"
+}
+
+/// The fail operation for the start line: `-` on the kernel's path, where
+/// the job mode calls none (the cutter's restarts aside).
+fn fail_op_shown(cfg: &job::JobConfig) -> String {
+    if cfg.fail_with == job::FailWith::Kernel {
+        "-".to_string()
+    } else {
+        cfg.fail_op.clone()
+    }
 }
 
 /// The job mode's settings from the flags (and the drone's configuration).
@@ -874,6 +904,7 @@ fn job_config(a: &Args) -> job::JobConfig {
         fail_with,
         fail_type: a.fail_type.clone(),
         fail_route: None,
+        failed_ids: if kernel { a.failed_ids.clone() } else { vec![] },
         filter: a.filter.clone(),
         events_filter: a.events_filter.clone(),
         attempts_attr: if kernel { String::new() } else { a.attempts_attr.clone() },
@@ -972,11 +1003,11 @@ fn job_mode(a: &Args) -> ! {
         cutter.stop = Arc::new(AtomicBool::new(false));
         cut::mark_for_term(&work);
         cfg.worker = cut::WORKER.into();
-        if cfg.fail_with == job::FailWith::Kernel {
-            die("--worker mail-cut reports through its own operations: --fail-with kernel is not for it");
+        eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}{}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op, kernel_note(&cfg));
+        if let Some(m) = cut::recover(&client, &cfg, &cutter, &work) {
+            eprintln!("i3cm-drone: stopping before any work: {}", i3cm_tickets::redact(&m));
+            std::process::exit(exit_code(true))
         }
-        eprintln!("i3cm-drone: job mode, filter {}, mail-cut ({}, {}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, cut::tool(), cutter.tool_version(), cutter.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
-        cut::recover(&client, &cfg, &work);
         let (done, failed, infra) = job::run(&client, &cfg, &cutter, &work, deadline, &cutter.stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(cutter.stop.load(Ordering::Relaxed)))
@@ -987,17 +1018,14 @@ fn job_mode(a: &Args) -> ! {
         rc.stop = Arc::new(AtomicBool::new(false));
         cut::clear_work(&work);
         cfg.worker = cut::recheck::WORKER.into();
-        if cfg.fail_with == job::FailWith::Kernel {
-            die("--worker mail-recheck reports through its own operations: --fail-with kernel is not for it");
-        }
-        eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, cfg.fail_op);
+        eprintln!("i3cm-drone: job mode, filter {}, mail-recheck ({}), originals up to {} MiB, ops {} / {} / {}{}", cfg.filter, rc.rev(), rc.max_mail_size >> 20, cfg.input_op, cfg.done_op, fail_op_shown(&cfg), kernel_note(&cfg));
         let (done, failed, infra) = job::run(&client, &cfg, &rc, &work, deadline, &rc.stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
         std::process::exit(exit_code(rc.stop.load(Ordering::Relaxed)))
     }
     if a.worker == "tnef" || a.worker == "worker:tnef" {
         cfg.worker = "tnef".into();
-        eprintln!("i3cm-drone: job mode, filter {}, tnef ({} {}), ops {} / {} / {}", cfg.filter, container::TOOL, container::TOOL_VERSION, cfg.input_op, cfg.done_op, cfg.fail_op);
+        eprintln!("i3cm-drone: job mode, filter {}, tnef ({} {}), ops {} / {} / {}{}", cfg.filter, container::TOOL, container::TOOL_VERSION, cfg.input_op, cfg.done_op, fail_op_shown(&cfg), kernel_note(&cfg));
         let ex = container::Extractor::child(i3cm_unpack::Kind::Tnef);
         let (done, failed, infra) = job::run(&client, &cfg, &job::Tnef(ex), &work, deadline, &stop);
         eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} retries or infrastructure errors");
@@ -1027,7 +1055,7 @@ fn job_mode(a: &Args) -> ! {
     let tmp = std::env::temp_dir();
     let tools = Arc::new(tools::RunnerTools::new(groups, "/work", &tmp));
     cfg.worker = worker::Worker::name(&wk).to_string();
-    eprintln!("i3cm-drone: job mode, filter {}, worker {}, ops {} / {} / {}", cfg.filter, wk.name_version(), cfg.input_op, cfg.done_op, cfg.fail_op);
+    eprintln!("i3cm-drone: job mode, filter {}, worker {}, ops {} / {} / {}{}", cfg.filter, wk.name_version(), cfg.input_op, cfg.done_op, fail_op_shown(&cfg), kernel_note(&cfg));
     let (done, failed, infra) = job::run(&client, &cfg, &job::Wasm(&wk, tools.clone()), &work, deadline, &stop);
     tools.cleanup();
     eprintln!("i3cm-drone: job mode done: {done} done, {failed} failed, {infra} infrastructure errors");
@@ -1187,17 +1215,17 @@ fn main() {
     if let Some(url) = &a.core {
         let client = core_client(url, &a);
         // Settings a flag gave stay as they are when the entry changes.
-        let flagged: Vec<&str> = [("retryIds", !a.retry_ids.is_empty()), ("closedIds", !a.closed_ids.is_empty())].into_iter().filter(|(_, f)| *f).map(|(k, _)| k).collect();
+        let flagged: Vec<&str> = [("retryIds", !a.retry_ids.is_empty()), ("closedIds", !a.closed_ids.is_empty()), ("failedIds", !a.failed_ids.is_empty())].into_iter().filter(|(_, f)| *f).map(|(k, _)| k).collect();
         // The entry also gives the account's profiles for the skip list's
         // fingerprint; read once more when the flags needed nothing from it.
         let applied = apply_config(&mut a, &client);
         // Settings change while running only for a drone that took them
         // from its entry at start; one started from flags alone keeps them.
-        let flagged = if applied.is_some() { flagged } else { vec!["retryIds", "closedIds"] };
+        let flagged = if applied.is_some() { flagged } else { vec!["retryIds", "closedIds", "failedIds"] };
         let me = applied.or_else(|| client.drone_me().ok());
         // Read again while running: a pause, and settings that may change.
         if a.objects.is_empty() {
-            dconfig::set(dconfig::Watch::new(client.clone(), me.as_ref(), a.config_minutes.unwrap_or(dconfig::DEFAULT_MINUTES), &flagged));
+            dconfig::set(dconfig::Watch::new(client.clone(), me.as_ref(), a.config_minutes.unwrap_or(dconfig::DEFAULT_MINUTES), &flagged).failed_ids_live(failed_ids_live(&a)));
         }
         let _ = DRONE_ME.set(me);
     } else if a.worker.is_empty() {
@@ -1530,6 +1558,21 @@ mod tests {
     }
 
     #[test]
+    fn failed_ids_go_live_only_for_the_job_frame_on_the_kernel_s_path() {
+        let live = |worker: &str, kernel: bool| {
+            let mut v = vec!["--queue", "q", "--out", "o", "--mode", "job", "--worker", worker];
+            if kernel {
+                v.extend(["--fail-with", "kernel", "--fail-type", "mail:RecheckOrder"]);
+            }
+            failed_ids_live(&parse_argv(&v.into_iter().map(String::from).collect::<Vec<_>>()))
+        };
+        assert!(live("mail-recheck", true) && live("worker:mail-cut", true) && live("worker:pdf", true));
+        assert!(!live("mail-recheck", false), "the module's path does not use it");
+        assert!(!live("op", true) && !live("worker:op", true), "the operations executor keeps its own");
+        assert!(!live("smtp", true), "the smtp lanes keep every setting");
+    }
+
+    #[test]
     fn the_kernel_failure_path_comes_from_flags_or_settings() {
         let v: Vec<String> = ["--queue", "q", "--out", "o", "--worker", "op", "--fail-with", "kernel", "--fail-type", "tpl:RunPending", "--attempts-attr", "n", "--max-attempts", "3"].map(String::from).to_vec();
         let a = parse_argv(&v);
@@ -1646,6 +1689,43 @@ mod tests {
                 assert!(["image", "size", "tools", "data", "dataMb", "secrets", "stopGrace", "profiles", "egressDynamic", "droneConfig"].contains(&k.as_str()), "{kind}: {k}");
             }
         }
+    }
+
+    #[test]
+    fn the_manifest_sets_up_mail_s_order_contract_beside_the_earlier_one() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        // kind, profile, lock filter, events filter, input, done, fail op, processing type, failedIds
+        let kinds = [
+            ("tnef-order", "mail:tnefReader", "@mail:readyToTnef", "mail:needsTnef", "mail:tnefJob", "mail:addTnefParts", "", "mail:TnefOrder", vec![]),
+            ("archive-pdf-order", "mail:archiver", "@mail:readyToArchive", "mail:needsArchivePdf", "mail:archiveJob", "mail:storeArchivePdf", "", "mail:ArchiveOrder", vec!["mail.no_content"]),
+            ("archive-pdf-stock", "mail:archiver", "@mail:needsArchiveStock", "", "mail:archiveJob", "mail:storeArchivePdf", "", "mail:ArchivePdf", vec!["mail.no_content"]),
+            ("mail-cut-order", "mail:cutter", "@mail:readyToCut", "mail:needsCut", "mail:cutJob", "mail:cutMail", "mail:failCut", "mail:CutRecord", vec![]),
+            ("mail-recheck-order", "mail:cutter", "@mail:readyToRecheck", "mail:needsRecheck", "mail:recheckJob", "mail:recheckMail", "", "mail:RecheckOrder", vec!["mail.no_content"]),
+            ("mail-recheck-stock", "mail:cutter", "@mail:needsRecheckStock", "", "mail:recheckJob", "mail:recheckMail", "", "mail:Recheck", vec!["mail.no_content"]),
+        ];
+        for (kind, profile, filter, events, input, done, fail_op, ty, failed) in kinds {
+            let d = &m["drones"][kind];
+            assert_eq!(d["profiles"], json!([profile]), "{kind}");
+            let mut a = defaults();
+            apply_drone_config(&mut a, &json!({"name": kind, "config": d["droneConfig"]}));
+            assert_eq!((a.mode.as_str(), a.filter.as_str()), ("job", filter), "{kind}");
+            assert_eq!((a.fail_with.as_str(), a.fail_type.as_str(), a.fail_op.as_str()), ("kernel", ty, fail_op), "{kind}");
+            let c = job_config(&a);
+            assert_eq!((c.fail_with, c.fail_type.as_str()), (job::FailWith::Kernel, ty), "{kind}");
+            assert_eq!((c.events_filter.as_str(), c.input_op.as_str(), c.done_op.as_str()), (events, input, done), "{kind}");
+            assert_eq!((c.attempts_attr.as_str(), c.max_attempts), ("", 0), "{kind}: the kernel counts");
+            assert_eq!(c.failed_ids, failed, "{kind}");
+            // the module's own answers: a changed original passes, a closed order is done
+            let (retry, closed): (&[&str], &[&str]) = if kind.starts_with("tnef") || kind.starts_with("archive") { (&["mail.content_changed"], &["mail.not_waiting"]) } else { (&[], &[]) };
+            assert_eq!((c.retry_ids.clone(), c.closed_ids.clone()), (retry.iter().map(|s| s.to_string()).collect::<Vec<_>>(), closed.iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{kind}");
+            // the earlier kind stays as it was
+            let old = kind.trim_end_matches("-order").trim_end_matches("-stock");
+            assert!(m["drones"][old]["droneConfig"]["settings"]["failWith"].is_null(), "{old}");
+        }
+        // failedIds only on the kernel's path
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"config": {"filters": ["mail:readyToArchive"], "worker": "archive-pdf", "settings": {"mode": "job", "inputOp": "mail:archiveJob", "doneOp": "mail:storeArchivePdf", "failOp": "mail:failArchivePdf", "failedIds": ["mail.no_content"]}}}));
+        assert!(job_config(&a).failed_ids.is_empty());
     }
 
     #[test]

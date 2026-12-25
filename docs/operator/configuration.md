@@ -71,12 +71,13 @@ Tool deadlines: 120 s plus 20 s per MB of input, at most 30 minutes. `text` skip
 | `--input-op ns:op` | required | the module's input operation |
 | `--done-op ns:op` | required (job); `dms:finishUnpack` (unpack) | the done operation |
 | `--fail-op ns:op` | the done operation | the fail operation (not called with `--fail-with kernel`, except by `op` as a clean-up) |
-| `--fail-with module\|kernel` | `module` (or `failWith`) | where a failed attempt goes: the module's fail operation, or the kernel's `POST /v1/objects/{id}/fail` (kernel 0.13.0 or later, checked at start with `GET /v1/version`: an older kernel ends the drone with exit code 3), which counts the attempts. Not for `mail-cut` and `mail-recheck` (exit code 2) |
+| `--fail-with module\|kernel` | `module` (or `failWith`) | where a failed attempt goes: the module's fail operation, or the kernel's `POST /v1/objects/{id}/fail` (kernel 0.13.0 or later, checked at start with `GET /v1/version`: an older kernel ends the drone with exit code 3), which counts the attempts. `mail-cut` needs `--fail-op` for its restarts there (exit code 2 without); `mail-recheck` calls no fail operation then |
 | `--fail-type ns:Type` | — (or `failType`); required with `--fail-with kernel` | the processing type the kernel counts the attempts of: the processing type of the drone's filter (`tpl:Rendering`); a type without `@retries` ends the drone with exit code 3 |
 | `--done-status WORD` | `done` | status of success in the done operation |
 | `--attempts-attr A` | — | the job's attribute that counts its reports; ignored with a warning with `--fail-with kernel` |
 | `--max-attempts N` | 0 (no limit) | with `--attempts-attr`: a `retry` that would reach N is `failed`; ignored with a warning with `--fail-with kernel` |
 | `--retry-ids ID,ID` | — | module refusals reported as `retry` |
+| `--failed-ids ID,ID` | — (or `failedIds`) | with `--fail-with kernel` only: module refusals that end the work, reported to the kernel with `final: true` (mail: `mail.no_content`); `--retry-ids` wins |
 | `--closed-id ID` | — (repeatable; or `closedIds` in the drone's settings) | module refusals that say the job is closed already: no report, the lock freed, the job done; with one set, `object.not_found` naming the job itself at the input operation too; the job then rests for 10 minutes. The setting is read only when the drone reads its entry (not when flags give filter, worker, operations and mode) |
 | `--echo-sha256` | off | send the first input's `sha256` back with the done operation |
 
@@ -100,7 +101,9 @@ part type only; see [../developer/drone-modes.md](../developer/drone-modes.md#ex
 | `--max-mail-size MiB` | 512 (or `maxMailSize` in the drone's settings) | the largest original the drone reads; a larger one is reported `failed` with `cut.too_large`, and an operator with a drone of more memory opens it again in mail. The reading child may take three times the original plus 256 MiB of memory, and the work directory up to five times the original |
 
 The account needs the profile `mail:cutter` of the mail module, with no room assigned; see
-[../developer/drone-modes.md](../developer/drone-modes.md#executor-mail-cut). Run one revision of
+[../developer/drone-modes.md](../developer/drone-modes.md#executor-mail-cut). On mail's order
+contract (kind `mail-cut-order`): `--fail-with kernel --fail-type mail:CutRecord --fail-op
+mail:failCut`, without `--attempts-attr` and `--max-attempts`; the kernel counts. Run one revision of
 the cutting drone per tenant at a time: two revisions would make mail start each other's mails
 again.
 
@@ -108,7 +111,11 @@ again.
 
 `--max-mail-size MiB` as for the cutting executor. The account is the cutting drone's (profile
 `mail:cutter`); see [../developer/drone-modes.md](../developer/drone-modes.md#executor-mail-recheck).
-The re-checking drone reads only and keeps nothing but the original while it reads it.
+The re-checking drone reads only and keeps nothing but the original while it reads it. On mail's
+order contract: `--fail-with kernel --fail-type mail:RecheckOrder` for `@mail:readyToRecheck`
+(kind `mail-recheck-order`) and `--fail-type mail:Recheck` for `@mail:needsRecheckStock` (kind
+`mail-recheck-stock`), no `--fail-op`; see
+[../developer/drone-modes.md](../developer/drone-modes.md#mails-order-contract).
 
 ### SMTP executor (`--mode job --worker smtp`)
 

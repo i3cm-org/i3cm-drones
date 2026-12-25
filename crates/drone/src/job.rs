@@ -86,6 +86,10 @@ pub struct JobConfig {
     pub fail_type: String,
     /// Where the kernel's `fail` goes (required with [`FailWith::Kernel`]).
     pub fail_route: Option<Arc<FailRoute>>,
+    /// Refusals of the module that end the work on the kernel's failure
+    /// path: reported with `final: true` (mail: `mail.no_content`, a mail
+    /// without its original). Only with [`FailWith::Kernel`].
+    pub failed_ids: Vec<String>,
 }
 
 /// Where a failed attempt is reported.
@@ -749,6 +753,13 @@ fn execute(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Path, j
     let dir = work.join(format!("job-{}", job.object));
     let _ = std::fs::create_dir_all(&dir);
     let r = (|| -> Result<Value, Step> {
+        if cfg.fail_with == FailWith::Kernel {
+            if let Some((field, other)) = WORK_FIELDS.iter().find_map(|f| input[*f].as_str().filter(|o| *o != job.object).map(|o| (*f, o))) {
+                let other: String = other.chars().take(80).collect();
+                cfg.skip.add(&job.object, Reason::Closed);
+                return Err(Step::Infra(format!("the job names its work on another object ({field} {other:?}); that one comes from its own filter")));
+            }
+        }
         let own = exec.name();
         let named = input["worker"].as_str();
         // A send job (mail:sendJob) need not name its executor.
@@ -868,7 +879,16 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                 f.refusal_final = f.refusal_final.map(|_| false);
             }
             if cfg.fail_with == FailWith::Kernel {
-                let fin = kernel_final(&f);
+                // The lock is gone: another drone may hold the work now, so
+                // no attempt is counted for it here. The object rests, so a
+                // lock lost every time does not repeat the whole work at once.
+                if LOCK_LOST.contains(&f.error_id.as_str()) {
+                    let _ = client.release_lock(&job.lock);
+                    cfg.skip.add(&job.object, Reason::LockHeld);
+                    say(format!("job: {} lock lost ({}); nothing reported, it rests", job.object, f.error_id));
+                    return Outcome::Infra(format!("lock lost: {}", f.error_id));
+                }
+                let fin = !cfg.retry_ids.contains(&f.error_id) && (kernel_final(&f) || cfg.failed_ids.contains(&f.error_id));
                 return report_to_kernel(client, cfg, exec, job, &f, fin);
             }
             if f.retry && !cfg.attempts_attr.is_empty() && cfg.max_attempts > 0 {
@@ -916,11 +936,49 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
 /// said `params.final: true`, the drone's own failure when it would have
 /// been reported `failed`.
 pub(crate) fn kernel_final(f: &Fail) -> bool {
+    // The input changed since the job named it: the next job takes the new one.
+    if NOT_FINAL.contains(&f.error_id.as_str()) {
+        return false;
+    }
     match f.refusal_final {
         Some(fin) => fin,
         None => !f.retry,
     }
 }
+
+/// Raises the test binary's soft limit of open files to its hard limit,
+/// once: every mock core keeps its listener for the whole run.
+#[cfg(test)]
+pub(crate) fn raise_fd_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: getrlimit and setrlimit with a valid pointer to a local struct.
+        unsafe {
+            let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 && r.rlim_cur < r.rlim_max {
+                r.rlim_cur = r.rlim_max;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+            }
+        }
+    });
+}
+
+/// A mock core for the tests, after [`raise_fd_limit`].
+#[cfg(test)]
+pub(crate) fn test_mock() -> i3cm_core_client::mock::Mock {
+    raise_fd_limit();
+    i3cm_core_client::mock::Mock::start()
+}
+
+/// The drone's own failures that are never final on the kernel's path.
+pub(crate) const NOT_FINAL: &[&str] = &["drone.input_changed"];
+
+/// Fields of an input op's answer that name the object the work is on
+/// (mail's `archiveJob`: `archiveOrder` the mail, `archivePdf` an open
+/// archive PDF). On the kernel's failure path the drone reports on the
+/// object it locked, so work named on another object is left to the filter
+/// that offers that one.
+pub const WORK_FIELDS: &[&str] = &["archiveOrder", "archivePdf"];
 
 /// The kernel's `message` at most, in characters.
 pub const MAX_MESSAGE: usize = 1000;
@@ -1325,9 +1383,11 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Path, d
 }
 
 /// Takes over what the drone's configuration changed while running; a
-/// setting no longer there goes back to the value at start.
+/// setting no longer there goes back to the value at start. `failedIds`
+/// only on the kernel's failure path (elsewhere it is not used).
 pub(crate) fn take_live(live: &mut JobConfig, start: &JobConfig, l: &crate::dconfig::Live) {
-    for (field, now, first, name) in [(&mut live.retry_ids, &l.retry_ids, &start.retry_ids, "retryIds"), (&mut live.closed_ids, &l.closed_ids, &start.closed_ids, "closedIds")] {
+    let failed = if start.fail_with == FailWith::Kernel { &l.failed_ids } else { &None };
+    for (field, now, first, name) in [(&mut live.retry_ids, &l.retry_ids, &start.retry_ids, "retryIds"), (&mut live.closed_ids, &l.closed_ids, &start.closed_ids, "closedIds"), (&mut live.failed_ids, failed, &start.failed_ids, "failedIds")] {
         let want = now.as_ref().unwrap_or(first);
         if field != want {
             eprintln!("job: {name} now {}", if want.is_empty() { "none".to_string() } else { want.join(", ") });
@@ -1619,6 +1679,7 @@ pub(crate) mod tests {
             fail_with: Default::default(),
             fail_type: String::new(),
             fail_route: None,
+            failed_ids: vec![],
         }
     }
 
@@ -1634,7 +1695,7 @@ pub(crate) mod tests {
     fn a_job_runs_and_its_result_goes_to_the_done_op() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": [{"name": "template", "object": "o1", "sha256": i3cm_worker_host::package::sha256_hex(b"Hallo Vorlage")}]}).to_string(), false);
         m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "text/plain"}}"#, false);
         m.answer("GET /v1/objects/o1/content", 200, "Hallo Vorlage", false);
@@ -1664,7 +1725,7 @@ pub(crate) mod tests {
     fn a_foreign_worker_and_a_worker_error_go_to_the_fail_op() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
         let work = std::env::temp_dir().join(format!("job-test2-{}", std::process::id()));
@@ -1695,7 +1756,7 @@ pub(crate) mod tests {
         let name = crate::worker::Worker::name(&wk).to_string();
         let work = std::env::temp_dir().join(format!("job-test-k1-{}", std::process::id()));
         // a worker error the drone reports as failed today: final
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         m.answer(KFAIL, 200, &kernel_answer(true), false);
@@ -1712,7 +1773,7 @@ pub(crate) mod tests {
         let at = |p: &str| log.iter().position(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {log:?}"));
         assert!(at(KFAIL) < at("DELETE /v1/locks/L1"), "{log:?}");
         // a module refusal without params.final: not final, the kernel counts
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         m.answer(KFAIL, 200, &kernel_answer(false), false);
         m.answer("POST /v1/modules/tpl/ops/jobInput", 422, r#"{"error_id": "tpl.not_converted", "description": "not yet"}"#, false);
@@ -1722,7 +1783,7 @@ pub(crate) mod tests {
         assert_eq!(b["final"], false);
         assert_eq!(b["message"], "tpl.not_converted: tpl:jobInput: not yet");
         // with params.final: final
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         m.answer(KFAIL, 200, &kernel_answer(true), false);
         m.answer("POST /v1/modules/tpl/ops/jobInput", 422, r#"{"error_id": "tpl.rejected", "description": "no", "params": {"final": true}}"#, false);
@@ -1730,7 +1791,7 @@ pub(crate) mod tests {
         assert_eq!(run_one(&client, &kernel_cfg(&name, &m), &Wasm(&wk, Arc::new(NoTools)), &work, &job()), Outcome::Failed("tpl.rejected".into()));
         assert_eq!(body(&m, KFAIL)["final"], true);
         // --retry-ids wins over params.final
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         m.answer(KFAIL, 200, &kernel_answer(false), false);
         m.answer("POST /v1/modules/tpl/ops/jobInput", 422, r#"{"error_id": "tpl.rejected", "params": {"final": true}}"#, false);
@@ -1818,7 +1879,7 @@ pub(crate) mod tests {
         };
         // nothing to report: the object rests, no loop
         for id in FAILURE_REST {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer(KFAIL, 409, &format!(r#"{{"error_id": "{id}"}}"#), false);
             let c = kernel_cfg(&name, &m);
             assert!(matches!(run(&m, &c), Outcome::Skipped(_)), "{id}");
@@ -1828,7 +1889,7 @@ pub(crate) mod tests {
         }
         // a message or log refused: once more, shortened
         for id in ["failure.bad_message", "failure.log_too_large"] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.queue(KFAIL, 400, &format!(r#"{{"error_id": "{id}"}}"#));
             m.answer(KFAIL, 200, &kernel_answer(false), false);
             assert_eq!(run(&m, &kernel_cfg(&name, &m)), Outcome::Retry("kit.failed".into()), "{id}");
@@ -1838,24 +1899,24 @@ pub(crate) mod tests {
             assert_eq!(second["message"], "kit.failed: the description was refused by the kernel");
             assert!(!second["log"].as_str().unwrap().contains("whole description"));
             // refused twice: no third try
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer(KFAIL, 400, &format!(r#"{{"error_id": "{id}"}}"#), false);
             assert!(matches!(run(&m, &kernel_cfg(&name, &m)), Outcome::Infra(_)), "{id}");
             assert_eq!(m.bodies(KFAIL).len(), 2, "{id}");
         }
         // someone else's lock: passing
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(KFAIL, 409, r#"{"error_id": "lock.held"}"#, false);
         let c = kernel_cfg(&name, &m);
         assert!(matches!(run(&m, &c), Outcome::Infra(_)));
         assert_eq!(c.skip.reason("j1"), Some(Reason::LockHeld));
         // a wrong --fail-type: a setup error, the drone stops
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(KFAIL, 409, r#"{"error_id": "failure.not_processing"}"#, false);
         assert!(matches!(run(&m, &kernel_cfg(&name, &m)), Outcome::Stop(ref s) if s.contains("--fail-type")));
         // any other refusal (a 404 of any kind included): the object rests, no stop
         for answer in [r#"{"error_id": "route.not_found"}"#, "404 page not found", r#"{"error_id": "object.not_found"}"#] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer(KFAIL, 404, answer, false);
             let c = kernel_cfg(&name, &m);
             assert!(matches!(run(&m, &c), Outcome::Infra(_)), "{answer}");
@@ -1863,12 +1924,12 @@ pub(crate) mod tests {
             assert_eq!(m.bodies(KFAIL).len(), 1);
         }
         // rights refused: one object's rights, no stop
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer(KFAIL, 404, r#"{"error_id": "rights.denied"}"#, false);
         assert!(matches!(run(&m, &kernel_cfg(&name, &m)), Outcome::Infra(ref s) if s.starts_with(DENIED)));
         // an unknown outcome is never sent again: it may have been counted
         for (status, answer) in [(502, "bad gateway"), (500, r#"{"error_id": "server.error"}"#), (504, "")] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer(KFAIL, status, answer, false);
             let c = kernel_cfg(&name, &m);
             assert!(matches!(run(&m, &c), Outcome::Infra(_)), "{status}");
@@ -1877,25 +1938,25 @@ pub(crate) mod tests {
             assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "{status}");
         }
         // a bad message first, then an unknown outcome: two POSTs, no third
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.queue(KFAIL, 400, r#"{"error_id": "failure.bad_message"}"#);
         m.answer(KFAIL, 502, "bad gateway", false);
         assert!(matches!(run(&m, &kernel_cfg(&name, &m)), Outcome::Infra(_)));
         assert_eq!(m.bodies(KFAIL).len(), 2);
         // the core said it did not take it: sent again
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.queue(KFAIL, 503, r#"{"error_id": "server.busy"}"#);
         m.answer(KFAIL, 200, &kernel_answer(false), false);
         assert_eq!(run(&m, &kernel_cfg(&name, &m)), Outcome::Retry("kit.failed".into()));
         assert_eq!(m.bodies(KFAIL).len(), 2);
         // not reachable at all: nothing sent, the object rests
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let route = FailRoute { base: "http://127.0.0.1:1".into(), token: FailToken::Fixed("t".into()) };
         let c = JobConfig { fail_route: Some(Arc::new(route)), ..kernel_cfg(&name, &m) };
         assert!(matches!(run(&m, &c), Outcome::Infra(_)));
         assert_eq!(c.skip.reason("j1"), Some(Reason::Unavailable));
         // with the module path nothing goes to the kernel
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
         assert_eq!(run(&m, &cfg(&name)), Outcome::Failed("kit.failed".into()));
         assert!(m.bodies(KFAIL).is_empty());
@@ -1911,7 +1972,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_paused_drone_neither_locks_nor_waits_for_events() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("GET /v1/drones/me", 200, r#"{"name": "d1", "config": {"paused": true}}"#, false);
         let start: Value = serde_json::from_str(r#"{"name": "d1", "config": {"paused": true}}"#).unwrap();
         let client = Client::new(&m.base(), "t");
@@ -1935,11 +1996,19 @@ pub(crate) mod tests {
     fn retry_and_closed_ids_follow_the_configuration_while_running() {
         let start = JobConfig { retry_ids: vec!["a.x".into()], ..cfg("w") };
         let mut live = start.clone();
-        take_live(&mut live, &start, &crate::dconfig::Live { retry_ids: Some(vec!["b.y".into()]), closed_ids: Some(vec!["c.z".into()]) });
+        take_live(&mut live, &start, &crate::dconfig::Live { retry_ids: Some(vec!["b.y".into()]), closed_ids: Some(vec!["c.z".into()]), failed_ids: Some(vec!["d.w".into()]) });
         assert_eq!((live.retry_ids.clone(), live.closed_ids.clone()), (vec!["b.y".to_string()], vec!["c.z".to_string()]));
         // gone from the entry (or given by a flag): the value at start
         take_live(&mut live, &start, &crate::dconfig::Live::default());
         assert_eq!((live.retry_ids, live.closed_ids), (vec!["a.x".to_string()], vec![]));
+        assert!(live.failed_ids.is_empty(), "failedIds only on the kernel's path");
+        // on the kernel's path failedIds follows as well
+        let start = JobConfig { fail_with: FailWith::Kernel, failed_ids: vec!["a.f".into()], ..cfg("w") };
+        let mut live = start.clone();
+        take_live(&mut live, &start, &crate::dconfig::Live { failed_ids: Some(vec!["d.w".into()]), ..Default::default() });
+        assert_eq!(live.failed_ids, ["d.w"]);
+        take_live(&mut live, &start, &crate::dconfig::Live::default());
+        assert_eq!(live.failed_ids, ["a.f"]);
     }
 
     #[test]
@@ -1957,7 +2026,7 @@ pub(crate) mod tests {
     fn a_module_that_cannot_take_the_result_stops_the_drone_without_a_report() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let client = Client::new(&m.base(), "t");
         let work = std::env::temp_dir().join(format!("job-test-stop-{}", std::process::id()));
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
@@ -1973,7 +2042,7 @@ pub(crate) mod tests {
     fn infrastructure_releases_the_lock_and_a_409_counts_as_done() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let client = Client::new(&m.base(), "t");
         let work = std::env::temp_dir().join(format!("job-test3-{}", std::process::id()));
         m.answer("POST /v1/modules/tpl/ops/jobInput", 503, r#"{"error_id": "server.busy"}"#, false);
@@ -2010,7 +2079,7 @@ pub(crate) mod tests {
         let work = std::env::temp_dir().join(format!("job-test-upl-{}", std::process::id()));
         let back = |m: &Mock| m.log().iter().filter(|l| l.contains("/v1/uploads")).count();
         let setup = |st: u16, id: &str| {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
             m.answer("POST /v1/modules/tpl/ops/store", st, &json!({"error_id": id}).to_string(), false);
             m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
@@ -2033,7 +2102,7 @@ pub(crate) mod tests {
         let name = crate::worker::Worker::name(&wk).to_string();
         let work = std::env::temp_dir().join(format!("job-test-conflict-{}", std::process::id()));
         for id in ["idempotency.conflict", "ticket.invalid"] {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
             m.answer("POST /v1/modules/tpl/ops/store", 409, &json!({"error_id": id}).to_string(), false);
             m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
@@ -2050,7 +2119,7 @@ pub(crate) mod tests {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
         let work = std::env::temp_dir().join(format!("job-test-tinv-{}", std::process::id()));
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
         m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "ticket.invalid"}"#, false);
         m.answer("POST /v1/modules/tpl/ops/fail", 200, "{}", false);
@@ -2071,7 +2140,7 @@ pub(crate) mod tests {
         let _halt = crate::skip::halt_guard();
         let work = std::env::temp_dir().join(format!("job-test-tnef-frozen-{}", std::process::id()));
         let ex = Tnef(crate::container::Extractor::InProcess);
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("GET /v1/objects/jfz", 200, r#"{"id": "jfz", "_version": 1, "frozen": true}"#, false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         let j = Granted { object: "jfz".into(), lock: "L1".into(), expires_at: String::new() };
@@ -2105,7 +2174,7 @@ pub(crate) mod tests {
     fn a_ticket_in_an_error_text_never_reaches_the_fail_op() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let work = std::env::temp_dir().join(format!("job-test-redact-{}", std::process::id()));
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
         m.answer("POST /v1/modules/tpl/ops/store", 409, r#"{"error_id": "tpl.bad_file", "description": "file of tk_abc unreadable", "hint": "see tk_abc"}"#, false);
@@ -2122,7 +2191,7 @@ pub(crate) mod tests {
         let work = std::env::temp_dir().join(format!("job-test-tnef-{}", std::process::id()));
         let ex = Tnef(crate::container::Extractor::InProcess);
         let setup = |st: u16, answer: &str| {
-            let m = Mock::start();
+            let m = crate::job::test_mock();
             m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": "tnef", "task": {}, "inputs": [{"name": "tnef", "object": "o1", "sha256": sha}]}).to_string(), false);
             m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "application/ms-tnef"}}"#, false);
             m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef);
@@ -2179,7 +2248,7 @@ pub(crate) mod tests {
     fn passing_refusals_of_the_core_never_fail_a_job() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let client = Client::new(&m.base(), "t");
         let work = std::env::temp_dir().join(format!("job-test4-{}", std::process::id()));
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
@@ -2202,7 +2271,7 @@ pub(crate) mod tests {
     fn an_input_that_changed_fails_the_job() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let client = Client::new(&m.base(), "t");
         let work = std::env::temp_dir().join(format!("job-test5-{}", std::process::id()));
         m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "text/plain"}}"#, false);
@@ -2224,13 +2293,13 @@ pub(crate) mod tests {
         let secrets = dir.join("secrets.json");
         i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
         let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         use base64::Engine;
         m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(b"Message-ID: <l@x>\r\n\r\nx\r\n"), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let mut cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         m.answer("GET /v1/objects/j1", 200, r#"{"parts": [{"type": "mail:Mail", "attributes": {"sendAttempts": 3}}]}"#, false);
         assert_eq!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("w"), &job()), Outcome::Retry("send.transient".into()));
         assert_eq!(body(&m, "POST /v1/modules/mail/ops/sent")["status"], "retry");
@@ -2252,13 +2321,13 @@ pub(crate) mod tests {
         let secrets = dir.join("secrets.json");
         i3cm_core_client::write_private(&secrets, br#"{"other": "pw"}"#).unwrap();
         let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(b"Message-ID: <p@x>\r\n\r\nx\r\n"), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         assert!(matches!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("w"), &job()), Outcome::Infra(_)));
         assert!(m.bodies("POST /v1/modules/mail/ops/sent").iter().all(|b| !String::from_utf8_lossy(b).contains("failed")), "no mail failed");
         assert!(c.mails.lock().unwrap().is_empty());
@@ -2273,13 +2342,13 @@ pub(crate) mod tests {
         let secrets = dir.join("secrets.json");
         i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
         let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let eml = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <s1@example.org>\r\n\r\nHallo\r\n";
         m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(eml), "rcpt": ["a@example.org", "b@example.org"], "mailbox": "mb1", "messageId": "<s1@example.org>"}).to_string(), false);
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, r#"{"sendStatus": "sent"}"#, false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         let work = dir.join("work");
         assert_eq!(run_one(&client, &cfg, &Smtp(&sender), &work, &job()), Outcome::Done, "{:?}", m.log());
         let b = body(&m, "POST /v1/modules/mail/ops/sent");
@@ -2310,14 +2379,14 @@ pub(crate) mod tests {
         let secrets = dir.join("secrets.json");
         i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
         let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let eml = b"From: kasse@example.org\r\nTo: a@example.org\r\nMessage-ID: <c1@example.org>\r\n\r\nHallo\r\n";
         m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(eml), "rcpt": ["a@example.org"], "mailbox": "mb1", "messageId": "<c1@example.org>"}).to_string(), false);
         m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "kasse@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
         m.answer("POST /v1/modules/mail/ops/sent", 409, r#"{"error_id": "idempotency.conflict"}"#, false);
         m.answer("DELETE /v1/locks/Lc1", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         let j = Granted { object: "jc1".into(), lock: "Lc1".into(), expires_at: String::new() };
         assert!(matches!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("work"), &j), Outcome::Infra(_)));
         assert_eq!(c.mails.lock().unwrap().len(), 1, "sent once");
@@ -2341,7 +2410,7 @@ pub(crate) mod tests {
         let secrets = dir.join("secrets.json");
         i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
         let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap().with_connections(2);
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         // Lock order: two mails of the slow mailbox first, then two of the fast one.
         let jobs = [("s1", "mbS", 6), ("s2", "mbS", 6), ("f1", "mbF", 600), ("f2", "mbF", 600)];
         for (id, mb, rate) in jobs {
@@ -2357,7 +2426,7 @@ pub(crate) mod tests {
         }
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         let client = Client::new(&m.base(), "t");
-        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:needsSend".into(), events_filter: String::new(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         let stop = AtomicBool::new(false);
         let t = Instant::now();
         let deadline = t + Duration::from_secs(3);
@@ -2385,13 +2454,13 @@ pub(crate) mod tests {
         let secrets = dir.join("secrets.json");
         i3cm_core_client::write_private(&secrets, br#"{"kasse": "pw"}"#).unwrap();
         let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/modules/mail/ops/sendJob", 404, r#"{"error_id": "mail.not_a_mailbox", "description": "no mailbox kasse@example.org", "params": {"mailbox": "mb1"}}"#, false);
         m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
         m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         let mut c = Client::new(&m.base(), "t");
         c.backoff = Duration::ZERO;
-        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: String::new(), max_attempts: 0, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None, failed_ids: vec![] };
         (m, c, cfg, dir, sender)
     }
 
@@ -2501,7 +2570,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_lost_lease_is_not_sent() {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let client = Client::new(&m.base(), "t");
         let leases = Leases { ttl: 600, held: std::sync::Mutex::new(std::collections::HashMap::new()) };
         m.answer("POST /v1/locks/L1/refresh", 200, "{}", false);
@@ -2549,7 +2618,7 @@ pub(crate) mod tests {
 
     /// A task `t1` whose input is the frozen mail `m1`.
     fn archive_mock(worker: &str) -> Mock {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let sha = i3cm_worker_host::package::sha256_hex(EML);
         m.answer(INPUT, 200, &json!({"worker": worker, "task": "blobs:1", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
         m.answer("GET /v1/objects/m1", 200, r#"{"id": "m1", "_version": 3, "frozen": true, "content": {"mediaType": "message/rfc822"}}"#, false);
@@ -2702,7 +2771,7 @@ pub(crate) mod tests {
         let work = std::env::temp_dir().join(format!("job-test-tnef-warn-{}", std::process::id()));
         let ex = Tnef(crate::container::Extractor::InProcess);
         let warned = r#"{"frozen": false, "warnings": ["mail.cannot_freeze"]}"#;
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("POST /v1/modules/tpl/ops/jobInput", 200, r#"{"worker": "tnef", "inputs": [{"name": "tnef", "object": "o1"}]}"#, false);
         m.answer("GET /v1/objects/o1", 200, r#"{"content": {"mediaType": "application/ms-tnef"}}"#, false);
         m.answer_bytes("GET /v1/objects/o1/content", 200, &tnef);
@@ -2734,6 +2803,221 @@ pub(crate) mod tests {
         assert!(lines[1].contains("mail.x") && !lines.iter().any(|l| l.chars().any(char::is_control)));
         let ((), lines) = said(|| log_warnings("j1", "x:op", &json!({})));
         assert!(lines.is_empty());
+    }
+
+    /// mail's order contract for archive PDFs: the lock on the mail with its
+    /// `mail:ArchiveOrder`, failed attempts to the kernel.
+    fn archive_orders(worker: &str, m: &Mock) -> JobConfig {
+        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()) };
+        JobConfig {
+            fail_op: "mail:storeArchivePdf".into(),
+            retry_ids: vec!["mail.content_changed".into()],
+            closed_ids: vec!["mail.not_waiting".into()],
+            failed_ids: vec!["mail.no_content".into()],
+            fail_with: FailWith::Kernel,
+            fail_type: "mail:ArchiveOrder".into(),
+            fail_route: Some(Arc::new(route)),
+            ..archive(worker)
+        }
+    }
+
+    const KFAIL_T1: &str = "POST /v1/objects/t1/fail";
+
+    /// The answers for an open mail `t1` with its archive order, set anew on
+    /// one mock (each mock keeps its port for the whole test run).
+    fn order_answers(m: &Mock, worker: &str) {
+        let sha = i3cm_worker_host::package::sha256_hex(EML);
+        m.answer(INPUT, 200, &json!({"worker": worker, "task": "blobs:1", "archiveOrder": "t1", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        m.answer("GET /v1/objects/m1", 200, r#"{"id": "m1", "_version": 3, "content": {"mediaType": "message/rfc822"}}"#, false);
+        m.answer_bytes("GET /v1/objects/m1/content", 200, EML);
+        m.answer(STORE, 200, r#"{"archivePdf": "p1"}"#, false);
+        m.answer(FAIL, 200, "{}", false);
+        m.answer(KFAIL_T1, 200, &kernel_answer(false), false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+    }
+
+    /// A point in a mock's log: the calls after it belong to one scenario.
+    pub(crate) struct Mark(usize);
+
+    impl Mark {
+        pub(crate) fn of(m: &Mock) -> Mark {
+            Mark(m.log().len())
+        }
+
+        /// Calls of `route` since the mark.
+        pub(crate) fn since(&self, m: &Mock, route: &str) -> usize {
+            m.log().iter().skip(self.0).filter(|l| l.starts_with(route)).count()
+        }
+    }
+
+    /// One failed attempt of a table test: the answers to set, the outcome, `final`.
+    pub(crate) type Case<'a> = (Box<dyn Fn() + 'a>, Outcome, bool);
+
+    /// The refusals of a lost lock with the statuses the kernel gives them.
+    pub(crate) const LOCK_LOST_ANSWERS: &[(&str, u16)] = &[("lock.expired", 409), ("lock.unknown", 404), ("lock.not_in_lock", 400)];
+
+    #[test]
+    fn archive_orders_report_failed_attempts_to_the_kernel() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-ao-{}", std::process::id()));
+        let m = crate::job::test_mock();
+        let run = || run_one(&Client::new(&m.base(), "t"), &archive_orders(&name, &m), &Wasm(&wk, Arc::new(NoTools)), &work, &task());
+        // done: the PDF stored, nothing failed
+        order_answers(&m, &name);
+        let at = Mark::of(&m);
+        assert_eq!(run(), Outcome::Done, "{:?}", m.log());
+        assert_eq!(body(&m, STORE)["sha256"], json!(i3cm_worker_host::package::sha256_hex(EML)));
+        assert_eq!((at.since(&m, STORE), at.since(&m, FAIL), at.since(&m, KFAIL_T1)), (1, 0, 0));
+        // one failed attempt each: (answer to set, outcome, final)
+        let cases: Vec<Case<'_>> = vec![
+            // a changed original: not final, no module fail op
+            (Box::new(|| m.answer(STORE, 409, r#"{"error_id": "mail.content_changed", "description": "the mail changed"}"#, false)), Outcome::Retry("mail.content_changed".into()), false),
+            // the worker fails on the mail: final
+            (Box::new(|| m.answer(INPUT, 200, &json!({"worker": name, "task": "fail", "archiveOrder": "t1", "inputs": []}).to_string(), false)), Outcome::Failed("kit.failed".into()), true),
+            // a mail without its original (failedIds): final
+            (Box::new(|| m.answer(INPUT, 404, r#"{"error_id": "mail.no_content", "description": "the mail has no original"}"#, false)), Outcome::Failed("mail.no_content".into()), true),
+            // the input changed while it was read: not final
+            (Box::new(|| m.answer_bytes("GET /v1/objects/m1/content", 200, b"other")), Outcome::Retry("drone.input_changed".into()), false),
+        ];
+        for (set, want, fin) in cases {
+            order_answers(&m, &name);
+            set();
+            m.answer(KFAIL_T1, 200, &kernel_answer(fin), false);
+            let at = Mark::of(&m);
+            assert_eq!(run(), want);
+            assert_eq!((at.since(&m, FAIL), at.since(&m, KFAIL_T1)), (0, 1), "{want:?}");
+            let b = body(&m, KFAIL_T1);
+            assert_eq!((b["type"].as_str(), b["final"].as_bool()), (Some("mail:ArchiveOrder"), Some(fin)), "{want:?}");
+        }
+        // closed already, or the kernel too old for the carrier's upload
+        // (stop): nothing reported
+        for (st, answer, stop) in [(409, r#"{"error_id": "mail.not_waiting"}"#, false), (400, r#"{"error_id": "mail.kernel_too_old"}"#, true)] {
+            order_answers(&m, &name);
+            m.answer(STORE, st, answer, false);
+            let at = Mark::of(&m);
+            let o = run();
+            assert_eq!(matches!(o, Outcome::Stop(_)), stop, "{answer}: {o:?}");
+            assert!(stop || o == Outcome::Done, "{answer}: {o:?}");
+            assert_eq!((at.since(&m, FAIL), at.since(&m, KFAIL_T1)), (0, 0), "{answer}");
+        }
+        // a lost lock: nothing reported, the lock freed, the object rests
+        for (id, st) in LOCK_LOST_ANSWERS {
+            order_answers(&m, &name);
+            m.answer(STORE, *st, &format!(r#"{{"error_id": "{id}"}}"#), false);
+            let c = archive_orders(&name, &m);
+            let at = Mark::of(&m);
+            let o = run_one(&Client::new(&m.base(), "t"), &c, &Wasm(&wk, Arc::new(NoTools)), &work, &task());
+            assert!(matches!(o, Outcome::Infra(ref s) if s.contains(id)), "{id}: {o:?}");
+            assert_eq!((at.since(&m, FAIL), at.since(&m, KFAIL_T1), at.since(&m, "DELETE /v1/locks/L1")), (0, 0, 1), "{id}");
+            assert_eq!(c.skip.reason("t1"), Some(Reason::LockHeld), "{id}");
+        }
+        // the earlier contract still reports it through the fail op
+        order_answers(&m, &name);
+        m.answer(STORE, 409, r#"{"error_id": "lock.expired"}"#, false);
+        let at = Mark::of(&m);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &archive(&name), &Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Failed("lock.expired".into()));
+        assert_eq!(at.since(&m, FAIL), 1);
+        assert_eq!(body(&m, FAIL)["status"], "failed");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn work_named_on_another_object_is_left_to_its_filter() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let work = std::env::temp_dir().join(format!("job-test-ao-other-{}", std::process::id()));
+        let sha = i3cm_worker_host::package::sha256_hex(EML);
+        let m = crate::job::test_mock();
+        // a frozen mail locked: the job names its open archive PDF
+        order_answers(&m, &name);
+        m.answer(INPUT, 200, &json!({"worker": name, "task": "blobs:1", "archivePdf": "p9", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        let c = archive_orders(&name, &m);
+        let at = Mark::of(&m);
+        let o = run_one(&Client::new(&m.base(), "t"), &c, &Wasm(&wk, Arc::new(NoTools)), &work, &task());
+        assert!(matches!(o, Outcome::Infra(ref s) if s.contains("archivePdf") && s.contains("p9")), "{o:?}");
+        assert_eq!((at.since(&m, STORE), at.since(&m, KFAIL_T1), at.since(&m, "GET /v1/objects/m1/content")), (0, 0, 0));
+        assert_eq!(c.skip.reason("t1"), Some(Reason::Closed));
+        // the open archive PDF itself locked (needsArchiveStock): its own work
+        m.answer(INPUT, 200, &json!({"worker": name, "task": "blobs:1", "archivePdf": "t1", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        let c = JobConfig { fail_type: "mail:ArchivePdf".into(), ..archive_orders(&name, &m) };
+        let at = Mark::of(&m);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &c, &Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Done);
+        assert_eq!((body(&m, STORE)["id"].as_str(), at.since(&m, STORE)), (Some("t1"), 1));
+        // the earlier contract does not look at the field
+        m.answer(INPUT, 200, &json!({"worker": name, "task": "blobs:1", "archivePdf": "p9", "inputs": [{"name": "eml", "object": "m1", "sha256": sha}]}).to_string(), false);
+        let at = Mark::of(&m);
+        assert_eq!(run_one(&Client::new(&m.base(), "t"), &archive(&name), &Wasm(&wk, Arc::new(NoTools)), &work, &task()), Outcome::Done);
+        assert_eq!(at.since(&m, STORE), 1);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn tnef_orders_report_failed_attempts_to_the_kernel() {
+        let tnef = i3cm_unpack::testdata::sample();
+        let sha = i3cm_unpack::hex(&<sha2::Sha256 as sha2::Digest>::digest(&tnef));
+        let work = std::env::temp_dir().join(format!("job-test-tnef-k-{}", std::process::id()));
+        let ex = Tnef(crate::container::Extractor::InProcess);
+        const TJOB: &str = "POST /v1/modules/mail/ops/tnefJob";
+        const ADD: &str = "POST /v1/modules/mail/ops/addTnefParts";
+        const KF: &str = "POST /v1/objects/a1/fail";
+        let m = crate::job::test_mock();
+        let answers = |content: &[u8], with_sha: bool| {
+            let input = if with_sha { json!({"name": "tnef", "object": "a1", "sha256": sha}) } else { json!({"name": "tnef", "object": "a1"}) };
+            m.answer(TJOB, 200, &json!({"worker": "tnef", "task": {}, "inputs": [input]}).to_string(), false);
+            m.answer("GET /v1/objects/a1", 200, r#"{"id": "a1", "frozen": false, "content": {"mediaType": "application/ms-tnef"}}"#, false);
+            m.answer_bytes("GET /v1/objects/a1/content", 200, content);
+            m.answer(ADD, 200, r#"{"id": "a1", "outcome": "ok"}"#, false);
+            m.answer(KF, 200, &kernel_answer(false), false);
+            m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        };
+        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()) };
+        let c = JobConfig {
+            filter: "@mail:readyToTnef".into(),
+            events_filter: "@mail:needsTnef".into(),
+            input_op: "mail:tnefJob".into(),
+            done_op: "mail:addTnefParts".into(),
+            fail_op: "mail:addTnefParts".into(),
+            retry_ids: vec!["mail.content_changed".into()],
+            closed_ids: vec!["mail.not_waiting".into()],
+            fail_with: FailWith::Kernel,
+            fail_type: "mail:TnefOrder".into(),
+            fail_route: Some(Arc::new(route)),
+            ..cfg("tnef")
+        };
+        let j = Granted { object: "a1".into(), lock: "L1".into(), expires_at: String::new() };
+        let run = || run_one(&Client::new(&m.base(), "t"), &c, &ex, &work, &j);
+        // done
+        answers(&tnef, true);
+        let at = Mark::of(&m);
+        assert_eq!(run(), Outcome::Done);
+        let b = body(&m, ADD);
+        assert_eq!((b["id"].as_str(), b["status"].as_str(), b["outcome"].as_str()), (Some("a1"), Some("done"), Some("ok")));
+        assert_eq!((at.since(&m, ADD), at.since(&m, KF)), (1, 0));
+        // a partial report without progress: the kernel's fail, not final
+        answers(&tnef[..tnef.len() - 30], false);
+        m.answer(ADD, 409, r#"{"error_id": "mail.no_progress", "description": "partial without a new part or body"}"#, false);
+        let at = Mark::of(&m);
+        assert_eq!(run(), Outcome::Retry("mail.no_progress".into()));
+        assert_eq!(body(&m, ADD)["outcome"], "partial");
+        let k = body(&m, KF);
+        assert_eq!((k["type"].as_str(), k["final"].as_bool()), (Some("mail:TnefOrder"), Some(false)));
+        assert!(k["message"].as_str().unwrap().starts_with("mail.no_progress: "), "{k}");
+        assert_eq!((at.since(&m, ADD), at.since(&m, KF)), (1, 1), "the report once, no fail op");
+        // nothing readable: final, nothing reported to the module
+        answers(&tnef[..40], false);
+        m.answer(KF, 200, &kernel_answer(true), false);
+        let at = Mark::of(&m);
+        assert_eq!(run(), Outcome::Failed("tnef.broken".into()));
+        assert_eq!(body(&m, KF)["final"], true);
+        assert_eq!((at.since(&m, ADD), at.since(&m, KF)), (0, 1));
+        // a changed attachment: not final
+        answers(&tnef, true);
+        m.answer(ADD, 409, r#"{"error_id": "mail.content_changed"}"#, false);
+        let at = Mark::of(&m);
+        assert_eq!(run(), Outcome::Retry("mail.content_changed".into()));
+        assert_eq!((body(&m, KF)["final"].as_bool(), at.since(&m, KF)), (Some(false), 1));
+        let _ = std::fs::remove_dir_all(&work);
     }
 }
 

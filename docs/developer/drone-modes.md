@@ -57,6 +57,7 @@ effect while running:
 |---|---|
 | `paused` | at once, as above |
 | `retryIds`, `closedIds` (job mode) | at the next job, unless a flag gave them, and only when the drone applied its entry at start (a drone started from flags alone keeps them); a key taken out of the entry goes back to the value at start. The `smtp` lanes keep the values of the start |
+| `failedIds` (job mode with `failWith: kernel`) | as `retryIds`, for the job frame (worker, `tnef`, `mail-cut`, `mail-recheck`); the operations executor and the `smtp` lanes keep the value of the start, and without `failWith: kernel` it is not used; there a change is logged as below |
 | anything else (`filters`, `worker`, `mode`, operations, …) | logged once ("takes effect at the next start"); the drone goes on as started |
 
 A read that fails keeps what was read before; a refusal is logged once. `--objects` runs read
@@ -334,8 +335,8 @@ condition names, `tpl:Rendering` for `@tpl:toRender`).
 
 At start the drone asks `GET /v1/version`: a kernel before 0.13.0 (its pre-releases count as
 0.13.0) without `failures` among its `features` ends the drone with exit code 3 ("kernel too
-old"). `mail-cut` and `mail-recheck` report through their own operations and refuse
-`--fail-with kernel` at start (exit code 2).
+old"). `mail-cut` and `mail-recheck` take it as well (mail's order contract, see
+[below](#mails-order-contract)); `mail-cut` then still needs `--fail-op` for its restarts.
 
 ```json
 POST /v1/objects/{id}/fail
@@ -364,8 +365,13 @@ POST /v1/objects/{id}/fail
   from its manifest; for `tnef` `i3cm-unpack` and its version; for `smtp` `smtp` and the drone's
   version; otherwise `i3cm-drone` and its version.
 * `final`: for the drone's own failures (worker, executor) what it reported as `failed` before;
-  for a refusal of the core or a module only `params.final: true` (and, in the `op` executor, an
-  id in `--failed-ids`). `--retry-ids` keeps an attempt open.
+  for a refusal of the core or a module only `params.final: true` or an id in `--failed-ids`
+  (setting `failedIds`, read only on this path). `--retry-ids` keeps an attempt open, and so does
+  `drone.input_changed` (the next job names the current input).
+* **A lost lock** (`lock.expired`, `lock.unknown`, `lock.not_in_lock` on an operation) is not
+  reported: another drone may hold the object now. The lock is released, nothing is counted, and
+  the object rests on the skip list (`lock_held`), so a lock lost every time does not repeat the
+  whole work at once.
 
 | Answer of `fail` | Outcome |
 |---|---|
@@ -394,6 +400,52 @@ so the kernel's path is required:
 
 Final ids of `tpl:renderInput` carry `params.final: true` from tpl 0.5 on; any other refusal
 (`tpl.not_converted`) is counted by the kernel (3 attempts, then `tpl:RenderingFailure`).
+
+### Mail's order contract
+
+From the version that ends its work rooms, mail keeps each piece of work as an order on the object
+(a processing type with `@retries(3)`), and failed attempts go to the kernel; the module's fail
+operations `failTnef`, `failArchivePdf`, `failRecheck` and its `retryArchive` are gone, `failCut`
+takes only `restart`. The drone speaks it with `failWith: kernel` and the processing type in
+`failType`; without them each executor keeps the earlier contract, so both run side by side for
+one release. The manifest carries both ([../operator/manifest.md](../operator/manifest.md)); the
+`-order` and `-stock` kinds are the new contract.
+
+| Kind | Lock filter | Events | Input / done | `failType` | Profile |
+|---|---|---|---|---|---|
+| `tnef-order` | `mail:readyToTnef` | `mail:needsTnef` | `mail:tnefJob` / `mail:addTnefParts` | `mail:TnefOrder` (at the attachment) | `mail:tnefReader` |
+| `archive-pdf-order` | `mail:readyToArchive` | `mail:needsArchivePdf` | `mail:archiveJob` / `mail:storeArchivePdf` | `mail:ArchiveOrder` (at the open mail) | `mail:archiver` |
+| `archive-pdf-stock` | `mail:needsArchiveStock` | the same | the same | `mail:ArchivePdf` (the open archive PDF of a mail frozen before its PDF was made) | `mail:archiver` |
+| `mail-cut-order` | `mail:readyToCut` | `mail:needsCut` | `mail:cutJob` / `mail:cutMail`, restarts `mail:failCut` | `mail:CutRecord` | `mail:cutter` |
+| `mail-recheck-order` | `mail:readyToRecheck` | `mail:needsRecheck` | `mail:recheckJob` / `mail:recheckMail` | `mail:RecheckOrder` (at the open mail) | `mail:cutter` |
+| `mail-recheck-stock` | `mail:needsRecheckStock` | the same | the same | `mail:Recheck` (beside a frozen mail) | `mail:cutter` |
+
+The job mode works on one filter and reports on the object it locked, so the work of mails
+frozen before (the open `mail:ArchivePdf`, the `mail:Recheck`) has its own kind with its own
+processing type. Each profile holds `write` on the order types only, for the lock.
+
+* **Archive PDFs.** `retryIds` `mail.content_changed` (the next job takes the new original),
+  `closedIds` `mail.not_waiting`, `failedIds` `mail.no_content` (a mail without its original).
+  `archiveJob` names the work in `archiveOrder` (the mail) or `archivePdf` (the open archive
+  PDF). When it names another object than the one locked (a frozen mail whose open archive PDF
+  the job just made), nothing is read or reported: the lock goes, the object rests, and the
+  archive PDF comes from `mail:needsArchiveStock`. `mail.kernel_too_old` from `storeArchivePdf`
+  stops the drone without a report.
+* **TNEF.** `mail.no_progress` (a `partial` report without a new part or body) is the kernel's
+  `fail` without `final`; a TNEF file that cannot be read (`tnef.broken`) is final, a crash of the
+  child is not. `retryIds` `mail.content_changed`, `closedIds` `mail.not_waiting`.
+* **Cut.** See [the cut's outcomes](#executor-mail-cut): `failed` becomes the kernel's `fail`
+  with `final`, `retry` the kernel's `fail` without; `restart` stays with `mail:failCut`. A
+  restart the module refuses (`mail.too_many_restarts`, `mail.report_to_kernel`) goes to the
+  kernel without `final`; a restart refused because the lock is gone is reported nowhere and the
+  mail rests. On the earlier contract (without `--fail-with kernel`) these two refusals stop the
+  drone (exit code 3): the module speaks the order contract, use the kind `mail-cut-order`. The mark of a cut that died goes to the kernel at the next start
+  (`cut.crashed`, not final). A refusal of a report that is not one of the cut's own ids follows
+  the frame's rule (`params.final`, `failedIds`).
+* **Re-check.** No fail operation. `failed` and `retry` as for the cut; `failedIds`
+  `mail.no_content`. A job whose `task.id` names another re-check than the object locked (the one
+  the module made for a frozen mail) is released unread and rests; it comes from
+  `mail:needsRecheckStock`.
 
 ### Executor: worker component
 
@@ -586,7 +638,8 @@ drone knows whether the message was on the wire when the connection broke.
 ### Executor: `tnef`
 
 `--worker tnef` reads a TNEF attachment (`winmail.dat`), for example mail's `mail:tnefJob` →
-`mail:addTnefParts`, failures through `mail:failTnef`. The first input is the TNEF file; it is read
+`mail:addTnefParts`, failures through `mail:failTnef` (on mail's order contract through the
+kernel, see [above](#mails-order-contract)). The first input is the TNEF file; it is read
 in an [extract child](#extract-child) with at most 50 parts, 64 MiB each, 256 MiB together.
 
 The done operation carries `sha256` (of the TNEF input), `outcome` (`ok`, `partial`, `skipped`),
@@ -777,7 +830,7 @@ after a success.
 | the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
 | an internal stop (before reading, or between groups; a running cut is finished; SIGTERM ends the process at once and leaves the lock to expire) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
 | the drone is stopped by SIGTERM or SIGINT during a cut | nothing; the mark is removed on the signal, the lock runs out, the groups stored stay | no attempt counted |
-| the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed` | retry |
+| the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed`; when that report stops the drone (on the earlier contract against a module of the order contract) the mark stays and the drone ends with exit code 3 before it takes work | retry |
 | the original's sha256 differs | `retry`, `drone.input_changed` | retry |
 | network, uploads, staging limits | nothing | infrastructure |
 | `mail.not_waiting`, `mail.cut_failed` | nothing | closed already (rests 10 minutes) |
@@ -794,7 +847,10 @@ after a success.
 | warning `mail.cannot_freeze` in the answer | nothing (logged) | done |
 
 `retry` at the limit of `--attempts-attr`/`--max-attempts` goes as `failed`; `restart` never
-counts. The module counts the attempts itself as well. A mail reported `failed`, or found closed,
+counts. The module counts the attempts itself as well. On mail's order contract
+(`--fail-with kernel --fail-type mail:CutRecord`, no `--attempts-attr`) the kernel counts: each
+`failed` above is the kernel's `fail` with `final: true`, each `retry` one without; only `restart`
+goes to `--fail-op`, and a lost lock is reported nowhere ([order contract](#mails-order-contract)). A mail reported `failed`, or found closed,
 drops the report kept for it (its tickets logged as forgotten).
 
 ### Executor: `mail-recheck`
@@ -868,7 +924,10 @@ under the same key and gets the same answer.
 | the drone stops before reading | nothing, the lock freed | infrastructure |
 
 The module counts the tries (`retry` waits 1 minute after the first, 5 after the second; the third
-makes the re-check `failed`); there is no `retryRecheck`.
+makes the re-check `failed`); there is no `retryRecheck`. On mail's order contract
+(`--fail-with kernel`, `--fail-type mail:RecheckOrder` or `mail:Recheck`) there is no fail
+operation: `failed` above is the kernel's `fail` with `final: true`, `retry` one without, and the
+kernel counts ([order contract](#mails-order-contract)).
 
 ## Unpack mode
 

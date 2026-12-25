@@ -177,7 +177,7 @@ impl Reason {
             Reason::TooManyImages => "too many images of an earlier md",
             Reason::Refused => "refused three times in a row",
             Reason::Stale => "old parts still to be cleared (resting)",
-            Reason::LockHeld => "document locked by someone else (resting)",
+            Reason::LockHeld => "document locked by someone else or own lock lost (resting)",
             Reason::Gone => "record gone or settled (resting)",
             Reason::Closed => "job closed already by the module (resting)",
             Reason::NoMailbox => "mailbox not usable by the drone's account (resting)",
@@ -601,8 +601,7 @@ mod tests {
 
     #[test]
     fn the_probe_at_start_drops_frozen_when_the_object_thawed() {
-        use i3cm_core_client::mock::Mock;
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let c = Client::new(&m.base(), "t");
         m.freeze("p1");
         let s = SkipList::in_memory();
@@ -622,7 +621,6 @@ mod tests {
 
     #[test]
     fn the_probe_keeps_frozen_on_trouble_and_drops_them_for_a_gone_object() {
-        use i3cm_core_client::mock::Mock;
         // a network error: nothing known, nothing dropped
         let mut far = Client::new("http://127.0.0.1:9", "t");
         far.backoff = std::time::Duration::ZERO;
@@ -631,7 +629,7 @@ mod tests {
         s.probe(&far, false);
         assert_eq!(s.reason("p1"), Some(Reason::Frozen));
         // the object is gone: its entry and every frozen one go
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         m.answer("GET /v1/objects/p1", 404, r#"{"error_id":"object.not_found"}"#, false);
         s.add("p2", Reason::Frozen);
         s.add("p3", Reason::TicketInvalid);
@@ -691,8 +689,7 @@ mod tests {
 
     #[test]
     fn the_probe_of_records_reads_the_document() {
-        use i3cm_core_client::mock::Mock;
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let mut c = Client::new(&m.base(), "t");
         c.backoff = std::time::Duration::ZERO;
         m.answer("GET /v1/objects/pr1", 200, r#"{"id":"pr1","parts":[{"type":"dms:UnpackRecord","attributes":{"documentId":"pa1"}}]}"#, false);

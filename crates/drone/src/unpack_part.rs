@@ -1066,7 +1066,7 @@ mod tests {
     }
 
     fn setup(content: &[u8]) -> (Mock, Client, PartConfig, std::path::PathBuf) {
-        let m = Mock::start();
+        let m = crate::job::test_mock();
         let mut c = Client::new(&m.base(), "tok");
         c.backoff = Duration::ZERO;
         let mut cfg = PartConfig::new(FILTER);

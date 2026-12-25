@@ -121,6 +121,36 @@
         "mail:tnefReader"
       ]
     },
+    "tnef-order": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "L",
+      "data": "required",
+      "dataMb": 1024,
+      "stopGrace": 120,
+      "profiles": [
+        "mail:tnefReader"
+      ],
+      "droneConfig": {
+        "worker": "tnef",
+        "filters": [
+          "mail:readyToTnef"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsTnef",
+          "inputOp": "mail:tnefJob",
+          "doneOp": "mail:addTnefParts",
+          "retryIds": [
+            "mail.content_changed"
+          ],
+          "closedIds": [
+            "mail.not_waiting"
+          ],
+          "failWith": "kernel",
+          "failType": "mail:TnefOrder"
+        }
+      }
+    },
     "smtp": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
       "size": "S",
@@ -219,6 +249,89 @@
         }
       }
     },
+    "archive-pdf-order": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "M",
+      "tools": [
+        {
+          "name": "soffice",
+          "image": "docker.io/collabora/code",
+          "version": "26.04.6.2.1",
+          "size": "L"
+        }
+      ],
+      "data": "required",
+      "dataMb": 1024,
+      "stopGrace": 300,
+      "profiles": [
+        "mail:archiver"
+      ],
+      "droneConfig": {
+        "worker": "archive-pdf",
+        "filters": [
+          "mail:readyToArchive"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsArchivePdf",
+          "inputOp": "mail:archiveJob",
+          "doneOp": "mail:storeArchivePdf",
+          "echoSha256": true,
+          "retryIds": [
+            "mail.content_changed"
+          ],
+          "closedIds": [
+            "mail.not_waiting"
+          ],
+          "failedIds": [
+            "mail.no_content"
+          ],
+          "failWith": "kernel",
+          "failType": "mail:ArchiveOrder"
+        }
+      }
+    },
+    "archive-pdf-stock": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "M",
+      "tools": [
+        {
+          "name": "soffice",
+          "image": "docker.io/collabora/code",
+          "version": "26.04.6.2.1",
+          "size": "L"
+        }
+      ],
+      "data": "required",
+      "dataMb": 1024,
+      "stopGrace": 300,
+      "profiles": [
+        "mail:archiver"
+      ],
+      "droneConfig": {
+        "worker": "archive-pdf",
+        "filters": [
+          "mail:needsArchiveStock"
+        ],
+        "settings": {
+          "mode": "job",
+          "inputOp": "mail:archiveJob",
+          "doneOp": "mail:storeArchivePdf",
+          "echoSha256": true,
+          "retryIds": [
+            "mail.content_changed"
+          ],
+          "closedIds": [
+            "mail.not_waiting"
+          ],
+          "failedIds": [
+            "mail.no_content"
+          ],
+          "failWith": "kernel",
+          "failType": "mail:ArchivePdf"
+        }
+      }
+    },
     "mail-cut": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
       "size": "L",
@@ -241,6 +354,31 @@
           "failOp": "mail:failCut",
           "attemptsAttr": "cutTries",
           "maxAttempts": 3
+        }
+      }
+    },
+    "mail-cut-order": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "L",
+      "data": "required",
+      "dataMb": 4096,
+      "stopGrace": 300,
+      "profiles": [
+        "mail:cutter"
+      ],
+      "droneConfig": {
+        "worker": "mail-cut",
+        "filters": [
+          "mail:readyToCut"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsCut",
+          "inputOp": "mail:cutJob",
+          "doneOp": "mail:cutMail",
+          "failOp": "mail:failCut",
+          "failWith": "kernel",
+          "failType": "mail:CutRecord"
         }
       }
     },
@@ -292,6 +430,59 @@
           "inputOp": "mail:recheckJob",
           "doneOp": "mail:recheckMail",
           "failOp": "mail:failRecheck"
+        }
+      }
+    },
+    "mail-recheck-order": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "L",
+      "data": "required",
+      "dataMb": 4096,
+      "stopGrace": 120,
+      "profiles": [
+        "mail:cutter"
+      ],
+      "droneConfig": {
+        "worker": "mail-recheck",
+        "filters": [
+          "mail:readyToRecheck"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsRecheck",
+          "inputOp": "mail:recheckJob",
+          "doneOp": "mail:recheckMail",
+          "failedIds": [
+            "mail.no_content"
+          ],
+          "failWith": "kernel",
+          "failType": "mail:RecheckOrder"
+        }
+      }
+    },
+    "mail-recheck-stock": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "L",
+      "data": "required",
+      "dataMb": 4096,
+      "stopGrace": 120,
+      "profiles": [
+        "mail:cutter"
+      ],
+      "droneConfig": {
+        "worker": "mail-recheck",
+        "filters": [
+          "mail:needsRecheckStock"
+        ],
+        "settings": {
+          "mode": "job",
+          "inputOp": "mail:recheckJob",
+          "doneOp": "mail:recheckMail",
+          "failedIds": [
+            "mail.no_content"
+          ],
+          "failWith": "kernel",
+          "failType": "mail:Recheck"
         }
       }
     }
