@@ -15,7 +15,8 @@ All notable changes to this project are documented here. The format follows
   `--unpack-tx-minutes` 60 or the tenant's lower limit), sends `dms:addParts` and
   `dms:finishUnpack` inside it (`?transaction=<id>`, keys holding its id, the lock by filter with
   every call; the transaction takes no locks of its own) and ends it (each `end` sent once with a
-  bounded wait, 2 minutes in all): the parts become valid at once. Every other way out rolls the
+  bounded wait of 2 minutes, 2 minutes plus 30 ms per part in all; while it is `ending` its state
+  is read, not the end sent again): the parts become valid at once. Every other way out rolls the
   transaction back first, and only a rollback the kernel confirms (`rolledBack`, `aborted`) leads
   to the kernel's `fail`, so a failed attempt leaves nothing stored; a rollback that finds the
   transaction committed is a success, and an outcome that stays unknown (an end still `ending`,
@@ -47,7 +48,7 @@ All notable changes to this project are documented here. The format follows
 - **Unpacker: files per archive at most** (`--unpack-max-parts N`, setting `unpackMaxParts`;
   contract `part`). Without one, 1000 when dms is older than 0.7.0-alpha.11 or listed without a
   version (its `finishUnpack` runs into the kernel's 10 s `module.timeout` from about 1,500
-  parts, D-27), else none; dms not listed counts as not read. The drone reads the version of dms at start (asked
+  parts, D-27), else 25,000, dms's own limit per archive (contract 9.4); dms not listed counts as not read. The drone reads the version of dms at start (asked
   again while not answered), every 10 minutes after, and logs the limit. A larger archive is a
   final `archive.too_large` before the first `addParts`; after the dms update it needs a
   `dms:retry`. While the version is not read, the default is read for again at once and, still

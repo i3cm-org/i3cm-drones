@@ -1188,7 +1188,7 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
         if let Ok(rp) = res {
             reply = Some(rp.clone());
             // a stop before the end: rolled back, nothing becomes valid
-            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, Instant::now() + Duration::from_secs(120)) {
+            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, (Instant::now() + if cfg!(test) { Duration::from_millis(300) } else { end_wait(files.len()) }).min(tx_deadline.max(Instant::now() + Duration::from_secs(120)))) {
                 Ok(_) => Ok(rp),
                 Err(e) => refusal(&a.id, "end", Err(e)).map(|_| Reply { status: 200, body: Value::Null, replay: false }),
             });
@@ -1279,6 +1279,15 @@ fn redo_left_out(job: &Job) -> String {
     } else {
         format!(" without {}", out.join(" and "))
     }
+}
+
+/// How long the end of a transaction of `files` parts is waited for: dms
+/// does the finish's work at the end (about 68 s at 5,000 parts), so 2
+/// minutes and 30 ms per part (12 minutes at 20,000), never past the
+/// transaction's deadline. Past it the state is read until the end
+/// settles.
+fn end_wait(files: usize) -> Duration {
+    Duration::from_secs(120) + Duration::from_millis(30) * files as u32
 }
 
 /// The tickets kept for a next round go back: the attempt ends.
@@ -2101,6 +2110,24 @@ mod tests {
     }
 
     #[test]
+    fn the_default_limit_follows_the_version_of_dms() {
+        use crate::dms_version::{Reading, Watch, NEW_DMS_MAX_PARTS, OLD_DMS_MAX_PARTS};
+        let (_m, c, mut cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        // dms 0.7.0-alpha.11 and later: its own limit, 25,000 parts
+        cfg.dms = Some(Arc::new(Watch::new(Reading::Version("0.7.0-alpha.11".into()))));
+        assert!(parts_limit(&c, &cfg, NEW_DMS_MAX_PARTS).is_ok());
+        assert!(matches!(parts_limit(&c, &cfg, NEW_DMS_MAX_PARTS + 1), Err(End::Package(f)) if f.error_id == "archive.too_large"));
+        // older: 1000
+        cfg.dms = Some(Arc::new(Watch::new(Reading::Version("0.7.0-alpha.10".into()))));
+        assert!(parts_limit(&c, &cfg, OLD_DMS_MAX_PARTS).is_ok());
+        assert!(matches!(parts_limit(&c, &cfg, OLD_DMS_MAX_PARTS + 1), Err(End::Package(_))));
+        // one set wins over both
+        cfg.max_parts = Some(30_000);
+        assert!(parts_limit(&c, &cfg, 30_000).is_ok());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn the_default_limit_with_a_version_not_read_rests_the_archive_never_fails_it() {
         use crate::dms_version::{Reading, Watch, OLD_DMS_MAX_PARTS};
         let names: Vec<String> = (0..=OLD_DMS_MAX_PARTS).map(|i| format!("f{i}.txt")).collect();
@@ -2788,6 +2815,14 @@ mod tests {
         assert_eq!(m.bodies(TEND).len(), 1);
         assert!(m.bodies(KFAIL).is_empty(), "not counted");
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn the_end_of_a_large_transaction_is_waited_for_long_enough() {
+        // dms measured 68 s at 5,000 parts for the work at the end
+        assert!(end_wait(5000) >= Duration::from_secs(68 + 60));
+        assert!(end_wait(20_000) >= Duration::from_secs(4 * 68));
+        assert_eq!(end_wait(0), Duration::from_secs(120));
     }
 
     #[test]

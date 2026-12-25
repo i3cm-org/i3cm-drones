@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 pub const MANY_PARTS_DMS: &str = "0.7.0-alpha.11";
 /// The parts per archive dms asks for before [`MANY_PARTS_DMS`].
 pub const OLD_DMS_MAX_PARTS: usize = 1000;
+/// The parts per archive dms takes at most from [`MANY_PARTS_DMS`] on
+/// (its contract, section 9.4).
+pub const NEW_DMS_MAX_PARTS: usize = 25_000;
 
 type Version = ((u64, u64, u64), Vec<String>);
 
@@ -73,11 +76,11 @@ pub fn of_dms(modules: &Value) -> Result<String, String> {
 }
 
 /// The parts per archive the unpacker takes when nothing is set: dms older
-/// than [`MANY_PARTS_DMS`] (or not known) [`OLD_DMS_MAX_PARTS`], else no
-/// limit of its own.
+/// than [`MANY_PARTS_DMS`] (or not known) [`OLD_DMS_MAX_PARTS`], else
+/// dms's own limit, [`NEW_DMS_MAX_PARTS`].
 pub fn default_max_parts(dms: Option<&str>) -> Option<usize> {
     match dms {
-        Some(v) if at_least(v, MANY_PARTS_DMS) => None,
+        Some(v) if at_least(v, MANY_PARTS_DMS) => Some(NEW_DMS_MAX_PARTS),
         _ => Some(OLD_DMS_MAX_PARTS),
     }
 }
@@ -247,8 +250,8 @@ mod tests {
         assert!(of_dms(&json!([{"name": "mail", "version": "0.16.0"}])).is_err() && of_dms(&json!([{"name": "dms"}])).is_err());
         assert_eq!(default_max_parts(Some("0.7.0-alpha.10")), Some(OLD_DMS_MAX_PARTS));
         assert_eq!(default_max_parts(None), Some(OLD_DMS_MAX_PARTS));
-        assert_eq!(default_max_parts(Some("0.7.0-alpha.11")), None);
-        assert_eq!(default_max_parts(Some("0.7.0")), None);
+        assert_eq!(default_max_parts(Some("0.7.0-alpha.11")), Some(NEW_DMS_MAX_PARTS));
+        assert_eq!(default_max_parts(Some("0.7.0")), Some(25_000));
     }
 
     #[test]
@@ -267,7 +270,7 @@ mod tests {
         assert!(matches!(read(&c), Reading::Unanswered(_)));
         let w = Watch::new(Reading::Version("0.7.0-alpha.11".into())).every(Duration::ZERO);
         assert_eq!(w.now(&c), Reading::Version("0.7.0-alpha.11".into()), "a known version stays");
-        assert_eq!(w.limit(&c, 5000), None);
+        assert_eq!(w.limit(&c, 5000), Some(Limit { max: NEW_DMS_MAX_PARTS, sure: true }));
         let w = Watch::new(read(&c));
         assert_eq!(w.limit(&c, 5000), Some(Limit { max: OLD_DMS_MAX_PARTS, sure: false }));
         // listed without a version: read, the default limit is sure
@@ -287,12 +290,12 @@ mod tests {
         assert_eq!(m.log().len(), n, "nothing asked below the limit");
         assert_eq!(w.limit(&c, 5000), Some(Limit { max: OLD_DMS_MAX_PARTS, sure: false }), "never sure while not read");
         assert!(m.log().len() > n);
-        // dms answers again, updated: no limit of its own
+        // dms answers again, updated: its own limit
         m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.11"}]"#, false);
-        assert_eq!(w.limit(&c, 5000), None);
+        assert_eq!(w.limit(&c, 5000), Some(Limit { max: NEW_DMS_MAX_PARTS, sure: true }));
         // a refresh after its time notices an update; one not answered keeps the version before
         let w = Watch::new(Reading::Version("0.7.0-alpha.10".into())).every(Duration::ZERO);
-        assert_eq!(w.limit(&c, 5000), None);
+        assert_eq!(w.limit(&c, 5000), Some(Limit { max: NEW_DMS_MAX_PARTS, sure: true }));
         m.answer("GET /v1/modules", 503, r#"{"error_id": "server.busy"}"#, false);
         assert_eq!(w.now(&c), Reading::Version("0.7.0-alpha.11".into()));
     }

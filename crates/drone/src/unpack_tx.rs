@@ -45,7 +45,7 @@ pub const MIN_DMS: &str = "0.7.0-alpha.9";
 const END_TRIES: u32 = 10;
 /// The longest wait for the answer of one `end`; the whole end keeps to
 /// the deadline its caller gives.
-const END_READ: Duration = Duration::from_secs(60);
+const END_READ: Duration = Duration::from_secs(120);
 /// The wait for the answer of `begin`.
 const BEGIN_READ: Duration = Duration::from_secs(60);
 /// Tries of a rollback at most, with growing pauses (1, 2, 4 s).
@@ -364,7 +364,20 @@ pub fn end(client: &Client, route: Option<&FailRoute>, tx: &str, deadline: Insta
             match client.get(&format!("/v1/transactions/{tx}")) {
                 Ok(st) => match st.body["state"].as_str() {
                     Some("committed") => return Ok(st.body),
-                    Some("open" | "ending") => eprintln!("unpack: transaction {tx}: end not through yet ({}); again", i3cm_tickets::redact(&last)),
+                    // the end is running (dms's work at the end: about 68 s
+                    // at 5,000 parts): its state is read, the end not sent
+                    // again
+                    Some("ending") => {
+                        await_ending(client, tx, deadline, &|| crate::held::global().stopping());
+                        match client.get(&format!("/v1/transactions/{tx}")) {
+                            Ok(st) if st.body["state"].as_str() == Some("committed") => return Ok(st.body),
+                            Ok(st) if st.body["state"].as_str() == Some("open") => eprintln!("unpack: transaction {tx}: open again after ending; the end again"),
+                            Ok(st) if st.body["state"].as_str() == Some("ending") => return Err(Error::Infra(format!("transaction {tx} still ending at the drone's deadline"))),
+                            Ok(st) => return Err(ended(&st.body)),
+                            Err(e) => last = format!("{last}; the state not read: {e}"),
+                        }
+                    }
+                    Some("open") => eprintln!("unpack: transaction {tx}: end not through yet ({}); again", i3cm_tickets::redact(&last)),
                     _ => return Err(ended(&st.body)),
                 },
                 Err(Error::Infra(m)) => last = format!("{last}; the state not read: {m}"),
@@ -686,9 +699,24 @@ mod tests {
         assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/transactions/t5")));
         // lost every time, the transaction still open: it gives up after END_TRIES
         m.answer("POST /v1/transactions/t6/end", 502, "bad gateway", false);
-        m.answer("GET /v1/transactions/t6", 200, r#"{"state": "ending"}"#, false);
+        m.answer("GET /v1/transactions/t6", 200, r#"{"state": "open"}"#, false);
         assert!(matches!(end(&c, Some(&r), "t6", far), Err(Error::Infra(ref s)) if s.contains("did not come through")));
         assert_eq!(m.bodies("POST /v1/transactions/t6/end").len(), END_TRIES as usize);
+        // a long end (dms's work at the end): its answer lost, the state
+        // `ending` is read until committed; the end is not sent again
+        m.queue("POST /v1/transactions/t10/end", 502, "bad gateway");
+        for _ in 0..3 {
+            m.queue("GET /v1/transactions/t10", 200, r#"{"state": "ending"}"#);
+        }
+        m.answer("GET /v1/transactions/t10", 200, r#"{"state": "committed"}"#, false);
+        assert_eq!(end(&c, Some(&r), "t10", far).unwrap()["state"], "committed");
+        assert_eq!(m.bodies("POST /v1/transactions/t10/end").len(), 1);
+        // still ending at the drone's deadline: not known (the caller reads on)
+        m.queue("POST /v1/transactions/t11/end", 502, "bad gateway");
+        m.answer("GET /v1/transactions/t11", 200, r#"{"state": "ending"}"#, false);
+        assert!(matches!(end(&c, Some(&r), "t11", Instant::now() + Duration::from_millis(100)), Err(Error::Infra(ref s)) if s.contains("still ending")));
+        assert_eq!(m.bodies("POST /v1/transactions/t11/end").len(), 1);
+        assert!(END_READ >= Duration::from_secs(60), "a long end is answered, not cut");
         // one end that hangs is cut at the deadline
         m.before("POST /v1/transactions/t7/end", || std::thread::sleep(Duration::from_secs(4)));
         m.answer("POST /v1/transactions/t7/end", 200, r#"{"txn": 11}"#, false);
