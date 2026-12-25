@@ -1014,7 +1014,12 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
     let lock = job.grant.lock.clone();
     let op = job.op(&cfg.done_op);
     job.sent = true;
-    let res = finish_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id, files);
+    let res = finish_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id, files, job.tx.is_some());
+    // `next` refused inside a transaction: the refusal aborted it; a new
+    // round, not counted, finishes from the start
+    if job.tx.is_some() && next_refused(&res) {
+        return Err(End::Redo(format!("{}: next refused (dms.bad_params)", cfg.done_op)));
+    }
     match refusal(&id, &cfg.done_op, res) {
         // The table of contents refused inside a transaction: the refusal
         // aborted it, a new round goes without it.
@@ -1028,7 +1033,7 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
             if let Some(o) = body.as_object_mut() {
                 o.remove("md");
             }
-            let res = finish_more(client, &op, &body, &job.key(&["finish", "2"]), &lock, release, &id, files);
+            let res = finish_more(client, &op, &body, &job.key(&["finish", "2"]), &lock, release, &id, files, job.tx.is_some());
             refusal(&id, &cfg.done_op, res)
         }
         r => r,
@@ -1313,6 +1318,12 @@ fn parts_limit(client: &Client, cfg: &PartConfig, files: usize) -> Result<(), En
     }
 }
 
+/// Whether dms refused the `next` of a finish in steps (`dms.bad_params`,
+/// `param: "next"`: not of the archive's current content).
+fn next_refused(res: &Result<Reply, Error>) -> bool {
+    matches!(res, Err(Error::Refused { error_id, params, .. }) if error_id == "dms.bad_params" && params["param"].as_str() == Some("next"))
+}
+
 /// The parts dms counts per call of the done op (since 0.7.0-alpha.11).
 pub const FINISH_STEP: usize = 5000;
 
@@ -1324,7 +1335,7 @@ pub const FINISH_STEP: usize = 5000;
 /// lock goes after the last answer that is no `done`. An older dms answers
 /// in one call, as before.
 #[allow(clippy::too_many_arguments)]
-fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, release: bool, id: &str, files: usize) -> Result<Reply, Error> {
+fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, release: bool, id: &str, files: usize, in_tx: bool) -> Result<Reply, Error> {
     let bound = files.div_ceil(FINISH_STEP) + 2;
     let mut b = body.clone();
     let mut res = op_more(client, op, &b, key, lock, false, id);
@@ -1333,7 +1344,12 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
     loop {
         // `next` refused (not of the archive's current content): once more
         // from the start without it; a second time is passing
-        if b.get("next").is_some() && matches!(&res, Err(Error::Refused { error_id, params, .. }) if error_id == "dms.bad_params" && params["param"].as_str() == Some("next")) {
+        // Inside a transaction the refusal aborted it: the caller starts a
+        // new round, whose finish goes without next.
+        if b.get("next").is_some() && next_refused(&res) {
+            if in_tx {
+                break;
+            }
             if restarted {
                 return Err(Error::Infra(format!("{op}: next refused again after a new start (dms.bad_params)")));
             }
@@ -1429,7 +1445,7 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             if !why.is_empty() {
                 eprintln!("unpack: {id}: settled ({}); nothing more sent", redact(&why));
             }
-            if matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)) && cfg.gone.seen() {
+            if matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)) && cfg.gone.seen(id) {
                 return Outcome::Stop(crate::job::gone_stop_line());
             }
             o
@@ -1591,6 +1607,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             Outcome::Failed(id) | Outcome::Retry(id) => {
                 failed += 1;
                 denials.ok();
+                cfg.gone.reset();
                 eprintln!("unpack: {} failed: {id}", job.object);
             }
             Outcome::Stop(m) => {
@@ -2051,13 +2068,14 @@ mod tests {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         m.answer(ADD, 404, r#"{"error_id":"object.not_found","params":{"id":"arc"}}"#, false);
-        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
+        // one archive gone again and again counts once
+        for _ in 0..2 * crate::job::MAX_GONE_IN_A_ROW {
             assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(_)));
         }
-        // a success between: the count starts again
+        // a reset, then 19 others gone: the 20th different one stops the drone
         cfg.gone.reset();
-        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
-            assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(_)));
+        for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+            assert!(!cfg.gone.seen(&format!("other-{i}")));
         }
         let o = go(&c, &cfg, &work);
         assert!(matches!(&o, Outcome::Stop(w) if w.contains("check the account's profile")), "{o:?}");
@@ -2107,7 +2125,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work);
         // listed without a version: sure, a final failure without reading again
         let (m, c, mut cfg, work) = setup(&z);
-        cfg.dms = Some(Arc::new(Watch::new(Reading::Unlisted("dms is not listed".into()))));
+        cfg.dms = Some(Arc::new(Watch::new(Reading::NoVersion("dms names no version".into()))));
         assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
         assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/modules")));
         let _ = std::fs::remove_dir_all(&work);
@@ -2752,17 +2770,23 @@ mod tests {
         assert!(at(&log, TBACK) < at(&log, KFAIL), "{log:?}");
         assert_ne!(cfg.skip.reason("arc"), Some(Reason::Gone));
         let _ = std::fs::remove_dir_all(&work);
-        // a refused next: the finish starts again without it, in the same transaction
+        // a refused next: the refusal aborted the transaction; a new round,
+        // not counted, whose finish goes without next
         let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
         missing_then_stored(&m, &["a.txt"], 1);
         m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
         m.queue(FIN, 400, r#"{"error_id":"dms.bad_params","params":{"param":"next"}}"#);
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         let fin = json_bodies(&m, FIN);
         assert_eq!(fin.len(), 3);
-        assert!(fin[2].get("next").is_none());
-        assert_eq!(json_bodies(&m, BEGIN).len(), 1, "one transaction");
-        assert!(m.bodies(TBACK).is_empty() && m.bodies(TEND).len() == 1);
+        assert_eq!(fin[1]["next"], json!({"n": 1}));
+        assert!(fin[2].get("next").is_none(), "the next round's finish goes without next");
+        assert_eq!(json_bodies(&m, BEGIN).len(), 2, "a new transaction");
+        let log = m.log();
+        assert!(at(&log, TBACK) < log.iter().rposition(|l| l.starts_with(BEGIN)).unwrap(), "rolled back before the new round: {log:?}");
+        assert_eq!(m.bodies(TEND).len(), 1);
+        assert!(m.bodies(KFAIL).is_empty(), "not counted");
         let _ = std::fs::remove_dir_all(&work);
     }
 

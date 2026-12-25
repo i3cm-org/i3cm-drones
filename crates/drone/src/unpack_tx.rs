@@ -130,7 +130,7 @@ pub fn dms_fits(dms: &crate::dms_version::Reading) -> Result<String, String> {
     match dms {
         Reading::Version(v) if crate::dms_version::at_least(v, MIN_DMS) => Ok(v.clone()),
         Reading::Version(v) => Err(format!("dms {v} is older than {MIN_DMS}")),
-        Reading::Unlisted(why) | Reading::Unanswered(why) => Err(why.clone()),
+        Reading::NoVersion(why) | Reading::Unanswered(why) => Err(why.clone()),
     }
 }
 

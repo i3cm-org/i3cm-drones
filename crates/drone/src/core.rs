@@ -1418,7 +1418,7 @@ impl Sink for CoreSink {
                 // no success: the counts of refusals go on
                 self.ladder.settled(record);
                 skip.add(record, Reason::Gone);
-                if self.ladder.gone.seen() {
+                if self.ladder.gone.seen(record) {
                     say(format!("core: {}; stopping", crate::job::gone_stop_line()));
                     self.stop.store(true, Ordering::Relaxed);
                 }
@@ -2151,20 +2151,30 @@ mod tests {
         for i in 1..i3cm_core_client::MAX_DENIED_IN_A_ROW {
             assert!(!s.ladder.denials.denied(&format!("x{i}")));
         }
-        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
+        // one record gone again and again counts once
+        for _ in 0..2 * crate::job::MAX_GONE_IN_A_ROW {
             s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
         }
+        assert!(!s.stop.load(Ordering::Relaxed), "one item never stops the drone");
+        let gone = |s: &CoreSink, i: usize| {
+            m.queue(RENDER, 404, &format!(r#"{{"error_id":"object.not_found","params":{{"id":"d-g{i}"}}}}"#));
+            s.write(&record(&format!("g{i}"), "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+        };
+        // q1 and 18 more: 19 different ones
+        for i in 2..crate::job::MAX_GONE_IN_A_ROW {
+            gone(&s, i);
+        }
         assert!(!s.stop.load(Ordering::Relaxed));
-        s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
-        assert!(s.stop.load(Ordering::Relaxed), "stopped at the limit");
+        gone(&s, 99);
+        assert!(s.stop.load(Ordering::Relaxed), "stopped at 20 different items");
         assert!(s.ladder.denials.denied("x-last"), "gone is no success for the denials");
         // a success starts the count again
         let s = sink(&m);
-        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
-            s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+        for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+            gone(&s, i);
         }
         s.ladder.success("q9");
-        s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+        gone(&s, 99);
         assert!(!s.stop.load(Ordering::Relaxed));
     }
 

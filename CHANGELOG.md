@@ -36,16 +36,18 @@ All notable changes to this project are documented here. The format follows
   id); `tx.unsupported` stops the drone. A lost answer of the begin rolls back the one open
   transaction of the account that matches it by time and deadline. A begin refused in a later
   round is not counted. `on` without the kernel's feature ends the drone with exit code 3; `auto`
-  takes transactions when the kernel lists it and dms is 0.7.0-alpha.9 or later. Open
+  takes transactions when the kernel lists it and dms is 0.7.0-alpha.9 or later, decided once
+  at start (a version not read then: no transactions for that run). Open
   transactions are noted in `<out>/work/tx-open/`, and a start rolls back what a crash left
   there (a stop that rolls one back drops its note). With a transaction `unpackMaxParts` applies as
   well (by default 1000 with dms before 0.7.0-alpha.11), and every call of a finish in steps
-  joins the transaction. Without the switch the unpacker works as before (each call an order of its own, the
+  joins the transaction (a refused `next` aborted it: rolled back, a new round finishes without
+  `next`). Without the switch the unpacker works as before (each call an order of its own, the
   whole package checked first); the `record` contract is unchanged.
 - **Unpacker: files per archive at most** (`--unpack-max-parts N`, setting `unpackMaxParts`;
-  contract `part`). Without one, 1000 when dms is older than 0.7.0-alpha.11 or its version is
-  listed without a version (its `finishUnpack` runs into the kernel's 10 s `module.timeout`
-  from about 1,500 parts, D-27), else none. The drone reads the version of dms at start (asked
+  contract `part`). Without one, 1000 when dms is older than 0.7.0-alpha.11 or listed without a
+  version (its `finishUnpack` runs into the kernel's 10 s `module.timeout` from about 1,500
+  parts, D-27), else none; dms not listed counts as not read. The drone reads the version of dms at start (asked
   again while not answered), every 10 minutes after, and logs the limit. A larger archive is a
   final `archive.too_large` before the first `addParts`; after the dms update it needs a
   `dms:retry`. While the version is not read, the default is read for again at once and, still
@@ -218,7 +220,8 @@ All notable changes to this project are documented here. The format follows
   the archive or the record) settles it: the lock is freed, nothing is reported, it rests 10
   minutes. Before, the unpacker reported it as a failure. A 404 naming another object, or none
   (the kernel's answer for a missing link target, too), is handled as before. A gone answer is
-  no success (the count of refusals of rights goes on); 20 in a row with no success between
+  no success (the count of refusals of rights goes on); 20 different items gone in a row (one
+  repeating counts once) with no success or reported failure between
   stop the drone ("every item answers gone: check the account's profile").
 
 - **A stop gives back the locks.** On SIGTERM or SIGINT the drone (every mode) first marks itself
