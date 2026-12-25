@@ -38,13 +38,18 @@ pub struct Limits {
     pub max_total: u64,
     /// Bytes of one entry at most.
     pub max_entry: u64,
+    /// A ZIP that is a document (OOXML, ODF, EPUB) or a program (JAR) is
+    /// unpacked like any ZIP instead of being skipped as such (the caller's
+    /// list of work decides what is an archive).
+    #[serde(default)]
+    pub documents_as_archives: bool,
 }
 
 impl Limits {
     /// Archives (one level; the caller subtracts what the levels above used).
-    pub const ARCHIVE: Limits = Limits { max_entries: 1000, max_headers: 10_000, max_total: 1 << 30, max_entry: 512 << 20 };
+    pub const ARCHIVE: Limits = Limits { max_entries: 1000, max_headers: 10_000, max_total: 1 << 30, max_entry: 512 << 20, documents_as_archives: false };
     /// TNEF: parts of one mail attachment.
-    pub const TNEF: Limits = Limits { max_entries: 50, max_headers: 10_000, max_total: 256 << 20, max_entry: 64 << 20 };
+    pub const TNEF: Limits = Limits { max_entries: 50, max_headers: 10_000, max_total: 256 << 20, max_entry: 64 << 20, documents_as_archives: false };
 }
 
 /// The outcome of one extraction.
@@ -169,6 +174,75 @@ impl Report {
             "tnef"
         } else {
             "archive"
+        }
+    }
+}
+
+/// Why a package as a whole is not unpacked, for a caller that stores all of
+/// a package or nothing ([`Report::package_failure`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageFailure {
+    /// `archive.too_large`, `archive.encrypted`, `archive.unknown_method`,
+    /// `archive.damaged`, `archive.unsupported`, `archive.document`, or the
+    /// report's own reason when it is none of these.
+    pub code: String,
+    /// One line of fixed text and counts, without any name or other text
+    /// from the package.
+    pub summary: String,
+    /// The cleaned paths of the entries concerned, at most 20.
+    pub entries: Vec<String>,
+    /// The report's notes (they may quote the package: names in a gzip
+    /// header, a mimetype, a reader's error): for a log, never a message.
+    pub detail: Vec<String>,
+}
+
+/// Entries named in a [`PackageFailure`] at most.
+pub const FAILURE_ENTRIES: usize = 20;
+
+/// The note of an input read as an empty tar from zero blocks only.
+pub const ZERO_BLOCKS: &str = "only zero blocks, read as an empty tar";
+
+impl Report {
+    /// All or nothing: why this package is not to be stored at all, or
+    /// `None` when every file in it was taken out. Links and other non-files
+    /// do not count (they are no files; a caller notes them). A report that
+    /// a caller would take in part (`partial`, `skipped`) is a failure here:
+    /// a limit reached ([`Outcome::Skipped`] with `*.limit`, an entry
+    /// [`EntryStatus::TooLarge`] or [`EntryStatus::Limit`]), an encrypted
+    /// entry, an unknown method, a damaged entry or archive, a format that
+    /// is not read, a document or program in archive form. The reasons of
+    /// the reading itself (`unpack.read`, `unpack.write`) come back as they
+    /// are: the caller decides whether they are the package's fault.
+    pub fn package_failure(&self) -> Option<PackageFailure> {
+        let fam = self.family();
+        let named = |s: EntryStatus| -> Vec<String> { self.entries.iter().filter(|e| e.status == s).map(|e| e.name.clone()).take(FAILURE_ENTRIES).collect() };
+        let count = |s: EntryStatus| self.entries.iter().filter(|e| e.status == s).count();
+        let fail = |code: &str, summary: String, entries: Vec<String>| Some(PackageFailure { code: code.into(), summary, entries, detail: self.notes.clone() });
+        // Entries first: they say more than the reason a run settled on.
+        for (s, code, what) in [
+            (EntryStatus::Encrypted, "archive.encrypted", "encrypted"),
+            (EntryStatus::Unsupported, "archive.unknown_method", "packed with a method or as a kind this unpacker does not read"),
+            (EntryStatus::Broken, "archive.damaged", "damaged"),
+            (EntryStatus::TooLarge, "archive.too_large", "larger than one file may be"),
+            (EntryStatus::Limit, "archive.too_large", "beyond the limits of the whole package"),
+        ] {
+            let n = count(s);
+            if n > 0 {
+                let summary = if code == "archive.too_large" { format!("too large for this unpacker: {n} of {} entries {what}", self.entries.len()) } else { format!("{n} of {} entries {what}", self.entries.len()) };
+                return fail(code, summary, named(s));
+            }
+        }
+        match (self.outcome, self.reason.as_deref()) {
+            (Outcome::Ok | Outcome::Empty, None) => None,
+            (_, Some(r)) if r == format!("{fam}.limit") => fail("archive.too_large", "too large for this unpacker: a limit of the package was reached".into(), vec![]),
+            (_, Some(r)) if r == format!("{fam}.encrypted") => fail("archive.encrypted", "the package is encrypted".into(), vec![]),
+            (_, Some(r)) if r == format!("{fam}.broken") => fail("archive.damaged", "the package is damaged".into(), vec![]),
+            (_, Some(r)) if r == format!("{fam}.unsupported") => fail("archive.unsupported", "a format this unpacker does not read".into(), vec![]),
+            (_, Some("archive.office" | "archive.program")) => fail("archive.document", "a document or program in archive form, not a package".into(), vec![]),
+            (_, Some(r)) => fail(r, "the package could not be read".into(), vec![]),
+            // Partial without a reason and without an entry to blame cannot
+            // be told from the entries: as a whole.
+            (o, None) => fail(&format!("{fam}.incomplete"), format!("not read completely ({o:?})"), vec![]),
         }
     }
 }
@@ -315,7 +389,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("i3cm-unpack-out-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let mut o = Out::new(&d, Limits { max_entries: 3, max_headers: 10, max_total: 10, max_entry: 6 });
+        let mut o = Out::new(&d, Limits { max_entries: 3, max_headers: 10, max_total: 10, max_entry: 6, ..Limits::ARCHIVE });
         let (f, n, sha) = o.write_bytes(b"hello").unwrap();
         assert_eq!((f.as_str(), n), ("e-000001", 5));
         assert_eq!(sha, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
@@ -325,6 +399,38 @@ mod tests {
         assert!(matches!(o.write_bytes(b"123456"), Err(Stop::Total)));
         assert!(!o.room_for_file());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn package_failures() {
+        let e = |n: &str, s| Entry { path: n.into(), name: n.into(), file: None, size: 0, sha256: None, modified: None, media_type: "x".into(), status: s };
+        let mut r = Report::new("zip");
+        r.entries = vec![e("a", EntryStatus::Ok), e("l", EntryStatus::NotAFile)];
+        r.settle();
+        assert_eq!(r.package_failure(), None);
+        assert_eq!(Report::new("zip").package_failure(), None);
+        for (s, code) in [(EntryStatus::Encrypted, "archive.encrypted"), (EntryStatus::Unsupported, "archive.unknown_method"), (EntryStatus::Broken, "archive.damaged"), (EntryStatus::TooLarge, "archive.too_large"), (EntryStatus::Limit, "archive.too_large")] {
+            let mut r = Report::new("zip");
+            r.entries = vec![e("a", EntryStatus::Ok), e("secret-name", s)];
+            r.settle();
+            let f = r.package_failure().unwrap();
+            assert_eq!((f.code.as_str(), f.entries.as_slice()), (code, &["secret-name".to_string()][..]), "{s:?}");
+            assert!(!f.summary.contains("secret-name"), "{}", f.summary);
+        }
+        for (reason, code) in [("archive.limit", "archive.too_large"), ("archive.encrypted", "archive.encrypted"), ("archive.broken", "archive.damaged"), ("archive.unsupported", "archive.unsupported"), ("archive.office", "archive.document"), ("archive.program", "archive.document"), ("unpack.write", "unpack.write")] {
+            let f = Report::skipped("zip", reason, "n").package_failure().unwrap();
+            assert_eq!(f.code, code, "{reason}");
+        }
+        assert!(Report::skipped("zip", "archive.limit", "n").package_failure().unwrap().summary.starts_with("too large for this unpacker"));
+        // notes go to the detail, never to the summary
+        for reason in ["archive.limit", "archive.broken", "archive.unsupported", "archive.office", "unpack.crashed"] {
+            let f = Report::skipped("zip", reason, "secret-name.txt: bad").package_failure().unwrap();
+            assert!(!f.summary.contains("secret-name"), "{reason}: {}", f.summary);
+            assert_eq!(f.detail, ["secret-name.txt: bad"]);
+        }
+        let mut r = Report::new("zip");
+        r.outcome = Outcome::Partial;
+        assert_eq!(r.package_failure().unwrap().code, "archive.incomplete");
     }
 
     #[test]

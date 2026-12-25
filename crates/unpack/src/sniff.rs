@@ -83,11 +83,34 @@ pub fn by_content(head: &[u8]) -> Option<&'static str> {
         "application/vnd.ms-tnef"
     } else if starts(b"{\\rtf") {
         "application/rtf"
-    } else if head.len() > 262 && &head[257..262] == b"ustar" {
+    } else if is_tar(head) {
         "application/x-tar"
     } else {
         return None;
     })
+}
+
+/// Whether `head` starts with a tar header: a block whose checksum holds
+/// (v7, GNU, ustar and pax alike), not all zero. The signed sum of old
+/// writers is accepted here, but the tar reader takes only the unsigned
+/// one: such an archive is sniffed as tar and then ends as damaged.
+pub fn is_tar(head: &[u8]) -> bool {
+    let Some(b) = head.get(..512) else { return false };
+    if b.iter().all(|&x| x == 0) {
+        return false;
+    }
+    let field = &b[148..156];
+    let digits: String = field.iter().map(|&c| c as char).skip_while(|c| *c == ' ').take_while(|c| c.is_digit(8)).collect();
+    let Ok(want) = u64::from_str_radix(&digits, 8) else { return false };
+    let unsigned: u64 = b.iter().enumerate().map(|(i, &x)| if (148..156).contains(&i) { 32 } else { x as u64 }).sum();
+    let signed: i64 = b.iter().enumerate().map(|(i, &x)| if (148..156).contains(&i) { 32 } else { x as i8 as i64 }).sum();
+    want == unsigned || want as i64 == signed
+}
+
+/// Whether `head` is the end of a tar archive and nothing before it: two
+/// zero blocks (an empty tar).
+pub fn is_empty_tar(head: &[u8]) -> bool {
+    head.len() >= 1024 && head[..1024].iter().all(|&x| x == 0)
 }
 
 /// A part's media type: a given one (TNEF's MIME tag) if usable, else by
@@ -117,7 +140,21 @@ mod tests {
         assert_eq!(by_content(&[0x78, 0x9f, 0x3e, 0x22, 0, 0]), Some("application/vnd.ms-tnef"));
         let mut tar = vec![0u8; 512];
         tar[257..262].copy_from_slice(b"ustar");
-        assert_eq!(by_content(&tar), Some("application/x-tar"));
+        assert_eq!(by_content(&tar), None, "the ustar magic alone is no header");
+        for mut h in [tar::Header::new_old(), tar::Header::new_gnu(), tar::Header::new_ustar()] {
+            h.set_path("a.txt").unwrap();
+            h.set_size(1);
+            h.set_cksum();
+            assert_eq!(by_content(h.as_bytes()), Some("application/x-tar"));
+            let mut bad = h.as_bytes().to_vec();
+            bad[0] ^= 1;
+            assert_eq!(by_content(&bad), None);
+        }
+        // a text block with octal digits where the checksum stands, but the wrong sum
+        let mut text = vec![b'a'; 512];
+        text[148..156].copy_from_slice(b"0001234\0");
+        assert!(!is_tar(&text));
+        assert!(is_empty_tar(&[0u8; 1024]) && !is_empty_tar(&[0u8; 512]) && !is_tar(&[0u8; 512]));
         assert_eq!(media_type(Some("Application/PDF; name=x"), "a.bin", b""), "application/pdf");
         assert_eq!(media_type(Some("application/octet-stream"), "a.bin", b"\x89PNG\r\n\x1a\n"), "image/png");
         assert_eq!(media_type(None, "a.bin", b"??"), "application/octet-stream");

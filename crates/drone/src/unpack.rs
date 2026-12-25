@@ -352,7 +352,7 @@ const MORE_CALLS: u64 = 400;
 /// `release` it is released after a last answer that is no `done` mark
 /// (those release on their own way). The parts deleted on the way, and kept
 /// (`partsKept`), are logged.
-fn op_more(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool, record: &str) -> Result<Reply, Error> {
+pub(crate) fn op_more(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str, release: bool, record: &str) -> Result<Reply, Error> {
     let (mut deleted, mut calls) = (0u64, 0u64);
     loop {
         let k = if calls == 0 { key.to_string() } else { format!("{key}-more{calls}") };
@@ -563,7 +563,7 @@ fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, w
 
 /// The parts `dms.duplicate_part` names (`params.existing`), with their ids
 /// noted in `ids`.
-fn existing(params: &Value, ids: &mut BTreeMap<String, String>) -> std::collections::BTreeSet<String> {
+pub(crate) fn existing(params: &Value, ids: &mut BTreeMap<String, String>) -> std::collections::BTreeSet<String> {
     let mut known = std::collections::BTreeSet::new();
     for p in params["existing"].as_array().into_iter().flatten() {
         if let Some(path) = p["path"].as_str() {
@@ -1075,7 +1075,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
 
 /// dms.content_changed on a parts or the done op: the lock goes back,
 /// nothing reported.
-const CONTENT_CHANGED: &str = "dms.content_changed";
+pub(crate) const CONTENT_CHANGED: &str = "dms.content_changed";
 
 /// After `dms.content_changed` (the lock is back already): the third in a
 /// row lists the record for a while, as the renderer does.
@@ -1093,7 +1093,7 @@ const FROZEN: &str = "object frozen";
 
 /// Prefix of an infrastructure outcome after which the record rests: no
 /// pause before the next one.
-const RESTING: &str = "resting: ";
+pub(crate) const RESTING: &str = "resting: ";
 
 /// Extra tries of a finish after parts (about 7 minutes in all).
 const FINISH_REPEATS: u64 = 10;
@@ -1265,12 +1265,12 @@ fn redo_marked_until(client: &Client, cfg: &UnpackConfig, work: &Path, stop: &At
 }
 
 /// A writer that refuses more than `left` bytes, and hashes what it takes.
-struct Capped<W> {
-    inner: W,
-    left: u64,
-    over: bool,
-    hash: sha2::Sha256,
-    size: u64,
+pub(crate) struct Capped<W> {
+    pub(crate) inner: W,
+    pub(crate) left: u64,
+    pub(crate) over: bool,
+    pub(crate) hash: sha2::Sha256,
+    pub(crate) size: u64,
 }
 
 impl<W: std::io::Write> std::io::Write for Capped<W> {
@@ -1505,6 +1505,19 @@ mod tests {
 
     fn resting(o: &Outcome) -> bool {
         matches!(o, Outcome::Infra(m) if m.starts_with(RESTING))
+    }
+
+    #[test]
+    fn zero_blocks_only_finish_empty_on_the_record_path() {
+        let d = std::env::temp_dir().join(format!("i3cm-unpack-zero-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        std::fs::write(d.join("in"), vec![0u8; 10240]).unwrap();
+        let r = crate::container::Extractor::InProcess.run(i3cm_unpack::Kind::Archive, &d.join("in"), &d.join("out"), i3cm_unpack::Limits::ARCHIVE);
+        let b = done_body("r1", &r, &BTreeMap::new());
+        assert_eq!(b["outcome"], "empty", "{b}");
+        assert!(b["note"].as_str().unwrap().contains(i3cm_unpack::ZERO_BLOCKS), "{b}");
+        assert!(b.get("md").is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

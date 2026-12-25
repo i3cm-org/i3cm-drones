@@ -8,6 +8,60 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Unpacker for dms 0.7.0: contract `part`** (`--unpack-contract part`, setting
+  `unpackContract`; kernel 0.13.0 or later, checked at start). The work list is the named filter
+  `@dms:unpack` (default with this contract) on the archives themselves, which carry the work type
+  `dms:UnpackPending {sha256}`; its hash is the `contentHash` of every call. All or nothing: the
+  whole package is downloaded (the bytes downloaded count against the disk limit) and read in the
+  work directory before anything is sent to dms; a package that cannot be unpacked (encrypted, an
+  unknown method, a damaged entry or archive, a format not read, over a limit: "too large for this
+  unpacker", naming the limit) goes to the kernel's `POST /v1/objects/{id}/fail` (type
+  `dms:UnpackPending`, `final`), and nothing is stored. The message carries fixed texts and
+  counts only; entry names, what the package says about itself and what the reading child wrote
+  go to the log. Documents and programs in ZIP form (OOXML, ODF, EPUB, JAR) are unpacked like any
+  ZIP: what is an archive is dms's filter's decision. Parts go in groups of at most 50 files and
+  `unpackGroupMiB` bytes; each group is first a query, and only files answered `needsUpload` are
+  uploaded, so parts of an earlier attempt are never sent again. Tickets no operation took are
+  given back (`POST /v1/tickets/release`). `dms.duplicate_part` (the whole call refused): the
+  named parts are taken with their ids and the rest is sent again; on a query each also gets a
+  note `part.kept_other_bytes` in the finish. `finishUnpack` takes `ok` (with the table of contents) or `empty`, links go as
+  notes `link.skipped`, beyond 100 notes one `link.skipped.more` with a `count`. A work type
+  without content gets one `finishUnpack`, which dms answers `done: "no_content"`. After the first
+  call to dms only passing failures can come; they go to the kernel without `final`, which counts
+  the attempts and offers the archive again; no redo markers. Not counted: `lock.held` (an outer
+  archive being written; the archive rests until that lock expires), a full staging space
+  (`upload.staging_full`, 30 minutes), a lost lock, a stop. Without `final`: another hash
+  downloaded (`archive.hash_mismatch`), a refused read, the reading child killed (signal 9) or
+  past its wall time. `dms.too_deep`, `dms.container_chain` and `upload.too_large` are final,
+  `rights.denied` stops the drone; `dms.bad_params` and the other refusals for every archive
+  count the archive once without `final`, then stop the drone. Inner archives are parts like any
+  file and are unpacked as their own archives later. The drone clears old `unpack-*` work
+  directories at its start; its own trouble before the first call to dms lets the archive rest,
+  longer each time.
+- The contract `part` needs dms 0.7.0-alpha.1 or later: an older pre-release refuses the note
+  `link.skipped.more` with its `count`. A full staging space three times in a row for one archive
+  is reported to the kernel without `final` (`upload.staging_full`).
+- **Upgrade order:** the manifest now proposes `unpackContract: "part"` for the `unpack` kind.
+  Upgrade dms to 0.7.0 first, pause the unpacker while `dms:upgradeStock` runs, then let it take
+  the new configuration. Against dms 0.6 set `unpackContract: "record"` and the filter
+  `dms:needsUnpack`. Without a setting or flag the contract stays `record` (dms 0.5 and 0.6).
+- **Operator limits per package** for the contract `part`: `--unpack-disk-gib` (50),
+  `--unpack-files` (100000), `--unpack-memory-mib` (4096: address space, the virtual memory the
+  reading child may map, not what it uses), `--unpack-cpu-minutes` (60), `--unpack-max-entry-gib`
+  (8, below the account's staging space of 8 GiB in the core), `--unpack-group-mib` (2048),
+  settings `unpackDiskGiB`, `unpackFiles`, `unpackMemoryMiB`, `unpackCpuMinutes`,
+  `unpackMaxEntryGiB`, `unpackGroupMiB`. The reading stays in its limited child process.
+- `i3cm-unpack`: `Report::package_failure()` names why a package is not to be stored at all
+  (`archive.too_large`, `archive.encrypted`, `archive.unknown_method`, `archive.damaged`,
+  `archive.unsupported`, `archive.document`) for callers that store all or nothing, with a summary
+  of fixed text and the report's notes apart (`detail`); the outcomes `partial` and `skipped` stay
+  for the `record` contract. `Limits::documents_as_archives` unpacks documents and programs in
+  ZIP form instead of skipping them. Cleaned paths cut at their length limit never end in a `.`
+  or `..` segment any more (or an empty name: `_`); this also changes names of the `record`
+  contract and of TNEF parts whose cut ended so.
+- Manifest: the `unpack` kind suggests `droneConfig` for the contract `part` (filter
+  `dms:unpack`) and a data volume of 60 GiB.
+
 - **Failures to the kernel** (`--fail-with kernel --fail-type ns:Type`, settings `failWith`,
   `failType`; kernel 0.13.0 or later, checked at start with `GET /v1/version`, an older kernel
   ends the drone with exit code 3). The job mode can report a failed attempt to the kernel's
@@ -80,6 +134,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The extraction child's report is read up to 64 MiB, more for limits that allow more entries
+  (at most 1 GiB).
 - The core client is pinned to kernel 0.13.0-alpha.1 (8276f94); the drones work with kernel
   0.13.0 or later (the pre-release included).
 - The kernel's `fail` message of `smtp` finds the status code in the SMTP client's own error text
@@ -98,6 +154,21 @@ All notable changes to this project are documented here. The format follows
 - Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's
   fields `kind` and `error: {id, message}` (and `tx`) instead of `status`, `errorId`,
   `description` and `error` as one line; on the default path nothing changes.
+
+### Fixed
+
+- `i3cm-unpack`: a tar is recognised by a valid header checksum (v7, GNU, ustar), not by the
+  `ustar` magic only, also inside gzip. An empty tar (zero blocks only, a multiple of 512 bytes
+  from 1 KiB to 1 MiB) is `empty`, plain or gzipped, with the note "only zero blocks, read as an
+  empty tar", instead of `archive.unsupported` or one part of zeros. This changes the `record`
+  contract and TNEF as well: v7 tars are unpacked now; a block with the `ustar` magic but a wrong
+  checksum is no tar any more (`archive.unsupported` instead of damaged); inputs of zeros only
+  from 1 KiB to 1 MiB are empty; a part whose content starts with a valid tar header gets the
+  media type `application/x-tar` when its name says nothing. A header with the signed checksum
+  of old writers is taken as tar but refused by the reader (damaged). On the contract `part` such
+  an empty tar finishes `empty` with the note `{code: "archive.zero_blocks"}`.
+- Contract `part`: the message of `archive.too_large` names only the limit exceeded, with its
+  number in the right grammar ("more than 1 file", bytes below 1 MiB).
 
 ## [0.4.0] - 2026-12-24
 

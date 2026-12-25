@@ -27,7 +27,7 @@ status, attempts) from the account's free settings (see
 | `--queue FILE` | — | a JSONL queue of local files; selects the files mode |
 | `--out DIR` | required | work directory and results; `<out>/work` holds downloads, `<out>/journal` the SMTP journal; one directory per drone, never shared by two running drones |
 | `--token-file FILE` | — | the drone's token; mode 600 or 400 (group and others no access) |
-| `--filter @ns:name` | `filters` in `base:DroneConfig` (read only when a flag is missing): the core mode takes the whole list, the job and unpack modes the first; `@dms:needsUnpack` in unpack mode | repeatable: the named filters to lock from, in their order of priority (core mode; each at most once); the job and unpack modes take the first |
+| `--filter @ns:name` | `filters` in `base:DroneConfig` (read only when a flag is missing): the core mode takes the whole list, the job and unpack modes the first; `@dms:needsUnpack` in unpack mode (`@dms:unpack` with `--unpack-contract part`) | repeatable: the named filters to lock from, in their order of priority (core mode; each at most once); the job and unpack modes take the first |
 | `--worker W` | `worker` in `base:DroneConfig` (read only when a flag is missing); `ocrmypdf` in the files mode; `unpack` in unpack mode | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text`, `smtp`, `tnef`, `mail-cut`, `mail-recheck`, `op`, `wasm:PKG.tar.gz`, `worker:NAME` |
 | `--runner HOST:PORT,HOST:PORT` | — (repeatable) | port A and port B of one runner; one thread per runner. Required for workers that run tools |
 | `--max-minutes N` | unlimited | run time from the start of the process, start-up included; `N ≥ 0` |
@@ -139,6 +139,21 @@ reported for its mails (no connection or a refused login only takes the begun at
 |---|---|---|
 | `--parts-op ns:op` | `dms:addParts` | the operation that takes a group of parts |
 | `--batch N` | 50 | parts per call, 1 to 50 |
+| `--unpack-contract part\|record` | setting `unpackContract`, else `record` | `part`: dms 0.7.0-alpha.1 or later (the work type `dms:UnpackPending` at the archive, default filter `@dms:unpack`, failures to the kernel, kernel 0.13.0 or later); `record`: dms 0.5 and 0.6 (unpacking records, default filter `@dms:needsUnpack`) |
+| `--unpack-disk-gib N` | setting `unpackDiskGiB`, else 50 | `part` only: bytes in the work directory per package (the archive and what it unpacks to), 1 to 65536 |
+| `--unpack-files N` | setting `unpackFiles`, else 100000 | `part` only: files per package, 1 to 10000000 |
+| `--unpack-memory-mib N` | setting `unpackMemoryMiB`, else 4096 | `part` only: address space of the reading child (the virtual memory it may map, not what it uses), 256 to 1048576 |
+| `--unpack-cpu-minutes N` | setting `unpackCpuMinutes`, else 60 | `part` only: CPU time of the reading child, 1 to 10080 |
+| `--unpack-max-entry-gib N` | setting `unpackMaxEntryGiB`, else 8 | `part` only: one file at most, 1 to 16 (the account's staging space in the core is 8 GiB) |
+| `--unpack-group-mib N` | setting `unpackGroupMiB`, else 2048 | `part` only: bytes uploaded per group of parts at most, 1 to 8192 (a larger file goes alone) |
+
+With `--unpack-contract part` a package over one of these limits fails as a whole ("too large
+for this unpacker", a final failure in the kernel's failure list); nothing of it is stored. Raise
+the limit and resolve the failure with `retry` in the failure list to unpack it. Give the drone a
+data volume larger than the disk limit. The settings are read only when the drone takes its
+configuration from the core (no `--mode` flag, see [Common flags](#common-flags)); with `--mode
+unpack` on the command line give the contract and the limits as flags too. Upgrade dms to 0.7.0
+first, pause the unpacker (`paused`) while `dms:upgradeStock` runs, then switch the contract.
 
 ### Environment
 
