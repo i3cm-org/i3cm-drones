@@ -45,7 +45,7 @@ pub const MIN_DMS: &str = "0.7.0-alpha.9";
 const END_TRIES: u32 = 10;
 /// The longest wait for the answer of one `end`; the whole end keeps to
 /// the deadline its caller gives.
-const END_READ: Duration = Duration::from_secs(120);
+const END_READ: Duration = Duration::from_secs(300);
 /// The wait for the answer of `begin`.
 const BEGIN_READ: Duration = Duration::from_secs(60);
 /// Tries of a rollback at most, with growing pauses (1, 2, 4 s).
@@ -54,16 +54,12 @@ const ROLLBACK_TRIES: u32 = 4;
 /// its send or after its answer (the clocks of drone and kernel differ).
 const BEGIN_SKEW: i64 = 120;
 
-/// The objects one transaction of a tenant takes by default
-/// (`tx.too_large` beyond).
-pub const TENANT_OBJECTS: usize = 100_000;
-/// The objects one part takes in a transaction, about (the part and its
-/// presentation record).
-pub const OBJECTS_PER_PART: usize = 2;
-/// The parts of an archive one transaction takes at most: two fifths of
-/// the tenant's limit, so dms's own writes and a lower limit leave room.
-/// More is a final `archive.too_large` before anything is sent.
-pub const MAX_PARTS: usize = TENANT_OBJECTS * 2 / 5 / OBJECTS_PER_PART;
+/// The parts of an archive one transaction takes at most (dms contract
+/// 9.4, 0.7.0-alpha.11: the work at the end grows with the parts; at about
+/// two objects per part also well within the tenant's default of 100,000
+/// objects per transaction). A larger archive is unpacked without a
+/// transaction.
+pub const MAX_PARTS: usize = 10_000;
 
 /// One `begin` at a time in this process, until its transaction is in the
 /// registry: a search for the transaction of a lost answer meets no begin

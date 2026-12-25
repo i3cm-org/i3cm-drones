@@ -15,7 +15,7 @@ All notable changes to this project are documented here. The format follows
   `--unpack-tx-minutes` 60 or the tenant's lower limit), sends `dms:addParts` and
   `dms:finishUnpack` inside it (`?transaction=<id>`, keys holding its id, the lock by filter with
   every call; the transaction takes no locks of its own) and ends it (each `end` sent once with a
-  bounded wait of 2 minutes, 2 minutes plus 30 ms per part in all; while it is `ending` its state
+  bounded wait of 300 s, 300 s or 2 minutes plus 30 ms per part (when longer) in all; while it is `ending` its state
   is read, not the end sent again): the parts become valid at once. Every other way out rolls the
   transaction back first, and only a rollback the kernel confirms (`rolledBack`, `aborted`) leads
   to the kernel's `fail`, so a failed attempt leaves nothing stored; a rollback that finds the
@@ -31,8 +31,9 @@ All notable changes to this project are documented here. The format follows
   `<out>/work/tx-kept/` for the next attempt, which reads each such part again first (gone or no
   longer frozen: dropped). Someone else's `lock.held` rolls back without counting; `lock.held`
   naming the drone's own account stops the drone, unless the account has another transaction
-  open (then it rests the same way). `tx.too_large`, and an
-  archive with more than 20,000 files before anything is sent, are final `archive.too_large`;
+  open (then it rests the same way). `tx.too_large` is a final
+  `archive.too_large`; an archive with more than 10,000 files (dms contract 9.4) is unpacked
+  without a transaction;
   `tx.expired` and a refused end are failures without `final` (`unpack.timeout`, the refusal's
   id); `tx.unsupported` stops the drone. A lost answer of the begin rolls back the one open
   transaction of the account that matches it by time and deadline. A begin refused in a later
@@ -57,7 +58,10 @@ All notable changes to this project are documented here. The format follows
   counted}` of `finishUnpack` is followed by the same call with `next`, unchanged, until one
   without `more` (at most `ceil(files / 5000) + 2` calls, then a failure without `final`). A
   `next` refused (`dms.bad_params`, `param: "next"`) starts the finish again once without it;
-  a second time is a failure without `final`. An older dms answers in one call as before.
+  a second time is a failure without `final`. `module.timeout` on the last call is a final
+  `archive.too_large` (dms contract 9.4). An older dms answers in one call as before.
+  **Upgrade order: update the unpacking drones before dms 0.7.0-alpha.11**; a drone without
+  `more` takes its first answer as done and the archive comes back without end.
 
 - **Unpacker for dms 0.7.0: contract `part`** (`--unpack-contract part`, setting
   `unpackContract`; kernel 0.13.0 or later, checked at start). The work list is the named filter

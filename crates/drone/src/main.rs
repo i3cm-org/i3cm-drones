@@ -94,7 +94,7 @@
 //!                   feature and dms is 0.7.0-alpha.9 or later; --unpack-tx-minutes 60
 //!                   (unpackTxMinutes); files per archive at most --unpack-max-parts N
 //!                   (unpackMaxParts; default 1000 with dms older than 0.7.0-alpha.11, else
-//!                   25000; in a transaction at most 20000). Default --unpack-contract record (dms 0.5 and 0.6, unpacking records).
+//!                   25000; above 10000 an archive goes without a transaction). Default --unpack-contract record (dms 0.5 and 0.6, unpacking records).
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
 //!                   that makes objects of their own for them); no effect in the core and unpack

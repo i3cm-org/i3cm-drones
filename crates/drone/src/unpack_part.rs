@@ -45,8 +45,8 @@
 //! more without those paths, or without the table. The paths are noted in
 //! the work directory for the next attempt; tickets a rollback made valid
 //! again are used in the next round instead of a new upload. An archive
-//! with more files than one transaction takes ([`unpack_tx::MAX_PARTS`]) fails
-//! with a final `archive.too_large` before anything is sent.
+//! with more files than one transaction takes ([`unpack_tx::MAX_PARTS`],
+//! dms contract 9.4) is unpacked without a transaction.
 
 use crate::container::{Extractor, TOOL, TOOL_VERSION};
 use crate::job::{fail, infra_or_fail, is_stop, Executor, Fail, FailWith, JobConfig, Keeper, Outcome, Step, Up, LOCK_LOST};
@@ -387,6 +387,9 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         return Err(End::Settled(Outcome::Skipped(format!("{}{op}: {eid}", crate::job::GONE)), format!("{op}: {eid}: the archive is gone (done)"), Some(Reason::Gone)));
     }
     Err(match eid.as_str() {
+        // dms 0.7.0-alpha.11: more parts than its detach checks within the
+        // kernel's 10 s; every repeat fails the same way
+        LAST_TIMEOUT => package("archive.too_large", format!("{op}: module.timeout on the last call: more parts than dms takes in one archive"), &[], &[]),
         CONTENT_CHANGED => End::ContentChanged(format!("{CONTENT_CHANGED}: {op}")),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
         "dms.not_an_archive" => End::Settled(Outcome::Skipped(eid.clone()), format!("{op}: {eid}"), Some(Reason::Unreadable)),
@@ -973,7 +976,12 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
     let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
     parts_limit(client, cfg, files.len())?;
     if let Some(txc) = &cfg.tx {
-        return in_transaction(client, cfg, txc, job, &a, &r, &out, &files);
+        if files.len() <= txc.max_parts {
+            return in_transaction(client, cfg, txc, job, &a, &r, &out, &files);
+        }
+        // dms contract 9.4: one transaction at most 10,000 parts; a larger
+        // archive goes the path without a transaction
+        eprintln!("unpack: {}: {} files, more than one transaction takes ({} at most); unpacked without a transaction", a.id, files.len(), txc.max_parts);
     }
     let mut ids = BTreeMap::new();
     store(client, cfg, job, &r, &out, &files, &mut ids, true)?;
@@ -1152,9 +1160,6 @@ fn committed(client: &Client, txc: &TxConfig, job: &mut Job, a: &Archive, tx: &s
 /// [`End::Undecided`]: nothing is reported.
 #[allow(clippy::too_many_arguments)]
 fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut Job, a: &Archive, r: &Report, out: &Path, files: &[usize]) -> Result<Reply, End> {
-    if files.len() > txc.max_parts {
-        return Err(package("archive.too_large", format!("{} files: more parts than one transaction takes ({} at most)", files.len(), txc.max_parts), &[], &[]));
-    }
     settle_noted_for(client, txc, a)?;
     let learnt = unpack_tx::load_kept(&txc.kept, &a.id, &a.hash);
     let n = learnt.len();
@@ -1188,7 +1193,7 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
         if let Ok(rp) = res {
             reply = Some(rp.clone());
             // a stop before the end: rolled back, nothing becomes valid
-            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, (Instant::now() + if cfg!(test) { Duration::from_millis(300) } else { end_wait(files.len()) }).min(tx_deadline.max(Instant::now() + Duration::from_secs(120)))) {
+            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, (Instant::now() + if cfg!(test) { Duration::from_millis(300) } else { end_wait(files.len()) }).min(tx_deadline.max(Instant::now() + END_AT_LEAST))) {
                 Ok(_) => Ok(rp),
                 Err(e) => refusal(&a.id, "end", Err(e)).map(|_| Reply { status: 200, body: Value::Null, replay: false }),
             });
@@ -1282,13 +1287,17 @@ fn redo_left_out(job: &Job) -> String {
 }
 
 /// How long the end of a transaction of `files` parts is waited for: dms
-/// does the finish's work at the end (about 68 s at 5,000 parts), so 2
-/// minutes and 30 ms per part (12 minutes at 20,000), never past the
-/// transaction's deadline. Past it the state is read until the end
-/// settles.
+/// does the finish's work at the end (68 s at 5,000 parts; up to 300 s by
+/// its contract, 9.4), so 300 s, or 2 minutes and 30 ms per part when that
+/// is longer (7 minutes at 10,000), never past the transaction's deadline.
+/// Past it the state is read until the end settles.
 fn end_wait(files: usize) -> Duration {
-    Duration::from_secs(120) + Duration::from_millis(30) * files as u32
+    END_AT_LEAST.max(Duration::from_secs(120) + Duration::from_millis(30) * files as u32)
 }
+
+/// The end of a transaction is waited for at least this long (dms
+/// contract 9.4).
+const END_AT_LEAST: Duration = Duration::from_secs(300);
 
 /// The tickets kept for a next round go back: the attempt ends.
 fn release_spare(client: &Client, job: &mut Job) {
@@ -1333,8 +1342,19 @@ fn next_refused(res: &Result<Reply, Error>) -> bool {
     matches!(res, Err(Error::Refused { error_id, params, .. }) if error_id == "dms.bad_params" && params["param"].as_str() == Some("next"))
 }
 
+/// What the done op's `module.timeout` on its last call becomes inside the
+/// drone: the final `archive.too_large` (dms contract 9.4).
+const LAST_TIMEOUT: &str = "module.timeout.last_finish";
+
 /// The parts dms counts per call of the done op (since 0.7.0-alpha.11).
 pub const FINISH_STEP: usize = 5000;
+
+/// Whether the call after `counted` of `files` parts were counted is the
+/// last one of the finish (it takes the rest, at most [`FINISH_STEP`]): the
+/// one that writes the log and detaches the work type.
+fn is_last_call(files: usize, counted: usize) -> bool {
+    files.saturating_sub(counted) <= FINISH_STEP
+}
 
 /// The done op, over several calls where dms counts the parts in steps
 /// (since 0.7.0-alpha.11): an answer `{more: true, next}` asks for the same
@@ -1350,6 +1370,8 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
     let mut res = op_more(client, op, &b, key, lock, false, id);
     let mut calls = 1;
     let mut restarted = false;
+    // the parts dms counted so far: the call that takes the rest is the last
+    let mut counted = 0usize;
     loop {
         // `next` refused (not of the archive's current content): once more
         // from the start without it; a second time is passing
@@ -1369,7 +1391,17 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
             }
             res = op_more(client, op, &b, &format!("{key}-again"), lock, false, id);
             calls = 1;
+            counted = 0;
             continue;
+        }
+        // `module.timeout` on the last call (the detach checks every part):
+        // the archive is too large for dms, every repeat fails the same way
+        if is_last_call(files, counted) {
+            if let Err(Error::Refused { status, error_id, description, params, hint }) = &res {
+                if error_id == "module.timeout" {
+                    return Err(Error::Refused { status: *status, error_id: LAST_TIMEOUT.into(), description: description.clone(), params: params.clone(), hint: hint.clone() });
+                }
+            }
         }
         let Ok(r) = &res else { break };
         if r.body["more"].as_bool() != Some(true) {
@@ -1382,6 +1414,7 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
         if calls >= bound {
             return Err(Error::Infra(format!("{op}: still more after {calls} calls ({} counted)", r.body["counted"])));
         }
+        counted = r.body["counted"].as_u64().map_or(counted, |n| n as usize);
         eprintln!("unpack: {id}: {op}: {} parts counted; once more with next", r.body["counted"]);
         b["next"] = next;
         let tag = if restarted { "-again-next" } else { "-next" };
@@ -2201,6 +2234,36 @@ mod tests {
     }
 
     #[test]
+    fn a_module_timeout_on_the_last_finish_call_is_a_final_too_large() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let timeout = r#"{"error_id":"module.timeout"}"#;
+        // the only call (up to 5,000 parts): final
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 400, timeout, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!(k[0]["final"], true);
+        assert_eq!(m.bodies(FIN).len(), 1, "not repeated");
+        let _ = std::fs::remove_dir_all(&work);
+        // the last step after more: final as well
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
+        m.answer(FIN, 400, timeout, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn only_the_call_that_takes_the_rest_is_the_last_one() {
+        assert!(is_last_call(1, 0) && is_last_call(FINISH_STEP, 0));
+        assert!(!is_last_call(FINISH_STEP + 1, 0), "a counting call: its timeout stays passing");
+        assert!(is_last_call(12_000, 10_000) && !is_last_call(12_000, 5_000));
+        assert!(is_last_call(25_000, 20_000));
+    }
+
+    #[test]
     fn a_refused_next_starts_the_finish_again_once_then_is_passing() {
         let z = zip_of(&[("a.txt", b"a")]);
         let bad = r#"{"error_id":"dms.bad_params","params":{"param":"next"}}"#;
@@ -2818,11 +2881,27 @@ mod tests {
     }
 
     #[test]
+    fn in_a_transaction_a_module_timeout_on_the_last_finish_rolls_back_then_is_final() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 400, r#"{"error_id":"module.timeout"}"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!(k[0]["final"], true);
+        let log = m.log();
+        assert!(at(&log, TBACK) < at(&log, KFAIL), "rolled back first: {log:?}");
+        assert!(m.bodies(TEND).is_empty() && m.bodies(FIN).len() == 1);
+        assert!(memo_empty(&work));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn the_end_of_a_large_transaction_is_waited_for_long_enough() {
         // dms measured 68 s at 5,000 parts for the work at the end
-        assert!(end_wait(5000) >= Duration::from_secs(68 + 60));
-        assert!(end_wait(20_000) >= Duration::from_secs(4 * 68));
-        assert_eq!(end_wait(0), Duration::from_secs(120));
+        assert!(end_wait(5000) >= Duration::from_secs(300));
+        assert_eq!(end_wait(0), Duration::from_secs(300), "300 s whatever the parts");
+        assert_eq!(end_wait(10_000), Duration::from_secs(420), "the margin per part when longer");
     }
 
     #[test]
@@ -2838,12 +2917,9 @@ mod tests {
         assert!(matches!(&o, Outcome::Infra(w) if w.starts_with(RESTING)), "{o:?}");
         assert!(m.bodies(BEGIN).is_empty() && m.bodies(KFAIL).is_empty() && m.bodies(ADD).is_empty());
         let _ = std::fs::remove_dir_all(&work);
-        // read again: dms 0.7.0-alpha.11, no limit of its own; the transaction's stays
+        // read again: dms 0.7.0-alpha.10, the limit is sure: final, before the begin
         let (m, c, mut cfg, work) = setup_tx(&z);
-        if let Some(t) = cfg.tx.as_mut() {
-            t.max_parts = 10;
-        }
-        m.answer("GET /v1/modules", 200, r#"[{"name":"dms","version":"0.7.0-alpha.11"}]"#, false);
+        m.answer("GET /v1/modules", 200, r#"[{"name":"dms","version":"0.7.0-alpha.10"}]"#, false);
         cfg.dms = Some(Arc::new(Watch::new(crate::dms_version::read(&c))));
         assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
         assert_eq!(json_bodies(&m, KFAIL)[0]["final"], true);
@@ -2904,14 +2980,17 @@ mod tests {
             assert!(memo_empty(&work));
             let _ = std::fs::remove_dir_all(&work);
         }
-        // more files than one transaction takes: final, before anything is sent
+        // more files than one transaction takes (dms contract 9.4: 10,000):
+        // unpacked without a transaction
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
         let (m, c, mut cfg, work) = setup_tx(&z);
         cfg.tx.as_mut().unwrap().max_parts = 2;
-        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
-        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], true);
-        assert!(m.bodies(BEGIN).is_empty() && m.bodies(ADD).is_empty());
-        assert_eq!(unpack_tx::MAX_PARTS, 20_000);
+        missing_then_stored(&m, &["a.txt", "b.txt"], 1);
+        missing_then_stored(&m, &["c.txt"], 3);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert!(m.bodies(BEGIN).is_empty() && m.bodies(KFAIL).is_empty());
+        assert!(!m.log().iter().any(|l| l.contains("?transaction=")), "no call inside a transaction");
+        assert_eq!(unpack_tx::MAX_PARTS, 10_000);
         let _ = std::fs::remove_dir_all(&work);
     }
 
