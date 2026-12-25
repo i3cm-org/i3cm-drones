@@ -155,6 +155,7 @@ reported for its mails (no connection or a refused login only takes the begun at
 | `--unpack-group-mib N` | setting `unpackGroupMiB`, else 2048 | `part` only: bytes uploaded per group of parts at most, 1 to 8192 (a larger file goes alone) |
 | `--unpack-transaction off\|on\|auto` | setting `unpackTransaction`, else `off` | `part` only: each archive in one explicit transaction of the kernel (kernel 0.13.0-alpha.2, feature `module-transactions`): nothing of an attempt becomes valid before its end, a failed attempt is rolled back. `on` with a kernel without the feature ends the drone with exit code 3; `auto` takes it when the kernel lists the feature and dms is 0.7.0-alpha.9 or later. See [drone-modes.md](../developer/drone-modes.md#in-one-transaction) |
 | `--unpack-tx-minutes N` | setting `unpackTxMinutes`, else 60 | the deadline asked for a transaction, 1 to 1440; a tenant whose limit is lower (by default 1 hour) gets its limit |
+| `--unpack-max-parts N` | setting `unpackMaxParts`, else 1000 with dms older than 0.7.0-alpha.11 (or not known), else none | `part` only: files per archive at most; more is a final `archive.too_large` before anything is stored. Older dms times out in `finishUnpack` from about 1,500 parts; after the dms update, retry such archives (`dms:retry`, or `retry` in the kernel's failure list) |
 
 With `--unpack-contract part` a package over one of these limits fails as a whole ("too large
 for this unpacker", a final failure in the kernel's failure list); nothing of it is stored. Raise
@@ -167,7 +168,8 @@ first, pause the unpacker (`paused`) while `dms:upgradeStock` runs, then switch 
 With a transaction the tenant's limits of transactions apply as well: the deadline (at most 1
 hour by default) and the objects written per transaction (100,000 by default). An archive past
 the deadline fails without `final` (`unpack.timeout`); one with more objects fails at once with a
-final `archive.too_large`, and so does one with more than 20,000 files, before anything is
+final `archive.too_large`, and so does one with more than 20,000 files (or more than
+`unpackMaxParts`, by default 1000 with dms before 0.7.0-alpha.11), before anything is
 stored. Such an archive is in the kernel's failure list: raise the tenant's limit (columns of
 `tenant` in the kernel's database; the kernel offers no API for them yet) or unpack it with
 `--unpack-transaction off`, and retry it there. Download and reading do not count against the

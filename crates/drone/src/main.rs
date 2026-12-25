@@ -92,8 +92,9 @@
 //!                   0.13.0-alpha.2): nothing of an attempt becomes valid before its end, a failed
 //!                   one is rolled back before it is reported; auto when the kernel lists the
 //!                   feature and dms is 0.7.0-alpha.9 or later; --unpack-tx-minutes 60
-//!                   (unpackTxMinutes). Default
-//!                   --unpack-contract record (dms 0.5 and 0.6, unpacking records).
+//!                   (unpackTxMinutes); files per archive at most --unpack-max-parts N
+//!                   (unpackMaxParts; default 1000 with dms older than 0.7.0-alpha.11, else
+//!                   none). Default --unpack-contract record (dms 0.5 and 0.6, unpacking records).
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
 //!                   that makes objects of their own for them); no effect in the core and unpack
@@ -109,6 +110,7 @@
 //!        code 4.
 
 mod container;
+mod dms_version;
 mod core;
 mod cut;
 mod dconfig;
@@ -237,6 +239,9 @@ struct Args {
     /// `--unpack-tx-minutes N`: the deadline asked for a transaction;
     /// `None`: the setting, else 60.
     unpack_tx_minutes: Option<u64>,
+    /// `--unpack-max-parts N`: files per archive at most (`part` only);
+    /// `None`: the setting, else by the version of dms.
+    unpack_max_parts: Option<u64>,
 }
 
 /// Largest `--max-mail-size` in MiB (1 TiB).
@@ -415,6 +420,7 @@ fn defaults() -> Args {
         unpack_group_mib: None,
         unpack_transaction: String::new(),
         unpack_tx_minutes: None,
+        unpack_max_parts: None,
     }
 }
 
@@ -476,6 +482,7 @@ fn parse_argv(v: &[String]) -> Args {
             "--unpack-files" => a.unpack_files = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_FILES).contains(n)).unwrap_or_else(|| die("--unpack-files N (1 to 10000000)"))),
             "--unpack-memory-mib" => a.unpack_memory_mib = Some(val.parse().ok().filter(|n| (256..=MAX_UNPACK_MEMORY_MIB).contains(n)).unwrap_or_else(|| die("--unpack-memory-mib N (256 to 1048576)"))),
             "--unpack-max-entry-gib" => a.unpack_max_entry_gib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_ENTRY_GIB).contains(n)).unwrap_or_else(|| die("--unpack-max-entry-gib N (1 to 16)"))),
+            "--unpack-max-parts" => a.unpack_max_parts = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_FILES).contains(n)).unwrap_or_else(|| die("--unpack-max-parts N (1 to 10000000)"))),
             "--unpack-group-mib" => a.unpack_group_mib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_GROUP_MIB).contains(n)).unwrap_or_else(|| die("--unpack-group-mib N (1 to 8192)"))),
             "--unpack-transaction" => a.unpack_transaction = unpack_tx::Mode::parse(&val).map(|_| val.clone()).unwrap_or_else(|| die("--unpack-transaction off|on|auto")),
             "--unpack-tx-minutes" => a.unpack_tx_minutes = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_TX_MINUTES).contains(n)).unwrap_or_else(|| die("--unpack-tx-minutes N (1 to 1440)"))),
@@ -777,7 +784,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
             a.unpack_transaction = unpack_tx::Mode::parse(&t).map(|_| t.clone()).unwrap_or_else(|| die(&format!("unpackTransaction {t:?}: off, on or auto")));
         }
     }
-    for (field, key, range) in [(&mut a.unpack_tx_minutes, "unpackTxMinutes", 1..=MAX_UNPACK_TX_MINUTES), (&mut a.unpack_disk_gib, "unpackDiskGiB", 1..=MAX_UNPACK_GIB), (&mut a.unpack_files, "unpackFiles", 1..=MAX_UNPACK_FILES), (&mut a.unpack_memory_mib, "unpackMemoryMiB", 256..=MAX_UNPACK_MEMORY_MIB), (&mut a.unpack_cpu_minutes, "unpackCpuMinutes", 1..=MAX_UNPACK_CPU_MINUTES), (&mut a.unpack_max_entry_gib, "unpackMaxEntryGiB", 1..=MAX_UNPACK_ENTRY_GIB), (&mut a.unpack_group_mib, "unpackGroupMiB", 1..=MAX_UNPACK_GROUP_MIB)] {
+    for (field, key, range) in [(&mut a.unpack_tx_minutes, "unpackTxMinutes", 1..=MAX_UNPACK_TX_MINUTES), (&mut a.unpack_disk_gib, "unpackDiskGiB", 1..=MAX_UNPACK_GIB), (&mut a.unpack_files, "unpackFiles", 1..=MAX_UNPACK_FILES), (&mut a.unpack_memory_mib, "unpackMemoryMiB", 256..=MAX_UNPACK_MEMORY_MIB), (&mut a.unpack_cpu_minutes, "unpackCpuMinutes", 1..=MAX_UNPACK_CPU_MINUTES), (&mut a.unpack_max_entry_gib, "unpackMaxEntryGiB", 1..=MAX_UNPACK_ENTRY_GIB), (&mut a.unpack_group_mib, "unpackGroupMiB", 1..=MAX_UNPACK_GROUP_MIB), (&mut a.unpack_max_parts, "unpackMaxParts", 1..=MAX_UNPACK_FILES)] {
         if field.is_none() {
             let v = setting(cfg, key);
             if !v.is_null() {
@@ -1123,7 +1130,7 @@ fn package_limits(a: &Args) -> unpack_part::PackageLimits {
 /// (`off` by default): `on` needs the kernel's feature `module-transactions`
 /// (else the drone ends with exit code 3), `auto` takes it when the kernel
 /// lists it and `GET /v1/modules` names dms 0.7.0-alpha.9 or later.
-fn unpack_tx_config(a: &Args, client: &i3cm_token::Client, version: &serde_json::Value, work: &std::path::Path, route: Option<Arc<job::FailRoute>>) -> Option<unpack_tx::TxConfig> {
+fn unpack_tx_config(a: &Args, modules: &Result<serde_json::Value, String>, version: &serde_json::Value, work: &std::path::Path, route: Option<Arc<job::FailRoute>>) -> Option<unpack_tx::TxConfig> {
     let mode = unpack_tx::Mode::parse(&a.unpack_transaction).unwrap_or_default();
     let has = unpack_tx::kernel_has(version);
     let on = match mode {
@@ -1137,7 +1144,7 @@ fn unpack_tx_config(a: &Args, client: &i3cm_token::Client, version: &serde_json:
             eprintln!("i3cm-drone: --unpack-transaction auto: the kernel does not list {}; no transactions", unpack_tx::FEATURE);
             false
         }
-        unpack_tx::Mode::Auto => match client.get("/v1/modules").map_err(|e| e.to_string()).and_then(|r| unpack_tx::dms_fits(&r.body)) {
+        unpack_tx::Mode::Auto => match modules.clone().and_then(|m| unpack_tx::dms_fits(&m)) {
             Ok(v) => {
                 eprintln!("i3cm-drone: --unpack-transaction auto: the kernel lists {}, dms {v}; transactions", unpack_tx::FEATURE);
                 true
@@ -1156,6 +1163,31 @@ fn unpack_tx_config(a: &Args, client: &i3cm_token::Client, version: &serde_json:
         t.route = route;
         t
     })
+}
+
+/// The modules the kernel lists (`GET /v1/modules`), read once at start.
+fn read_modules(client: &i3cm_token::Client) -> Result<serde_json::Value, String> {
+    client.get("/v1/modules").map(|r| r.body).map_err(|e| e.to_string())
+}
+
+/// The version of dms in the modules read at start (`None`: not known),
+/// with a line for the log.
+fn dms_version(modules: &Result<serde_json::Value, String>) -> (Option<String>, String) {
+    match modules.clone().and_then(|m| dms_version::of_dms(&m)) {
+        Ok(v) => (Some(v.clone()), format!("dms {v}")),
+        Err(why) => (None, format!("dms version not known ({})", i3cm_tickets::redact(&why))),
+    }
+}
+
+/// The files per archive the unpacker takes at most: `--unpack-max-parts`
+/// (setting `unpackMaxParts`), else 1000 with dms older than
+/// 0.7.0-alpha.11 or not known (its `finishUnpack` runs into the kernel's
+/// `module.timeout` with more, D-27), else none of its own.
+fn unpack_max_parts(a: &Args, dms: Option<&str>) -> Option<usize> {
+    match a.unpack_max_parts {
+        Some(n) => Some(n as usize),
+        None => dms_version::default_max_parts(dms),
+    }
 }
 
 /// The unpack mode on the archive itself (dms 0.7.0 and later): failures
@@ -1185,17 +1217,24 @@ fn unpack_part_mode(url: &str, a: &Args) -> ! {
     let version = kernel_route(url, a, &client, &mut cfg.fail);
     let work = a.out.join("work");
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("out: {e}")));
-    cfg.tx = unpack_tx_config(a, &client, &version, &work, cfg.fail.fail_route.clone());
+    let modules = read_modules(&client);
+    cfg.tx = unpack_tx_config(a, &modules, &version, &work, cfg.fail.fail_route.clone());
     if let Some(note) = frozen_switch_note(&a.mode, &a.unpack_contract, a.work_on_frozen) {
         eprintln!("{note}");
     }
+    let (dms, dms_line) = dms_version(&modules);
+    cfg.max_parts = unpack_max_parts(a, dms.as_deref());
     cfg.set_skip(open_skip(&client, &work, &cfg.filter, "unpack-part", false));
     let stop = AtomicBool::new(false);
     let tx_line = match &cfg.tx {
         Some(t) => format!("each archive in one transaction (deadline {} s)", t.ttl),
         None => "no transactions".to_string(),
     };
-    eprintln!("i3cm-drone: unpack mode (contract part), filter {}, ops {} / {}, failures to the kernel (type {}), {} {}; {tx_line}; limits: {}", cfg.filter, cfg.parts_op, cfg.done_op, cfg.fail.fail_type, container::TOOL, container::TOOL_VERSION, cfg.limits.line());
+    let parts_line = match cfg.max_parts {
+        Some(n) => format!("at most {n} files per archive"),
+        None => "no limit of files per archive".into(),
+    };
+    eprintln!("i3cm-drone: unpack mode (contract part), filter {}, ops {} / {}, failures to the kernel (type {}), {} {}; {tx_line}; {dms_line}, {parts_line}; limits: {}", cfg.filter, cfg.parts_op, cfg.done_op, cfg.fail.fail_type, container::TOOL, container::TOOL_VERSION, cfg.limits.line());
     let (done, failed, infra) = unpack_part::run(&client, &cfg, &work, run_until(), &stop);
     eprintln!("i3cm-drone: unpack mode done: {done} done, {failed} failed, {infra} infrastructure errors");
     std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
@@ -1323,7 +1362,7 @@ fn take_stop_signals() {
             unsafe { libc::_exit(128 + sig) }
         });
         let left = deadline.saturating_duration_since(Instant::now());
-        let ts = libc::timespec { tv_sec: left.as_secs() as libc::time_t, tv_nsec: left.subsec_nanos() as _ };
+        let ts = libc::timespec { tv_sec: left.as_secs() as _, tv_nsec: left.subsec_nanos() as _ };
         // SAFETY: a valid set and timeout; a second signal or the deadline.
         unsafe {
             libc::sigtimedwait(&set, std::ptr::null_mut(), &ts);
@@ -1664,6 +1703,22 @@ mod tests {
         assert_eq!((a.mode.as_str(), a.unpack_contract.as_str(), a.filter.as_str(), a.worker.as_str()), ("unpack", "part", "@dms:unpack", "unpack"));
         let l = package_limits(&a);
         assert_eq!((l.disk, l.files, l.memory, l.cpu, l.max_entry, l.group_bytes), (20 << 30, 500, 1 << 30, Duration::from_secs(300), 4 << 30, 512 << 20));
+        // files per archive: by the version of dms, unless set
+        assert_eq!(unpack_max_parts(&a, Some("0.7.0-alpha.10")), Some(1000));
+        assert_eq!(unpack_max_parts(&a, None), Some(1000));
+        assert_eq!(unpack_max_parts(&a, Some("0.7.0-alpha.11")), None);
+        let mut me2 = me.clone();
+        me2["config"]["settings"]["unpackMaxParts"] = json!(300);
+        let mut b = defaults();
+        apply_drone_config(&mut b, &me2);
+        assert_eq!(unpack_max_parts(&b, Some("0.7.1")), Some(300));
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--unpack-max-parts", "40"].map(String::from).to_vec();
+        let mut b = parse_argv(&v);
+        apply_drone_config(&mut b, &me2);
+        assert_eq!(unpack_max_parts(&b, None), Some(40), "the flag wins");
+        let m = job::test_mock();
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.10"}]"#, false);
+        assert_eq!(dms_version(&read_modules(&i3cm_token::Client::new(&m.base(), "t"))).0.as_deref(), Some("0.7.0-alpha.10"));
         // without one: the record contract, its filter, the default limits
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));
@@ -1689,27 +1744,23 @@ mod tests {
         let mut a = parse_argv(&v);
         apply_drone_config(&mut a, &me);
         assert_eq!((a.unpack_transaction.as_str(), a.unpack_tx_minutes), ("on", Some(90)));
-        // off (the default) asks the kernel nothing
-        let m = job::test_mock();
-        let c = i3cm_token::Client::new(&m.base(), "t");
+        // off (the default): no transactions
         let work = std::path::Path::new("/nonexistent-work");
+        let mods = |v: &str| Ok(json!([{"name": "dms", "version": v}]));
         let mut a = defaults();
-        assert!(unpack_tx_config(&a, &c, &json!({"features": ["module-transactions"]}), work, None).is_none());
-        assert!(m.log().is_empty());
+        assert!(unpack_tx_config(&a, &mods("0.7.0-alpha.11"), &json!({"features": ["module-transactions"]}), work, None).is_none());
         // on: the deadline as set
         a.unpack_transaction = "on".into();
         a.unpack_tx_minutes = Some(20);
-        let t = unpack_tx_config(&a, &c, &json!({"features": ["module-transactions"]}), work, None).unwrap();
+        let t = unpack_tx_config(&a, &Err("not read".into()), &json!({"features": ["module-transactions"]}), work, None).unwrap();
         assert_eq!((t.ttl, t.memo.clone(), t.kept.clone()), (1200, work.join("tx-open"), work.join("tx-kept")));
-        // auto: the kernel's feature and dms 0.7.0-alpha.9 or later
+        // auto: the kernel's feature and dms 0.7.0-alpha.9 or later, from the modules read once
         a.unpack_transaction = "auto".into();
-        assert!(unpack_tx_config(&a, &c, &json!({"features": ["failures"]}), work, None).is_none());
-        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.6.4"}]"#, false);
-        assert!(unpack_tx_config(&a, &c, &json!({"features": ["module-transactions"]}), work, None).is_none());
-        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.8"}]"#, false);
-        assert!(unpack_tx_config(&a, &c, &json!({"features": ["module-transactions"]}), work, None).is_none());
-        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.9"}]"#, false);
-        assert!(unpack_tx_config(&a, &c, &json!({"features": ["module-transactions"]}), work, None).is_some());
+        assert!(unpack_tx_config(&a, &mods("0.7.0-alpha.9"), &json!({"features": ["failures"]}), work, None).is_none());
+        for (v, on) in [("0.6.4", false), ("0.7.0-alpha.8", false), ("0.7.0-alpha.9", true), ("0.7.0-alpha.11", true)] {
+            assert_eq!(unpack_tx_config(&a, &mods(v), &json!({"features": ["module-transactions"]}), work, None).is_some(), on, "{v}");
+        }
+        assert!(unpack_tx_config(&a, &Err("502".into()), &json!({"features": ["module-transactions"]}), work, None).is_none());
     }
 
     #[test]

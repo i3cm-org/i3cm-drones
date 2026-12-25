@@ -411,7 +411,7 @@ enum Settled {
     Stale,
 }
 
-fn settled(r: &Result<Reply, Error>) -> Option<Settled> {
+fn settled(r: &Result<Reply, Error>, items: &[&str]) -> Option<Settled> {
     if let Some(mark) = done_mark(r) {
         // `no_content` (dms 0.5.4: the contents were removed, the unpack
         // marks deleted) rests too, should the filter still offer it.
@@ -419,6 +419,8 @@ fn settled(r: &Result<Reply, Error>) -> Option<Settled> {
         return Some(Settled::Gone(format!("done: {}", redact(&mark).chars().take(80).collect::<String>()), rest));
     }
     match r {
+        // dms 0.7.0-alpha.10: the archive (or the record) is gone; done, it rests
+        Err(e) if crate::job::gone_404(e, items) => Some(Settled::Gone("object.not_found: gone".into(), true)),
         Err(e) if e.error_id() == "dms.no_content" => Some(Settled::Gone("dms.no_content".into(), false)),
         // dms 0.5.4: a repeat after `done: "no_content"`. Settled; it rests,
         // so a record the filter still offers is not taken on every poll.
@@ -513,7 +515,7 @@ fn ask(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Report, w
         let k = idempotency_key(&["unpack", &job.archive, &job.grant.lock, "ask", &n.to_string(), &round.to_string()]);
         let body = json!({"id": job.archive, "parts": &parts, "tool": crate::container::TOOL, "toolVersion": crate::container::TOOL_VERSION, "contentHash": hash});
         let res = op_more(client, &cfg.parts_op, &body, &k, &job.grant.lock, false, record);
-        match settled(&res) {
+        match settled(&res, &[record, job.archive.as_str()]) {
             Some(Settled::Gone(why, rest)) => return Err(End::Gone(why, rest)),
             Some(Settled::Stale) => return Err(End::Rest(Reason::Stale, format!("{}: dms.unpack_stale", cfg.parts_op))),
             None => {}
@@ -662,7 +664,7 @@ fn send_batch(client: &Client, cfg: &UnpackConfig, job: &Job, hash: &str, r: &Re
         body["contentHash"] = json!(hash);
         let res = op_more(client, &cfg.parts_op, &body, &k, &job.grant.lock, false, record);
         // Settled, or resting: the tickets of the group were not taken.
-        match settled(&res) {
+        match settled(&res, &[record, job.archive.as_str()]) {
             Some(Settled::Gone(why, rest)) => {
                 drop_uploads("unpack", &format!("{} {why}", cfg.parts_op), ups.iter().map(|(_, u)| u.size));
                 return Err(End::Gone(why, rest));
@@ -1003,7 +1005,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     // Refused for good (not a 409 of a closed attempt): once more without
     // the table of contents, then as failed, so the archive does not come
     // round again and again.
-    let permanent = |r: &Result<Reply, Error>| settled(r).is_none() && matches!(r, Err(Error::Refused { status, error_id, .. }) if *status != 409 && !PASSING.contains(&error_id.as_str()));
+    let permanent = |r: &Result<Reply, Error>| settled(r, &[record, job.archive.as_str()]).is_none() && matches!(r, Err(Error::Refused { status, error_id, .. }) if *status != 409 && !PASSING.contains(&error_id.as_str()));
     if permanent(&res) && body.get("md").is_some() {
         eprintln!("unpack: {record}: {} refused with the table of contents: {}", cfg.done_op, res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default());
         if let Some(o) = body.as_object_mut() {
@@ -1023,7 +1025,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     // the lock; if that is not enough, keep the finish for later.
     let closed = |r: &Result<Reply, Error>| matches!(r, Err(Error::Refused { status: 409, error_id, .. }) if !PASSING.contains(&error_id.as_str()));
     let mut extra = 0u64;
-    while sent && res.is_err() && settled(&res).is_none() && !permanent(&res) && !closed(&res) && extra < FINISH_REPEATS {
+    while sent && res.is_err() && settled(&res, &[record, job.archive.as_str()]).is_none() && !permanent(&res) && !closed(&res) && extra < FINISH_REPEATS {
         extra += 1;
         eprintln!("unpack: {record}: {} not through ({}); again", cfg.done_op, res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default());
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 10_000 } * extra.min(6)));
@@ -1037,7 +1039,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
         return (content_changed(cfg, record, format!("{CONTENT_CHANGED}: {}", cfg.done_op)), false);
     }
     // `done` comes before the outcome the body named.
-    match settled(&res) {
+    match settled(&res, &[record, job.archive.as_str()]) {
         Some(Settled::Gone(why, rest)) => {
             drop_pending(work, record);
             release();
@@ -1880,6 +1882,26 @@ mod tests {
         assert_eq!(cfg.skip.reason("rec"), Some(Reason::Stale));
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::remove_dir_all(&work2);
+    }
+
+    #[test]
+    fn a_404_naming_the_archive_or_nothing_ends_the_record_as_done() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        for params in ["", r#","params":{"id":"arc"}"#, r#","params":{"id":"rec"}"#] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer("POST /v1/modules/dms/ops/addParts", 404, &format!(r#"{{"error_id":"object.not_found"{params}}}"#), false);
+            m.answer("DELETE /v1/locks/lk", 200, "{}", false);
+            assert_eq!(run_one(&c, &cfg, &work, &job()), Outcome::Done, "{params}");
+            assert!(m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty());
+            assert!(released(&m, "lk"));
+            assert_eq!(cfg.skip.reason("rec"), Some(Reason::Gone));
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        // another object: not settled as done
+        let (m, c, cfg, work) = setup(&z);
+        m.answer("POST /v1/modules/dms/ops/addParts", 404, r#"{"error_id":"object.not_found","params":{"id":"other"}}"#, false);
+        assert_ne!(run_one(&c, &cfg, &work, &job()), Outcome::Done);
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

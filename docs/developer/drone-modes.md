@@ -160,6 +160,10 @@ result again without text and images, under a new key.
 * `done` in the answer (for example `document_gone`, `md_present`): settled; the lock is freed for
   safety, the image tickets are forgotten with the line `done <mark>`; it counts as a success,
   nothing rests or is listed. `409 dms.md_present` is taken the same way.
+* `404 object.not_found` without `params.id`, or naming the document or the rendering record
+  (dms 0.7.0-alpha.10 gives one answer for an unknown id and a document the caller cannot read;
+  the renderer's profile reads every document, so it is gone): done, the lock is freed, nothing
+  is reported; the record rests for 10 minutes. Naming another object it stays a refusal.
 * `dms.content_changed`, `version.changed`, and `done: "content_changed"` (dms 0.6.0-alpha.5: the
   record was taken by the mark of new content for a tool family that does not handle the document
   now): the lock is freed, nothing is reported, nothing rests, no success; three in a row list the
@@ -1087,6 +1091,7 @@ Answers that end a record at once, on either operation:
 | success with `done` (any mark, for example `document_gone`) | nothing more is sent or uploaded; the redo marker is deleted; the lock is freed (a 404 on that is only a log line); the record counts as done, also when the finish said `failed`; with a mark other than `document_gone` the record rests for 10 minutes in memory |
 | success with `done: "no_content"` (dms 0.5.4: the archive's contents were removed; dms deleted its unpack marks and the archive left `needsUnpack`) | as `done`, and the record rests for 10 minutes (should the filter still offer it); parts uploaded before stay, and when the same contents come back, dms makes a new mark and answers their parts with `dms.duplicate_part` (left out, as always) |
 | `422 dms.not_an_archive` (a repeat after `no_content`) | as `done`; the record rests for 10 minutes |
+| `404 object.not_found` without `params.id`, or naming the archive or the record | as `done`: the archive is gone; the record rests for 10 minutes. Naming another object it is handled as before |
 | `422 dms.no_content` (dms before 0.5.4) | as `done` |
 | `409 dms.unpack_stale` (old parts of the archive are still to be cleared) | no finish, nothing kept; the lock is freed; the record rests for 10 minutes, in memory only |
 | `409 lock.held` (someone else holds the archive) | on the parts operation: the lock is freed and the redo marker stays; on the finish: repeated as any finish that does not get through, then the marker stays; the record rests for 10 minutes, in memory only, and its marker is not tried while it rests |
@@ -1219,8 +1224,15 @@ so the drone checks the whole package before it stores anything. Per archive, un
    "archive.zero_blocks"}`. Links and other non-files are no parts: each is a
    note `{code: "link.skipped", path}`; when more than fit in 100 notes, the last is `{code:
    "link.skipped.more", count}` without a path. `partsMore` repeats the finish; the lock goes
-   after the last answer. A finish refused with `dms.unpack_payload` goes once more without the
-   table of contents. Empty folders are not listed (the table lists files and links).
+   after the last answer. Since dms 0.7.0-alpha.11 the finish of a large archive goes over
+   several calls: an answer `{id, more: true, next, counted}` (dms counts 5,000 parts per call)
+   asks for the same finish again with `next` set to the answer's `next`, unchanged, until an
+   answer without `more`; only the last call writes the log and detaches the work type, so a
+   repeat after a lost answer (under the same key) is safe, and no `addParts` goes between them.
+   At most `ceil(files / 5000) + 2` calls; beyond that a failure without `final`
+   (`unpack.interrupted`). An older dms answers in one call, as before. A finish refused with
+   `dms.unpack_payload` goes once more without the table of contents. Empty folders are not
+   listed (the table lists files and links).
 
 **After the first call to dms** (the first query) only passing failures can come: a time-out,
 a lost connection, a busy core. They go to the kernel without `final` (message
@@ -1238,6 +1250,7 @@ Answers on either operation:
 | Answer | What the drone does |
 |---|---|
 | success with `done` (`document_gone`, `no_content`) | nothing more is sent; the lock is freed; with a mark other than `document_gone` the archive rests for 10 minutes |
+| `404 object.not_found` without `params.id`, or naming the archive (dms 0.7.0-alpha.10: a deleted archive always answers so, never `done: "document_gone"`) | done: the archive is gone; the lock is freed, nothing is reported, the archive rests for 10 minutes. Naming another object: as "anything else" |
 | `409 dms.content_changed` | the lock is freed without a report; the archive comes again with the new hash; three in a row list it for 4 hours |
 | `409 dms.unpack_closed`, `409 dms.failure_open` | nothing more is sent; done; the archive rests for 10 minutes |
 | `409 lock.held` (another holder write-locks a whole above, an outer archive being written) | not counted: the lock is freed without a report, the archive rests until that lock expires (`params.expires`, 1 to 60 minutes) |
@@ -1261,6 +1274,7 @@ raise them for a really large package):
 | `--unpack-group-mib N` | `unpackGroupMiB` | 2048 | bytes uploaded per group at most (1 to 8192) |
 | `--unpack-memory-mib N` | `unpackMemoryMiB` | 4096 | address space of the reading child: the virtual memory it may map, not the memory it uses; a reader that maps more fails with `archive.too_large` |
 | `--unpack-cpu-minutes N` | `unpackCpuMinutes` | 60 | CPU time of the reading child (wall time: twice that plus 10 s) |
+| `--unpack-max-parts N` | `unpackMaxParts` | 1000 with dms older than 0.7.0-alpha.11 (or a version not known), else none | files per archive at most; more is a final `archive.too_large` before the first `addParts`. dms before 0.7.0-alpha.11 runs out of the kernel's `module.timeout` (10 s) in `finishUnpack` from about 1,500 parts (D-27). The drone reads the version of dms once at start (`GET /v1/modules`) and logs the limit it takes. An archive refused this way needs a `dms:retry` (or `retry` in the kernel's failure list) after dms is updated |
 
 One file at most `unpackMaxEntryGiB` (or less when less disk is left). The reading stays in its
 child process with these limits on CPU time, address space and file size; the nesting depth is
@@ -1282,7 +1296,7 @@ otherwise.
 
 | Step | What the drone does |
 |---|---|
-| read, pre-check | as above, outside any transaction (download and reading do not use the transaction's deadline). An archive with more files than one transaction takes (20,000: two fifths of the tenant's default limit of 100,000 objects, at about two objects per part) is a final `archive.too_large` before anything is sent |
+| read, pre-check | as above, outside any transaction (download and reading do not use the transaction's deadline). An archive with more files than one transaction takes (20,000: two fifths of the tenant's default limit of 100,000 objects, at about two objects per part), or more than `--unpack-max-parts` (by default 1000 with dms before 0.7.0-alpha.11, whose `finishUnpack` runs out of time from about 1,500 parts), is a final `archive.too_large` before anything is sent; such an archive needs a `dms:retry` after the dms update |
 | begin | `POST /v1/transactions {"ttl": <--unpack-tx-minutes × 60>, "expect": {"<archive>": <_version>}}`, sent once (the kernel takes no `Idempotency-Key` there yet) and waiting at most 60 s; a tenant whose limit is lower answers `tx.bad_ttl`, and its `max` is taken. The id is noted in the drone's registry (for a stop) and in `<out>/work/tx-open/<id>` (for a crash). The transaction takes no locks of its own: the lock by filter stays the drone's and goes with every call (`I3cm-Lock`, never released by a call) |
 | parts, finish | as above, each call with `?transaction=<id>`; the idempotency keys hold the transaction's id. A group's files stay on disk until the end (a new round needs them). A ticket belongs to the transaction from its first use: a call with tickets whose answer was lost is not sent again by the drone; its entries are asked again as a query (without tickets), and what still needs an upload gets a new one; so is a call answered `idempotency.in_progress` (the same key still running) |
 | end | `POST /v1/transactions/{id}/end`, each sent once and waiting at most 60 s, all of it within 2 minutes: the parts, the log and the detached work type become valid at once. A lock the end ran into (`order.retry`, the transaction stays open) is sent again; a lost answer is settled by reading the transaction: `committed` is done, `open` and `ending` go on (at most 10 ends). One still `ending` after that is read every 5 s until it settles, at most until the transaction's deadline (a stop ends the wait). Then the lock by filter is released |
@@ -1315,6 +1329,9 @@ that unpacks in transactions. The kernel client repeats a call whose connection 
 same `Idempotency-Key`) before the drone sees the lost answer; the drone itself does not repeat a
 call with tickets inside a transaction. The pre-check counts files, not the objects dms writes for
 them: an archive under the limit that still meets `tx.too_large` is a final failure as above.
+A finish in steps (dms 0.7.0-alpha.11, `more` and `next`) goes inside the transaction, every
+call of it, before the end; a stop that rolls a transaction back drops its note in
+`<out>/work/tx-open/`, so the next start does not ask for it again.
 
 ## Skip list
 

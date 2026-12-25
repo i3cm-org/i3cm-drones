@@ -38,8 +38,20 @@ All notable changes to this project are documented here. The format follows
   round is not counted. `on` without the kernel's feature ends the drone with exit code 3; `auto`
   takes transactions when the kernel lists it and dms is 0.7.0-alpha.9 or later. Open
   transactions are noted in `<out>/work/tx-open/`, and a start rolls back what a crash left
-  there. Without the switch the unpacker works as before (each call an order of its own, the
+  there (a stop that rolls one back drops its note). With a transaction `unpackMaxParts` applies as
+  well (by default 1000 with dms before 0.7.0-alpha.11), and every call of a finish in steps
+  joins the transaction. Without the switch the unpacker works as before (each call an order of its own, the
   whole package checked first); the `record` contract is unchanged.
+- **Unpacker: files per archive at most** (`--unpack-max-parts N`, setting `unpackMaxParts`;
+  contract `part`). Without one, 1000 when dms is older than 0.7.0-alpha.11 or its version is
+  not known (its `finishUnpack` runs into the kernel's 10 s `module.timeout` from about 1,500
+  parts, D-27), else none. The drone reads the version of dms once at start and logs the limit.
+  A larger archive is a final `archive.too_large` before the first `addParts`; after the dms
+  update it needs a `dms:retry`.
+- **Unpacker: the finish in steps** (dms 0.7.0-alpha.11): an answer `{more: true, next,
+  counted}` of `finishUnpack` is followed by the same call with `next`, unchanged, until one
+  without `more` (at most `ceil(files / 5000) + 2` calls, then a failure without `final`). An
+  older dms answers in one call as before.
 
 - **Unpacker for dms 0.7.0: contract `part`** (`--unpack-contract part`, setting
   `unpackContract`; kernel 0.13.0 or later, checked at start). The work list is the named filter
@@ -197,6 +209,12 @@ All notable changes to this project are documented here. The format follows
   it appended) or `skipped`, once per mail.
 
 ### Changed
+
+- **A gone document or archive is done** (dms 0.7.0-alpha.10): `404 object.not_found` from
+  `render`, `addParts` or `finishUnpack` without `params.id`, or naming the work item (the
+  document, the archive or the record), settles it as done: the lock is freed, nothing is
+  reported, it rests 10 minutes. Before, the unpacker reported it as a failure. A 404 naming
+  another object is handled as before.
 
 - **A stop gives back the locks.** On SIGTERM or SIGINT the drone (every mode) first marks itself
   as stopping, removes the cut's mark as before, then releases every lock it holds, in parallel,

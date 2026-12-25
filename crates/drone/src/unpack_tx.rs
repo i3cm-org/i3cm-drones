@@ -122,57 +122,15 @@ pub fn kernel_has(version: &Value) -> bool {
     version["features"].as_array().is_some_and(|f| f.iter().any(|x| x.as_str() == Some(FEATURE)))
 }
 
-/// A version text as `major.minor.patch` and its pre-release identifiers
-/// (`v` and a build suffix ignored).
-fn semver(v: &str) -> Option<((u64, u64, u64), Vec<String>)> {
-    let v = v.trim().trim_start_matches('v').split('+').next()?;
-    let (core, pre) = match v.split_once('-') {
-        Some((c, p)) => (c, p.split('.').map(String::from).collect()),
-        None => (v, Vec::new()),
-    };
-    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some(((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)), pre))
-}
-
-/// Semantic-version order: a release after its pre-releases, numeric
-/// identifiers by number and before alphanumeric ones.
-fn version_cmp(a: &((u64, u64, u64), Vec<String>), b: &((u64, u64, u64), Vec<String>)) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    a.0.cmp(&b.0).then_with(|| match (a.1.is_empty(), b.1.is_empty()) {
-        (true, true) => Equal,
-        (true, false) => Greater,
-        (false, true) => Less,
-        (false, false) => {
-            for (x, y) in a.1.iter().zip(&b.1) {
-                let o = match (x.parse::<u64>(), y.parse::<u64>()) {
-                    (Ok(m), Ok(n)) => m.cmp(&n),
-                    (Ok(_), Err(_)) => Less,
-                    (Err(_), Ok(_)) => Greater,
-                    (Err(_), Err(_)) => x.cmp(y),
-                };
-                if o != Equal {
-                    return o;
-                }
-            }
-            a.1.len().cmp(&b.1.len())
-        }
-    })
-}
-
 /// The version of dms from `GET /v1/modules` (a list, or one under
 /// `modules` or `items`), when it is [`MIN_DMS`] or later; `Err` with why
 /// not.
 pub fn dms_fits(modules: &Value) -> Result<String, String> {
-    let list = modules.as_array().or_else(|| modules["modules"].as_array()).or_else(|| modules["items"].as_array());
-    let Some(dms) = list.into_iter().flatten().find(|m| m["name"].as_str() == Some("dms")) else {
-        return Err("dms is not listed".into());
-    };
-    let v = dms["version"].as_str().unwrap_or("");
-    let min = semver(MIN_DMS).expect("MIN_DMS is a version");
-    match semver(v) {
-        Some(t) if version_cmp(&t, &min).is_ge() => Ok(v.to_string()),
-        Some(_) => Err(format!("dms {v} is older than {MIN_DMS}")),
-        None => Err(format!("dms names no version ({v:?})")),
+    let v = crate::dms_version::of_dms(modules)?;
+    if crate::dms_version::at_least(&v, MIN_DMS) {
+        Ok(v)
+    } else {
+        Err(format!("dms {v} is older than {MIN_DMS}"))
     }
 }
 
@@ -684,7 +642,7 @@ mod tests {
         );
         m.answer("POST /v1/transactions/ffff-0001/rollback", 200, r#"{"state": "rolledBack"}"#, false);
         let c = client(&m);
-        assert!(crate::held::global().add_tx(&c, "ffff-0005"));
+        assert!(crate::held::global().add_tx(&c, "ffff-0005", None));
         let e = begin(&c, Some(&route(&m)), 3600, &[("arc", 7)], &|_| true).unwrap_err();
         crate::held::global().tx_ended("ffff-0005");
         assert!(matches!(e, Error::Infra(ref s) if s.contains("ffff-0001 it opened rolled back")), "{e:?}");

@@ -52,7 +52,9 @@ struct Inner {
     /// dialogue): never released by a stop, their reports still go out.
     effects: HashMap<String, Instant>,
     /// Open explicit transactions by id: rolled back on a stop.
-    txs: HashMap<String, Client>,
+    /// Open transactions: the client, and the directory of the notes
+    /// of open ones (`work/tx-open`), whose note goes once rolled back.
+    txs: HashMap<String, (Client, Option<std::path::PathBuf>)>,
     stopping: bool,
 }
 
@@ -81,7 +83,7 @@ pub struct Released {
 /// One thing a stop gives back.
 enum Give {
     Lock(String, Client),
-    Tx(String, Client),
+    Tx(String, Client, Option<std::path::PathBuf>),
 }
 
 #[cfg(test)]
@@ -198,14 +200,16 @@ impl Held {
         let _ = client.release_lock(lock);
     }
 
-    /// Notes an open explicit transaction, so that a stop rolls it back;
-    /// false once a stop has begun (the caller rolls it back itself).
-    pub fn add_tx(&self, client: &Client, tx: &str) -> bool {
+    /// Notes an open explicit transaction, so that a stop rolls it back
+    /// (and then drops its note in `memo`, the directory of the notes of
+    /// open transactions); false once a stop has begun (the caller rolls it
+    /// back itself).
+    pub fn add_tx(&self, client: &Client, tx: &str, memo: Option<&std::path::Path>) -> bool {
         let mut i = self.inner();
         if Self::is_stopping(&i) {
             return false;
         }
-        i.txs.insert(tx.to_string(), client.clone());
+        i.txs.insert(tx.to_string(), (client.clone(), memo.map(std::path::Path::to_path_buf)));
         true
     }
 
@@ -263,7 +267,7 @@ impl Held {
             let effects = i.effects.values().filter(|t| now.duration_since(**t) < EFFECT_MAX).count();
             // the rollbacks first: they end the transactions' locks too
             let mut todo: Vec<Give> = i.locks.drain().filter(|(_, e)| e.until > now).map(|(l, e)| Give::Lock(l, e.client)).collect();
-            todo.extend(i.txs.drain().map(|(t, c)| Give::Tx(t, c)));
+            todo.extend(i.txs.drain().map(|(t, (c, memo))| Give::Tx(t, c, memo)));
             (todo, effects)
         };
         let total = todo.len();
@@ -292,12 +296,16 @@ impl Held {
                             }
                         }
                     }
-                    Give::Tx(t, mut client) => {
+                    Give::Tx(t, mut client, memo) => {
                         client.backoff = Duration::ZERO;
                         // by the state the kernel names: an aborted one is as
                         // good, a committed or ending one is not rolled back
                         match crate::unpack_tx::rollback(&client, &t) {
                             crate::unpack_tx::Rolled::Back => {
+                                // nothing of it is valid: its note goes
+                                if let Some(dir) = &memo {
+                                    crate::unpack_tx::forget(dir, &t);
+                                }
                                 rolled.fetch_add(1, Ordering::SeqCst);
                             }
                             crate::unpack_tx::Rolled::Committed | crate::unpack_tx::Rolled::Ending(_) => {
@@ -499,11 +507,11 @@ mod tests {
         let c = client(&m);
         let h = Held::default();
         h.add(&c, &[grant("o1", "R1")], 600);
-        assert!(h.add_tx(&c, "tx1"));
-        assert!(h.add_tx(&c, "tx2"));
-        assert!(h.add_tx(&c, "tx3"));
-        assert!(h.add_tx(&c, "tx4"));
-        assert!(h.add_tx(&c, "tx5"));
+        assert!(h.add_tx(&c, "tx1", None));
+        assert!(h.add_tx(&c, "tx2", None));
+        assert!(h.add_tx(&c, "tx3", None));
+        assert!(h.add_tx(&c, "tx4", None));
+        assert!(h.add_tx(&c, "tx5", None));
         h.tx_ended("tx3");
         assert!(h.has_tx("tx1") && !h.has_tx("tx3"));
         assert_eq!(h.txs(), ["tx1", "tx2", "tx4", "tx5"]);
@@ -515,8 +523,28 @@ mod tests {
         assert!(!log.iter().any(|l| l.contains("/tx3/")), "an ended one is not touched");
         assert!(h.txs().is_empty());
         // once stopping, no transaction is noted: the caller rolls it back
-        assert!(!h.add_tx(&c, "tx4"));
+        assert!(!h.add_tx(&c, "tx4", None));
         assert!(h.txs().is_empty());
+    }
+
+    #[test]
+    fn a_stop_drops_the_note_of_a_transaction_it_rolled_back() {
+        let m = crate::job::test_mock();
+        m.answer("POST /v1/transactions/abcd-0001/rollback", 200, r#"{"id": "abcd-0001", "state": "rolledBack"}"#, false);
+        m.answer("POST /v1/transactions/abcd-0002/rollback", 409, r#"{"error_id": "tx.not_open", "params": {"state": "committed"}}"#, false);
+        let dir = std::env::temp_dir().join(format!("held-memo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::unpack_tx::remember(&dir, "abcd-0001", "arc1");
+        crate::unpack_tx::remember(&dir, "abcd-0002", "arc2");
+        let c = client(&m);
+        let h = Held::default();
+        assert!(h.add_tx(&c, "abcd-0001", Some(&dir)));
+        assert!(h.add_tx(&c, "abcd-0002", Some(&dir)));
+        let r = h.stop(Instant::now() + STOP_GRACE);
+        assert_eq!((r.rolled_back, r.tx_not_rolled_back), (1, 1));
+        // the rolled back one is forgotten; the other's note stays for the next start
+        assert_eq!(crate::unpack_tx::noted(&dir), [("abcd-0002".to_string(), "arc2".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

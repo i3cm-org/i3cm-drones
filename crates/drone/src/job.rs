@@ -215,6 +215,15 @@ pub(crate) fn is_stop(e: &Error) -> bool {
     i3cm_core_client::stops_all(e)
 }
 
+/// 404 `object.not_found` from `render`, `addParts` or `finishUnpack` on a
+/// work-list item (dms 0.7.0-alpha.10: the same answer for an unknown id and
+/// one the caller cannot read; a drone with its profile reads every
+/// document): the item is gone, so done, when the refusal names no id or one
+/// of `items` (the work item, its document or archive).
+pub(crate) fn gone_404(e: &Error, items: &[&str]) -> bool {
+    matches!(e, Error::Refused { status: 404, error_id, params, .. } if error_id == "object.not_found" && params["id"].as_str().is_none_or(|id| id.is_empty() || items.contains(&id)))
+}
+
 pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
     // An error text may quote a ticket: never into a log line or a report.
     let what = &i3cm_tickets::redact(what);

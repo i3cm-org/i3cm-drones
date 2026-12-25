@@ -158,6 +158,9 @@ pub struct PartConfig {
     /// Each archive in one explicit transaction of the kernel; `None`: each
     /// call of dms is an order of its own.
     pub tx: Option<TxConfig>,
+    /// The files of an archive taken at most (`None`: no limit of its
+    /// own): more is a final `archive.too_large` before anything is sent.
+    pub max_parts: Option<usize>,
 }
 
 impl PartConfig {
@@ -176,6 +179,7 @@ impl PartConfig {
             skip: skip.clone(),
             fail: fail_config(skip),
             tx: None,
+            max_parts: None,
         }
     }
 
@@ -371,6 +375,10 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         Err(e) => e,
     };
     let eid = e.error_id().to_string();
+    // dms 0.7.0-alpha.10: a gone archive answers 404 object.not_found; done
+    if crate::job::gone_404(&e, &[id]) {
+        return Err(End::Settled(Outcome::Done, format!("{op}: {eid}: the archive is gone"), Some(Reason::Gone)));
+    }
     Err(match eid.as_str() {
         CONTENT_CHANGED => End::ContentChanged(format!("{CONTENT_CHANGED}: {op}")),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
@@ -503,24 +511,39 @@ fn duplicates(job: &mut Job, params: &Value, ids: &mut BTreeMap<String, String>,
     Ok(known)
 }
 
+/// Tickets given back at the same time (one call each).
+const RELEASE_THREADS: usize = 4;
+
 /// Gives tickets no op took back to the core, so they stop counting
 /// against the account's staging space.
 fn release_tickets<'u>(client: &Client, why: &str, ups: impl Iterator<Item = &'u Up>) {
-    let (mut n, mut bytes, mut gone, mut failed) = (0u64, 0u64, 0u64, 0u64);
-    for u in ups {
-        match client.release_ticket(u.ticket.as_str()) {
-            Ok(true) => {
-                n += 1;
-                bytes += u.size;
-            }
-            // attached (a transaction that took it), released or expired
-            Ok(false) => gone += 1,
-            Err(_) => {
-                failed += 1;
-                i3cm_tickets::forgotten("unpack", why, u.size);
-            }
+    // the core releases one ticket per call: a few calls at a time
+    let ups: Vec<&Up> = ups.collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let counts = std::sync::Mutex::new((0u64, 0u64, 0u64, 0u64));
+    std::thread::scope(|sc| {
+        for _ in 0..RELEASE_THREADS.min(ups.len()) {
+            sc.spawn(|| {
+                while let Some(u) = ups.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let res = client.release_ticket(u.ticket.as_str());
+                    let mut c = counts.lock().unwrap_or_else(|p| p.into_inner());
+                    match res {
+                        Ok(true) => {
+                            c.0 += 1;
+                            c.1 += u.size;
+                        }
+                        // attached (a transaction that took it), released or expired
+                        Ok(false) => c.2 += 1,
+                        Err(_) => {
+                            c.3 += 1;
+                            i3cm_tickets::forgotten("unpack", why, u.size);
+                        }
+                    }
+                }
+            });
         }
-    }
+    });
+    let (n, bytes, gone, failed) = counts.into_inner().unwrap_or_else(|p| p.into_inner());
     if n > 0 || gone > 0 || failed > 0 {
         let mut tail = String::new();
         if gone > 0 {
@@ -941,6 +964,9 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
     }
     let out = dir.join("out");
     let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
+    if let Some(max) = cfg.max_parts.filter(|m| files.len() > *m) {
+        return Err(package("archive.too_large", format!("{} files: more parts than this unpacker takes per archive ({max} at most)", files.len()), &[], &[]));
+    }
     if let Some(txc) = &cfg.tx {
         return in_transaction(client, cfg, txc, job, &a, &r, &out, &files);
     }
@@ -983,7 +1009,7 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
     let lock = job.grant.lock.clone();
     let op = job.op(&cfg.done_op);
     job.sent = true;
-    let res = op_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id);
+    let res = finish_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id, files);
     match refusal(&id, &cfg.done_op, res) {
         // The table of contents refused inside a transaction: the refusal
         // aborted it, a new round goes without it.
@@ -997,7 +1023,7 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
             if let Some(o) = body.as_object_mut() {
                 o.remove("md");
             }
-            let res = op_more(client, &op, &body, &job.key(&["finish", "2"]), &lock, release, &id);
+            let res = finish_more(client, &op, &body, &job.key(&["finish", "2"]), &lock, release, &id, files);
             refusal(&id, &cfg.done_op, res)
         }
         r => r,
@@ -1061,7 +1087,7 @@ fn settle_noted_for(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(), 
 /// the archive.
 fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Instant), End> {
     let expect: Vec<(&str, u64)> = a.version.map(|v| vec![(a.id.as_str(), v)]).unwrap_or_default();
-    let register = |tx: &str| crate::held::global().add_tx(client, tx);
+    let register = |tx: &str| crate::held::global().add_tx(client, tx, Some(&txc.memo));
     let t = match unpack_tx::begin(client, txc.route.as_deref(), txc.ttl, &expect, &register) {
         Ok(unpack_tx::Begun::Open(t)) => t,
         Ok(unpack_tx::Begun::Stopping) => return Err(End::Interrupted),
@@ -1193,12 +1219,16 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
         match e {
             End::Redo(why) if round < TX_ROUNDS => {
                 unpack_tx::save_kept(&txc.kept, &a.id, &a.hash, &job.kept_ids);
-                eprintln!("unpack: {}: {why}; a new transaction without the {} paths dms keeps with other bytes{} (round {})", a.id, job.kept_ids.len(), if job.no_md { " and without the table of contents" } else { "" }, round + 1);
+                eprintln!("unpack: {}: {why}; a new transaction{} (round {})", a.id, redo_left_out(job), round + 1);
             }
             End::Redo(why) => {
                 unpack_tx::save_kept(&txc.kept, &a.id, &a.hash, &job.kept_ids);
                 release_spare(client, job);
-                return Err(End::Passing(Fail { hint: Some(redact(&why)), ..fail("unpack.interrupted", format!("{TX_ROUNDS} transactions refused; the next attempt goes on without the {} paths learnt", job.kept_ids.len())) }));
+                return Err(End::Passing(Fail { hint: Some(redact(&why)), ..fail("unpack.interrupted", format!("{TX_ROUNDS} transactions refused{}", match job.kept_ids.len() {
+                    0 => String::new(),
+                    1 => "; the next attempt goes on without the path learnt".into(),
+                    n => format!("; the next attempt goes on without the {n} paths learnt"),
+                })) }));
             }
             End::Held(holder, secs, why) if own_holder(client, &a.id, &holder) && own_tx_open(client, txc) => {
                 // another transaction of this account (an undecided one) may hold it
@@ -1222,6 +1252,25 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
     Err(Step::Infra(format!("{TX_ROUNDS} transactions without an end")).into())
 }
 
+/// What a new round leaves out, for the log: the paths dms keeps with
+/// other bytes, and the table of contents (nothing when neither).
+fn redo_left_out(job: &Job) -> String {
+    let mut out = Vec::new();
+    match job.kept_ids.len() {
+        0 => {}
+        1 => out.push("the path dms keeps with other bytes".to_string()),
+        n => out.push(format!("the {n} paths dms keeps with other bytes")),
+    }
+    if job.no_md {
+        out.push("the table of contents".into());
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!(" without {}", out.join(" and "))
+    }
+}
+
 /// The tickets kept for a next round go back: the attempt ends.
 fn release_spare(client: &Client, job: &mut Job) {
     let spare: Vec<Up> = std::mem::take(&mut job.spare).into_values().collect();
@@ -1236,6 +1285,46 @@ fn end_line(e: &End) -> String {
         End::Step(Step::Infra(m)) | End::Step(Step::Stop(m)) => m.clone(),
         End::Interrupted => "a stop".into(),
     }
+}
+
+/// The parts dms counts per call of the done op (since 0.7.0-alpha.11).
+pub const FINISH_STEP: usize = 5000;
+
+/// The done op, over several calls where dms counts the parts in steps
+/// (since 0.7.0-alpha.11): an answer `{more: true, next}` asks for the same
+/// call again with `next`, unchanged, until one without `more`; only the
+/// last one writes. At most `ceil(files / 5000) + 2` calls, then an
+/// infrastructure error (a failure without `final`). With `release` the
+/// lock goes after the last answer that is no `done`. An older dms answers
+/// in one call, as before.
+#[allow(clippy::too_many_arguments)]
+fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, release: bool, id: &str, files: usize) -> Result<Reply, Error> {
+    let bound = files.div_ceil(FINISH_STEP) + 2;
+    let mut b = body.clone();
+    let mut res = op_more(client, op, &b, key, lock, false, id);
+    let mut calls = 1;
+    while let Ok(r) = &res {
+        if r.body["more"].as_bool() != Some(true) {
+            break;
+        }
+        let next = r.body["next"].clone();
+        if next.is_null() {
+            return Err(Error::Infra(format!("{op}: more without next")));
+        }
+        if calls >= bound {
+            return Err(Error::Infra(format!("{op}: still more after {calls} calls ({} counted)", r.body["counted"])));
+        }
+        eprintln!("unpack: {id}: {op}: {} parts counted; once more with next", r.body["counted"]);
+        b["next"] = next;
+        res = op_more(client, op, &b, &format!("{key}-next{calls}"), lock, false, id);
+        calls += 1;
+    }
+    if release && res.is_ok() && done_mark(&res).is_none() {
+        if let Err(e) = client.release_lock_held(lock) {
+            eprintln!("unpack: {id}: lock not released: {}", redact(&e.to_string()));
+        }
+    }
+    res
 }
 
 /// Clears what earlier runs left in the work directory.
@@ -1872,6 +1961,98 @@ mod tests {
     }
 
     #[test]
+    fn a_gone_archive_answers_404_and_is_done_without_a_report() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        // on the query, on the upload, on the finish: params without an id or naming the archive
+        for (stage, params) in [(0, ""), (1, r#","params":{"id":"arc"}"#), (2, r#","params":{"id":"arc"}"#)] {
+            let (m, c, cfg, work) = setup(&z);
+            let gone = format!(r#"{{"error_id":"object.not_found"{params}}}"#);
+            match stage {
+                0 => m.answer(ADD, 404, &gone, false),
+                1 => {
+                    m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+                    m.answer(ADD, 404, &gone, false);
+                }
+                _ => {
+                    missing_then_stored(&m, &["a.txt"], 1);
+                    m.answer(FIN, 404, &gone, false);
+                }
+            }
+            assert_eq!(go(&c, &cfg, &work), Outcome::Done, "stage {stage}");
+            assert!(m.bodies(KFAIL).is_empty(), "nothing reported, stage {stage}");
+            assert!(released(&m));
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::Gone));
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        // another object not found: as before, a failure to the kernel
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 404, r#"{"error_id":"object.not_found","params":{"id":"other"}}"#, false);
+        go(&c, &cfg, &work);
+        assert_eq!(m.bodies(KFAIL).len(), 1);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn more_files_than_the_limit_per_archive_fail_finally_before_anything_is_sent() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.max_parts = Some(1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], true);
+        assert!(m.bodies(ADD).is_empty() && m.bodies(FIN).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+        // at the limit: unpacked
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.max_parts = Some(2);
+        missing_then_stored(&m, &["a.txt", "b.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_finish_dms_counts_in_steps_goes_on_with_next_until_no_more() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"after":"p5000","n":1},"counted":5000}"#);
+        // a lost answer in the middle: the same call, the same key, once more
+        for _ in 0..i3cm_core_client::RETRIES {
+            m.queue(FIN, 502, "bad gateway");
+        }
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"after":"p10000","n":2},"counted":10000,"partsDeleted":3}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let fin = json_bodies(&m, FIN);
+        let n = fin.len();
+        assert_eq!(n, 3 + i3cm_core_client::RETRIES as usize);
+        assert!(fin[0].get("next").is_none());
+        assert_eq!(fin[1]["next"], json!({"after": "p5000", "n": 1}));
+        assert_eq!(fin[n - 2]["next"], json!({"after": "p5000", "n": 1}), "the repeat is the same call");
+        assert_eq!(fin[n - 1]["next"], json!({"after": "p10000", "n": 2}));
+        let mut f0 = fin[0].clone();
+        f0["next"] = fin[n - 1]["next"].clone();
+        assert_eq!(f0, fin[n - 1], "the same arguments plus next");
+        let log = m.log();
+        let keys: Vec<&str> = log.iter().filter(|l| l.starts_with(FIN)).map(|l| l.split(" idem=").nth(1).unwrap().split(' ').next().unwrap()).collect();
+        assert_eq!(keys[1], keys[n - 2], "a lost answer goes again under the same key");
+        let last_fin = log.iter().rposition(|l| l.starts_with(FIN)).unwrap();
+        let rel: Vec<usize> = log.iter().enumerate().filter(|(_, l)| l.starts_with("DELETE /v1/locks/lk ")).map(|(i, _)| i).collect();
+        assert_eq!(rel.len(), 1);
+        assert!(rel[0] > last_fin, "the lock goes after the last call only");
+        assert!(m.bodies(KFAIL).is_empty() && m.bodies(ADD).len() == 2, "no addParts between the calls");
+        let _ = std::fs::remove_dir_all(&work);
+        // more than the bound: a failure without final
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":9},"counted":5000}"#, false);
+        go(&c, &cfg, &work);
+        assert_eq!(m.bodies(FIN).len(), 3, "ceil(1 / 5000) + 2 calls at most");
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!((k[0]["final"].as_bool(), k[0]["message"].as_str().map(|s| s.starts_with("unpack.interrupted"))), (Some(false), Some(true)));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn parts_more_repeats_the_finish_and_a_refused_table_of_contents_goes_once_more_without() {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
@@ -2399,6 +2580,37 @@ mod tests {
         let k = json_bodies(&m, KFAIL);
         assert_eq!((k[0]["final"].as_bool(), k[0]["message"].as_str().map(|s| s.starts_with("unpack.interrupted"))), (Some(false), Some(true)));
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn in_a_transaction_the_finish_in_steps_joins_it_and_a_gone_archive_is_rolled_back_and_done() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        // the finish in steps: every call inside the transaction, then its end
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin.len(), 2);
+        assert_eq!(fin[1]["next"], json!({"n": 1}));
+        let log = m.log();
+        let calls: Vec<&String> = log.iter().filter(|l| l.starts_with(FIN)).collect();
+        assert!(calls.iter().all(|l| l.contains(&format!("?transaction={TX} "))), "{calls:?}");
+        assert!(log.iter().rposition(|l| l.starts_with(FIN)).unwrap() < at(&log, TEND));
+        assert!(m.bodies(TBACK).is_empty() && m.bodies(KFAIL).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+        // the archive gone (404 naming it): rolled back first, then done without a report
+        for params in [r#"{"id":"arc"}"#, "{}"] {
+            let (m, c, cfg, work) = setup_tx(&z);
+            m.queue(ADD, 404, &format!(r#"{{"error_id":"object.not_found","params":{params}}}"#));
+            assert_eq!(go(&c, &cfg, &work), Outcome::Done, "{params}");
+            let log = m.log();
+            assert!(at(&log, TBACK) < at(&log, "DELETE /v1/locks/lk "), "{log:?}");
+            assert!(m.bodies(KFAIL).is_empty() && m.bodies(TEND).is_empty() && m.bodies(FIN).is_empty());
+            assert!(memo_empty(&work));
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::Gone));
+            let _ = std::fs::remove_dir_all(&work);
+        }
     }
 
     #[test]
