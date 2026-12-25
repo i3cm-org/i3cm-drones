@@ -783,7 +783,7 @@ mod tests {
         m.answer(RELEASE, 200, "{}", false);
         let mut c = Client::new(&m.base(), "t");
         c.backoff = Duration::ZERO;
-        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()) };
+        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()), idempotent: false };
         let cfg = JobConfig {
             filter: "@mail:readyToSend".into(),
             events_filter: "@mail:needsSend".into(),

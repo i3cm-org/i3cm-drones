@@ -153,6 +153,9 @@ reported for its mails (no connection or a refused login only takes the begun at
 | `--unpack-cpu-minutes N` | setting `unpackCpuMinutes`, else 60 | `part` only: CPU time of the reading child, 1 to 10080 |
 | `--unpack-max-entry-gib N` | setting `unpackMaxEntryGiB`, else 8 | `part` only: one file at most, 1 to 16 (the account's staging space in the core is 8 GiB) |
 | `--unpack-group-mib N` | setting `unpackGroupMiB`, else 2048 | `part` only: bytes uploaded per group of parts at most, 1 to 8192 (a larger file goes alone) |
+| `--unpack-transaction off\|on\|auto` | setting `unpackTransaction`, else `off` | `part` only: each archive in one explicit transaction of the kernel (kernel 0.13.0-alpha.2, feature `module-transactions`): nothing of an attempt becomes valid before its end, a failed attempt is rolled back. `on` with a kernel without the feature ends the drone with exit code 3; `auto` takes it when the kernel lists the feature and dms is 0.7.0 or later. See [drone-modes.md](../developer/drone-modes.md#in-one-transaction) |
+| `--unpack-tx-minutes N` | setting `unpackTxMinutes`, else 60 | the deadline asked for a transaction, 1 to 1440; a tenant whose limit is lower (by default 1 hour) gets its limit |
+| `--unpack-tx-room-locks on\|off` | setting `unpackTxRoomLocks` (`true`/`false`), else on | also lock the archive's rooms for the transaction (name, description, delete); the archive itself is always locked |
 
 With `--unpack-contract part` a package over one of these limits fails as a whole ("too large
 for this unpacker", a final failure in the kernel's failure list); nothing of it is stored. Raise
@@ -161,6 +164,15 @@ data volume larger than the disk limit. The settings are read only when the dron
 configuration from the core (no `--mode` flag, see [Common flags](#common-flags)); with `--mode
 unpack` on the command line give the contract and the limits as flags too. Upgrade dms to 0.7.0
 first, pause the unpacker (`paused`) while `dms:upgradeStock` runs, then switch the contract.
+
+With a transaction the tenant's limits of transactions apply as well: the deadline (at most 1
+hour by default) and the objects written per transaction (100,000 by default). An archive beyond
+them fails without `final` and, after the last attempt, is in the kernel's failure list: raise
+the tenant's limit (columns of `tenant` in the kernel's database; the kernel offers no API for
+them yet) and retry it there. Download and reading do not count against the deadline: they run
+before the transaction is opened. Open transactions an unpacker leaves after a crash are noted in
+`<out>/work/tx-open/`; the next start rolls them back. Keep that directory on the drone's data
+volume.
 
 ### Environment
 

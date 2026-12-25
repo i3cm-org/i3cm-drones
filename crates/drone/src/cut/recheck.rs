@@ -533,7 +533,7 @@ mod tests {
     /// mail's order contract: the lock on the mail with its re-check order,
     /// failed attempts to the kernel.
     fn kernel_cfg(m: &Mock) -> JobConfig {
-        let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()) };
+        let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()), idempotent: false };
         JobConfig { fail_with: job::FailWith::Kernel, fail_type: "mail:RecheckOrder".into(), fail_route: Some(Arc::new(route)), fail_op: "mail:recheckMail".into(), failed_ids: vec!["mail.no_content".into()], ..cfg() }
     }
 

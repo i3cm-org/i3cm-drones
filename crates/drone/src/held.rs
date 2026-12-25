@@ -15,6 +15,13 @@
 //! effect has begun, and no new effect begins. Then [`Held::stop`] releases
 //! what is noted, in parallel and within a deadline; a lock that was already
 //! gone is refused by the core and does no harm.
+//!
+//! Open explicit transactions of the kernel (the unpacker's, D-11) are
+//! noted here too ([`Held::add_tx`]): a stop rolls them back within the
+//! same deadline, beside the releases, so their pending parts never become
+//! valid and their locks end at once instead of at their deadline. A
+//! rollback that does not come through in time leaves the transaction to
+//! the kernel, which aborts it at its deadline.
 
 use i3cm_core_client::{Error, Granted, Reply};
 use i3cm_token::Client;
@@ -44,6 +51,8 @@ struct Inner {
     /// Locks under which an effect outside the kernel began (an SMTP
     /// dialogue): never released by a stop, their reports still go out.
     effects: HashMap<String, Instant>,
+    /// Open explicit transactions by id: rolled back on a stop.
+    txs: HashMap<String, Client>,
     stopping: bool,
 }
 
@@ -55,13 +64,22 @@ pub struct Held {
 
 /// What a stop did: locks released, refused by the core (already gone),
 /// not answered in time or not reached (a network error), and left to
-/// expire under a begun effect (a send whose dialogue runs).
+/// expire under a begun effect (a send whose dialogue runs); transactions
+/// rolled back (or found ended already). A transaction whose rollback is
+/// not answered counts as unanswered.
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub struct Released {
     pub released: usize,
     pub refused: usize,
     pub unanswered: usize,
     pub left_to_expire: usize,
+    pub rolled_back: usize,
+}
+
+/// One thing a stop gives back.
+enum Give {
+    Lock(String, Client),
+    Tx(String, Client),
 }
 
 #[cfg(test)]
@@ -178,6 +196,30 @@ impl Held {
         let _ = client.release_lock(lock);
     }
 
+    /// Notes an open explicit transaction, so that a stop rolls it back;
+    /// false once a stop has begun (the caller rolls it back itself).
+    pub fn add_tx(&self, client: &Client, tx: &str) -> bool {
+        let mut i = self.inner();
+        if Self::is_stopping(&i) {
+            return false;
+        }
+        i.txs.insert(tx.to_string(), client.clone());
+        true
+    }
+
+    /// The transaction ended (committed, rolled back or aborted).
+    pub fn tx_ended(&self, tx: &str) {
+        self.inner().txs.remove(tx);
+    }
+
+    /// The open transactions noted now.
+    #[cfg(test)]
+    pub fn txs(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.inner().txs.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
     /// True when a stop has begun or begins within `wait`: a child ended by
     /// SIGTERM or SIGINT was stopped with the drone's group only then (the
     /// stop thread may wake a little after the child died).
@@ -203,37 +245,52 @@ impl Held {
         v
     }
 
-    /// Releases every lock held, at most until `deadline`; locks granted
-    /// after this call are released as they come.
+    /// Releases every lock held and rolls back every open transaction noted,
+    /// at most until `deadline`; locks granted after this call are released
+    /// as they come.
     pub fn stop(&self, deadline: Instant) -> Released {
         let now = Instant::now();
-        let (todo, left_to_expire): (Vec<(String, Client)>, usize) = {
+        let (todo, left_to_expire): (Vec<Give>, usize) = {
             let mut i = self.inner();
             i.stopping = true;
             let effects = i.effects.values().filter(|t| now.duration_since(**t) < EFFECT_MAX).count();
-            (i.locks.drain().filter(|(_, e)| e.until > now).map(|(l, e)| (l, e.client)).collect(), effects)
+            // the rollbacks first: they end the transactions' locks too
+            let mut todo: Vec<Give> = i.locks.drain().filter(|(_, e)| e.until > now).map(|(l, e)| Give::Lock(l, e.client)).collect();
+            todo.extend(i.txs.drain().map(|(t, c)| Give::Tx(t, c)));
+            (todo, effects)
         };
         let total = todo.len();
         if total == 0 {
             return Released { left_to_expire, ..Released::default() };
         }
         let todo = Arc::new(Mutex::new(todo));
-        let (released, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (released, refused, rolled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (tx, rx) = mpsc::channel::<()>();
         for _ in 0..PARALLEL.min(total) {
-            let (todo, released, refused, tx) = (todo.clone(), released.clone(), refused.clone(), tx.clone());
+            let (todo, released, refused, rolled, tx) = (todo.clone(), released.clone(), refused.clone(), rolled.clone(), tx.clone());
             std::thread::spawn(move || loop {
-                let Some((lock, mut client)) = todo.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return };
-                // No pauses between retries: the stop has a deadline.
-                client.backoff = Duration::ZERO;
-                match client.release_lock(&lock) {
-                    Ok(()) => {
-                        released.fetch_add(1, Ordering::SeqCst);
+                let Some(give) = todo.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return };
+                match give {
+                    Give::Lock(lock, mut client) => {
+                        // No pauses between retries: the stop has a deadline.
+                        client.backoff = Duration::ZERO;
+                        match client.release_lock(&lock) {
+                            Ok(()) => {
+                                released.fetch_add(1, Ordering::SeqCst);
+                            }
+                            // not reached: counted as unanswered
+                            Err(Error::Infra(_)) => {}
+                            Err(_) => {
+                                refused.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
                     }
-                    // not reached: counted as unanswered
-                    Err(Error::Infra(_)) => {}
-                    Err(_) => {
-                        refused.fetch_add(1, Ordering::SeqCst);
+                    Give::Tx(t, mut client) => {
+                        client.backoff = Duration::ZERO;
+                        // ended already (tx.not_open, tx.not_found) is as good
+                        if !matches!(client.post(&format!("/v1/transactions/{t}/rollback"), &serde_json::json!({}), None), Err(Error::Infra(_))) {
+                            rolled.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                 }
                 let _ = tx.send(());
@@ -248,8 +305,8 @@ impl Held {
             }
             done += 1;
         }
-        let (released, refused) = (released.load(Ordering::SeqCst), refused.load(Ordering::SeqCst));
-        Released { released, refused, unanswered: total.saturating_sub(released + refused), left_to_expire }
+        let (released, refused, rolled_back) = (released.load(Ordering::SeqCst), refused.load(Ordering::SeqCst), rolled.load(Ordering::SeqCst));
+        Released { released, refused, unanswered: total.saturating_sub(released + refused + rolled_back), left_to_expire, rolled_back }
     }
 
     fn lock_object(&self, client: &Client, object: &str, ttl: u32) -> Result<Vec<Granted>, Error> {
@@ -412,9 +469,35 @@ mod tests {
         h.add(&c, &[grant("o5", "S5")], 600);
         h.gone("S5");
         let r = h.stop(Instant::now() + STOP_GRACE);
-        assert_eq!(r, Released { released: 3, refused: 1, unanswered: 0, left_to_expire: 0 });
+        assert_eq!(r, Released { released: 3, refused: 1, unanswered: 0, left_to_expire: 0, rolled_back: 0 });
         assert_eq!(deletes(&m), ["S1", "S2", "S3", "S4"]);
         assert!(h.locks().is_empty());
+    }
+
+    #[test]
+    fn stop_rolls_back_open_transactions_beside_the_releases() {
+        let m = crate::job::test_mock();
+        m.answer("DELETE /v1/locks/R1", 200, "{}", false);
+        m.answer("POST /v1/transactions/tx1/rollback", 200, r#"{"id": "tx1", "state": "rolledBack"}"#, false);
+        m.answer("POST /v1/transactions/tx2/rollback", 409, r#"{"error_id": "tx.not_open", "params": {"state": "aborted"}}"#, false);
+        let c = client(&m);
+        let h = Held::default();
+        h.add(&c, &[grant("o1", "R1")], 600);
+        assert!(h.add_tx(&c, "tx1"));
+        assert!(h.add_tx(&c, "tx2"));
+        assert!(h.add_tx(&c, "tx3"));
+        h.tx_ended("tx3");
+        assert_eq!(h.txs(), ["tx1", "tx2"]);
+        let r = h.stop(Instant::now() + STOP_GRACE);
+        // an ended one (tx.not_open) counts as rolled back: nothing is pending
+        assert_eq!(r, Released { released: 1, refused: 0, unanswered: 0, left_to_expire: 0, rolled_back: 2 });
+        let log = m.log();
+        assert!(log.iter().any(|l| l.starts_with("POST /v1/transactions/tx1/rollback")));
+        assert!(!log.iter().any(|l| l.contains("/tx3/")), "an ended one is not touched");
+        assert!(h.txs().is_empty());
+        // once stopping, no transaction is noted: the caller rolls it back
+        assert!(!h.add_tx(&c, "tx4"));
+        assert!(h.txs().is_empty());
     }
 
     #[test]
@@ -460,7 +543,7 @@ mod tests {
         assert!(h.begin_effect("E1"), "not stopping: the effect may begin");
         assert_eq!(h.locks(), ["E2"], "a lock under an effect is not released by a stop");
         let r = h.stop(Instant::now() + STOP_GRACE);
-        assert_eq!(r, Released { released: 1, refused: 0, unanswered: 0, left_to_expire: 1 });
+        assert_eq!(r, Released { released: 1, refused: 0, unanswered: 0, left_to_expire: 1, rolled_back: 0 });
         assert_eq!(deletes(&m), ["E2"], "E1 is left to expire");
         assert!(!h.begin_effect("E2"), "no new effect while stopping");
         assert!(h.stops_for(Some("E2")) && h.stops_for(None) && !h.stops_for(Some("E1")));
@@ -488,7 +571,7 @@ mod tests {
         // a lock without an effect is left alone
         h.end_effect(&c, "F9", 600);
         assert_eq!(h.locks(), ["F1"]);
-        assert_eq!(h.stop(Instant::now() + STOP_GRACE), Released { released: 1, refused: 0, unanswered: 0, left_to_expire: 1 });
+        assert_eq!(h.stop(Instant::now() + STOP_GRACE), Released { released: 1, refused: 0, unanswered: 0, left_to_expire: 1, rolled_back: 0 });
         assert_eq!(deletes(&m), ["F1"], "F2's send runs: left to expire");
         // after the stop an ended effect is released at once
         h.end_effect(&c, "F2", 600);
@@ -526,7 +609,7 @@ mod tests {
         h.add(&c, &[grant("o1", "B1")], 600);
         assert!(h.begin_effect("B1"));
         let r = h.stop(Instant::now() + STOP_GRACE);
-        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 0, left_to_expire: 1 });
+        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 0, left_to_expire: 1, rolled_back: 0 });
         assert!(r != Released::default(), "the stop has something to say");
         assert!(deletes(&m).is_empty());
     }
@@ -543,7 +626,7 @@ mod tests {
         let t0 = Instant::now();
         let r = h.stop(t0 + Duration::from_millis(300));
         assert!(t0.elapsed() >= Duration::from_millis(250) && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
-        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1, left_to_expire: 0 });
+        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1, left_to_expire: 0, rolled_back: 0 });
     }
 
     #[test]
@@ -555,7 +638,7 @@ mod tests {
         let h = Held::default();
         h.add(&c, &[grant("o1", "V1")], 600);
         let r = h.stop(Instant::now() + STOP_GRACE);
-        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1, left_to_expire: 0 });
+        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1, left_to_expire: 0, rolled_back: 0 });
     }
 
     #[test]

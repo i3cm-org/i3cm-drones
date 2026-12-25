@@ -347,12 +347,17 @@ POST /v1/objects/{id}/fail
 * The drone first drops its own work (tickets of a refused done operation, a clean-up through
   `failX` in the `op` executor), then sends `fail` while it still holds the lock (the kernel takes
   the caller's own lock over; no `I3cm-Lock` header), then releases the lock.
-* **Sent once.** The kernel does not evaluate an Idempotency-Key on `fail`, so a resend after a
-  lost answer would count the attempt twice. The drone sends it again only when it provably did
-  not arrive: no connection (name resolution, connection refused), or the core answered
-  `server.busy`, `tenant.busy` or `order.retry` (at most three sends). After an unknown outcome
-  (a time-out after sending, a broken connection, 5xx, a proxy's 502/504) it releases the lock,
-  logs it and lets the object rest for 10 minutes; it never sends a second `fail` for it.
+* **Idempotency-Key, and once more only where it is honoured.** Every `fail` carries an
+  `Idempotency-Key` built from the object, the lock and the processing type. The drone sends it
+  again when it provably did not arrive: no connection (name resolution, connection refused), or
+  the core answered `server.busy`, `tenant.busy` or `order.retry` (at most three sends). After an
+  unknown outcome (a time-out after sending, a broken connection, 5xx, a proxy's 502/504) it sends
+  it **once more with the same key** only when the kernel honours the key: kernel 0.13.0-alpha.2
+  and later, which announce it with the feature `failures` in `GET /v1/version` (the kernel names
+  no feature of its own for the key; a repeat under the same lock by filter is the same attempt
+  there, `"counted": false`). On an older kernel (0.13.0-alpha.1 ignores the key, so a resend would
+  count the attempt twice) and after the repeat, it releases the lock, logs it and lets the object
+  rest for 10 minutes. The start line says when the kernel does not announce it.
 * `message` is one line of at most 1000 characters, without content of the object: the error id
   and the drone's description (for a refusal of the input operation the module's `error.id` and
   `error.message`). For the `send.*` failures of `smtp` it is only the error id and the SMTP
@@ -385,7 +390,7 @@ POST /v1/objects/{id}/fail
 | 401 | infrastructure, the object rests; the client's next call handles the token |
 | a refusal that holds for every job (`module.*`, `auth.*` but 401) | stop, exit code 3 |
 | any other refusal (any status, a 404 included) | infrastructure, the object rests for 10 minutes |
-| an unknown outcome (see above) | infrastructure, the object rests for 10 minutes; not sent again |
+| an unknown outcome (see above) | once more with the same key on a kernel that lists `failures`; then (or at once on an older kernel) infrastructure, the object rests for 10 minutes; not sent again |
 
 **tpl 0.5 renderers.** Three configurations, one per worker; `tpl:fail` no longer exists there,
 so the kernel's path is required:
@@ -1138,7 +1143,8 @@ final one; the failure is resolved in the kernel's failure list (`retry` or `dis
 drone. The drone account needs the profile `dms:unpacker` (`write` on `dms:UnpackPending`,
 `derive` on the archive). At start the drone checks `GET /v1/version` as for `--fail-with
 kernel` (kernel 0.13.0 or later, else exit code 3); `--fail-with module` is refused, `--fail-type`
-defaults to `dms:UnpackPending`.
+defaults to `dms:UnpackPending`. With `--unpack-transaction` each archive is stored in one
+explicit transaction of the kernel ([below](#in-one-transaction)).
 
 **Upgrade order.** Upgrade dms to 0.7.0 first, then switch the unpacker to `part` (the drone
 manifest of this release proposes `unpackContract: "part"`). While `dms:upgradeStock` moves the
@@ -1146,8 +1152,8 @@ open work from records to the work type, pause the unpacker (`paused` in its ent
 [Configuration from the core](#configuration-from-the-core)): a drone on `record` finds no
 records left, a drone on `part` would race the move.
 
-**All or nothing.** dms cannot yet store the parts of one archive in one transaction, so the drone
-checks the whole package before it stores anything. Per archive, under its lock:
+**All or nothing.** Without a transaction (the default) each call of dms is an order of its own,
+so the drone checks the whole package before it stores anything. Per archive, under its lock:
 
 1. **Read** `GET /v1/objects/{id}`: the `sha256` of the part type `dms:UnpackPending` must equal
    `content.sha256`; `sha256:<lowercase hex>` of it is the `contentHash` of every call. No work
@@ -1221,7 +1227,8 @@ again after its waiting time. A drone that dies in between leaves its lock to ru
 the kernel counts as an attempt as well. **No redo marker is kept**: dms offers the archive again
 as long as it carries the work type, and the next attempt queries first, so the parts stored
 before are confirmed (`kept`), not uploaded again; `finishUnpack` deletes the parts of earlier
-content that were neither kept nor replaced. The `fail` itself is sent once (see
+content that were neither kept nor replaced. After a lost answer the `fail` itself goes once more
+only on a kernel that honours its `Idempotency-Key` (see
 [Failures to the kernel](#failures-to-the-kernel)).
 
 Answers on either operation:
@@ -1256,6 +1263,52 @@ raise them for a really large package):
 One file at most `unpackMaxEntryGiB` (or less when less disk is left). The reading stays in its
 child process with these limits on CPU time, address space and file size; the nesting depth is
 dms's and the kernel's (no limit of the drone).
+
+#### In one transaction
+
+`--unpack-transaction off|on|auto` (setting `unpackTransaction`, default `off`) runs the parts
+and the finish of each archive inside one explicit transaction of the kernel (kernel
+0.13.0-alpha.2 and later: module operations join a transaction by route, `POST
+/v1/modules/{name}/ops/{op}?transaction=<id>`, feature `module-transactions`). Nothing of an
+attempt becomes valid before the transaction's end; a failed attempt is rolled back, so a retry
+starts from the state before the attempt and the kernel counts the attempt. dms's calls are the
+same (dms drone contract 9.2); the drone account needs no other right. `on` with a kernel that
+does not list `module-transactions` ends the drone with exit code 3; `auto` takes transactions
+when the kernel lists the feature and `GET /v1/modules` names dms 0.7.0 or later (pre-releases
+count), and says at start why not otherwise.
+
+| Step | What the drone does |
+|---|---|
+| read, pre-check | as above, outside any transaction (download and reading do not use the transaction's deadline) |
+| begin | `POST /v1/transactions {"ttl": <--unpack-tx-minutes × 60>, "expect": {"<archive>": <_version>}}`; a tenant whose limit is lower answers `tx.bad_ttl`, and its `max` is taken. The id is noted in the drone's registry (for a stop) and in `<out>/work/tx-open/<id>` (for a crash) |
+| lock at the start | `POST /v1/transactions/{id}/locks {"objects": [archive], "mode": "write"}`, then the same for the archive's rooms (`rooms` of `GET /v1/objects/{id}`; `--unpack-tx-room-locks off` leaves them out). The lock by filter stays the drone's and goes with every call (`I3cm-Lock`, never released by a call) |
+| parts, finish | as above, each call with `?transaction=<id>`; the idempotency keys hold the transaction's id. A group's files stay on disk until the end (a new round needs them) |
+| end | `POST /v1/transactions/{id}/end`: the parts, the log and the detached work type become valid at once. A lock the end ran into (`order.retry`) or a lost answer is settled by reading the transaction: `committed` is done, `open` repeats the end (at most 10 times within 2 minutes), any other state is a failed attempt. Then the lock by filter is released |
+| any other way out | `POST /v1/transactions/{id}/rollback` (an aborted one answers `tx.not_open`, which is as good), the tickets the transaction held released, the note deleted; only then the outcome below |
+
+What a transaction changes in the outcomes of the table above:
+
+| Case | What happens |
+|---|---|
+| a refusal of dms inside the transaction (any but `lock.held` and the busy answers) | the kernel aborted the transaction; rolled back, then as in the table above (final, passing, stop) |
+| `dms.duplicate_part` on a query (a kept part with other bytes, such as a frozen one) | the refusal aborted the transaction: a new transaction without those paths, each noted `part.kept_other_bytes` in the finish; at most three transactions per attempt |
+| `lock.held` on the locks at the start | rolled back, nothing written, not counted: the lock goes back, the archive rests until `params.expires` (1 to 60 minutes; the log names holder and mode) |
+| the rooms' lock refused otherwise (for example a room the account cannot read) | the transaction goes on with the archive locked; rooms are not locked again in this run (a warning) |
+| `lock.held` from a call inside the transaction (something not locked at the start) | rolled back, not counted, the archive rests until the lock expires |
+| `tx.expired` (the transaction's deadline, the tenant's limit) | a failure without `final`, `unpack.timeout` |
+| `tx.too_large` (more objects than one transaction of the tenant takes, 100,000 by default) | a failure without `final`, `archive.too_large`; after the last attempt it is in the failure list, where the administrator raises the tenant's limit and retries |
+| the end refused (a transaction hook of dms, `version.changed`, `integrity.violated`) | the transaction is aborted; a failure without `final` with the refusal's id |
+| the transaction ended under the drone (`tx.not_open`, `tx.not_found`: an administrator aborted it) | a failure without `final`, `unpack.interrupted` |
+| `tx.unsupported` (dms writes something a transaction cannot hold) | a failure without `final` for this archive, then the drone stops: set `unpackTransaction` off |
+| `tx.too_many` at the begin (16 open transactions per account) | not counted: the lock goes back, the archive rests 5 minutes |
+| a stop (SIGTERM, SIGINT) | nothing new begins; the stop rolls back the open transaction within its 5 s beside the releases of the locks, nothing is reported; a stop seen before the end rolls back instead of ending. A rollback not answered in time leaves the transaction to its deadline |
+| a crash, a kill | the lock by filter expires (the kernel counts the attempt), the transaction ends at its deadline; the next start of the drone rolls back what `<out>/work/tx-open/` names first. A transaction is not resumed |
+
+**Known limits.** An answer of `begin` that is lost opens a transaction the drone does not know;
+it holds nothing and ends at its deadline (it counts against the 16 open per account until
+then). A lock of the transaction on the archive that collides with the drone's own lock by filter
+would show as `lock.held` naming the drone's own account: the kernel's documentation does not say
+either way.
 
 ## Skip list
 

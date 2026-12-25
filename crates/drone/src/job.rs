@@ -1022,6 +1022,9 @@ const FAILURE_SHORTEN: &[&str] = &["failure.bad_message", "failure.log_too_large
 const NOT_TAKEN: &[&str] = &["server.busy", "tenant.busy", "order.retry"];
 /// Sends of one `fail` at most when the kernel did not take it.
 const SENDS: u32 = 3;
+/// Repeats of one `fail` after a lost answer, with the same key, on a
+/// kernel that honours it.
+const LOST_REPEATS: u32 = 1;
 
 /// One line, without control characters.
 fn one_line(s: &str) -> String {
@@ -1029,13 +1032,30 @@ fn one_line(s: &str) -> String {
 }
 
 /// Where the kernel's `fail` goes: the core's address and the bearer.
-/// `fail` is sent once, outside the client's own resends: the kernel does
-/// not evaluate an Idempotency-Key there, so a resend after a lost answer
-/// would count the attempt twice.
+/// `fail` is sent outside the client's own resends, always with an
+/// `Idempotency-Key` from the object, the lock and the processing type.
+/// Kernels before 0.13.0-alpha.2 do not evaluate the key, so there a resend
+/// after a lost answer would count the attempt twice: it is sent once. A
+/// kernel that honours the key (K-73, announced with the feature `failures`
+/// of 0.13.0-alpha.2: `idempotent`) gets one repeat with the same key after
+/// a lost answer; a repeat of a report under the same lock by filter is the
+/// same attempt there (`"counted": false`).
 #[derive(Debug, Clone)]
 pub struct FailRoute {
     pub base: String,
     pub token: FailToken,
+    pub idempotent: bool,
+}
+
+/// The kernel's feature that comes with `fail` honouring `Idempotency-Key`
+/// (0.13.0-alpha.2, K-72 and K-73 together; the kernel names no feature of
+/// its own for the key).
+pub const IDEMPOTENT_FAIL_FEATURE: &str = "failures";
+
+/// Whether the kernel's `fail` honours `Idempotency-Key`: its
+/// `GET /v1/version` lists [`IDEMPOTENT_FAIL_FEATURE`].
+pub fn kernel_fail_idempotent(answer: &Value) -> bool {
+    answer["features"].as_array().is_some_and(|f| f.iter().any(|x| x.as_str() == Some(IDEMPOTENT_FAIL_FEATURE)))
 }
 
 #[derive(Clone)]
@@ -1070,7 +1090,7 @@ enum Sent {
 }
 
 impl FailRoute {
-    fn send(&self, path: &str, body: &Value) -> Sent {
+    fn send(&self, path: &str, body: &Value, key: &str) -> Sent {
         let token = match &self.token {
             FailToken::Fixed(t) => t.clone(),
             FailToken::File(p) => match std::fs::read_to_string(p) {
@@ -1080,7 +1100,7 @@ impl FailRoute {
         };
         let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(120)).redirects(0).build();
         let url = format!("{}{path}", self.base.trim_end_matches('/'));
-        match agent.post(&url).set("Authorization", &format!("Bearer {token}")).send_json(body.clone()) {
+        match agent.post(&url).set("Authorization", &format!("Bearer {token}")).set("Idempotency-Key", key).send_json(body.clone()) {
             Ok(r) if (300..400).contains(&r.status()) => Sent::Unknown(format!("HTTP {} redirect not followed", r.status())),
             Ok(r) => match r.into_string() {
                 Ok(t) => Sent::Answer(serde_json::from_str(&t).unwrap_or(Value::Null)),
@@ -1100,14 +1120,22 @@ impl FailRoute {
     }
 
     /// Sends until the kernel answers, but again only while it provably
-    /// did not take the request.
-    fn send_once(&self, path: &str, body: &Value) -> Sent {
-        let mut n = 0;
+    /// did not take the request; after a lost answer once more with the
+    /// same key, when the kernel honours it (`idempotent`).
+    fn send_once(&self, path: &str, body: &Value, key: &str) -> Sent {
+        let (mut n, mut lost) = (0, 0);
         loop {
             n += 1;
-            let r = self.send(path, body);
+            let r = self.send(path, body, key);
             let again = matches!(&r, Sent::Unsent(_) | Sent::Refused(Error::Infra(_)));
-            if !again || n >= SENDS {
+            let repeat = self.idempotent && lost < LOST_REPEATS && matches!(&r, Sent::Unknown(_));
+            if repeat {
+                lost += 1;
+                if let Sent::Unknown(m) = &r {
+                    say(format!("job: fail: the answer was lost ({}); once more with the same key", i3cm_tickets::redact(m)));
+                }
+            }
+            if !(again || repeat) || n >= SENDS + LOST_REPEATS {
                 return r;
             }
             std::thread::sleep(Duration::from_millis(if cfg!(test) { 0 } else { 2000 * u64::from(n) }));
@@ -1143,11 +1171,19 @@ pub(crate) fn kernel_fail_body(cfg: &JobConfig, exec: &dyn Executor, f: &Fail, f
     json!({"type": cfg.fail_type, "message": message, "final": fin, "tool": cut(tool), "toolVersion": cut(version), "log": log})
 }
 
+/// The `Idempotency-Key` of the kernel's `fail`: one report per object,
+/// lock and processing type (a second report under the same lock by filter
+/// is the same attempt for the kernel anyway).
+pub(crate) fn fail_key(object: &str, lock: &str, fail_type: &str) -> String {
+    i3cm_core_client::idempotency_key(&["kernel-fail", object, lock, fail_type])
+}
+
 /// Reports a failed attempt to the kernel (`POST /v1/objects/{id}/fail`)
 /// while the lock is still held, then releases the lock. The kernel counts:
 /// `failed` in its answer is the end of the work, anything else a retry
-/// after its waiting time. Sent once (see [`FailRoute`]): after an unknown
-/// outcome the object rests and nothing goes again.
+/// after its waiting time. After an unknown outcome it goes once more with
+/// the same key where the kernel honours it (see [`FailRoute`]), then the
+/// object rests and nothing goes again.
 pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, f: &Fail, fin: bool) -> Outcome {
     let release = || {
         let _ = client.release_lock_held(&job.lock);
@@ -1164,14 +1200,15 @@ pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Exec
     };
     let path = format!("/v1/objects/{}/fail", job.object);
     let body = kernel_fail_body(cfg, exec, f, fin);
-    let mut r = route.send_once(&path, &body);
+    let key = fail_key(&job.object, &job.lock, &cfg.fail_type);
+    let mut r = route.send_once(&path, &body, &key);
     if let Sent::Refused(e) = &r {
         if FAILURE_SHORTEN.contains(&e.error_id()) {
             say(format!("job: {} fail: {}; once more, shortened", job.object, e.error_id()));
             let mut short = body.clone();
             short["message"] = json!(format!("{}: the description was refused by the kernel", one_line(&i3cm_tickets::redact(&f.error_id))).chars().take(MAX_MESSAGE).collect::<String>());
             short["log"] = json!(format!("{DRONE} {DRONE_VERSION}, executor {}", exec.name()));
-            r = route.send_once(&path, &short);
+            r = route.send_once(&path, &short, &format!("{key}-short"));
         }
     }
     let e = match r {
@@ -1773,7 +1810,7 @@ pub(crate) mod tests {
     const KFAIL: &str = "POST /v1/objects/j1/fail";
 
     fn kernel_cfg(worker: &str, m: &Mock) -> JobConfig {
-        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()) };
+        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()), idempotent: false };
         JobConfig { fail_with: FailWith::Kernel, fail_type: "tpl:Rendering".into(), fail_route: Some(Arc::new(route)), ..cfg(worker) }
     }
 
@@ -1987,6 +2024,31 @@ pub(crate) mod tests {
             assert_eq!(c.skip.reason("j1"), Some(Reason::Unavailable), "{status}");
             assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "{status}");
         }
+        // a kernel that honours the key (feature `failures`): once more with
+        // the same key after a lost answer, then the answer counts
+        let idem = |m: &Mock| JobConfig { fail_route: Some(Arc::new(FailRoute { base: m.base(), token: FailToken::Fixed("t".into()), idempotent: true })), ..kernel_cfg(&name, m) };
+        let m = crate::job::test_mock();
+        m.queue(KFAIL, 502, "bad gateway");
+        m.answer(KFAIL, 200, &json!({"attempts": 1, "retries": 3, "failed": false, "counted": false}).to_string(), false);
+        assert_eq!(run(&m, &idem(&m)), Outcome::Retry("kit.failed".into()));
+        let keys: Vec<String> = m.log().iter().filter(|l| l.starts_with(KFAIL)).map(|l| l.split(" idem=").nth(1).unwrap_or("").split(' ').next().unwrap_or("").to_string()).collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys[0].len() == 32 && keys[0] == keys[1], "{keys:?}");
+        assert_eq!(keys[0], fail_key("j1", "L1", "tpl:Rendering"));
+        // lost twice: no third send, the object rests
+        let m = crate::job::test_mock();
+        m.answer(KFAIL, 502, "bad gateway", false);
+        let c = idem(&m);
+        assert!(matches!(run(&m, &c), Outcome::Infra(_)));
+        assert_eq!(m.bodies(KFAIL).len(), 2);
+        assert_eq!(c.skip.reason("j1"), Some(Reason::Unavailable));
+        // the key goes on an older kernel too (it ignores it)
+        let m = crate::job::test_mock();
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        run(&m, &kernel_cfg(&name, &m));
+        assert!(m.log().iter().filter(|l| l.starts_with(KFAIL)).all(|l| !l.contains(" idem= ")), "{:?}", m.log());
+        assert!(kernel_fail_idempotent(&json!({"version": "0.13.0-alpha.2", "features": ["failures", "module-transactions"]})));
+        assert!(!kernel_fail_idempotent(&json!({"version": "0.13.0-alpha.1"})));
         // a bad message first, then an unknown outcome: two POSTs, no third
         let m = crate::job::test_mock();
         m.queue(KFAIL, 400, r#"{"error_id": "failure.bad_message"}"#);
@@ -2001,7 +2063,7 @@ pub(crate) mod tests {
         assert_eq!(m.bodies(KFAIL).len(), 2);
         // not reachable at all: nothing sent, the object rests
         let m = crate::job::test_mock();
-        let route = FailRoute { base: "http://127.0.0.1:1".into(), token: FailToken::Fixed("t".into()) };
+        let route = FailRoute { base: "http://127.0.0.1:1".into(), token: FailToken::Fixed("t".into()), idempotent: false };
         let c = JobConfig { fail_route: Some(Arc::new(route)), ..kernel_cfg(&name, &m) };
         assert!(matches!(run(&m, &c), Outcome::Infra(_)));
         assert_eq!(c.skip.reason("j1"), Some(Reason::Unavailable));
@@ -2865,7 +2927,7 @@ pub(crate) mod tests {
     /// mail's order contract for archive PDFs: the lock on the mail with its
     /// `mail:ArchiveOrder`, failed attempts to the kernel.
     fn archive_orders(worker: &str, m: &Mock) -> JobConfig {
-        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()) };
+        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()), idempotent: false };
         JobConfig {
             fail_op: "mail:storeArchivePdf".into(),
             retry_ids: vec!["mail.content_changed".into()],
@@ -3028,7 +3090,7 @@ pub(crate) mod tests {
             m.answer(KF, 200, &kernel_answer(false), false);
             m.answer("DELETE /v1/locks/L1", 200, "{}", false);
         };
-        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()) };
+        let route = FailRoute { base: m.base(), token: FailToken::Fixed("t".into()), idempotent: false };
         let c = JobConfig {
             filter: "@mail:readyToTnef".into(),
             events_filter: "@mail:needsTnef".into(),

@@ -607,7 +607,7 @@ mod tests {
     const KFAIL: &str = "POST /v1/objects/0f5e2b8a-6a3c-4c1e-9d2b-7f1a2b3c4d5e/fail";
 
     fn kcfg(m: &Mock) -> JobConfig {
-        let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()) };
+        let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()), idempotent: false };
         JobConfig { fail_with: FailWith::Kernel, fail_type: "massmail:Preparing".into(), fail_route: Some(Arc::new(route)), ..cfg() }
     }
 

@@ -573,7 +573,7 @@ fn work_dirs_of_earlier_runs_go_at_start() {
 /// mail's order contract: the cut is `mail:CutRecord`, failed attempts go to
 /// the kernel; only a restart goes to `failCut`.
 fn kernel_cfg(m: &Mock) -> JobConfig {
-    let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()) };
+    let route = job::FailRoute { base: m.base(), token: job::FailToken::Fixed("t".into()), idempotent: false };
     JobConfig { fail_with: job::FailWith::Kernel, fail_type: "mail:CutRecord".into(), fail_route: Some(Arc::new(route)), attempts_attr: String::new(), max_attempts: 0, ..cfg() }
 }
 
