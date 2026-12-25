@@ -1049,6 +1049,10 @@ impl Source for CoreSource {
                             self.stop.store(true, Ordering::Relaxed);
                             return None;
                         }
+                        Err(e) if crate::job::events_refused("core", self.ladder.filter(0), &e) => {
+                            self.stop.store(true, Ordering::Relaxed);
+                            return None;
+                        }
                         // Events not there (yet): poll again after a pause.
                         Err(_) => std::thread::sleep(Duration::from_secs(left.min(30) as u64).min(t.retry)),
                     }

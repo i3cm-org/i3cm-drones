@@ -96,7 +96,10 @@ gets one thread. The drone asks for locks with `POST /v1/locks {"filter", "limit
 "write", "ttl"}`, so that every record has a lock of its own. `--lock-ttl` (default 600 s, clamped
 to 10–3600 s) is refreshed at half its time while the work runs. With nothing to lock in any
 filter, the drone long-polls the first filter's events for at most 55 s and then asks all filters
-again; an expired cursor (`events.gone`) starts again at the end. `--objects ID,…` works on the
+again; an expired cursor (`events.gone`) starts again at the end. A 404 on the filter's events
+(other than `route.not_found`) means the filter is not visible to the account: the drone stops
+(exit code 3, "check the account's profile"; the same in the unpackers and the job mode); any
+other refused wait is logged once per error id and asked again after a pause. `--objects ID,…` works on the
 named records only (locked by id, the skip list not used) and then ends. Records on the
 [skip list](#skip-list) and records that rest are passed over: their locks are freed at the end of
 the round. Each lock gives one log line with the record's id and the filter.
@@ -1263,11 +1266,13 @@ so the drone checks the whole package before it stores anything. Per archive, un
    archive's current content) starts the finish again once without it; refused a second time,
    a failure without `final` (`unpack.interrupted`). `module.timeout` on the last call (the one
    that takes the rest of the count: with no `next` for up to 5,000 parts, else the step after
-   the last `counted`) of an archive past dms's limit of 25,000 parts (let through only by an
+   the last `counted`) of an archive past dms's hard limit (10,000 parts from dms 0.7.0-alpha.14
+   on, 25,000 for alpha.11 to alpha.13 and a version not known; let through only by an
    `unpackMaxParts` set higher) is a final `archive.too_large` (dms contract 9.4: the detach
    checks every part, and every repeat fails the same way). Within the limit, and on a counting
    call before it, a `module.timeout` stays a passing failure the kernel counts. The drone warns
-   at start when `unpackMaxParts` is set above 25,000 against dms 0.7.0-alpha.11 or later.
+   at start when `unpackMaxParts` is set above 10,000 against dms 0.7.0-alpha.11 or later
+   (beyond dms's contract, works only on small tenants), and again above 25,000.
    The drone never reads `count.partial` (gone since dms 0.7.0-alpha.11). The HTTP client waits
    600 s for every call (the last one took 33 s at 30,000 parts). An older dms answers in one
    call, as before. A finish refused with
@@ -1314,7 +1319,7 @@ raise them for a really large package):
 | `--unpack-group-mib N` | `unpackGroupMiB` | 2048 | bytes uploaded per group at most (1 to 8192) |
 | `--unpack-memory-mib N` | `unpackMemoryMiB` | 4096 | address space of the reading child: the virtual memory it may map, not the memory it uses; a reader that maps more fails with `archive.too_large` |
 | `--unpack-cpu-minutes N` | `unpackCpuMinutes` | 60 | CPU time of the reading child (wall time: twice that plus 10 s) |
-| `--unpack-max-parts N` | `unpackMaxParts` | 1000 with dms older than 0.7.0-alpha.11 (or a version not known), else 25,000 (dms's own limit, contract 9.4; more fails in dms's detach) | files per archive at most; more is a final `archive.too_large` before the first `addParts`. dms before 0.7.0-alpha.11 runs out of the kernel's `module.timeout` (10 s) in `finishUnpack` from about 1,500 parts (D-27). The drone reads the version of dms at start (`GET /v1/modules`; not answered: up to four times, 5, 10 and 20 s apart), logs the limit it takes, and reads it again every 10 minutes, so an update of dms during the run is noticed. dms listed without a version counts as older. While the version is not read (no answer, or dms not listed; a version known before stays), an archive over the default is read for again at once and, still not answered, rests 10 minutes without any report: the default never leads to a final failure then. An archive refused this way needs a `dms:retry` (or `retry` in the kernel's failure list) after dms is updated |
+| `--unpack-max-parts N` | `unpackMaxParts` | 1000 with dms older than 0.7.0-alpha.11 (or a version not known), else 10,000 (dms's contract, section 9.4 of dms 0.7.0-alpha.14, with and without a transaction; 25,000 files ran into `module.timeout` in `dms:checkArchives` on a filled tenant) | files per archive at most; more is a final `archive.too_large` before the first `addParts`. dms before 0.7.0-alpha.11 runs out of the kernel's `module.timeout` (10 s) in `finishUnpack` from about 1,500 parts (D-27). The drone reads the version of dms at start (`GET /v1/modules`; not answered: up to four times, 5, 10 and 20 s apart), logs the limit it takes, and reads it again every 10 minutes, so an update of dms during the run is noticed. dms listed without a version counts as older. While the version is not read (no answer, or dms not listed; a version known before stays), an archive over the default is read for again at once and, still not answered, rests 10 minutes without any report: the default never leads to a final failure then. An archive refused this way needs a `dms:retry` (or `retry` in the kernel's failure list) after dms is updated |
 
 One file at most `unpackMaxEntryGiB` (or less when less disk is left). The reading stays in its
 child process with these limits on CPU time, address space and file size; the nesting depth is

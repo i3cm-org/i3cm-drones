@@ -155,7 +155,7 @@ reported for its mails (no connection or a refused login only takes the begun at
 | `--unpack-group-mib N` | setting `unpackGroupMiB`, else 2048 | `part` only: bytes uploaded per group of parts at most, 1 to 8192 (a larger file goes alone) |
 | `--unpack-transaction off\|on\|auto` | setting `unpackTransaction`, else `off` | `part` only: each archive in one explicit transaction of the kernel (kernel 0.13.0-alpha.2, feature `module-transactions`): nothing of an attempt becomes valid before its end, a failed attempt is rolled back. `on` with a kernel without the feature ends the drone with exit code 3; `auto` takes it when the kernel lists the feature and dms is 0.7.0-alpha.9 or later, decided once at start (a version of dms not read then: no transactions until the drone is restarted). See [drone-modes.md](../developer/drone-modes.md#in-one-transaction) |
 | `--unpack-tx-minutes N` | setting `unpackTxMinutes`, else 60 | the deadline asked for a transaction, 1 to 1440; a tenant whose limit is lower (by default 1 hour) gets its limit |
-| `--unpack-max-parts N` | setting `unpackMaxParts`, else 1000 with dms older than 0.7.0-alpha.11 (or not known), else 25,000 (dms's own limit; with a transaction, an archive of more than 10,000 files is unpacked without one) | `part` only: files per archive at most; more is a final `archive.too_large` before anything is stored. Older dms times out in `finishUnpack` from about 1,500 parts; after the dms update, retry such archives (`dms:retry`, or `retry` in the kernel's failure list). The version of dms is read at start (asked again while not answered) and every 10 minutes; while it is not read, an archive over the default rests instead of failing. Set above 25,000 against dms 0.7.0-alpha.11 or later the start line warns: a `module.timeout` of the last finish is then final |
+| `--unpack-max-parts N` | setting `unpackMaxParts`, else 1000 with dms older than 0.7.0-alpha.11 (or not known), else 10,000 (dms's contract, section 9.4 of dms 0.7.0-alpha.14: at most 10,000 parts per archive, with and without a transaction; 25,000 files ran into `module.timeout` in `dms:checkArchives` on a filled tenant; with a transaction, an archive of more than 10,000 files, possible only with a limit set higher, is unpacked without one) | `part` only: files per archive at most; more is a final `archive.too_large` before anything is stored. Older dms times out in `finishUnpack` from about 1,500 parts; after the dms update, retry such archives (`dms:retry`, or `retry` in the kernel's failure list). The version of dms is read at start (asked again while not answered) and every 10 minutes; while it is not read, an archive over the default rests instead of failing. Set above 10,000 against dms 0.7.0-alpha.11 or later the start line warns that this is beyond dms's contract and works only on small tenants; past dms's hard limit (10,000 from dms 0.7.0-alpha.14 on, 25,000 for alpha.11 to alpha.13) a `module.timeout` of the last finish is final, and above 25,000 the start line warns of that too |
 
 With `--unpack-contract part` a package over one of these limits fails as a whole ("too large
 for this unpacker", a final failure in the kernel's failure list); nothing of it is stored. Raise
@@ -169,9 +169,9 @@ With a transaction the tenant's limits of transactions apply as well: the deadli
 hour by default) and the objects written per transaction (100,000 by default). An archive past
 the deadline fails without `final` (`unpack.timeout`); one with more objects fails at once with a
 final `archive.too_large`, and so does one with more than `unpackMaxParts` files (by default
-1000 with dms before 0.7.0-alpha.11, else 25,000), before anything is stored. An archive with
-more than 10,000 files (dms's limit for one transaction, contract 9.4) is unpacked without a
-transaction. Such an archive is in the kernel's failure list: raise the tenant's limit (columns of
+1000 with dms before 0.7.0-alpha.11, else 10,000), before anything is stored. An archive with
+more than 10,000 files (dms's limit for one transaction, contract 9.4; only with `unpackMaxParts`
+set higher) is unpacked without a transaction; the start line names that limit. Such an archive is in the kernel's failure list: raise the tenant's limit (columns of
 `tenant` in the kernel's database; the kernel offers no API for them yet) or unpack it with
 `--unpack-transaction off`, and retry it there. Download and reading do not count against the
 deadline: they run before the transaction is opened. Open transactions an unpacker leaves after
@@ -185,7 +185,9 @@ account's open transactions by time.
 of a large archive answers `{more: true, next}`; a drone that does not know it takes the first
 answer as done, releases the lock, and the archive comes back again and again without a failure
 the kernel counts. Update the unpacking drones to this version (which knows `more` and `next`,
-and works with older dms as before), then update dms.
+and works with older dms as before), then update dms. The same holds for dms 0.7.0-alpha.14,
+whose contract takes at most 10,000 parts per archive: the drone first (its default is 10,000
+already), then dms.
 
 ### Environment
 

@@ -344,6 +344,28 @@ pub(crate) fn log_warnings(job: &str, op: &str, answer: &Value) {
     }
 }
 
+/// A refused wait for a filter's events, other than `events.gone` and a
+/// refusal of the login: true when the drone has to stop. A 404 (other than
+/// `route.not_found`, a kernel without the route) says the filter is not
+/// visible to the drone's account, as for one without the profile that
+/// names it. Any other error is logged once per error id; the caller pauses
+/// and asks again.
+pub(crate) fn events_refused(who: &str, filter: &str, e: &Error) -> bool {
+    if matches!(e, Error::Refused { status: 404, error_id, .. } if error_id != "route.not_found") {
+        say(format!("{who}: events {filter}: 404 {}: the filter is not visible to this account; check the account's profile; stopping", e.error_id()));
+        return true;
+    }
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+    let id = match e.error_id() {
+        "" => "infrastructure".to_string(),
+        id => id.to_string(),
+    };
+    if SEEN.lock().unwrap_or_else(|p| p.into_inner()).insert(format!("{who} {filter} {id}")) {
+        say(format!("{who}: events {filter}: {} (logged once per error id; the wait pauses and asks again)", i3cm_tickets::redact(&e.to_string())));
+    }
+    false
+}
+
 /// A refused read of an input's content or text. Kernel 0.13.0-alpha.4
 /// answers 404 `object.not_found` naming the object for one the account
 /// cannot see at all, as for one that is gone: the outcome gone (see
@@ -1522,6 +1544,10 @@ fn wait_for_news(client: &Client, cfg: &JobConfig, cursor: &mut Option<String>, 
                 stop.store(true, Ordering::Relaxed);
                 return;
             }
+            Err(e) if events_refused("job", ev_filter, &e) => {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
             Err(_) => return fallback(end),
         }
         // A server that answers at once with nothing new is not polled
@@ -1565,6 +1591,7 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
                 eprintln!("job: events {ev_filter}: {e}; stopping", e = i3cm_tickets::redact(&e.to_string()));
                 stop.store(true, Ordering::Relaxed);
             }
+            Err(e) if events_refused("job", ev_filter, &e) => stop.store(true, Ordering::Relaxed),
             Err(_) => std::thread::sleep(Duration::from_secs(10)),
         }
     }
@@ -2903,6 +2930,34 @@ pub(crate) mod tests {
         assert!(!stop.load(Ordering::Relaxed));
         assert_eq!((gone_key(&format!("{GONE}{GONE_INPUT}o7: x"), "j"), gone_key(&format!("{GONE}content of o1"), "j")), ("o7", "j"));
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_refused_wait_for_events_is_logged_once_per_id_and_a_404_stops() {
+        let refused = |status: u16, id: &str| Error::Refused { status, error_id: id.into(), description: String::new(), params: json!({}), hint: String::new() };
+        // the filter not visible to the account: the drone stops
+        let (stop, lines) = said(|| events_refused("job", "@t:once1", &refused(404, "filter.not_found")));
+        assert!(stop && lines[0].contains("check the account's profile"), "{lines:?}");
+        // a kernel without the route: no stop, as before
+        let (stop, _) = said(|| events_refused("job", "@t:once1", &refused(404, "route.not_found")));
+        assert!(!stop);
+        // anything else: one line per error id, then quiet
+        let (_, lines) = said(|| {
+            for _ in 0..3 {
+                assert!(!events_refused("job", "@t:once2", &refused(400, "filter.bad")));
+                assert!(!events_refused("job", "@t:once2", &Error::Infra("connection reset".into())));
+            }
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        // the job mode's wait after an empty lock
+        let m = crate::job::test_mock();
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        m.answer("GET /v1/filters/tpl:openJobs/events", 404, r#"{"error_id":"filter.not_found"}"#, false);
+        let client = Client::new(&m.base(), "t");
+        let stop = AtomicBool::new(false);
+        let mut cursor = None;
+        let got = take(&client, &cfg("w"), 1, &mut cursor, &Tally::default(), &stop);
+        assert!(got.is_empty() && stop.load(Ordering::Relaxed), "{:?}", m.log());
     }
 
     #[test]

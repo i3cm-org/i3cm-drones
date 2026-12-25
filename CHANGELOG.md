@@ -223,6 +223,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Unpacker: 10,000 files per archive by default** (dms 0.7.0-alpha.14, contract 9.4: at most
+  10,000 parts per archive, with and without a transaction). Against dms 0.7.0-alpha.11 and
+  later the default of `unpackMaxParts` is 10,000 instead of 25,000 (25,000 files ran into
+  `module.timeout` in `dms:checkArchives` on a filled tenant, 3 times of 3); a larger archive is a
+  final `archive.too_large` before the first `addParts`. The setting stays adjustable: above
+  10,000 the start line warns that this is beyond dms's contract and works only on small
+  tenants, above 25,000 as before. A `module.timeout` on the last finish is final past dms's hard
+  limit: 10,000 from dms 0.7.0-alpha.14 on, 25,000 for alpha.11 to alpha.13. With the default an
+  archive never has more files than one transaction takes; with a limit set higher such an
+  archive still goes without a transaction, and the start line names that limit (10,000 files
+  per transaction). **Upgrade order: the drone first, then dms.**
+- **Waiting for events: refusals are logged, a filter not visible stops.** A 404 on the drone's
+  own filter while it waits for events (other than `route.not_found`), as an account without the
+  profile that names the filter gets, stops the drone with exit code 3 and the line "check the
+  account's profile" (unpackers, the renderer and the job mode). Any other refused wait is
+  logged once per error id, then paused and asked again as before (it was silent).
+- **Unpacker: no line for the lock of a gone archive.** Its release answering 404 (`lock.unknown`:
+  the lock went with the object) is not logged any more.
+
 - **A content the account cannot see is gone** (kernel 0.13.0-alpha.4, which answers `GET
   /v1/objects/{id}/content` and `/texts/{type}` with `404 object.not_found` naming the object for
   one the caller cannot see at all, as for an unknown one; an object it sees without the content

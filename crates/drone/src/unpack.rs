@@ -1392,6 +1392,10 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
+                Err(e) if crate::job::events_refused("unpack", ev, &e) => {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
                 Err(_) => std::thread::sleep(Duration::from_secs(10).min(deadline.saturating_duration_since(Instant::now()))),
             }
             continue;
@@ -1705,6 +1709,19 @@ mod tests {
         fn secs() -> u64 {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
         }
+    }
+
+    #[test]
+    fn a_404_on_the_drone_s_own_filter_while_waiting_stops_the_drone() {
+        let (m, c, cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        let ev = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
+        m.answer(&format!("GET /v1/filters/{}/events", ev.trim_start_matches('@')), 404, r#"{"error_id":"filter.not_found"}"#, false);
+        let stop = AtomicBool::new(false);
+        let (_, lines) = crate::job::tests::said(|| run(&c, &cfg, &work, Instant::now() + Duration::from_secs(5), &stop));
+        assert!(stop.load(Ordering::Relaxed), "stopped: exit code 3");
+        assert!(lines.iter().any(|l| l.contains("check the account's profile")), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

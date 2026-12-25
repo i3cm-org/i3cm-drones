@@ -94,7 +94,8 @@
 //!                   feature and dms is 0.7.0-alpha.9 or later; --unpack-tx-minutes 60
 //!                   (unpackTxMinutes); files per archive at most --unpack-max-parts N
 //!                   (unpackMaxParts; default 1000 with dms older than 0.7.0-alpha.11, else
-//!                   25000; above 10000 an archive goes without a transaction). Default --unpack-contract record (dms 0.5 and 0.6, unpacking records).
+//!                   10000, dms's contract; set higher it warns, works only on small tenants;
+//!                   above 10000 an archive goes without a transaction). Default --unpack-contract record (dms 0.5 and 0.6, unpacking records).
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
 //!                   that makes objects of their own for them); no effect in the core and unpack
@@ -1170,6 +1171,15 @@ fn unpack_tx_config(a: &Args, dms: &dms_version::Reading, version: &serde_json::
 const DMS_READS: u32 = 4;
 const DMS_READ_PAUSE: Duration = Duration::from_secs(5);
 
+/// The line for the start log on transactions: their deadline and the
+/// files one takes at most.
+fn tx_line(tx: Option<&unpack_tx::TxConfig>) -> String {
+    match tx {
+        Some(t) => format!("each archive in one transaction (deadline {} s, at most {} files per transaction; more go without one)", t.ttl, t.max_parts),
+        None => "no transactions".to_string(),
+    }
+}
+
 /// The line for the start log on the limit of files per archive.
 fn parts_line(a: &Args, dms: &dms_version::Reading) -> String {
     let not_read = matches!(dms, dms_version::Reading::Unanswered(_));
@@ -1177,10 +1187,14 @@ fn parts_line(a: &Args, dms: &dms_version::Reading) -> String {
         (Some(n), _) if n as usize > dms_version::NEW_DMS_MAX_PARTS && dms.version().is_some_and(|v| dms_version::at_least(v, dms_version::MANY_PARTS_DMS)) => {
             format!("at most {n} files per archive (set; WARNING: above dms's limit of {}; a timeout of the last finish is then final)", dms_version::NEW_DMS_MAX_PARTS)
         }
+        (Some(n), _) if n as usize > dms_version::CONTRACT_MAX_PARTS && dms.version().is_some_and(|v| dms_version::at_least(v, dms_version::MANY_PARTS_DMS)) => {
+            let fin = if dms.version().is_some_and(|v| dms_version::at_least(v, dms_version::SMALL_CONTRACT_DMS)) { "; a timeout of the last finish is then final" } else { "" };
+            format!("at most {n} files per archive (set; WARNING: beyond dms's contract of {} files per archive, works only on small tenants{fin})", dms_version::CONTRACT_MAX_PARTS)
+        }
         (Some(n), _) => format!("at most {n} files per archive (set)"),
         (None, Some(n)) if not_read => format!("at most {n} files per archive until the version of dms is read (an archive over it rests, no failure)"),
         (None, Some(n)) if n == dms_version::OLD_DMS_MAX_PARTS => format!("at most {n} files per archive (dms before {}; read again every 10 minutes)", dms_version::MANY_PARTS_DMS),
-        (None, Some(n)) => format!("at most {n} files per archive (dms's own limit; read again every 10 minutes)"),
+        (None, Some(n)) => format!("at most {n} files per archive (dms's contract; read again every 10 minutes)"),
         (None, None) => "no limit of files per archive (dms read again every 10 minutes)".into(),
     }
 }
@@ -1188,7 +1202,7 @@ fn parts_line(a: &Args, dms: &dms_version::Reading) -> String {
 /// The files per archive the unpacker takes at most: `--unpack-max-parts`
 /// (setting `unpackMaxParts`), else 1000 with dms older than
 /// 0.7.0-alpha.11 or not known (its `finishUnpack` runs into the kernel's
-/// `module.timeout` with more, D-27), else dms's own limit of 25,000.
+/// `module.timeout` with more, D-27), else dms's contract of 10,000.
 fn unpack_max_parts(a: &Args, dms: Option<&str>) -> Option<usize> {
     match a.unpack_max_parts {
         Some(n) => Some(n as usize),
@@ -1237,10 +1251,7 @@ fn unpack_part_mode(url: &str, a: &Args) -> ! {
     }
     cfg.set_skip(open_skip(&client, &work, &cfg.filter, "unpack-part", false));
     let stop = AtomicBool::new(false);
-    let tx_line = match &cfg.tx {
-        Some(t) => format!("each archive in one transaction (deadline {} s)", t.ttl),
-        None => "no transactions".to_string(),
-    };
+    let tx_line = tx_line(cfg.tx.as_ref());
     let parts_line = parts_line(a, &dms);
     eprintln!("i3cm-drone: unpack mode (contract part), filter {}, ops {} / {}, failures to the kernel (type {}), {} {}; {tx_line}; {dms_line}, {parts_line}; limits: {}", cfg.filter, cfg.parts_op, cfg.done_op, cfg.fail.fail_type, container::TOOL, container::TOOL_VERSION, cfg.limits.line());
     let (done, failed, infra) = unpack_part::run(&client, &cfg, &work, run_until(), &stop);
@@ -1714,7 +1725,8 @@ mod tests {
         // files per archive: by the version of dms, unless set
         assert_eq!(unpack_max_parts(&a, Some("0.7.0-alpha.10")), Some(1000));
         assert_eq!(unpack_max_parts(&a, None), Some(1000));
-        assert_eq!(unpack_max_parts(&a, Some("0.7.0-alpha.11")), Some(25_000));
+        assert_eq!(unpack_max_parts(&a, Some("0.7.0-alpha.11")), Some(10_000));
+        assert_eq!(unpack_max_parts(&a, Some("0.7.0-alpha.14")), Some(10_000));
         let mut me2 = me.clone();
         me2["config"]["settings"]["unpackMaxParts"] = json!(300);
         let mut b = defaults();
@@ -1730,12 +1742,21 @@ mod tests {
         assert_eq!(r.version(), Some("0.7.0-alpha.10"));
         assert!(parts_line(&a, &r).starts_with("at most 1000 files per archive (dms before"));
         assert!(parts_line(&a, &dms_version::Reading::Unanswered("502".into())).contains("rests, no failure"));
-        assert_eq!(parts_line(&a, &dms_version::Reading::Version("0.7.0".into())), "at most 25000 files per archive (dms's own limit; read again every 10 minutes)");
+        assert_eq!(parts_line(&a, &dms_version::Reading::Version("0.7.0".into())), "at most 10000 files per archive (dms's contract; read again every 10 minutes)");
         assert_eq!(parts_line(&b, &dms_version::Reading::Unanswered("502".into())), "at most 40 files per archive (set)");
         let mut big = defaults();
         big.unpack_max_parts = Some(30_000);
         assert!(parts_line(&big, &dms_version::Reading::Version("0.7.0-alpha.11".into())).contains("WARNING: above dms's limit of 25000; a timeout of the last finish is then final"));
         assert_eq!(parts_line(&big, &dms_version::Reading::Version("0.7.0-alpha.10".into())), "at most 30000 files per archive (set)");
+        // above dms's contract of 10,000: a warning of its own
+        big.unpack_max_parts = Some(20_000);
+        assert_eq!(parts_line(&big, &dms_version::Reading::Version("0.7.0-alpha.11".into())), "at most 20000 files per archive (set; WARNING: beyond dms's contract of 10000 files per archive, works only on small tenants)");
+        assert_eq!(parts_line(&big, &dms_version::Reading::Version("0.7.0-alpha.14".into())), "at most 20000 files per archive (set; WARNING: beyond dms's contract of 10000 files per archive, works only on small tenants; a timeout of the last finish is then final)");
+        let t = unpack_tx::TxConfig::new(std::path::Path::new("/nonexistent"));
+        assert_eq!(tx_line(Some(&t)), format!("each archive in one transaction (deadline {} s, at most 10000 files per transaction; more go without one)", t.ttl));
+        assert_eq!(tx_line(None), "no transactions");
+        big.unpack_max_parts = Some(10_000);
+        assert_eq!(parts_line(&big, &dms_version::Reading::Version("0.7.0-alpha.14".into())), "at most 10000 files per archive (set)");
         // without one: the record contract, its filter, the default limits
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));

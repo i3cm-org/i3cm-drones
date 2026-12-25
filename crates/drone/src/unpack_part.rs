@@ -1033,8 +1033,9 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
     let mut body = done_body(job, r, ids, files);
     let lock = job.grant.lock.clone();
     let op = job.op(&cfg.done_op);
+    let hard = crate::dms_version::hard_max_parts(cfg.dms.as_ref().map(|w| w.last()).as_ref().and_then(|r| r.version()));
     job.sent = true;
-    let res = finish_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id, files, job.tx.is_some());
+    let res = finish_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id, files, job.tx.is_some(), hard);
     // `next` refused inside a transaction: the refusal aborted it; a new
     // round, not counted, finishes from the start
     if job.tx.is_some() && next_refused(&res) {
@@ -1053,7 +1054,7 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
             if let Some(o) = body.as_object_mut() {
                 o.remove("md");
             }
-            let res = finish_more(client, &op, &body, &job.key(&["finish", "2"]), &lock, release, &id, files, job.tx.is_some());
+            let res = finish_more(client, &op, &body, &job.key(&["finish", "2"]), &lock, release, &id, files, job.tx.is_some(), hard);
             refusal(&id, &cfg.done_op, res)
         }
         r => r,
@@ -1375,7 +1376,7 @@ fn is_last_call(files: usize, counted: usize) -> bool {
 /// lock goes after the last answer that is no `done`. An older dms answers
 /// in one call, as before.
 #[allow(clippy::too_many_arguments)]
-fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, release: bool, id: &str, files: usize, in_tx: bool) -> Result<Reply, Error> {
+fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, release: bool, id: &str, files: usize, in_tx: bool, hard: usize) -> Result<Reply, Error> {
     let bound = files.div_ceil(FINISH_STEP) + 2;
     let mut b = body.clone();
     let mut res = op_more(client, op, &b, key, lock, false, id);
@@ -1405,11 +1406,12 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
             counted = 0;
             continue;
         }
-        // `module.timeout` on the last call of an archive past dms's limit
-        // (let through by an unpackMaxParts set higher): the detach checks
+        // `module.timeout` on the last call of an archive past dms's hard
+        // limit (`hard`: 10,000 from dms 0.7.0-alpha.14 on, 25,000 before;
+        // let through by an unpackMaxParts set higher): the detach checks
         // every part, every repeat fails the same way. Within the limit a
         // timeout stays passing.
-        if files > crate::dms_version::NEW_DMS_MAX_PARTS && is_last_call(files, counted) {
+        if files > hard && is_last_call(files, counted) {
             if let Err(Error::Refused { status, error_id, description, params, hint }) = &res {
                 if error_id == "module.timeout" {
                     return Err(Error::Refused { status: *status, error_id: LAST_TIMEOUT.into(), description: description.clone(), params: params.clone(), hint: hint.clone() });
@@ -1448,6 +1450,16 @@ pub fn clear_work(work: &Path) {
         if f.file_name().to_str().is_some_and(|n| n.starts_with("unpack-")) && f.path().is_dir() {
             let _ = std::fs::remove_dir_all(f.path());
         }
+    }
+}
+
+/// The log line for a release of the lock that failed; none for a 404 on
+/// the lock of a gone archive (`lock.unknown`: it went with the object).
+fn release_line(id: &str, r: Result<(), Error>, gone: bool) -> Option<String> {
+    match r {
+        Err(Error::Refused { status: 404, .. }) if gone => None,
+        Err(e) => Some(format!("unpack: {id}: lock not released: {}", redact(&e.to_string()))),
+        Ok(()) => None,
     }
 }
 
@@ -1493,7 +1505,12 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             Outcome::Done
         }
         Err(End::Settled(o, why, rest)) => {
-            release();
+            // the lock of a gone archive went with it: a 404 on its release
+            // (`lock.unknown`) is no news
+            let gone = matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE));
+            if let Some(line) = release_line(id, client.release_lock_held(&grant.lock), gone) {
+                eprintln!("{line}");
+            }
             if let Some(reason) = rest {
                 cfg.skip.add(id, reason);
             }
@@ -1643,6 +1660,10 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
                 Err(e) if e.error_id() == "events.gone" => cursor = None,
                 Err(e @ Error::Auth { .. }) => {
                     eprintln!("unpack: events {ev}: {e}; stopping", e = redact(&e.to_string()));
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(e) if crate::job::events_refused("unpack", ev, &e) => {
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -2119,6 +2140,37 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_of_a_gone_archive_is_released_without_a_line_for_its_404() {
+        let unknown = || Err(Error::Refused { status: 404, error_id: "lock.unknown".into(), description: String::new(), params: json!({}), hint: String::new() });
+        assert_eq!(release_line("arc", unknown(), true), None);
+        assert!(release_line("arc", unknown(), false).is_some_and(|l| l.contains("lock not released")));
+        assert!(release_line("arc", Err(Error::Infra("reset".into())), true).is_some());
+        assert_eq!(release_line("arc", Ok(()), false), None);
+        // a gone archive: the release is sent all the same
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(ADD, 404, r#"{"error_id":"object.not_found","params":{"id":"arc"}}"#, false);
+        m.answer("DELETE /v1/locks/lk", 404, r#"{"error_id":"lock.unknown"}"#, false);
+        assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(w) if w.starts_with(crate::job::GONE)));
+        assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_404_on_the_drone_s_own_filter_while_waiting_stops_the_drone() {
+        // an account without the profile that names the filter
+        let (m, c, cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        let ev = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
+        m.answer(&format!("GET /v1/filters/{}/events", ev.trim_start_matches('@')), 404, r#"{"error_id":"filter.not_found"}"#, false);
+        let stop = AtomicBool::new(false);
+        let (_, lines) = crate::job::tests::said(|| run(&c, &cfg, &work, Instant::now() + Duration::from_secs(5), &stop));
+        assert!(stop.load(Ordering::Relaxed), "stopped: exit code 3");
+        assert!(lines.iter().any(|l| l.contains("check the account's profile")), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn the_archive_read_answering_404_naming_it_counts_towards_the_gone_stop() {
         // the safeguard for an account that sees nothing; the rest the same
         let z = zip_of(&[("a.txt", b"a")]);
@@ -2221,12 +2273,16 @@ mod tests {
 
     #[test]
     fn the_default_limit_follows_the_version_of_dms() {
-        use crate::dms_version::{Reading, Watch, NEW_DMS_MAX_PARTS, OLD_DMS_MAX_PARTS};
+        use crate::dms_version::{Reading, Watch, CONTRACT_MAX_PARTS, NEW_DMS_MAX_PARTS, OLD_DMS_MAX_PARTS};
         let (_m, c, mut cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
-        // dms 0.7.0-alpha.11 and later: its own limit, 25,000 parts
-        cfg.dms = Some(Arc::new(Watch::new(Reading::Version("0.7.0-alpha.11".into()))));
-        assert!(parts_limit(&c, &cfg, NEW_DMS_MAX_PARTS).is_ok());
-        assert!(matches!(parts_limit(&c, &cfg, NEW_DMS_MAX_PARTS + 1), Err(End::Package(f)) if f.error_id == "archive.too_large"));
+        // dms 0.7.0-alpha.11 and later: its contract, 10,000 parts; more is
+        // final before the first addParts
+        for v in ["0.7.0-alpha.11", "0.7.0-alpha.14"] {
+            cfg.dms = Some(Arc::new(Watch::new(Reading::Version(v.into()))));
+            assert!(parts_limit(&c, &cfg, CONTRACT_MAX_PARTS).is_ok(), "{v}");
+            assert!(matches!(parts_limit(&c, &cfg, CONTRACT_MAX_PARTS + 1), Err(End::Package(f)) if f.error_id == "archive.too_large"), "{v}");
+            assert!(matches!(parts_limit(&c, &cfg, NEW_DMS_MAX_PARTS), Err(End::Package(_))), "{v}");
+        }
         // older: 1000
         cfg.dms = Some(Arc::new(Watch::new(Reading::Version("0.7.0-alpha.10".into()))));
         assert!(parts_limit(&c, &cfg, OLD_DMS_MAX_PARTS).is_ok());
@@ -2324,7 +2380,7 @@ mod tests {
         m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":6},"counted":25000}"#);
         m.answer(FIN, 400, timeout, false);
         let body = json!({"id": "arc", "contentHash": "sha256:00", "outcome": "ok"});
-        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", files, false);
+        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", files, false, crate::dms_version::NEW_DMS_MAX_PARTS);
         assert!(matches!(refusal("arc", "dms:finishUnpack", res), Err(End::Package(f)) if f.error_id == "archive.too_large"));
         assert_eq!(m.bodies(FIN).len(), 7, "not repeated");
         // a counting call of it: passing
@@ -2332,8 +2388,27 @@ mod tests {
         let mut c = Client::new(&m.base(), "t");
         c.backoff = Duration::ZERO;
         m.answer(FIN, 400, timeout, false);
-        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", files, false);
+        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", files, false, crate::dms_version::NEW_DMS_MAX_PARTS);
         assert!(!matches!(refusal("arc", "dms:finishUnpack", res), Err(End::Package(_))));
+    }
+
+    #[test]
+    fn from_dms_alpha_14_on_a_last_finish_past_10000_files_is_final() {
+        use crate::dms_version::{hard_max_parts, CONTRACT_MAX_PARTS};
+        let timeout = r#"{"error_id":"module.timeout"}"#;
+        let body = json!({"id": "arc", "contentHash": "sha256:00", "outcome": "ok"});
+        // 10,001 files (an unpackMaxParts set above the contract let them through)
+        let files = CONTRACT_MAX_PARTS + 1;
+        for (dms, fin) in [("0.7.0-alpha.14", true), ("0.7.0-alpha.13", false)] {
+            let m = crate::job::test_mock();
+            let mut c = Client::new(&m.base(), "t");
+            c.backoff = Duration::ZERO;
+            m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":1},"counted":5000}"#);
+            m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":2},"counted":10000}"#);
+            m.answer(FIN, 400, timeout, false);
+            let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", files, false, hard_max_parts(Some(dms)));
+            assert_eq!(matches!(refusal("arc", "dms:finishUnpack", res), Err(End::Package(f)) if f.error_id == "archive.too_large"), fin, "{dms}");
+        }
     }
 
     #[test]
