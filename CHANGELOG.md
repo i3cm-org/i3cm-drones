@@ -237,7 +237,8 @@ All notable changes to this project are documented here. The format follows
   per transaction). **Upgrade order: the drone first, then dms.**
 - **A filter not visible stops the drone; refused waits are logged.** The kernel's `404
   filter.unknown` (an account without the profile that names the filter) 3 times in a row on the
-  same filter, its lock and its events counted together and any success starting again, stops
+  same filter, its lock and its events counted together (a non-empty grant or an answered wait
+  for events starts the count again, an empty grant does not), stops
   the drone with exit code 3 and the line "check the account's profile" (unpackers, the renderer
   and the job mode). A 404 with another id or none (a proxy during a redeploy) and
   `route.not_found` stay infrastructure. Any other refused wait for events is logged once per

@@ -1365,14 +1365,9 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
         }
         let job = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
             // An empty lock is how a pause shows: the next round holds.
-            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => {
-                filters.ok(&cfg.filter);
-                continue;
-            }
-            Ok(g) if g.is_empty() => {
-                filters.ok(&cfg.filter);
-                None
-            }
+            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
+            // an empty grant leaves the count of `filter.unknown` as it is
+            Ok(g) if g.is_empty() => None,
             Ok(g) => {
                 filters.ok(&cfg.filter);
                 match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
@@ -1730,12 +1725,12 @@ mod tests {
 
     #[test]
     fn three_404_filter_unknown_in_a_row_on_the_events_stop_the_drone() {
-        // events on a filter of their own: the lock's successes on its filter
-        // do not start this count again (on one filter they would)
-        let (m, c, mut cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
-        cfg.events_filter = "@dms:otherEvents".into();
+        // one filter for the lock and the events: an empty grant between
+        // leaves the count as it is
+        let (m, c, cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        assert!(cfg.events_filter.is_empty() || cfg.events_filter == cfg.filter);
         m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
-        let ev = &cfg.events_filter;
+        let ev = &cfg.filter;
         let route = format!("GET /v1/filters/{}/events", ev.trim_start_matches('@'));
         m.answer(&route, 404, r#"{"error_id":"filter.unknown"}"#, false);
         let stop = AtomicBool::new(false);

@@ -1643,14 +1643,9 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             continue;
         }
         let job = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
-            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => {
-                filters.ok(&cfg.filter);
-                continue;
-            }
-            Ok(g) if g.is_empty() => {
-                filters.ok(&cfg.filter);
-                None
-            }
+            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
+            // an empty grant leaves the count of `filter.unknown` as it is
+            Ok(g) if g.is_empty() => None,
             Ok(g) => {
                 filters.ok(&cfg.filter);
                 match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
@@ -2177,6 +2172,26 @@ mod tests {
         m.answer("DELETE /v1/locks/lk", 404, r#"{"error_id":"lock.unknown"}"#, false);
         assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(w) if w.starts_with(crate::job::GONE)));
         assert!(released(&m));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn on_one_filter_empty_grants_keep_the_count_and_a_grant_starts_it_again() {
+        // events answer filter.unknown while the lock grants nothing: the
+        // count goes on over the empty grants; a grant in between resets it
+        let (m, c, cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        assert!(cfg.events_filter.is_empty() || cfg.events_filter == cfg.filter);
+        let route = format!("GET /v1/filters/{}/events", cfg.filter.trim_start_matches('@'));
+        m.answer(&route, 404, r#"{"error_id":"filter.unknown"}"#, false);
+        m.queue("POST /v1/locks", 200, r#"{"objects":[]}"#);
+        m.queue("POST /v1/locks", 200, r#"{"objects":[]}"#);
+        m.queue("POST /v1/locks", 200, r#"{"lock":"lk","mode":"write","objects":["arc"],"expires":"t"}"#);
+        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
+        let stop = AtomicBool::new(false);
+        let (_, lines) = crate::job::tests::said(|| run(&c, &cfg, &work, Instant::now() + Duration::from_secs(80), &stop));
+        assert!(stop.load(Ordering::Relaxed), "stopped: exit code 3");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with(&route)).count(), 5, "2, the grant, then 3: {:?}", m.log());
+        assert!(lines.iter().any(|l| l.contains("3 times in a row")), "{lines:?}");
         let _ = std::fs::remove_dir_all(&work);
     }
 

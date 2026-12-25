@@ -829,7 +829,10 @@ impl CoreSource {
             let granted = match self.client.lock_by_filter_held(&lane.filter, skip.limit(want, resting_here), self.ttl) {
                 Ok(g) => {
                     lane.st.lock().unwrap().errors = 0;
-                    self.filters.ok(&lane.filter);
+                    // an empty grant leaves the count of `filter.unknown` as it is
+                    if !g.is_empty() {
+                        self.filters.ok(&lane.filter);
+                    }
                     g
                 }
                 Err(e) if self.filters.refused("core", &lane.filter, "lock", &e) => {

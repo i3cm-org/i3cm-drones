@@ -98,7 +98,8 @@ to 10–3600 s) is refreshed at half its time while the work runs. With nothing 
 filter, the drone long-polls the first filter's events for at most 55 s and then asks all filters
 again; an expired cursor (`events.gone`) starts again at the end. The kernel's `404
 filter.unknown` (the filter not visible to the account) 3 times in a row on one filter, its lock
-and its events counted together, with no success between, stops the drone (exit code 3, "check
+and its events counted together, with no non-empty grant and no answered wait between (an empty
+grant leaves the count as it is), stops the drone (exit code 3, "check
 the account's profile"; the same in the unpackers and the job mode). A 404 with another id or
 none (a proxy during a redeploy) and `route.not_found` stay infrastructure; any other refused
 wait is logged once per error id and asked again after a pause. `--objects ID,…` works on the

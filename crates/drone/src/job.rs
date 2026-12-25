@@ -350,7 +350,8 @@ pub const FILTER_UNKNOWN_IN_A_ROW: u32 = 3;
 
 /// `404 filter.unknown` in a row per filter, shared by its lock and its
 /// events: the kernel's answer for a filter the account does not see (no
-/// profile names it). Any success on the filter starts the count again.
+/// profile names it). A non-empty grant or an answered wait for events
+/// starts the count again; an empty grant does not.
 #[derive(Debug, Default)]
 pub(crate) struct FilterRefusals(std::sync::Mutex<std::collections::HashMap<String, u32>>);
 
@@ -1595,7 +1596,10 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
     }
     let grants = match client.lock_by_filter_held(&cfg.filter, limit, cfg.ttl) {
         Ok(g) => {
-            tally.filters.ok(&cfg.filter);
+            // an empty grant leaves the count of `filter.unknown` as it is
+            if !g.is_empty() {
+                tally.filters.ok(&cfg.filter);
+            }
             g
         }
         // Any refusal of the filter itself holds for every job.
