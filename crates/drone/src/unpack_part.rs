@@ -1587,6 +1587,24 @@ mod tests {
     }
 
     #[test]
+    fn the_default_limit_follows_the_version_of_dms() {
+        use crate::dms_version::{Reading, Watch, NEW_DMS_MAX_PARTS, OLD_DMS_MAX_PARTS};
+        let (_m, c, mut cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        // dms 0.7.0-alpha.11 and later: its own limit, 25,000 parts
+        cfg.dms = Some(Arc::new(Watch::new(Reading::Version("0.7.0-alpha.11".into()))));
+        assert!(parts_limit(&c, &cfg, NEW_DMS_MAX_PARTS).is_ok());
+        assert!(matches!(parts_limit(&c, &cfg, NEW_DMS_MAX_PARTS + 1), Err(End::Package(f)) if f.error_id == "archive.too_large"));
+        // older: 1000
+        cfg.dms = Some(Arc::new(Watch::new(Reading::Version("0.7.0-alpha.10".into()))));
+        assert!(parts_limit(&c, &cfg, OLD_DMS_MAX_PARTS).is_ok());
+        assert!(matches!(parts_limit(&c, &cfg, OLD_DMS_MAX_PARTS + 1), Err(End::Package(_))));
+        // one set wins over both
+        cfg.max_parts = Some(30_000);
+        assert!(parts_limit(&c, &cfg, 30_000).is_ok());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
     fn the_default_limit_with_a_version_not_read_rests_the_archive_never_fails_it() {
         use crate::dms_version::{Reading, Watch, OLD_DMS_MAX_PARTS};
         let names: Vec<String> = (0..=OLD_DMS_MAX_PARTS).map(|i| format!("f{i}.txt")).collect();

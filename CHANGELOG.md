@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format follows
 - **Unpacker: files per archive at most** (`--unpack-max-parts N`, setting `unpackMaxParts`;
   contract `part`). Without one, 1000 when dms is older than 0.7.0-alpha.11 or listed without a
   version (its `finishUnpack` runs into the kernel's 10 s `module.timeout` from about 1,500
-  parts, D-27), else none; dms not listed counts as not read. The drone reads the version of dms at start (asked
+  parts, D-27), else 25,000, dms's own limit per archive (contract 9.4); dms not listed counts as not read. The drone reads the version of dms at start (asked
   again while not answered), every 10 minutes after, and logs the limit. A larger archive is a
   final `archive.too_large` before the first `addParts`; after the dms update it needs a
   `dms:retry`. While the version is not read, the default is read for again at once and, still
