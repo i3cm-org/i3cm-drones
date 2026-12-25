@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+**Upgrade order: first this drone, then dms.** Drones before 0.5.0 know neither "404 means
+done" (dms 0.7.0-alpha.10 and later) nor the stepwise `dms:finishUnpack` with `more`/`next`
+(dms 0.7.0-alpha.11 and later). Update the drones of a tenant to 0.5.0 before dms goes past
+0.7.0-alpha.9. Tested against kernel 0.13.0-alpha.4 with dms 0.7.0-alpha.13; the default limit of
+10 000 files per archive follows dms's contract from 0.7.0-alpha.14.
+
 ### Added
 
 - **Unpacker: each archive in one transaction** (`--unpack-transaction off|on|auto`, setting

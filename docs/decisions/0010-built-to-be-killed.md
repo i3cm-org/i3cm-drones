@@ -11,7 +11,7 @@ minutes. A drone that needs a graceful shutdown makes every stop slow and every 
 ## Decision
 
 1. The drone ends on SIGTERM and SIGINT, with exit code 128 plus the signal, without finishing
-   the work in hand. After 0.4.0 it first releases the locks it holds, within at most 5 s (a
+   the work in hand. From 0.5.0 on it first releases the locks it holds, within at most 5 s (a
    second signal ends it at once): the kernel counts an expired lock taken through a filter on a
    processing type as a failed attempt, and a stop is no failure. From the signal on nothing
    new begins and nothing is reported; a lock under a send that has begun is left to expire
