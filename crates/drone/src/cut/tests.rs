@@ -248,6 +248,37 @@ fn an_original_that_differs_from_its_hash_is_retried() {
 }
 
 #[test]
+fn an_original_whose_content_answers_404_naming_it_is_gone_and_nothing_is_reported() {
+    // kernel 0.13.0-alpha.4: an original the account cannot read answers
+    // its content so, as one that is gone
+    let m = setup("c6");
+    m.answer_bytes("GET /v1/objects/o1/content", 404, br#"{"error_id":"object.not_found","params":{"id":"o1"}}"#);
+    let c = cfg();
+    let out = run_one(&Client::new(&m.base(), "t"), &c, &cutter(Fake::new()), &work("gone"), &job("c6"));
+    assert!(matches!(&out, Outcome::Skipped(w) if w.starts_with(job::GONE)), "{out:?}");
+    assert!(bodies(&m, FAIL_CUT).is_empty() && bodies(&m, CUT_MAIL).is_empty(), "nothing reported");
+    assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")), "the lock goes back");
+    assert_eq!(c.skip.reason("c6"), Some(Reason::Gone));
+    // on the kernel's path, too
+    let m = setup("c6");
+    m.answer_bytes("GET /v1/objects/o1/content", 404, br#"{"error_id":"object.not_found","params":{"id":"o1"}}"#);
+    let c = kernel_cfg(&m);
+    let out = run_one(&Client::new(&m.base(), "t"), &c, &cutter(Fake::new()), &work("gone"), &job("c6"));
+    assert!(matches!(&out, Outcome::Skipped(w) if w.starts_with(job::GONE)), "{out:?}");
+    assert!(m.bodies("POST /v1/objects/c6/fail").is_empty() && bodies(&m, FAIL_CUT).is_empty(), "nothing reported");
+    // another object named, or none: a refusal as before (reported)
+    for other in [&br#"{"error_id":"object.not_found","params":{"id":"o2"}}"#[..], br#"{"error_id":"object.not_found"}"#] {
+        let m = setup("c6");
+        m.answer_bytes("GET /v1/objects/o1/content", 404, other);
+        let c = cfg();
+        let out = run_one(&Client::new(&m.base(), "t"), &c, &cutter(Fake::new()), &work("gone"), &job("c6"));
+        assert_eq!(out, Outcome::Failed("object.not_found".into()));
+        assert_eq!(bodies(&m, FAIL_CUT).len(), 1);
+        assert_ne!(c.skip.reason("c6"), Some(Reason::Gone));
+    }
+}
+
+#[test]
 fn unparsable_too_large_not_waiting_and_out_of_order() {
     // the reader cannot read it: failed
     let m = setup("c6");

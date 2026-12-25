@@ -223,6 +223,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A content the account cannot read is gone** (kernel 0.13.0-alpha.4, which answers `GET
+  /v1/objects/{id}/content` and `/texts/{type}` with `404 object.not_found` naming the object for
+  one the account cannot read, as for an unknown one). Every download of the drones takes such an
+  answer whose `params.id` names the work item's own object as gone: the renderer's document,
+  the unpackers' archive (before any transaction is begun), the cut's and the re-check's original,
+  and a job's input. The lock is freed, nothing is reported, the item rests 10 minutes and counts
+  towards the stop after 20 different items gone in a row; it is neither a failure nor an
+  infrastructure error. Before, the renderer counted it as a refusal, the job mode, the cut, the
+  re-check and the record unpacker reported a failure, and the part unpacker a failure without
+  `final` (`unpack.read_refused`). A 404 without the id, or naming another object, is handled as
+  before. An account that reads no content stops the drone so, as before through the refusals of
+  rights.
+
 - **A gone document or archive is done** (dms 0.7.0-alpha.10): `404 object.not_found` from
   `render`, `addParts` or `finishUnpack` whose `params.id` names the work item (the document,
   the archive or the record) settles it: the lock is freed, nothing is reported, it rests 10

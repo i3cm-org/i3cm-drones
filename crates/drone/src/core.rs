@@ -677,6 +677,19 @@ impl CoreSource {
         drop(f);
         if let Err(e) = got {
             let _ = std::fs::remove_file(&path);
+            // kernel 0.13.0-alpha.4: 404 naming the document for one the
+            // account cannot read, as for one that is gone: done, no success
+            if crate::job::gone_404(&e, &[document.as_str(), record]) {
+                self.free(record);
+                self.ladder.settled(record);
+                skip.add(record, Reason::Gone);
+                say(format!("core: {record}: the content of {document} is gone or not readable by this account (404 object.not_found); lock released, nothing run"));
+                if self.ladder.gone.seen(record) {
+                    say(format!("core: {}; stopping", crate::job::gone_stop_line()));
+                    self.stop.store(true, Ordering::Relaxed);
+                }
+                return Ok(None);
+            }
             return Err(e);
         }
         // The content must be the one the hash names: it is sent back as
@@ -2207,6 +2220,55 @@ mod tests {
             assert_eq!(m.log().iter().filter(|l| l.starts_with("GET ")).count(), reads, "the next time only the release");
             assert!(m.bodies(RENDER).is_empty());
         }
+    }
+
+    #[test]
+    fn a_content_read_answering_404_naming_the_document_is_gone() {
+        // kernel 0.13.0-alpha.4: a document the account cannot read answers
+        // its content so, as one that is gone: done, nothing run or sent
+        for id in ["d1", "r1"] {
+            let m = crate::job::test_mock();
+            nothing(&m);
+            pdf_job(&m, "r1", "d1");
+            m.answer_bytes("GET /v1/objects/d1/content", 404, format!(r#"{{"error_id":"object.not_found","params":{{"id":"{id}"}}}}"#).as_bytes());
+            grant(&m, "r1");
+            let src = source(&m, &[FIRST], "docling", 1);
+            let (r, said) = capture(|| src.take_more().unwrap());
+            assert_eq!((r.taken, r.tried), (0, 1), "{id}");
+            assert_eq!(freed(&m, "lck_r1"), 1, "{id}");
+            assert_eq!(src.ladder().skip(0).reason("r1"), Some(Reason::Gone), "{id}");
+            assert!(said.iter().any(|l| l.contains("gone or not readable by this account")), "{said:?}");
+            assert!(m.bodies(RENDER).is_empty() && !src.stop.load(Ordering::Relaxed), "{id}");
+        }
+        // another object named, or none: refused as before (counted, not listed)
+        for other in [&br#"{"error_id":"object.not_found","params":{"id":"img-1"}}"#[..], br#"{"error_id":"object.not_found"}"#] {
+            let m = crate::job::test_mock();
+            nothing(&m);
+            pdf_job(&m, "r1", "d1");
+            m.answer_bytes("GET /v1/objects/d1/content", 404, other);
+            grant(&m, "r1");
+            let src = source(&m, &[FIRST], "docling", 1);
+            src.take_more().unwrap();
+            assert_eq!(freed(&m, "lck_r1"), 1);
+            assert_ne!(src.ladder().skip(0).reason("r1"), Some(Reason::Gone));
+        }
+    }
+
+    #[test]
+    fn a_drone_whose_account_reads_no_content_stops_on_gone_and_reports_nothing() {
+        let m = crate::job::test_mock();
+        nothing(&m);
+        let src = source(&m, &[FIRST], "docling", 1);
+        for i in 0..crate::job::MAX_GONE_IN_A_ROW {
+            let (r, d) = (format!("r{i}"), format!("d{i}"));
+            pdf_job(&m, &r, &d);
+            m.answer_bytes(&format!("GET /v1/objects/{d}/content"), 404, json!({"error_id": "object.not_found", "params": {"id": d}}).to_string().as_bytes());
+            grant(&m, &r);
+            src.take_more().unwrap();
+            assert_eq!(src.stop.load(Ordering::Relaxed), i + 1 == crate::job::MAX_GONE_IN_A_ROW, "{i}");
+        }
+        assert!(m.bodies(RENDER).is_empty(), "nothing reported");
+        assert!(!m.log().iter().any(|l| l.contains("/fail")), "no failure");
     }
 
     #[test]

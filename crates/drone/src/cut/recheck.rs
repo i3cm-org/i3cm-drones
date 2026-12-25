@@ -394,6 +394,26 @@ mod tests {
     }
 
     #[test]
+    fn an_original_whose_content_answers_404_naming_it_is_gone_and_nothing_is_reported() {
+        // kernel 0.13.0-alpha.4: an original the account cannot read answers
+        // its content so, as one that is gone
+        let m = setup(stored());
+        m.answer_bytes("GET /v1/objects/m1/content", 404, br#"{"error_id":"object.not_found","params":{"id":"m1"}}"#);
+        let c = cfg();
+        let o = run_one(&client(&m), &c, &rechecker(), &work("gone"), &job());
+        assert!(matches!(&o, Outcome::Skipped(w) if w.starts_with(job::GONE)), "{o:?}");
+        assert!(bodies(&m, FAIL).is_empty() && bodies(&m, REPORT).is_empty(), "nothing reported");
+        assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+        assert_eq!(c.skip.reason(ID), Some(Reason::Gone));
+        // none named: a refusal as before (reported)
+        let m = setup(stored());
+        m.answer_bytes("GET /v1/objects/m1/content", 404, br#"{"error_id":"object.not_found"}"#);
+        let o = run_one(&client(&m), &cfg(), &rechecker(), &work("gone"), &job());
+        assert_eq!(o, Outcome::Failed("object.not_found".into()));
+        assert_eq!(bodies(&m, FAIL).len(), 1);
+    }
+
+    #[test]
     fn one_field_that_differs_makes_it_differ() {
         for (k, v) in [("subject", json!("Other")), ("attachments", json!(2)), ("from", json!("x@example.org")), ("contentHash", json!("mailv2:00"))] {
             let mut s = stored();

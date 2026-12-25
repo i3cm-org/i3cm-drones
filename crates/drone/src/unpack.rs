@@ -881,6 +881,12 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
                 let r = Report::skipped("archive", "archive.limit", "the archive itself is larger than the limit");
                 return Ok(done_body(&job.archive, &r, &BTreeMap::new()));
             }
+            // kernel 0.13.0-alpha.4: 404 naming the archive for one the
+            // account cannot read, as for one that is gone; nothing sent yet
+            if matches!(&res, Err(e) if crate::job::gone_404(e, &[record, job.archive.as_str()])) {
+                let _ = std::fs::remove_file(&input);
+                return Err(End::Gone(format!("{}content: object.not_found", crate::job::GONE), true));
+            }
             res.map_err(|e| infra_or_fail(e, "content"))?;
             // The content changed between the read and the download.
             let got = format!("sha256:{}", i3cm_unpack::hex(&sha2::Digest::finalize(w.hash)));
@@ -1940,6 +1946,39 @@ mod tests {
         }
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Stop(w) if w.contains("check the account's profile")));
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_download_answering_404_naming_the_archive_ends_the_record_as_gone() {
+        // kernel 0.13.0-alpha.4: an archive the account cannot read answers
+        // its content so, as one that is gone; nothing sent yet
+        let z = zip_of(&[("a.txt", b"a")]);
+        for id in ["arc", "rec"] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer_bytes("GET /v1/objects/arc/content", 404, format!(r#"{{"error_id":"object.not_found","params":{{"id":"{id}"}}}}"#).as_bytes());
+            m.answer("DELETE /v1/locks/lk", 200, "{}", false);
+            let o = run_one(&c, &cfg, &work, &job());
+            assert!(matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)), "{id}: {o:?}");
+            assert!(m.bodies("POST /v1/modules/dms/ops/addParts").is_empty() && m.bodies("POST /v1/modules/dms/ops/finishUnpack").is_empty(), "{id}: nothing sent");
+            assert!(released(&m, "lk"));
+            assert_eq!(cfg.skip.reason("rec"), Some(Reason::Gone));
+            // counted: after a reset and 19 others the 20th different one stops the drone
+            cfg.gone.reset();
+            for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+                assert!(!cfg.gone.seen(&format!("other-{i}")));
+            }
+            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Stop(w) if w.contains("check the account's profile")), "{id}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        // another object named, or none: a refusal as before, not gone
+        for other in [&br#"{"error_id":"object.not_found","params":{"id":"other"}}"#[..], br#"{"error_id":"object.not_found"}"#] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer_bytes("GET /v1/objects/arc/content", 404, other);
+            let o = run_one(&c, &cfg, &work, &job());
+            assert!(!matches!(&o, Outcome::Done | Outcome::Skipped(_)), "{o:?}");
+            assert_ne!(cfg.skip.reason("rec"), Some(Reason::Gone));
+            let _ = std::fs::remove_dir_all(&work);
+        }
     }
 
     #[test]

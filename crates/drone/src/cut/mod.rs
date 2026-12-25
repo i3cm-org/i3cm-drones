@@ -162,6 +162,10 @@ enum End {
     Rests(Reason, String),
     /// The drone has to stop (exit code 3).
     Stop(String),
+    /// The original is gone or not readable for this account (404
+    /// `object.not_found` naming it): nothing reported, the lock freed,
+    /// the mail rests; counted towards [`job::MAX_GONE_IN_A_ROW`].
+    Gone(String),
 }
 
 fn fail(status: Status, id: &str, d: impl Into<String>) -> End {
@@ -487,7 +491,9 @@ fn download(client: &Client, cfg: &JobConfig, object: &str, sha256: &str, sha_he
     if w.over {
         return Err(too_large(&format!("more than {max}"), max));
     }
-    r.map_err(|e| refusal(cfg, e, &format!("content of {object}")))?;
+    // kernel 0.13.0-alpha.4: 404 naming the original for one the account
+    // cannot read, as for one that is gone
+    r.map_err(|e| if job::gone_404(&e, &[object]) { End::Gone(format!("{}content of {object}: object.not_found", job::GONE)) } else { refusal(cfg, e, &format!("content of {object}")) })?;
     let got = child::hex(&w.h.finalize());
     let n = w.n;
     if got != sha_hex {
@@ -730,6 +736,12 @@ fn settle(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work: &Pat
         Err(End::Stop(m)) => {
             release();
             Outcome::Stop(m)
+        }
+        Err(End::Gone(m)) => {
+            release();
+            cfg.skip.add(&job.object, Reason::Gone);
+            job::say(format!("job: {} {m}: the original is gone or not readable by this account; nothing reported, it rests", job.object));
+            Outcome::Skipped(m)
         }
         Err(End::Rests(reason, m)) => {
             release();
