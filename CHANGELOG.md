@@ -160,6 +160,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A stop gives back the locks.** On SIGTERM or SIGINT the drone (every mode) removes the cut's
+  mark as before, then releases every lock it holds, in parallel, and ends with 128 + signal when
+  the releases are answered, at the latest after 5 s; a second signal ends it at once. Before, it
+  ended at once and left its locks to expire, and kernel 0.13 counts an expired lock taken through
+  a filter on a processing type as a failed attempt: on the kernel's path (`--fail-with kernel`,
+  the `part` unpacker, `mail-cut` on the order contract) each stop during work cost one attempt,
+  so `failCut restart` reached the failure list after fewer restarts than counted, with the
+  kernel's wait before the next round. A released lock is not counted; a lock whose release does
+  not get through in time (the core not reachable) still expires and is counted. The signals are
+  taken by a thread of their own (`sigwait`), not in a signal handler; children (extraction,
+  cut, flattening) are unaffected. `stopGrace` from 5 s on stays an upper bound.
+- Log: the pause of an `smtp` lane says "nothing reported to the kernel" (the module may have got
+  `not_sent`), and its mails rest on the skip list with their own reason, "mailbox paused for a
+  fault of its setup", instead of "step operation unavailable". A crash mark reported at start is
+  logged in words ("reported retry (cut.crashed)").
 - On the kernel's failure path a lost lock (`lock.expired`, `lock.unknown`, `lock.not_in_lock`)
   is no longer reported to the kernel, the object rests on the skip list, and
   `drone.input_changed` is never final. `failedIds` follows the entry while running for the
@@ -194,6 +209,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The docs said a stop during a cut counts no attempt; on kernel 0.13 it did (the lock expired).
+  See *Changed*: the lock is now released.
+- TNEF (`tnef.broken` and other failures of the reader): the description no longer repeats the
+  error id ("tnef.broken: tnef.broken; …" in the kernel's message).
+- `workers/archive-pdf/Cargo.lock` named `i3cm-mailpage` 0.1.0 while the path gives 0.4.0, so
+  `cargo build --locked` failed. The tests now build the workers with `--locked` and build
+  `archive-pdf` as well, so a lock file behind its path dependencies fails CI.
 - `i3cm-unpack`: a tar is recognised by a valid header checksum (v7, GNU, ustar), not by the
   `ustar` magic only, also inside gzip. An empty tar (zero blocks only, a multiple of 512 bytes
   from 1 KiB to 1 MiB) is `empty`, plain or gzipped, with the note "only zero blocks, read as an

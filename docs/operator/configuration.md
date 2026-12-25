@@ -181,7 +181,7 @@ first, pause the unpacker (`paused`) while `dms:upgradeStock` runs, then switch 
 | 3 | stopped on a refusal that holds for every object (token, module, filter), with `--fail-with kernel` on a kernel before 0.13.0 (kernel too old, checked at start) or a `--fail-type` that is no processing type, on rights refused for 20 distinct objects (`mail.not_a_mailbox` and `mail.no_sender` on send jobs included: give the drone's account `read` on the mailboxes), on `ticket.invalid` on 20 objects in a row, or because results could not be written |
 | 4 | no token is accepted any more: neither the current one, nor the previous one, nor a new one from the token file within `I3CM_TOKEN_WAIT`; write a new token file before restarting (see [tokens.md](tokens.md)) |
 | 5 | the filter offers only objects on the skip list (`<out>/work/skip-<filter>-<hash>.json`): 50 locks, all listed, three rounds in a row. Do not restart without a fix; see [../developer/drone-modes.md](../developer/drone-modes.md#skip-list) |
-| 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
+| 128 + signal | ended by SIGTERM (143) or SIGINT (130), after releasing the locks it held (at most 5 s; a second signal ends it at once) |
 
 ## i3cm-runner
 

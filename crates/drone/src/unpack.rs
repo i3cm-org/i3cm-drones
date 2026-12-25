@@ -66,6 +66,7 @@ use crate::job::{drop_uploads, fail, infra_or_fail, is_stop, Keeper, Outcome, St
 use crate::record::{attr, document_id, done_mark, first_ref, Pace, Quiet, Streak, HASH_MISMATCH, MISMATCHES};
 use crate::skip::{Reason, SkipList, TICKETS};
 use i3cm_core_client::{idempotency_key, Error, Granted, Reply};
+use crate::held::HeldExt;
 use i3cm_token::Client;
 use i3cm_tickets::redact;
 use i3cm_unpack::{Kind, Limits, Outcome as O, Report};
@@ -299,7 +300,7 @@ fn op_locked(client: &Client, op_name: &str, body: &Value, key: &str, lock: &str
     let (mut n, mut lost) = (0u64, 0u64);
     let mut k = key.to_string();
     loop {
-        match client.module_op(m, op, body, &k, Some((lock, release))) {
+        match client.module_op_held(m, op, body, &k, Some((lock, release))) {
             // A refusal of the core's: the same body under a new key.
             Err(e) if n < 5 && e.error_id() == "version.changed" => {
                 n += 1;
@@ -376,7 +377,7 @@ pub(crate) fn op_more(client: &Client, op_name: &str, body: &Value, key: &str, l
                 return Err(Error::Infra(format!("{op_name}: still partsMore after {} calls", calls + 1)));
             }
             if release && done_mark(&res).is_none() {
-                if let Err(e) = client.release_lock(lock) {
+                if let Err(e) = client.release_lock_held(lock) {
                     eprintln!("unpack: {record}: lock not released: {e}", e = redact(&e.to_string()));
                 }
             }
@@ -730,7 +731,7 @@ fn outcome_of(s: Step) -> Outcome {
 /// Reads the record and then its archive. Every way out releases the lock.
 fn resolve(client: &Client, cfg: &UnpackConfig, job: &Granted) -> Result<Archive, Outcome> {
     let release = || {
-        let _ = client.release_lock(&job.lock);
+        let _ = client.release_lock_held(&job.lock);
     };
     let rec = match client.get(&format!("/v1/objects/{}", job.object)) {
         Ok(r) => r.body,
@@ -807,7 +808,7 @@ fn settles(o: &Outcome) -> bool {
 /// Works on one locked record; true with a content that did not match.
 fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted) -> (Outcome, bool) {
     if !is_id(&grant.object) {
-        let _ = client.release_lock(&grant.lock);
+        let _ = client.release_lock_held(&grant.lock);
         return (Outcome::Infra(format!("not an object id: {:?}", grant.object.chars().take(80).collect::<String>())), false);
     }
     let record = grant.object.as_str();
@@ -909,7 +910,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     })();
     let _ = std::fs::remove_dir_all(&dir);
     let release = || {
-        if let Err(e) = client.release_lock(&grant.lock) {
+        if let Err(e) = client.release_lock_held(&grant.lock) {
             eprintln!("unpack: {record}: lock not released: {e}", e = redact(&e.to_string()));
         }
     };
@@ -1218,7 +1219,7 @@ fn redo_marked_until(client: &Client, cfg: &UnpackConfig, work: &Path, stop: &At
         if !REPLAY.due(&record, Duration::from_secs(60)) || cfg.skip.reason(&record).is_some() {
             continue;
         }
-        let grant = match client.lock_object(&record, cfg.ttl) {
+        let grant = match client.lock_object_held(&record, cfg.ttl) {
             Ok(g) => match g.into_iter().next() {
                 Some(g) => g,
                 None => {
@@ -1321,7 +1322,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
         if crate::dconfig::hold_while_paused(stop, deadline) {
             continue;
         }
-        let job = match client.lock_by_filter(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
+        let job = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
             // An empty lock is how a pause shows: the next round holds.
             Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
             Ok(g) if g.is_empty() => None,

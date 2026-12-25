@@ -27,6 +27,7 @@ use crate::queue::{Item, Record, Sink, Source};
 use crate::worker::{Rendition, RenditionOutcome};
 use crate::job::Up;
 use i3cm_core_client::{idempotency_key, Error};
+use crate::held::HeldExt;
 use i3cm_token::Client;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -518,7 +519,7 @@ impl CoreSource {
     fn refresh_all(&self) {
         let locks: Vec<(String, String)> = self.held.lock().unwrap().iter().map(|(o, l)| (o.clone(), l.clone())).collect();
         for (obj, lock) in locks {
-            match self.client.refresh_lock(&lock, self.ttl) {
+            match self.client.refresh_lock_held(&lock, self.ttl) {
                 Ok(()) => {}
                 Err(Error::Infra(m)) => eprintln!("core: refresh {lock} for {obj}: {m} (will retry)", m = i3cm_tickets::redact(&m)),
                 Err(e) => {
@@ -594,25 +595,25 @@ impl CoreSource {
                               "note": format!("content of {size} bytes exceeds the drone's limit of {}", self.max_bytes)});
             let key = idempotency_key(&["i3cm-drone", &document, &sha, &self.stage, &version, "skipped-size"]);
             self.held.lock().unwrap().remove(record);
-            match self.client.module_op("dms", "render", &body, &key, Some((lock, true))) {
+            match self.client.module_op_held("dms", "render", &body, &key, Some((lock, true))) {
                 // dms 0.6.0-alpha.5: a record taken by the mark of new
                 // content for another tool family; as dms.content_changed.
                 Ok(rep) if is_content_changed(&rep.body) => {
-                    let _ = self.client.release_lock(lock);
+                    let _ = self.client.release_lock_held(lock);
                     self.ladder.content_changed(record, &document, &skip);
                 }
                 Ok(rep) => {
                     self.ladder.success(record);
                     self.ladder.settled(record);
                     if rep.body.get("done").is_some() {
-                        let _ = self.client.release_lock(lock);
+                        let _ = self.client.release_lock_held(lock);
                     } else {
                         self.ladder.reported(lane, RenditionOutcome::Skipped, "");
                     }
                     eprintln!("core: {record}: {document} of {size} bytes, skipped");
                 }
                 Err(e) => {
-                    let _ = self.client.release_lock(lock);
+                    let _ = self.client.release_lock_held(lock);
                     if i3cm_core_client::stops_all(&e) {
                         return Err(e);
                     }
@@ -737,7 +738,7 @@ impl CoreSource {
             let mut round = Round::default();
             let mut later = Vec::new();
             for id in ids {
-                match self.client.lock_object(&id, self.ttl) {
+                match self.client.lock_object_held(&id, self.ttl) {
                     Ok(g) => {
                         for g in g {
                             if self.stop.load(Ordering::Relaxed) {
@@ -802,7 +803,7 @@ impl CoreSource {
                 let origin = self.ladder.origin.lock().unwrap();
                 resting.iter().filter(|r| origin.get(*r) == Some(&i)).count() as u32
             };
-            let granted = match self.client.lock_by_filter(&lane.filter, skip.limit(want, resting_here), self.ttl) {
+            let granted = match self.client.lock_by_filter_held(&lane.filter, skip.limit(want, resting_here), self.ttl) {
                 Ok(g) => {
                     lane.st.lock().unwrap().errors = 0;
                     g
@@ -930,7 +931,7 @@ impl CoreSource {
 
     fn release_all(&self, locks: &[String]) {
         for l in locks {
-            if let Err(e) = self.client.release_lock(l) {
+            if let Err(e) = self.client.release_lock_held(l) {
                 eprintln!("core: release {l}: {e} (expires by itself)", e = i3cm_tickets::redact(&e.to_string()));
             }
         }
@@ -938,7 +939,7 @@ impl CoreSource {
 
     fn free(&self, record: &str) {
         let Some(lock) = self.held.lock().unwrap().remove(record) else { return };
-        if let Err(e) = self.client.release_lock(&lock) {
+        if let Err(e) = self.client.release_lock_held(&lock) {
             eprintln!("core: release {lock} for {record}: {e} (expires by itself)", e = i3cm_tickets::redact(&e.to_string()));
         }
     }
@@ -1053,7 +1054,7 @@ impl Source for CoreSource {
     fn finish(&self) {
         let left: Vec<(String, String)> = self.held.lock().unwrap().drain().collect();
         for (record, lock) in left {
-            if let Err(e) = self.client.release_lock(&lock) {
+            if let Err(e) = self.client.release_lock_held(&lock) {
                 eprintln!("core: release {lock} for {record}: {e} (expires by itself)", e = i3cm_tickets::redact(&e.to_string()));
             }
         }
@@ -1241,7 +1242,7 @@ impl Sink for CoreSink {
         let free = |why: &str| {
             eprintln!("core: {record}: {}; lock released, nothing written", i3cm_tickets::redact(why));
             if let Some(l) = &lock {
-                let _ = self.client.release_lock(l);
+                let _ = self.client.release_lock_held(l);
             }
         };
         // Tickets of the images uploaded for this call: whatever the render
@@ -1336,7 +1337,7 @@ impl Sink for CoreSink {
         let parts = ["i3cm-drone", document.as_str(), sha.as_str(), stage, version.as_str(), &r.tool, &r.tool_version];
         let key = idempotency_key(&parts);
         let lk = lock.as_deref().map(|l| (l, true));
-        let mut res = self.client.module_op("dms", "render", &body, &key, lk);
+        let mut res = self.client.module_op_held("dms", "render", &body, &key, lk);
         // Frozen between the read and the render (known by its id, whatever
         // the status): once more without images; their tickets are forgotten.
         // A dms that takes images at frozen documents does not answer so.
@@ -1348,7 +1349,7 @@ impl Sink for CoreSink {
                 body["md"] = json!(images::drop_images(md, images::is_remote));
             }
             let key = idempotency_key(&[&parts[..], &["no-images"]].concat());
-            res = self.client.module_op("dms", "render", &body, &key, lk);
+            res = self.client.module_op_held("dms", "render", &body, &key, lk);
         }
         // Another body under the key, done or still running (an earlier
         // render cut off by a restart of the core): nothing is taken as done
@@ -1366,7 +1367,7 @@ impl Sink for CoreSink {
                     // The same body once more under a second key with this
                     // drone's lock; the tickets were not taken by the refusal.
                     let second = idempotency_key(&[&parts[..], &[lock.as_deref().unwrap_or("no-lock")]].concat());
-                    res = self.client.module_op("dms", "render", &body, &second, lk);
+                    res = self.client.module_op_held("dms", "render", &body, &second, lk);
                     if matches!(&res, Err(e) if e.error_id() == "idempotency.conflict") {
                         drop_uploads("render key taken", &mut uploaded);
                         skip.add(record, Reason::KeyTaken);
@@ -1473,7 +1474,7 @@ impl Sink for CoreSink {
                         body.as_object_mut().map(|o| o.remove(k));
                     }
                     let key = idempotency_key(&[&parts[..], &["no-text"]].concat());
-                    res = self.client.module_op("dms", "render", &body, &key, lk);
+                    res = self.client.module_op_held("dms", "render", &body, &key, lk);
                     // The request without text carries no images.
                     unassigned = true;
                 }
@@ -1495,7 +1496,7 @@ impl Sink for CoreSink {
                 let mark = rep.body["done"].as_str().map(String::from).unwrap_or_else(|| rep.body["done"].to_string());
                 drop_uploads(&format!("done {mark}"), &mut uploaded);
                 if let Some(l) = &lock {
-                    if let Err(e) = self.client.release_lock(l) {
+                    if let Err(e) = self.client.release_lock_held(l) {
                         eprintln!("core: {record}: release {l} after done: {e}", e = i3cm_tickets::redact(&e.to_string()));
                     }
                 }

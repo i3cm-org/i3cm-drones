@@ -58,7 +58,7 @@ docker network connect <network that reaches the core> drone-docling
 ```
 
 The drone logs one line per object to stderr (`core: <id>: rendered ok (try 1)`). With nothing to
-do it long-polls the first filter's events. It ends at once on SIGTERM.
+do it long-polls the first filter's events. On SIGTERM it releases the locks it holds and ends within 5 s.
 
 `deploy/compose.example.yml` shows the tool side for `docling` and `convert` in one
 internal network: the official images unchanged, the runner mounted read-only from `./bin` and set

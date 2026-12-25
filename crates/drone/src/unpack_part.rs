@@ -39,6 +39,7 @@ use crate::skip::{Reason, SkipList, TICKETS};
 use crate::unpack::{existing, is_id, op_more, Capped, CONTENT_CHANGED, RESTING};
 use i3cm_core_client::{idempotency_key, Error, Granted, Reply};
 use i3cm_tickets::redact;
+use crate::held::HeldExt;
 use i3cm_token::Client;
 use i3cm_unpack::{EntryStatus, Kind, Limits, Report};
 use serde_json::{json, Map, Value};
@@ -812,7 +813,7 @@ pub fn clear_work(work: &Path) {
 pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, stop: &AtomicBool) -> Outcome {
     let id = grant.object.as_str();
     let release = || {
-        if let Err(e) = client.release_lock(&grant.lock) {
+        if let Err(e) = client.release_lock_held(&grant.lock) {
             eprintln!("unpack: {id}: lock not released: {e}", e = redact(&e.to_string()));
         }
     };
@@ -949,7 +950,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
         if crate::dconfig::hold_while_paused(stop, deadline) {
             continue;
         }
-        let job = match client.lock_by_filter(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
+        let job = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
             Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
             Ok(g) if g.is_empty() => None,
             Ok(g) => match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {

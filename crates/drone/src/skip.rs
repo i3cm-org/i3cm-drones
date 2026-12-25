@@ -145,6 +145,10 @@ pub enum Reason {
     /// The step operation answered `later`: the module cannot go on now
     /// (no failed attempt); resting for the time it asked, in memory only.
     Later,
+    /// The SMTP drone paused the mail's lane (mailbox) for a fault of its
+    /// setup (`setup.login`, `setup.config`, `setup.secret`): resting as
+    /// long as the pause, in memory only.
+    LanePaused,
 }
 
 impl Reason {
@@ -152,7 +156,7 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
-            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable | Reason::FailureRefused => REST,
+            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable | Reason::FailureRefused | Reason::LanePaused => REST,
             Reason::NoMailbox => MAILBOX_REST,
             Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice => HELD_REST,
             Reason::Later => LATER_MAX,
@@ -161,12 +165,12 @@ impl Reason {
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused)
     }
 
     /// For the log line of a halt.
@@ -194,6 +198,7 @@ impl Reason {
             Reason::DoneTwice => "step done twice within two minutes (resting)",
             Reason::FailureRefused => "failure report refused by the kernel (resting)",
             Reason::Later => "the module asked to come back later (resting)",
+            Reason::LanePaused => "mailbox paused for a fault of its setup (resting)",
         }
     }
 }

@@ -28,6 +28,7 @@ use super::{download, fail, kernel, original_of, refusal, settle, too_large, End
 use crate::job::{self, JobConfig, Outcome};
 use crate::skip::Reason;
 use i3cm_core_client::{Error, Granted};
+use crate::held::HeldExt;
 use i3cm_token::Client;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -101,7 +102,7 @@ impl job::Executor for Rechecker {
 /// Works on one locked re-check.
 pub fn run_one(client: &Client, cfg: &JobConfig, rc: &Rechecker, work: &Path, job: &Granted) -> Outcome {
     if !crate::unpack::is_id(&job.object) {
-        let _ = client.release_lock(&job.lock);
+        let _ = client.release_lock_held(&job.lock);
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
     }
     let _keeper = job::Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
@@ -200,7 +201,7 @@ pub fn differences(stored: &Value, read: &Value) -> Vec<&'static str> {
 fn recheck(client: &Client, cfg: &JobConfig, rc: &Rechecker, dir: &Path, job: &Granted) -> Result<(), End> {
     let id = job.object.as_str();
     let (m, op) = job::split_op(&cfg.input_op);
-    let input = client.module_op(m, op, &json!({"id": id}), &job::job_key(job, "input"), Some((&job.lock, false))).map_err(|e| refusal(cfg, e, &cfg.input_op))?.body;
+    let input = client.module_op_held(m, op, &json!({"id": id}), &job::job_key(job, "input"), Some((&job.lock, false))).map_err(|e| refusal(cfg, e, &cfg.input_op))?.body;
     // On the kernel's path a failure is reported on the locked object: a
     // job for another one (the re-check the module made for a frozen mail)
     // is left to the filter that offers it.
@@ -238,7 +239,7 @@ fn recheck(client: &Client, cfg: &JobConfig, rc: &Rechecker, dir: &Path, job: &G
         body["key"] = json!(k);
     }
     let (m, op) = job::split_op(&cfg.done_op);
-    let send = || client.module_op(m, op, &body, &key, Some((&job.lock, true)));
+    let send = || client.module_op_held(m, op, &body, &key, Some((&job.lock, true)));
     let mut r = send();
     if matches!(&r, Err(e) if REPEAT_IDS.contains(&e.error_id())) {
         std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 2 }));

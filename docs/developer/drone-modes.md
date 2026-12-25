@@ -723,7 +723,7 @@ portion's key taken or a ticket refused comes from a fault, and a resend would m
 | any other refusal (also `idempotency.conflict`, `ticket.invalid`) | `failX` with `retry`: the module keeps the counter and gives up at its limit (`--retry-ids` is accepted with the same meaning) | retry |
 | `rights.denied` | nothing, the lock freed | infrastructure; counts towards the refusals of rights in a row |
 | the drone reaches the end of its runtime between portions | nothing; the lock is released | infrastructure; the step goes on in a later run |
-| SIGTERM or SIGINT | the process ends at once (ADR 0010) | the lock stays until it expires (`--lock-ttl`, 600 s by default); then the step goes on in a later run |
+| SIGTERM or SIGINT | the locks held are released (at most 5 s), then the process ends (ADR 0010); a second signal ends it at once | infrastructure: a released lock is not counted by the kernel, and the step goes on in a later run; a lock whose release did not get through stays until it expires (`--lock-ttl`, 600 s by default), and the kernel counts an expired lock taken through a filter on a processing type as a failed attempt |
 
 **The operations contract (`--fail-with kernel`).** With the kernel's failure path the executor
 follows the operations contract of the modules (transactions in portions); without it everything
@@ -842,8 +842,8 @@ after a success.
 | over the reader's limits | `failed`, `mail.too_many_parts` | failed |
 | original above `--max-mail-size` | `failed`, `cut.too_large` | failed |
 | the child died (signal, memory, time) | `retry`, `cut.crashed` (`timeout` in the description) | retry |
-| an internal stop (before reading, or between groups; a running cut is finished; SIGTERM ends the process at once and leaves the lock to expire) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
-| the drone is stopped by SIGTERM or SIGINT during a cut | nothing; the mark is removed on the signal, the lock runs out, the groups stored stay | no attempt counted |
+| an internal stop (before reading, or between groups; a running cut is finished) | nothing; the lock is freed, the groups stored stay, the next run goes on with the next group | infrastructure (no attempt counted) |
+| the drone is stopped by SIGTERM or SIGINT during a cut | nothing; the mark is removed on the signal, the lock is released (at most 5 s, then the process ends), the groups stored stay | no attempt counted when the release gets through; if it does not (the core not reachable within 5 s, a second signal), the lock expires and the kernel counts that as a failed attempt on the kernel's path |
 | the drone died during a cut (killed, crashed) | at the next start: the mark `<out>/work/cutting.json` names the mail; it is locked by id and reported `retry`, `cut.crashed`; when that report stops the drone (on the earlier contract against a module of the order contract) the mark stays and the drone ends with exit code 3 before it takes work | retry |
 | the original's sha256 differs | `retry`, `drone.input_changed` | retry |
 | network, uploads, staging limits | nothing | infrastructure |
@@ -1400,7 +1400,7 @@ infrastructure three times is given up for this run without being recorded.
 | 2 | bad arguments; token file, trusted keys, worker package or work directory not usable; a start-up request refused, or still failing at the deadline |
 | 3 | stopped on a refusal that holds for every object or job, with `--fail-with kernel` on a kernel before 0.13.0 or a `--fail-type` that is no processing type, on rights refused for 20 distinct objects, on `ticket.invalid` on 20 objects in a row, or because results could not be written |
 | 5 | the filter offers only listed objects: a full window of 50, three rounds in a row ([skip list](#skip-list)) |
-| 128 + signal | ended by SIGTERM (143) or SIGINT (130) |
+| 128 + signal | ended by SIGTERM (143) or SIGINT (130), after releasing the locks it held (at most 5 s; a second signal ends it at once) |
 
 An extract child exits with 2 on bad arguments or limits it could not set, and with 3 when its
 parent was gone before its limits held.

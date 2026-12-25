@@ -27,6 +27,7 @@
 use crate::wasm::WasmWorker;
 use crate::skip::{Reason, SkipList, TICKETS};
 use i3cm_core_client::{idempotency_key, Error, Granted, Uploaded};
+use crate::held::HeldExt;
 use i3cm_token::Client;
 use i3cm_tickets::Ticket;
 use i3cm_worker_host::{Input, RunError, Tools, Verdict};
@@ -133,6 +134,20 @@ pub enum Outcome {
     Stop(String),
     /// Left alone and put on the skip list; the lock released.
     Skipped(String),
+}
+
+impl std::fmt::Display for Outcome {
+    /// For log lines: what happened, in words.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Outcome::Done => write!(f, "done"),
+            Outcome::Failed(id) => write!(f, "reported failed ({id})"),
+            Outcome::Retry(id) => write!(f, "reported retry ({id})"),
+            Outcome::Infra(m) => write!(f, "nothing reported ({m})"),
+            Outcome::Stop(m) => write!(f, "nothing reported, the drone stops ({m})"),
+            Outcome::Skipped(m) => write!(f, "left alone ({m})"),
+        }
+    }
 }
 
 pub(crate) fn split_op(op: &str) -> (&str, &str) {
@@ -338,7 +353,7 @@ impl Keeper {
             while !s.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
                 if last.elapsed() >= every {
-                    if let Err(e) = client.refresh_lock(&lock, ttl) {
+                    if let Err(e) = client.refresh_lock_held(&lock, ttl) {
                         if LOCK_LOST.contains(&e.error_id()) {
                             eprintln!("job: lock lost on refresh: {}", e.error_id());
                             l.store(true, Ordering::Relaxed);
@@ -667,8 +682,11 @@ fn tnef_result(client: &Client, ex: &crate::container::Extractor, input: &Value,
         if id == "unpack.start" {
             return Err(Step::Infra(note));
         }
+        // The id goes in front of the description anyway: not twice.
+        let detail = note.strip_prefix(id.as_str()).map(|d| d.trim_start_matches("; ").to_string()).unwrap_or(note);
+        let detail = if detail.is_empty() { "the TNEF stream cannot be read".to_string() } else { detail };
         // A crash may be the machine's too (memory): retry, which mail counts.
-        return Err(Step::Fail(Fail { retry: id == "unpack.crashed", ..fail(&id, note) }));
+        return Err(Step::Fail(Fail { retry: id == "unpack.crashed", ..fail(&id, detail) }));
     }
     let which: Vec<usize> = (0..r.entries.len()).collect();
     let ups = upload_entries(client, "job", &r, &out, &which)?;
@@ -709,7 +727,7 @@ pub(crate) fn job_key(job: &Granted, op: &str) -> String {
 /// The job's input, from the module's input op.
 fn fetch_input(client: &Client, cfg: &JobConfig, job: &Granted) -> Result<Value, Step> {
     let (m, op) = split_op(&cfg.input_op);
-    client.module_op(m, op, &json!({"id": job.object}), &job_key(job, "input"), Some((&job.lock, false))).map(|r| r.body).map_err(|e| match closed_by(cfg, job, &e, true) {
+    client.module_op_held(m, op, &json!({"id": job.object}), &job_key(job, "input"), Some((&job.lock, false))).map(|r| r.body).map_err(|e| match closed_by(cfg, job, &e, true) {
         Some(id) => Step::Infra(format!("{CLOSED}{}: {id}", cfg.input_op)),
         None => infra_or_fail(e, &cfg.input_op),
     })
@@ -722,7 +740,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Pat
         return o;
     }
     if !crate::unpack::is_id(&job.object) {
-        let _ = client.release_lock(&job.lock);
+        let _ = client.release_lock_held(&job.lock);
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
     }
     // TNEF parts would hang on the object: a frozen one is left alone.
@@ -743,7 +761,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Pat
 /// A frozen object: no extraction, no upload, no op; the lock is freed and
 /// the object listed.
 fn leave_frozen(client: &Client, cfg: &JobConfig, job: &Granted) -> Outcome {
-    let _ = client.release_lock(&job.lock);
+    let _ = client.release_lock_held(&job.lock);
     cfg.skip.add(&job.object, Reason::Frozen);
     Outcome::Skipped("frozen".into())
 }
@@ -791,7 +809,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
     let key = |op: &str| job_key(job, op);
     let report = |op_name: &str, body: &Value| {
         let (m, op) = split_op(op_name);
-        client.module_op(m, op, body, &key(op_name), Some((&job.lock, true))).map(|r| log_warnings(&job.object, op_name, &r.body))
+        client.module_op_held(m, op, body, &key(op_name), Some((&job.lock, true))).map(|r| log_warnings(&job.object, op_name, &r.body))
     };
     let forget = || exec.forget(&job.object);
     if r.is_ok() {
@@ -828,7 +846,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                 Err(e) if i3cm_core_client::is_ticket_invalid(&e) => {
                     let t = TICKETS.invalid(&job.object);
                     if t.stop {
-                        let _ = client.release_lock(&job.lock);
+                        let _ = client.release_lock_held(&job.lock);
                         return Outcome::Stop(format!("ticket.invalid on {} jobs in a row", i3cm_core_client::MAX_DENIED_IN_A_ROW));
                     }
                     if t.twice {
@@ -847,7 +865,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
     match r {
         Ok(()) => Outcome::Done,
         Err(Step::Infra(m)) if m.starts_with(CLOSED) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             forget();
             // The filter may still offer it for a while: it rests, so the
             // drone does not take it again at once.
@@ -859,18 +877,18 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
         // stays queued; it rests, longer each time; on many jobs in a row
         // the drone stops (refusals of rights).
         Err(Step::Infra(m)) if m.contains(NO_MAILBOX) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             let rest = mailbox_rest(NO_MAILBOX_IN_A_ROW.bump(&job.object));
             cfg.skip.add_for(&job.object, Reason::NoMailbox, rest);
             say(format!("job: WARNING: {}: the drone's account cannot see the job's mailbox (read missing?) or the mail has none ({}): a setup error, not the mail's; give the account read on the mailbox. Nothing reported, the mail stays queued; it rests {} minutes", job.object, &m[DENIED.len()..], rest / 60));
             Outcome::Infra(m)
         }
         Err(Step::Infra(m)) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             Outcome::Infra(m)
         }
         Err(Step::Stop(m)) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             Outcome::Stop(m)
         }
         Err(Step::Fail(mut f)) => {
@@ -883,7 +901,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                 // no attempt is counted for it here. The object rests, so a
                 // lock lost every time does not repeat the whole work at once.
                 if LOCK_LOST.contains(&f.error_id.as_str()) {
-                    let _ = client.release_lock(&job.lock);
+                    let _ = client.release_lock_held(&job.lock);
                     cfg.skip.add(&job.object, Reason::LockHeld);
                     say(format!("job: {} lock lost ({}); nothing reported, it rests", job.object, f.error_id));
                     return Outcome::Infra(format!("lock lost: {}", f.error_id));
@@ -915,15 +933,15 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                 // of the module itself, not a passing one of the core.
                 Err(Error::Refused { status: 409, ref error_id, .. }) if !PASSING.contains(&error_id.as_str()) => {
                     forget();
-                    let _ = client.release_lock(&job.lock);
+                    let _ = client.release_lock_held(&job.lock);
                     Outcome::Done
                 }
                 Err(e) if is_stop(&e) => {
-                    let _ = client.release_lock(&job.lock);
+                    let _ = client.release_lock_held(&job.lock);
                     Outcome::Stop(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
                 }
                 Err(e) => {
-                    let _ = client.release_lock(&job.lock);
+                    let _ = client.release_lock_held(&job.lock);
                     let denied = if i3cm_core_client::is_denied(&e) || MAILBOX_DENIED.contains(&e.error_id()) { DENIED } else { "" };
                     Outcome::Infra(i3cm_tickets::redact(&format!("{denied}{}: {e:?}", cfg.fail_op)))
                 }
@@ -1125,7 +1143,7 @@ pub(crate) fn kernel_fail_body(cfg: &JobConfig, exec: &dyn Executor, f: &Fail, f
 /// outcome the object rests and nothing goes again.
 pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, f: &Fail, fin: bool) -> Outcome {
     let release = || {
-        let _ = client.release_lock(&job.lock);
+        let _ = client.release_lock_held(&job.lock);
     };
     let Some(route) = &cfg.fail_route else {
         release();
@@ -1325,7 +1343,7 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
     if crate::dconfig::hold_while_paused(stop, crate::run_until()) {
         return Vec::new();
     }
-    let grants = match client.lock_by_filter(&cfg.filter, limit, cfg.ttl) {
+    let grants = match client.lock_by_filter_held(&cfg.filter, limit, cfg.ttl) {
         Ok(g) => g,
         // Any refusal of the filter itself holds for every job.
         Err(e @ Error::Auth { .. }) => {
@@ -1419,7 +1437,7 @@ pub(crate) fn pass_listed(who: &str, client: &Client, skip: &SkipList, grants: V
             }
             None => {}
         }
-        let _ = client.release_lock(&g.lock);
+        let _ = client.release_lock_held(&g.lock);
     }
     if skip.after_round(who, count, listed) {
         stop.store(true, Ordering::Relaxed);
@@ -1462,7 +1480,7 @@ impl Leases {
         if self.held.lock().unwrap().get(lock).is_none_or(|(_, lost)| *lost) {
             return false;
         }
-        let r = client.refresh_lock(lock, self.ttl);
+        let r = client.refresh_lock_held(lock, self.ttl);
         let lost = matches!(r, Err(Error::Refused { .. } | Error::Auth { .. }));
         if let Some(e) = self.held.lock().unwrap().get_mut(lock) {
             let every = Duration::from_secs((self.ttl / 2).max(1) as u64);
@@ -1528,13 +1546,13 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                     if cfg.skip.reason(&job.object).is_some() {
                         resting.push(job.object.clone());
                     }
-                    let _ = client.release_lock(&job.lock);
+                    let _ = client.release_lock_held(&job.lock);
                     continue;
                 }
                 taken += 1;
                 let t = Instant::now();
                 if !crate::unpack::is_id(&job.object) {
-                    let _ = client.release_lock(&job.lock);
+                    let _ = client.release_lock_held(&job.lock);
                     tally.note(&job, Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>())), t, deadline, stop);
                     continue;
                 }
@@ -1566,12 +1584,12 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                             let o = if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
                                 // Not started: the lease goes back, the job comes again.
                                 leases.remove(&q.job.lock);
-                                let _ = client.release_lock(&q.job.lock);
+                                let _ = client.release_lock_held(&q.job.lock);
                                 None
                             } else if !leases.renew(client, &q.job.lock) {
                                 // Another drone may have it now: not sent, not reported.
                                 leases.remove(&q.job.lock);
-                                let _ = client.release_lock(&q.job.lock);
+                                let _ = client.release_lock_held(&q.job.lock);
                                 tally.infra.fetch_add(1, Ordering::Relaxed);
                                 eprintln!("job: {} lease lost while queued; not sent", q.job.object);
                                 None
@@ -1600,7 +1618,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                                 if leases.held.lock().unwrap().remove(&lock).is_some() {
                                     held.fetch_sub(1, Ordering::Relaxed);
                                 }
-                                let _ = client.release_lock(&lock);
+                                let _ = client.release_lock_held(&lock);
                                 tally.infra.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -1612,7 +1630,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                     // The lane is gone (it does not end before its queue closes): give back.
                     held.fetch_sub(1, Ordering::Relaxed);
                     leases.remove(&q.job.lock);
-                    let _ = client.release_lock(&q.job.lock);
+                    let _ = client.release_lock_held(&q.job.lock);
                 }
             }
             // Only resting jobs offered: they are not locked again during
@@ -2793,6 +2811,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn outcomes_read_as_words() {
+        assert_eq!(Outcome::Retry("cut.crashed".into()).to_string(), "reported retry (cut.crashed)");
+        assert_eq!(Outcome::Failed("tnef.broken".into()).to_string(), "reported failed (tnef.broken)");
+        assert_eq!(Outcome::Done.to_string(), "done");
+    }
+
+    #[test]
     fn warnings_are_cleaned_and_capped() {
         let many: Vec<String> = (0..25).map(|i| format!("w{i}")).collect();
         let ((), lines) = said(|| log_warnings("j1", "x:op", &json!({"warnings": many})));
@@ -3010,6 +3035,8 @@ pub(crate) mod tests {
         let at = Mark::of(&m);
         assert_eq!(run(), Outcome::Failed("tnef.broken".into()));
         assert_eq!(body(&m, KF)["final"], true);
+        let msg = body(&m, KF)["message"].as_str().unwrap_or_default().to_string();
+        assert!(msg.starts_with("tnef.broken: ") && !msg.starts_with("tnef.broken: tnef.broken"), "the id once: {msg}");
         assert_eq!((at.since(&m, ADD), at.since(&m, KF)), (0, 1));
         // a changed attachment: not final
         answers(&tnef, true);

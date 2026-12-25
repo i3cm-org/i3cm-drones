@@ -35,6 +35,7 @@ use crate::job::{infra_or_fail, is_stop, log_warnings, report_failure, report_to
 use crate::skip::Reason;
 use crate::smtp::{Entry, Mailbox, Sent, SmtpSender};
 use i3cm_core_client::{idempotency_key, Error, Granted};
+use crate::held::HeldExt;
 use i3cm_token::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -109,7 +110,7 @@ impl Pauses {
         let n = m.get(lane).map_or(0, |(_, n, _)| *n) + 1;
         let d = Duration::from_secs((PAUSE_FIRST << (n - 1).min(4)).min(PAUSE_MAX));
         m.insert(lane.to_string(), (Instant::now() + d, n, why.to_string()));
-        say(format!("lane: WARNING: mailbox {lane} paused: {why}; next try at {} (in {} minutes); nothing reported, its mails wait", crate::utc_in(d), d.as_secs() / 60));
+        say(format!("lane: WARNING: mailbox {lane} paused: {why}; next try at {} (in {} minutes); nothing reported to the kernel, its mails wait", crate::utc_in(d), d.as_secs() / 60));
         d
     }
 
@@ -149,7 +150,7 @@ fn cut(s: &str, max: usize) -> String {
 }
 
 fn release(client: &Client, job: &Granted) {
-    let _ = client.release_lock(&job.lock);
+    let _ = client.release_lock_held(&job.lock);
 }
 
 /// The module says the order is closed (or closed it itself): nothing to
@@ -167,7 +168,7 @@ fn closed(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job
 fn setup_fault(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, job: &Granted, lane: &str, id: &str, d: &str) -> Outcome {
     release(client, job);
     let rest = ops.pauses.pause(lane, &format!("{id}: {}", cut(d, 300)));
-    cfg.skip.add_for(&job.object, Reason::Unavailable, rest.as_secs());
+    cfg.skip.add_for(&job.object, Reason::LanePaused, rest.as_secs());
     Outcome::Skipped(id.into())
 }
 
@@ -190,7 +191,7 @@ fn warn_unnoted(job: &Granted, r: Result<(), String>) {
 /// `round` keeps the keys of a second ask apart.
 pub(crate) fn send_job(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job: &Granted, round: u32) -> Result<Value, Outcome> {
     let (m, op) = split_op(&cfg.input_op);
-    match client.module_op(m, op, &json!({"id": job.object}), &key(job, "job", round), Some((&job.lock, false))) {
+    match client.module_op_held(m, op, &json!({"id": job.object}), &key(job, "job", round), Some((&job.lock, false))) {
         Ok(r) if r.body["send"] == Value::Bool(false) => {
             log_warnings(&job.object, &cfg.input_op, &r.body);
             Err(closed(client, cfg, sender, job, &format!("{}: send false (reported sent before; the module closed the order)", cfg.input_op)))
@@ -448,7 +449,7 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
     }
     if let Some(left) = ops.pauses.left(&lane) {
         release(client, job);
-        cfg.skip.add_for(&job.object, Reason::Unavailable, left.as_secs().max(1));
+        cfg.skip.add_for(&job.object, Reason::LanePaused, left.as_secs().max(1));
         return Next::Over(Outcome::Skipped(format!("mailbox {lane} paused")));
     }
     let mailbox = match &j.mailbox {
@@ -536,7 +537,7 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
 fn not_sent(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSender, job: &Granted, lane: &str, attempt: i64, begun: &Entry, id: &str, d: &str) -> Outcome {
     let (m, op) = split_op(&cfg.done_op);
     let body = json!({"id": job.object, "attempt": attempt, "result": "not_sent", "errorId": id, "serverAnswer": cut(d, MAX_TEXT)});
-    match client.module_op(m, op, &body, &key(job, "record-not_sent", attempt), Some((&job.lock, false))) {
+    match client.module_op_held(m, op, &body, &key(job, "record-not_sent", attempt), Some((&job.lock, false))) {
         Ok(r) => {
             log_warnings(&job.object, &cfg.done_op, &r.body);
             sender.forget(&job.object);
@@ -577,7 +578,7 @@ fn not_sent(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &Sm
 /// The begin op; `Err` ends the round.
 fn begin(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSender, job: &Granted, attempt: i64) -> Result<(), Next> {
     let (m, op) = split_op(&ops.begin_op);
-    match client.module_op(m, op, &json!({"id": job.object, "attempt": attempt}), &key(job, "begin", attempt), Some((&job.lock, false))) {
+    match client.module_op_held(m, op, &json!({"id": job.object, "attempt": attempt}), &key(job, "begin", attempt), Some((&job.lock, false))) {
         Ok(r) => {
             log_warnings(&job.object, &ops.begin_op, &r.body);
             Ok(())
@@ -595,7 +596,7 @@ fn record(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job
     let (m, op) = split_op(&cfg.done_op);
     let attempt = body["attempt"].as_i64().unwrap_or(0);
     let result = body["result"].as_str().unwrap_or("");
-    match client.module_op(m, op, body, &key(job, &format!("record-{result}"), attempt), Some((&job.lock, release_lock))) {
+    match client.module_op_held(m, op, body, &key(job, &format!("record-{result}"), attempt), Some((&job.lock, release_lock))) {
         Ok(r) => {
             log_warnings(&job.object, &cfg.done_op, &r.body);
             if r.body["repeated"] == Value::Bool(true) {
@@ -1227,6 +1228,7 @@ mod tests {
             assert_eq!((r[0]["attempt"].as_i64(), r[0]["result"].as_str(), r[0]["errorId"].as_str()), (Some(1), Some("not_sent"), Some("setup.login")));
             assert!(e.m.bodies(KFAIL).is_empty() && refusing.mails.lock().unwrap().is_empty() && released(&e.m));
             assert!(e.sender.noted("o1").is_none());
+            assert_eq!(e.cfg.skip.reason("o1"), Some(Reason::LanePaused), "rests as long as the lane's pause");
         }
         // a module that does not know not_sent: begun again for the same number
         let refusing = catcher(Some("535"));

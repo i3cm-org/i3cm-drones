@@ -66,6 +66,7 @@
 use crate::job::{self, Executor, Fail, FailWith, JobConfig, Outcome, Step};
 use crate::skip::Reason;
 use i3cm_core_client::{Error, Granted};
+use crate::held::HeldExt;
 use i3cm_token::Client;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -184,10 +185,10 @@ fn report(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted, step: Step, 
             body["tx"] = json!(tx);
         }
         let (m, name) = job::split_op(&cfg.fail_op);
-        match client.module_op(m, name, &body, &job::job_key(job, &cfg.fail_op), Some((&job.lock, false))) {
+        match client.module_op_held(m, name, &body, &job::job_key(job, &cfg.fail_op), Some((&job.lock, false))) {
             Ok(r) => job::log_warnings(&job.object, &cfg.fail_op, &r.body),
             Err(e) if job::is_stop(&e) => {
-                let _ = client.release_lock(&job.lock);
+                let _ = client.release_lock_held(&job.lock);
                 return Outcome::Stop(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)));
             }
             Err(e) => job::say(format!("job: {}: {} failed ({}); the kernel is told all the same", job.object, cfg.fail_op, i3cm_tickets::redact(&e.to_string()))),
@@ -211,7 +212,7 @@ impl Executor for Op {
 }
 
 fn release(client: &Client, job: &Granted) {
-    let _ = client.release_lock(&job.lock);
+    let _ = client.release_lock_held(&job.lock);
 }
 
 /// Notes a done step; true when the one before on the object was done less
@@ -228,7 +229,7 @@ fn done_again(op: &Op, object: &str) -> bool {
 /// on it (nothing reported, nothing held).
 fn relock(client: &Client, cfg: &JobConfig, object: &str, portions: u64) -> Result<Granted, Outcome> {
     let after = format!("{object}: re-lock after {portions} portions");
-    match client.lock_object(object, cfg.ttl) {
+    match client.lock_object_held(object, cfg.ttl) {
         Ok(g) => match g.into_iter().find(|g| g.object == object) {
             Some(g) => Ok(g),
             None => {
@@ -354,7 +355,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
         };
         let mut tries = 0;
         let r = loop {
-            let r = client.module_op(m, name, &body, &key, Some((&job.lock, false)));
+            let r = client.module_op_held(m, name, &body, &key, Some((&job.lock, false)));
             let again = match &r {
                 Err(Error::Infra(_)) => true,
                 Err(e) => passing(e.error_id()),
@@ -420,7 +421,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                         None
                     };
                     drop(keeper);
-                    if let Err(e) = client.release_lock(&job.lock) {
+                    if let Err(e) = client.release_lock_held(&job.lock) {
                         // The lock may then still stand: the re-lock may meet it as lock.held.
                         eprintln!("job: {}: releasing the lock between portions failed: {}", job.object, i3cm_tickets::redact(&e.to_string()));
                     }

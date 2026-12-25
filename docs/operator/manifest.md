@@ -40,7 +40,7 @@ free settings, everything else (rates, runners) from flags (see
 | `data` | `required`: the drone needs its own data volume, mounted at `/data` |
 | `dataMb` | the size of that volume in MiB |
 | `secrets` | names of secrets the deployment must provide, each written as a file |
-| `stopGrace` | seconds to wait after SIGTERM; the drone ends at once, so this is an upper bound |
+| `stopGrace` | seconds to wait after SIGTERM; the drone releases its locks and ends within 5 s, so anything from 5 s on is an upper bound |
 | `profiles` | profiles for the drone account (see [../tenant-admin/README.md](../tenant-admin/README.md)) |
 | `droneConfig` | the suggested `base:DroneConfig` of the kind: `worker` and `filters` in their order of priority (the core mode works through them in that order); `settings`, where given, for the account's free settings (see [../tenant-admin/README.md](../tenant-admin/README.md#configuring-a-drone)) |
 | `egressDynamic` | a frame for egress whose names are data: a port and the most names; the names are granted per deployment |

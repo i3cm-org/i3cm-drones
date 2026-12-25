@@ -107,6 +107,7 @@ mod core;
 mod cut;
 mod dconfig;
 mod flatten;
+mod held;
 mod job;
 mod images;
 mod op;
@@ -1180,25 +1181,97 @@ fn make_worker(a: &Args) -> Arc<dyn Worker> {
 }
 
 extern "C" fn on_term(sig: libc::c_int) {
-    // A stop is no crash: the cut's mark goes, so the next start does not
-    // report the mail `retry` (`cut.crashed`); stored groups stay.
+    // Only reached if a thread runs with the stop signals unblocked (they
+    // are blocked in every thread and taken by the stop thread): the old
+    // way, the mark goes and the process ends at once.
     cut::unmark_on_term();
-    // SAFETY: async-signal-safe exit. The drone is built to be killed at any
-    // point (journal, leases that run out, unpack redo markers on disk), so a stop
-    // need not wait: as PID 1 in a container it would otherwise ignore SIGTERM.
+    // SAFETY: async-signal-safe exit.
     unsafe { libc::_exit(128 + sig) }
+}
+
+/// SIGTERM and SIGINT.
+fn stop_signals() -> libc::sigset_t {
+    // SAFETY: sigemptyset and sigaddset on a local set.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        set
+    }
+}
+
+/// Takes SIGTERM and SIGINT in a thread of their own: called before any
+/// other thread starts, so every later thread inherits the blocked mask
+/// (children started with `Command` get it reset). On the first signal the
+/// cut's mark goes (a stop is no crash, so the next start does not report
+/// the mail `retry`, `cut.crashed`; stored groups stay), the locks held are
+/// released (a lock that runs out counts as a failed attempt on the kernel),
+/// and the process ends with 128 + signal: after the releases, at the
+/// latest after [`held::STOP_GRACE`], or at once on a second signal. The
+/// drone is still built to be killed at any point (ADR 0010); the releases
+/// only spare the kernel's count. As PID 1 in a container a blocked signal
+/// is still delivered (only an unblocked one with the default action is
+/// dropped there).
+fn take_stop_signals() {
+    let set = stop_signals();
+    // SAFETY: blocking signals of the calling (still the only) thread, and a
+    // plain handler as a fallback.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
+    }
+    let spawned = thread::Builder::new().name("stop".into()).spawn(move || {
+        let mut sig: libc::c_int = 0;
+        // SAFETY: sigwait on a valid set and a local int. It fails only on
+        // an invalid set; then this thread takes the signals unblocked and
+        // the handler ends the process at once.
+        if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+            // SAFETY: unblocking signals of this thread only.
+            unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) };
+            loop {
+                thread::park();
+            }
+        }
+        cut::unmark_on_term();
+        let deadline = Instant::now() + held::STOP_GRACE;
+        let _ = thread::Builder::new().name("stop-release".into()).spawn(move || {
+            let r = held::global().stop(deadline);
+            if r != held::Released::default() {
+                eprintln!("i3cm-drone: stopped by signal {sig}; locks released {}, already gone {}, unanswered {}", r.released, r.refused, r.unanswered);
+            }
+            // SAFETY: ends the process without running destructors, as before.
+            unsafe { libc::_exit(128 + sig) }
+        });
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ts = libc::timespec { tv_sec: left.as_secs() as libc::time_t, tv_nsec: left.subsec_nanos() as _ };
+        // SAFETY: a valid set and timeout; a second signal or the deadline.
+        unsafe {
+            libc::sigtimedwait(&set, std::ptr::null_mut(), &ts);
+            libc::_exit(128 + sig)
+        }
+    });
+    if spawned.is_err() {
+        // No stop thread: the signals reach the handler, which ends at once.
+        // SAFETY: unblocking what was blocked above.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+    }
 }
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
     if raw.get(1).map(String::as_str) == Some(container::EXTRACT_ARG) {
+        // The child holds no lock: the default action, whatever mask it got.
+        // SAFETY: unblocking signals of the only thread.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &stop_signals(), std::ptr::null_mut());
+        }
         container::child_main(&raw[2..]);
     }
-    // SAFETY: installing a plain handler for SIGTERM/SIGINT.
-    unsafe {
-        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
-    }
+    take_stop_signals();
     let mut a = parse_args();
     if a.mode == "unpack" {
         if a.worker.is_empty() {

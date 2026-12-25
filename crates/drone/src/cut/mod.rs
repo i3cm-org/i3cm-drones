@@ -35,6 +35,7 @@ use crate::job::{self, JobConfig, Outcome, Up};
 use crate::skip::{Reason, TICKETS};
 use child::{Desc, FileRef, Kind, Report, TextFiles};
 use i3cm_core_client::{Error, Granted};
+use crate::held::HeldExt;
 use i3cm_token::Client;
 use reader::MailReader;
 use serde_json::{json, Map, Value};
@@ -378,14 +379,14 @@ impl job::Executor for Cutter {
 /// Works on one locked mail.
 pub fn run_one(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, job: &Granted) -> Outcome {
     if !crate::unpack::is_id(&job.object) {
-        let _ = client.release_lock(&job.lock);
+        let _ = client.release_lock_held(&job.lock);
         return Outcome::Infra(format!("not an object id: {:?}", job.object.chars().take(80).collect::<String>()));
     }
     let _keeper = job::Keeper::start(client.clone(), job.lock.clone(), cfg.ttl);
     let _ = std::fs::create_dir_all(work);
     let marker = marker_path(work);
     if let Err(e) = i3cm_core_client::write_private(&marker, json!({"id": job.object}).to_string().as_bytes()) {
-        let _ = client.release_lock(&job.lock);
+        let _ = client.release_lock_held(&job.lock);
         return Outcome::Infra(format!("mark of the cut: {e}"));
     }
     let dir = work.join(format!("cut-{}", job.object));
@@ -409,7 +410,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, j
 fn cut(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path, dir: &Path, job: &Granted) -> Result<(), End> {
     let id = job.object.as_str();
     let (m, op) = job::split_op(&cfg.input_op);
-    let input = client.module_op(m, op, &json!({"id": id}), &job::job_key(job, "input"), Some((&job.lock, false))).map_err(|e| refusal(cfg, e, &cfg.input_op))?.body;
+    let input = client.module_op_held(m, op, &json!({"id": id}), &job::job_key(job, "input"), Some((&job.lock, false))).map_err(|e| refusal(cfg, e, &cfg.input_op))?.body;
     let task = task_of(&input, id)?;
     let tool_version = cutter.tool_version();
     // Groups of another reading are not continued: the module starts again.
@@ -640,7 +641,7 @@ impl Ctx<'_> {
             }
         };
         let (m, op) = job::split_op(&self.cfg.done_op);
-        let send = || self.client.module_op(m, op, &pending.body, &key, Some((&self.job.lock, last)));
+        let send = || self.client.module_op_held(m, op, &pending.body, &key, Some((&self.job.lock, last)));
         let mut r = send();
         if matches!(&r, Err(e) if REPEAT_IDS.contains(&e.error_id())) {
             std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 2 }));
@@ -700,7 +701,7 @@ impl Ctx<'_> {
 /// Reports how a cut ended and frees what is left.
 fn settle(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work: &Path, job: &Granted, r: Result<(), End>) -> Outcome {
     let release = || {
-        let _ = client.release_lock(&job.lock);
+        let _ = client.release_lock_held(&job.lock);
     };
     match r {
         Ok(()) => Outcome::Done,
@@ -768,7 +769,7 @@ fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work:
     let description: String = i3cm_tickets::redact(&description).chars().take(2000).collect();
     let body = json!({"id": job.object, "status": status.as_str(), "errorId": id, "description": description, "error": format!("{id}: {description}")});
     let (m, op) = job::split_op(&cfg.fail_op);
-    match client.module_op(m, op, &body, &job::job_key(job, "fail"), Some((&job.lock, true))) {
+    match client.module_op_held(m, op, &body, &job::job_key(job, "fail"), Some((&job.lock, true))) {
         Ok(r) => {
             job::log_warnings(&job.object, &cfg.fail_op, &r.body);
             match status {
@@ -782,7 +783,7 @@ fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work:
         // The lock is gone (on the kernel's path): nothing reported, the
         // mail rests.
         Err(ref e) if kernel(cfg) && job::LOCK_LOST.contains(&e.error_id()) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             cfg.skip.add(&job.object, Reason::LockHeld);
             let m = format!("lock lost: {} on {}", e.error_id(), cfg.fail_op);
             job::say(format!("job: {} {m}; nothing reported, it rests", job.object));
@@ -791,7 +792,7 @@ fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work:
         // The earlier contract against a module that speaks the order
         // contract: every report would be refused so, for every mail.
         Err(ref e) if !kernel(cfg) && KERNEL_IDS.contains(&e.error_id()) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             Outcome::Stop(format!("{}: {}: the module speaks the order contract (failures to the kernel); use the kind mail-cut-order (--fail-with kernel --fail-type mail:CutRecord)", cfg.fail_op, e.error_id()))
         }
         // A restart the module no longer takes: the attempt goes to the
@@ -801,16 +802,16 @@ fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work:
             to_kernel(Status::Retry, &format!("{description} ({} refused the restart: {error_id})", cfg.fail_op))
         }
         Err(Error::Refused { status: 409, ref error_id, .. }) if !job::PASSING.contains(&error_id.as_str()) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             forget();
             Outcome::Done
         }
         Err(e) if job::is_stop(&e) || STOP_IDS.contains(&e.error_id()) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             Outcome::Stop(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
         }
         Err(e) => {
-            let _ = client.release_lock(&job.lock);
+            let _ = client.release_lock_held(&job.lock);
             let denied = if i3cm_core_client::is_denied(&e) { job::DENIED } else { "" };
             Outcome::Infra(i3cm_tickets::redact(&format!("{denied}{}: {e}", cfg.fail_op)))
         }
@@ -831,7 +832,7 @@ pub fn recover(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path) -
         let _ = std::fs::remove_file(&p);
         return None;
     };
-    match client.lock_object(&id, cfg.ttl) {
+    match client.lock_object_held(&id, cfg.ttl) {
         Ok(g) => match g.into_iter().find(|g| g.object == id) {
             Some(job) => {
                 let o = report_fail(client, cfg, cutter, work, &job, Status::Retry, "cut.crashed", "the drone ended while it cut this mail");
@@ -840,7 +841,7 @@ pub fn recover(client: &Client, cfg: &JobConfig, cutter: &Cutter, work: &Path) -
                     job::say(format!("cut: {id} was being cut when the drone ended; not reported, the mark stays: {m}"));
                     return Some(m);
                 }
-                job::say(format!("cut: {id} was being cut when the drone ended: {o:?}"));
+                job::say(format!("cut: {id} was being cut when the drone ended: {o}"));
             }
             None => job::say(format!("cut: {id} was being cut when the drone ended; not granted, left alone")),
         },
