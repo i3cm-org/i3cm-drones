@@ -36,7 +36,7 @@ frozen objects. When it reads the entry, it fills only what its flags left open:
 
 * `mode`, `inputOp`, `doneOp`, `failOp`, `stepOp`, `doneStatus`, `eventsFilter`, `attemptsAttr`,
   `maxAttempts`, `echoSha256`, `retryIds`, `failedIds`, `closedIds`, `workOnFrozen`, `failWith`,
-  `failType` and `configMinutes`: from `config.settings` (the account's free settings,
+  `failType`, `sendContract`, `beginOp` and `configMinutes`: from `config.settings` (the account's free settings,
   the text `base:settings`, which the kernel delivers there as an object), else from the top of
   `config`. A flag always wins. With `mode` `unpack` and no worker or filter in the entry, the
   drone takes `unpack` and `@dms:needsUnpack`.
@@ -354,8 +354,10 @@ POST /v1/objects/{id}/fail
   logs it and lets the object rest for 10 minutes; it never sends a second `fail` for it.
 * `message` is one line of at most 1000 characters, without content of the object: the error id
   and the drone's description (for a refusal of the input operation the module's `error.id` and
-  `error.message`). For `smtp` it is only the error id and the SMTP status code
-  (`send.rejected: SMTP 550`): the server's text may quote the mail and goes to the log. `log`
+  `error.message`). For the `send.*` failures of `smtp` it is only the error id and the SMTP
+  status code (`send.rejected: SMTP 550`, also from the SMTP client's own `transient error (451)`):
+  the server's text may quote the mail and goes to the log; a refusal of the module keeps its
+  description. `log`
   names the drone, the executor, a hint and, when the message does not carry it, the whole
   description (at most 15 KiB). Tickets are redacted in both.
 * `tool` and `toolVersion` (each at most 200 characters): the worker component's name and version
@@ -472,8 +474,114 @@ mail once, when the send is released, and stores it.
   At most `--smtp-connections` (4) connections are open and `--smtp-held` (500) jobs locked at
   once; one thread keeps all leases. A lease is renewed right before its send; a job whose lease
   was lost is not sent.
-* **Not built:** storing a copy of the sent mail in the mailbox's IMAP folder (for example
-  "Sent"). The executor only sends and reports.
+* The contract above (`--send-contract mail`, the default) stores no copy of the sent mail; the
+  order contract below does, when the job asks for it.
+
+#### The order contract (`--send-contract order`)
+
+From mail 0.16 sending is an order on the mail (`mail:SendOrder`), with a send log the module keeps
+and failed attempts the kernel counts. `--send-contract order` (setting `sendContract`) makes the
+`smtp` executor speak it; the default stays `mail`, the contract above, so a module of an earlier
+version keeps working. Both contracts are built in for one release; the configuration chooses.
+The order contract needs the kernel's failure path (`--fail-with kernel --fail-type
+mail:SendOrder`, see [Failures to the kernel](#failures-to-the-kernel)); without it the drone
+does not start (exit code 2). The manifest's kind `smtp-order` carries the whole setup:
+
+| Setting | Value |
+|---|---|
+| `filters` (lock) | `mail:readyToSend`, the send window (the kernel leaves out orders whose failure is open and orders that wait after a failed attempt) |
+| `eventsFilter` | `mail:needsSend` |
+| `inputOp` | `mail:sendJob` |
+| `beginOp` (`--begin-op`) | `mail:beginAttempt` (default: `beginAttempt` of the input op's module) |
+| `doneOp` | `mail:recordAttempt` |
+| `sendContract` | `order` |
+| `failWith`, `failType` | `kernel`, `mail:SendOrder` |
+| profile | `mail-smtp:dispatcher` |
+
+Per locked order, under the drone's lock (the lanes, rates, connections and leases are those
+above):
+
+1. `sendJob {id}` → `{attempt, eml, messageId, rcpt, mailbox: {id, smtpServer, smtpSecurity,
+   account, secretRef, sendFrom, rate}, sentCopy: {wanted, folder}, resendIfUnclear, sendRate,
+   started?}`. The lane is `mailbox.id`; the login is `account`, the envelope sender `sendFrom`
+   (else `account`), the password the secrets file's entry for `secretRef`. A job without
+   `attempt` or without a mailbox object comes from a module of the earlier contract: the drone
+   stops (exit code 3) instead of guessing.
+2. `beginAttempt {id, attempt}` before the SMTP dialogue (after the checks that need no server:
+   the mailbox's settings, the password, the envelope).
+3. The mail goes out unchanged to `rcpt`.
+4. `recordAttempt {id, attempt, result, …}`:
+
+| What happened | Report | Then |
+|---|---|---|
+| the server took the mail | `sent`, `serverAnswer`, `at` (when the server took it, from the journal), `sentCopy` (`ok`, `failed`, `skipped`) | done; the lock goes with the report |
+| 4xx, a connection broken after the greeting and before the message was sent (at AUTH, MAIL, RCPT or DATA) | `retry`, `errorId` `send.transient`, `serverAnswer` | the kernel's `fail` on `mail:SendOrder` without `final` (message `send.transient: SMTP 451`), then the lock goes; the kernel lets the order wait and attaches `mail:SendOrderFailure` after its last retry. A `fail` whose outcome is unknown is not sent again; the order rests |
+| 5xx | `failed`, `final: true`, `errorId` `send.rejected`, `serverAnswer` | the module ends the order (answer `state: "failed"`): no `fail` to the kernel. When the module only recorded it (another `state`), the kernel's `fail` with `final: true` |
+| the connection broke after the message was sent, without the server's answer | `unclear` (`errorId` `send.unclear`, `serverAnswer`) | as below for `started`; no `fail` to the kernel |
+| a mail the drone cannot send (no `eml`, `rcpt` or Message-ID, a recipient that is no address, a `Bcc` header; addresses beyond ASCII to a server that offers no SMTPUTF8, 8-bit content to a server that offers no 8BITMIME, found after `beginAttempt` and before `MAIL` and noted in the journal first) | `failed`, `final: true` with `send.bad_job`, `send.bad_recipient`, `send.bcc_header`, `send.no_smtputf8` or `send.no_8bitmime` in `errorId` and the reason in `message`; nothing begun. When the journal knows the mail as accepted, `sent` instead; with `started` in the job and no journal entry that settles it, `unclear` first | as for 5xx |
+| `started` in the job and no journal entry here that tells the outcome of that attempt | `unclear` (`errorId` `send.unclear`) | the module answers `resend: true` and a new `attempt` (the order's `resendIfUnclear`): begun and sent under that number; otherwise (`resend: false`) the order waits for a person and is done for the drone: the lock goes, nothing is sent, no `fail`. The module allows one resend per order; the drone's own guard counts per lock: at most two sends under one lock, and the order rests should the module ask for more |
+| a fault of the mailbox's setup: `setup.config` (no or a bad `smtpServer` or `smtpSecurity`, plain SMTP to a host not in `--smtp-plain-hosts`, a sender that is no address, no `account` or `secretRef`), `setup.secret` (no password for `secretRef`, or one not bound to the host where bound passwords are required), `setup.connect` (no usable connection: refused, DNS, a timeout on connect, a TLS or STARTTLS handshake or certificate that fails, a TLS setup of the drone that cannot be built (`--smtp-ca` unreadable), a server that offers no STARTTLS, a greeting or EHLO that breaks or is refused for good; a 4xx greeting stays `retry`), `setup.login` (the server refuses the login for good: any 5xx at AUTH, such as 530, 534, 535, 504, 538; or no login is possible: no AUTH offered, no common mechanism; or 530, 534, 535 at `MAIL` or `RCPT`) | nothing for `setup.config` and `setup.secret` (checked before `beginAttempt`); for `setup.connect` and `setup.login`, which come after it, `not_sent` with that `errorId` and `serverAnswer`: the module takes the begun attempt back, without counting it | no `fail` to the kernel; the lock goes and the mailbox's lane pauses: 10 minutes, doubled on each fault in a row up to 2 hours; a line `lane: WARNING: mailbox <id> paused: <reason>; next try at <time> (in <n> minutes)` per pause. Its mails wait without a try until then; only a mail sent ends the faults in a row. A password gone between the check and the send is `not_sent` with `setup.secret`. When `not_sent` is refused for rights, or its answer is lost, the lock goes and the order rests without a pause (the attempt stays `begun`); a module that refuses `not_sent` itself (an earlier version, `mail.bad_params`) gets nothing: the journal notes the attempt `begun` again, so this drone sends it under the same number later |
+
+The mail goes out with CRLF line endings: a bare LF or a bare CR of the stored original becomes
+CRLF (the original stays unchanged; a line starting with a dot is doubled after that), for the
+copy in the sent folder as well.
+
+What the journal tells needs no server and goes first: a mail it knows as accepted is reported
+`sent`, an attempt it noted as `retry` or `failed` is reported so, also while the mailbox's lane
+pauses and when the mailbox's setup is faulty. The SMTP dialogue is driven step by step, so the
+drone knows whether the message was on the wire when the connection broke.
+
+* **Exactly once.** The journal entry of the order (`<out>/journal/<id>.json`, keyed by the
+  Message-ID) notes `begun` with the attempt's number before `beginAttempt`, `taken` before the
+  SMTP dialogue, then `accepted` (with the server's time), `retry` or `failed` with the server's
+  answer, and the outcome of the copy. When `begun` or `taken` cannot be written (a full or broken
+  journal volume), nothing is sent: the lock goes, a WARNING is logged and the order rests for 10
+  minutes. When `accepted` cannot be written, a WARNING is logged and the mail is reported sent
+  from the running process. When the job names `started`: `begun` for that number (no server was
+  asked) sends under the same number (`beginAttempt` answers `repeated`); `retry` or `failed`
+  reports that again; `taken` or no entry is `unclear`. A mail the journal knows as accepted is
+  never sent again, whatever the job says: it is reported `sent` under the number the module hands
+  out. The entry goes once the order is reported or closed.
+* **A report again.** A report the module answers with `repeated: true` counts as the first.
+  `mail.stale_attempt` (409) from `beginAttempt` or `recordAttempt`: `sendJob` is asked again
+  (under a new key) and the round starts over, at most three rounds per lock; then the lock goes
+  and the order rests for 10 minutes. `mail.not_waiting` from `beginAttempt` or `recordAttempt`
+  (the mail carries no order: taken back, or reported already) closes it: the lock goes, nothing
+  is reported, the journal entry goes, the order rests; for a `sent` report it logs a WARNING (the
+  mail went out, the module keeps no order for it). Any other refusal of `recordAttempt`, or a
+  network error, releases the lock and keeps the journal entry, so the next holder of this drone
+  reports what happened instead of sending again.
+* **Refusals of `sendJob`.** `mail.campaign_paused`, `mail.campaign_cancelled` and
+  `mail.mailbox_retired`: the lock goes, nothing is reported to the module or the kernel, the
+  order rests for 10 minutes (the module takes it out of the send window meanwhile). An answer
+  `{send: false}` (the module found the mail reported sent and closed the order itself): the lock
+  goes, nothing is sent or reported. `mail.not_waiting` (the order is gone, or waits for a
+  person): when the journal knows the mail as accepted, it is first reported `sent` under the
+  journal's number (the module takes that while the order waits for a person); the entry goes
+  when the module took it or answers `mail.not_waiting` again, and stays on any other refusal.
+  Without such an entry the order is closed as above. A refusal with `params.final: true` and
+  `params.attempt`: `recordAttempt` `failed` with `final: true` under that number, nothing begun,
+  no `fail` to the kernel. Any other refusal of the mail: the lock goes, nothing is reported, the
+  order rests for 10 minutes. Refusals of rights, of the mailbox's use and those that hold for
+  every job take the job mode's way.
+* **The copy in the sent folder** (`sentCopy.wanted`; `sentCopy.folder` is null for now). After
+  the send and before the report, the mail is appended unchanged, flagged `\Seen`, to
+  `sentCopy.folder`, or without one to the folder the IMAP server marks `\Sent` (RFC 6154), else
+  one with a usual name (`Sent`, `Sent Items`, `Sent Messages`, `Sent Mail`, `Gesendet`,
+  `Gesendete Elemente`, `Gesendete Objekte`), a top-level one first; never a folder marked
+  `\Noselect`, and no folder is created. The IMAP access comes from the `mail:Mailbox` (`server`,
+  `host` or `host:port`, 993 by default; `account`; `credentialRef`, looked up in the same secrets
+  file as for SMTP). The port decides: 143 uses STARTTLS, every other port implicit TLS. mail has
+  no `imapSecurity` yet; should it add one, `tls` and `starttls` choose on any port and `none`
+  (plain text) is allowed only for hosts in `--smtp-plain-hosts`. The certificate is checked
+  against the system's roots and `--smtp-ca`. The journal notes `trying` before the `APPEND`. The
+  report says `ok`; `failed` with the reason in `message` when the copy failed, or when the drone
+  stopped while it appended (it is not tried again; the mail is sent all the same); `skipped` when
+  no copy was wanted, or the mailbox is reached otherwise than over IMAP with a password (`access`
+  `imap-oauth`, `graph`, `davmail`, `client`). The journal keeps the outcome, so a report repeated
+  after a lost answer appends nothing twice. Egress to the IMAP server's port (993) must be granted
+  besides the SMTP port.
+* `--send-contract order` with another worker than `smtp` is ignored with a WARNING.
 
 ### Executor: `tnef`
 

@@ -30,6 +30,10 @@ tiff = "0.11"
 png = "0.18"
 mail-read = { git = "https://github.com/i3cm-org/i3cm-mail.git", rev = "49d2dfacb2614bd5bfd348b82d2d7a9b39a8a8a8" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+# The copy of a sent mail in the IMAP sent folder (APPEND), as the IMAP importer connects.
+imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
+imap-proto = "0.16"
+rustls-connector = { version = "0.19", default-features = false, features = ["native-certs"] }
 
 [dev-dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }

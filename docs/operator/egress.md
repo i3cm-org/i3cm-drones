@@ -86,4 +86,5 @@ Each connection writes one JSON line to stdout when it ends; never any content:
   image runs as user 10001.
 * The SMTP drone's servers are data (`mail:Mailbox.smtpServer`): the manifest asks only for a
   frame of dynamic egress on port 465 (see [manifest.md](manifest.md)); the names are granted per
-  deployment.
+  deployment. The kind `smtp-order` asks for 993 as well, for the copy in the IMAP sent folder
+  (`mail:Mailbox.server`). A mailbox on STARTTLS (587, 143) is not reachable through `i3cm-egress`.

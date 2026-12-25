@@ -130,6 +130,45 @@
         }
       ]
     },
+    "smtp-order": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "S",
+      "data": "required",
+      "dataMb": 256,
+      "secrets": [
+        "smtp-credentials"
+      ],
+      "stopGrace": 120,
+      "profiles": [
+        "mail-smtp:dispatcher"
+      ],
+      "egressDynamic": [
+        {
+          "port": 465,
+          "max": 20
+        },
+        {
+          "port": 993,
+          "max": 20
+        }
+      ],
+      "droneConfig": {
+        "worker": "smtp",
+        "filters": [
+          "mail:readyToSend"
+        ],
+        "settings": {
+          "mode": "job",
+          "eventsFilter": "mail:needsSend",
+          "inputOp": "mail:sendJob",
+          "doneOp": "mail:recordAttempt",
+          "sendContract": "order",
+          "beginOp": "mail:beginAttempt",
+          "failWith": "kernel",
+          "failType": "mail:SendOrder"
+        }
+      }
+    },
     "archive-pdf": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
       "size": "M",

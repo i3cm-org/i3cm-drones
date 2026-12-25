@@ -120,9 +120,18 @@ The re-checking drone reads only and keeps nothing but the original while it rea
 | `--smtp-connections N` | 4 | SMTP connections at once; `N ≥ 1` |
 | `--smtp-held N` | 500 | send jobs locked at once; `N ≥ 1` |
 | `--smtp-plain-hosts H,H` | — | hosts allowed with `smtpSecurity: none` (plain SMTP) |
-| `--smtp-ca FILE` | — | a further root certificate (PEM) to trust |
+| `--smtp-ca FILE` | — | a further root certificate (PEM) to trust (SMTP, and IMAP for the copy in the sent folder) |
+| `--send-contract mail\|order` | `mail` (or `sendContract`) | the module's send contract: `mail` the input op and a done op with a status (mail before 0.16), `order` the order contract (mail 0.16 and later: `sendJob`, `beginAttempt`, `recordAttempt`, the kernel's `fail` after a retry); `order` needs `--fail-with kernel --fail-type mail:SendOrder`, else the drone ends with exit code 2 |
+| `--begin-op ns:op` | `beginAttempt` of the input op's module (or `beginOp`) | the order contract's operation before the SMTP dialogue |
 
-A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`.
+A mailbox's own rate is applied between 1 per minute and `--smtp-rate-max`. With the order
+contract, `--done-op` is `mail:recordAttempt`, and a sent mail the job asks for goes into the
+mailbox's IMAP sent folder as well (its `server`, `account` and `credentialRef`, the password from
+the same secrets file; port 143 STARTTLS, every other port implicit TLS). A fault of a mailbox's
+setup (`setup.config`, `setup.secret`, `setup.connect`, `setup.login`) pauses that mailbox's lane for 10 minutes,
+doubled up to 2 hours, with a WARNING line naming the reason and the next try; nothing is
+reported for its mails (no connection or a refused login only takes the begun attempt back, as `not_sent`). See
+[../developer/drone-modes.md](../developer/drone-modes.md#the-order-contract---send-contract-order).
 
 ### Unpack mode
 

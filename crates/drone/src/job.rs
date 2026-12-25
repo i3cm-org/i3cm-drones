@@ -448,7 +448,11 @@ impl Executor for Smtp<'_> {
         ("smtp".into(), DRONE_VERSION.into())
     }
     /// The server's text may quote the mail: only the id and the SMTP code.
+    /// A refusal of the module (not `send.*`) keeps its description.
     fn kernel_message(&self, f: &Fail) -> Option<String> {
+        if !f.error_id.starts_with("send.") {
+            return None;
+        }
         Some(match smtp_code(&f.description) {
             Some(c) => format!("{}: SMTP {c}", f.error_id),
             None => format!("{}: no SMTP status code", f.error_id),
@@ -462,8 +466,9 @@ fn smtp_code(text: &str) -> Option<String> {
     (0..b.len().saturating_sub(2)).find_map(|i| {
         let w = &b[i..i + 3];
         let edge = |j: usize| j >= b.len() || !b[j].is_ascii_digit();
-        // only where a reply line starts: at the start or after ": " or " said "
-        let starts = i == 0 || text[..i].ends_with(": ") || text[..i].ends_with(" said ");
+        // only where a reply line starts: at the start or after ": " or " said ",
+        // or in the SMTP client's "transient error (451)"
+        let starts = i == 0 || text[..i].ends_with(": ") || text[..i].ends_with(" said ") || text[..i].ends_with(" error (");
         (starts && w.iter().all(u8::is_ascii_digit) && (b'2'..=b'5').contains(&w[0]) && edge(i + 3)).then(|| String::from_utf8_lossy(w).into_owned())
     })
 }
@@ -566,9 +571,18 @@ fn smtp_result(client: &Client, sender: &crate::smtp::SmtpSender, job: &str, inp
             body.insert("at".into(), json!(crate::smtp::now_rfc3339()));
             Ok(Value::Object(body))
         }
-        Sent::Transient(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true, refusal_final: None })),
+        // a broken connection without an answer stays a retry here, as before
+        // no connection: a refusal at the greeting as before, else a retry
+        Sent::Connect(d) if smtp_code(&d).is_some_and(|c| c.starts_with('5')) => Err(Step::Fail(fail("send.rejected", d))),
+        Sent::Transient(d) | Sent::Unclear(d) | Sent::Connect(d) => Err(Step::Fail(Fail { error_id: "send.transient".into(), description: d, hint: None, retry: true, refusal_final: None })),
         Sent::Permanent(d) => Err(Step::Fail(fail("send.rejected", d))),
+        Sent::Unsendable(id, d) => Err(Step::Fail(fail(id, d))),
+        // no usable password: the mailbox's, as before
+        Sent::Secret(d) => Err(Step::Infra(format!("SMTP login for mailbox {mailbox}: {d}"))),
+        // other refusals of the login stay refusals of the mail here, as before
+        Sent::Login(d) if !matches!(smtp_code(&d).as_deref(), Some("530" | "534" | "535")) => Err(Step::Fail(fail("send.rejected", d))),
         Sent::Login(d) => Err(Step::Infra(format!("SMTP login for mailbox {mailbox}: {d}"))),
+        Sent::Journal(d) => Err(Step::Infra(format!("not sent: {d}"))),
     }
 }
 
@@ -1415,8 +1429,10 @@ impl Leases {
 /// thread keeps all leases), so the filter hands out jobs of other
 /// mailboxes meanwhile. Right before a send the lease is renewed; a job
 /// whose lease is lost is not sent. At the end, queued jobs that were not
-/// started are given back.
-pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSender, work: &Path, deadline: Instant, stop: &AtomicBool, max_held: usize) -> (usize, usize, usize) {
+/// started are given back. With `order` the lanes speak the order contract
+/// ([`crate::sendorder`]), else the done op with a status.
+#[allow(clippy::too_many_arguments)]
+pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSender, work: &Path, deadline: Instant, stop: &AtomicBool, max_held: usize, order: Option<&crate::sendorder::Ops>) -> (usize, usize, usize) {
     use std::collections::HashMap;
     use std::sync::mpsc;
     let tally = Tally::default();
@@ -1463,17 +1479,20 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                     continue;
                 }
                 leases.add(&job.lock);
-                let input = match fetch_input(client, cfg, &job) {
+                let input = match order {
+                    Some(_) => crate::sendorder::send_job(client, cfg, sender, &job, 0),
+                    None => fetch_input(client, cfg, &job).map_err(|s| finish(client, cfg, &exec, &job, Err(s), &[])),
+                };
+                let input = match input {
                     Ok(i) => i,
-                    Err(s) => {
-                        let o = finish(client, cfg, &exec, &job, Err(s), &[]);
+                    Err(o) => {
                         leases.remove(&job.lock);
                         tally.note(&job, o, t, deadline, stop);
                         continue;
                     }
                 };
                 // A job without a mailbox fails in its lane like any other.
-                let mailbox = input["mailbox"].as_str().unwrap_or("").to_string();
+                let mailbox = crate::sendorder::lane_of(&input);
                 let tx = lanes.entry(mailbox).or_insert_with(|| {
                     let (tx, rx) = mpsc::channel::<Queued>();
                     let (tally, held) = (&tally, &held);
@@ -1497,9 +1516,14 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                                 eprintln!("job: {} lease lost while queued; not sent", q.job.object);
                                 None
                             } else {
-                                let mut tickets = Vec::new();
-                                let r = execute(client, cfg, &exec, work, &q.job, &q.input, &mut tickets);
-                                let o = finish(client, cfg, &exec, &q.job, r, &tickets);
+                                let o = match order {
+                                    Some(ops) => crate::sendorder::run(client, cfg, ops, sender, &q.job, q.input),
+                                    None => {
+                                        let mut tickets = Vec::new();
+                                        let r = execute(client, cfg, &exec, work, &q.job, &q.input, &mut tickets);
+                                        finish(client, cfg, &exec, &q.job, r, &tickets)
+                                    }
+                                };
                                 leases.remove(&q.job.lock);
                                 Some(o)
                             };
@@ -1551,7 +1575,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use i3cm_core_client::mock::Mock;
     use i3cm_worker_host::NoTools;
@@ -1762,6 +1786,8 @@ mod tests {
         assert_eq!(smtp_code("server said: 451 4.7.1 try later"), Some("451".into()));
         assert_eq!(smtp_code("no connection to 10.0.0.1:1025"), None);
         assert_eq!(smtp_code("connection to host:587 failed"), None);
+        assert_eq!(smtp_code("transient error (451): try later"), Some("451".into()));
+        assert_eq!(smtp_code("permanent error (550): no such user"), Some("550".into()));
         let f = Fail { error_id: "send.rejected".into(), description: "550 5.1.1 <ceo@example.org> mailbox unknown".into(), hint: None, retry: false, refusal_final: None };
         let dir = std::env::temp_dir().join(format!("job-smtp-msg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1772,6 +1798,9 @@ mod tests {
         let c = JobConfig { fail_with: FailWith::Kernel, fail_type: "mail:Send".into(), ..cfg("smtp") };
         let b = kernel_fail_body(&c, &m, &f, true);
         assert_eq!(b["message"], "send.rejected: SMTP 550");
+        // a refusal of the module keeps its description
+        let f = Fail { error_id: "mail.no_recipient".into(), description: "mail:sendJob: the mail has no recipient".into(), hint: None, retry: false, refusal_final: Some(false) };
+        assert_eq!(kernel_fail_body(&c, &m, &f, false)["message"], "mail.no_recipient: mail:sendJob: the mail has no recipient");
         assert!(b["log"].as_str().unwrap().contains("ceo@example.org"), "the server's text goes to the log");
     }
 
@@ -2215,6 +2244,27 @@ mod tests {
     }
 
     #[test]
+    fn without_a_usable_password_the_earlier_contract_fails_no_mail() {
+        use base64::Engine;
+        let c = crate::smtp::tests::catcher(None);
+        let dir = std::env::temp_dir().join(format!("job-nopw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = dir.join("secrets.json");
+        i3cm_core_client::write_private(&secrets, br#"{"other": "pw"}"#).unwrap();
+        let sender = crate::smtp::SmtpSender::new(&secrets, &dir.join("journal"), vec!["127.0.0.1".into()], 6000, 6000, None).unwrap();
+        let m = Mock::start();
+        m.answer("POST /v1/modules/mail/ops/sendJob", 200, &json!({"eml": base64::engine::general_purpose::STANDARD.encode(b"Message-ID: <p@x>\r\n\r\nx\r\n"), "rcpt": ["a@example.org"], "mailbox": "mb1"}).to_string(), false);
+        m.answer("GET /v1/objects/mb1", 200, &json!({"parts": [{"type": "mail:Mailbox", "attributes": {"account": "k@example.org", "credentialRef": "kasse", "smtpServer": format!("127.0.0.1:{}", c.port), "smtpSecurity": "none"}}]}).to_string(), false);
+        m.answer("POST /v1/modules/mail/ops/sent", 200, "{}", false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        let client = Client::new(&m.base(), "t");
+        let cfg = JobConfig { filter: "@mail:readyToSend".into(), events_filter: "@mail:needsSend".into(), worker: "smtp".into(), input_op: "mail:sendJob".into(), done_op: "mail:sent".into(), fail_op: "mail:sent".into(), done_status: "done".into(), ttl: 600, budget: Duration::from_secs(30), attempts_attr: "sendAttempts".into(), max_attempts: 27, echo_sha256: false, retry_ids: vec![], closed_ids: vec![], skip: Default::default(), work_on_frozen: false, fail_with: Default::default(), fail_type: String::new(), fail_route: None };
+        assert!(matches!(run_one(&client, &cfg, &Smtp(&sender), &dir.join("w"), &job()), Outcome::Infra(_)));
+        assert!(m.bodies("POST /v1/modules/mail/ops/sent").iter().all(|b| !String::from_utf8_lossy(b).contains("failed")), "no mail failed");
+        assert!(c.mails.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_send_job_goes_out_once_and_is_reported() {
         use base64::Engine;
         let c = crate::smtp::tests::catcher(None);
@@ -2312,7 +2362,7 @@ mod tests {
         let t = Instant::now();
         let deadline = t + Duration::from_secs(3);
         std::thread::scope(|sc| {
-            let run = sc.spawn(|| run_lanes(&client, &cfg, &sender, &dir.join("work"), deadline, &stop, 16));
+            let run = sc.spawn(|| run_lanes(&client, &cfg, &sender, &dir.join("work"), deadline, &stop, 16, None));
             // The slow mailbox's second mail waits 10 s for its slot; the fast
             // mailbox's two mails go out meanwhile.
             std::thread::sleep(Duration::from_millis(2500));
@@ -2407,7 +2457,7 @@ mod tests {
         m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
         m.answer("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[]}"#, false);
         let stop = AtomicBool::new(false);
-        run_lanes(&c, &cfg, &sender, &dir.join("work"), Instant::now() + Duration::from_secs(1), &stop, 16);
+        run_lanes(&c, &cfg, &sender, &dir.join("work"), Instant::now() + Duration::from_secs(1), &stop, 16, None);
         assert!(m.bodies("POST /v1/modules/mail/ops/sendJob").is_empty(), "{:?}", m.log());
         assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
         assert_eq!(cfg.skip.reason("j1"), Some(Reason::NoMailbox));
@@ -2422,7 +2472,7 @@ mod tests {
         m.answer("POST /v1/locks", 200, r#"{"lock":"L1","mode":"write","objects":["jrest"],"expires":"t"}"#, true);
         m.answer("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[],"next":"7"}"#, true);
         let stop = AtomicBool::new(false);
-        run_lanes(&c, &cfg, &sender, &dir.join("work"), Instant::now() + Duration::from_secs(3), &stop, 16);
+        run_lanes(&c, &cfg, &sender, &dir.join("work"), Instant::now() + Duration::from_secs(3), &stop, 16, None);
         let locks = m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/L1 ")).count();
         // locked (and let go) once to see it, once more after taking the
         // head of the events; then not again
@@ -2438,7 +2488,7 @@ mod tests {
         m.queue("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[{"seq":"9","id":"jnew","kind":"enter"}],"next":"9"}"#);
         m.answer("GET /v1/filters/mail:needsSend/events", 200, r#"{"events":[],"next":"9"}"#, true);
         let t = Instant::now();
-        run_lanes(&c, &cfg, &sender, &dir2.join("work"), Instant::now() + Duration::from_millis(3500), &stop, 16);
+        run_lanes(&c, &cfg, &sender, &dir2.join("work"), Instant::now() + Duration::from_millis(3500), &stop, 16, None);
         let log = m.log();
         let locks = log.iter().filter(|l| l.starts_with("DELETE /v1/locks/L1 ")).count();
         assert_eq!(locks, 3, "head, then the new job's event (not the resting one's): {log:?}");
@@ -2471,7 +2521,7 @@ mod tests {
     }
 
     /// The lines [`say`] wrote on this thread while `f` ran.
-    fn said<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    pub(crate) fn said<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
         SAID.with(|c| c.replace(Some(Vec::new())));
         let r = f();
         (r, SAID.with(|c| c.take()).unwrap_or_default())

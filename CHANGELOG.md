@@ -42,11 +42,59 @@ All notable changes to this project are documented here. The format follows
   lifted. `retryIds` and `closedIds` take effect while running in the job mode (not in the smtp
   lanes, not when a flag gave them, not for a drone started from flags alone); other changes are
   logged and wait for the next start.
+- **Order contract of the sending drone** (`--send-contract order`, setting `sendContract`; mail
+  0.16 and later). The `smtp` executor speaks mail's order contract: `sendJob` (attempt, mailbox
+  object, `sentCopy`, `started`), `beginAttempt` (`--begin-op`, setting `beginOp`) before the SMTP
+  dialogue, `recordAttempt` with `sent`, `retry` (then the kernel's `fail` on `mail:SendOrder`),
+  `failed` with `final` (no `fail`, unless the module only recorded it) or `unclear` (an attempt
+  begun elsewhere that no journal entry here settles; sent again when the module answers
+  `resend`). The journal notes `begun`, `taken`, `accepted`, `retry` or `failed` with the
+  attempt's number: an attempt begun here and never at a server is sent under the same number, a
+  mail the journal knows as accepted is only reported again. `mail.stale_attempt` asks `sendJob`
+  again (three rounds per lock), `mail.not_waiting` and `{send: false}` close the order,
+  `mail.campaign_paused`, `mail.campaign_cancelled` and `mail.mailbox_retired` release it without
+  a report; `repeated` answers count as the first. The envelope sender is the job's `sendFrom`.
+  Faults of a mailbox's setup (`setup.config`, `setup.secret`, `setup.connect`, `setup.login`)
+  report nothing and pause the mailbox's lane (10 minutes, doubled up to 2 hours, a WARNING line per pause; only a
+  mail sent ends it); no usable connection (connect, DNS, TLS, STARTTLS, greeting) and a refused
+  login (any 5xx at AUTH) after `beginAttempt` are reported `not_sent` with `setup.connect` or
+  `setup.login`, so the module takes the attempt back. A connection broken after the message was
+  sent is reported `unclear`, one broken after the greeting and before the message `retry`; the drone sends again
+  only when the module answers `resend: true`, at most twice under one lock, and reports no
+  `fail` after `unclear`. What the journal tells is reported before the lane's pause and the
+  mailbox's setup are looked at. A `sendJob` refusal with
+  `params.final` and `params.attempt` is recorded `failed` with `final`; other refusals of the mail
+  report nothing. `mail.not_waiting` with a journal that knows the mail as sent reports `sent`
+  under the journal's number first. Nothing is sent when the journal cannot note `begun` or
+  `taken`; `at` is the server's time of acceptance.
+  It needs `--fail-with kernel`; the default stays `--send-contract mail`, the earlier contract,
+  for one release. New manifest kind `smtp-order` (profile `mail-smtp:dispatcher`, egress 465 and
+  993).
+- **Copy in the sent folder** (order contract, `sentCopy.wanted`): after the send the mail is
+  appended unchanged, `\Seen`, to the job's folder or the IMAP server's `\Sent` folder (else
+  `Sent`, `Sent Items`, `Sent Messages`, `Sent Mail`), over the mailbox's `server`, `account` and
+  `credentialRef` with the SMTP secrets file (port 143 STARTTLS, else implicit TLS; folders marked
+  `\Noselect` left out, the usual names in English and German, a top-level one first); reported
+  as `sentCopy` `ok`, `failed` (reason in `message`; the mail stays sent; also after a stop while
+  it appended) or `skipped`, once per mail.
 
 ### Changed
 
 - The core client is pinned to kernel 0.13.0-alpha.1 (8276f94); the drones work with kernel
   0.13.0 or later (the pre-release included).
+- The kernel's `fail` message of `smtp` finds the status code in the SMTP client's own error text
+  as well (`send.transient: SMTP 451` instead of `no SMTP status code`); a refusal of the module
+  (not `send.*`) keeps its description there.
+- `smtp` (both contracts, which share the send): the mail goes out with CRLF line endings (a bare
+  LF or bare CR of the stored original becomes CRLF), the copy in the sent folder too. Addresses
+  beyond ASCII to a server without SMTPUTF8 fail as `send.no_smtputf8` instead of a retry. With
+  the earlier contract, a server that offers no AUTH (or no common mechanism) is a refusal of the
+  mail (`send.rejected`) instead of a retry, and an unreadable `--smtp-ca` a retry instead of
+  `send.rejected`. 8-bit content to a server without 8BITMIME fails as `send.no_8bitmime` (it was a
+  retry). A missing or not host-bound password stays an infrastructure error for the mailbox,
+  no mail fails; 530, 534 and 535 at `MAIL` or `RCPT` are the login's as before.
+- The SMTP journal must note `taken` before a send: when it cannot (a full volume), the earlier
+  contract does not send either and treats it as an infrastructure error.
 - Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's
   fields `kind` and `error: {id, message}` (and `tx`) instead of `status`, `errorId`,
   `description` and `error` as one line; on the default path nothing changes.
