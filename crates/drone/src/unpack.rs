@@ -1333,6 +1333,7 @@ fn gone_outcome(cfg: &UnpackConfig, record: &str, why: String) -> Outcome {
 /// Works on records until the deadline or `stop`. Answers (done, failed,
 /// infrastructure errors).
 pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
+    let filters = crate::job::FilterRefusals::default();
     let (mut done, mut failed, mut infra) = (0, 0, 0);
     let denials = i3cm_core_client::Denials::default();
     let mut cursor: Option<String> = None;
@@ -1364,14 +1365,27 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
         }
         let job = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
             // An empty lock is how a pause shows: the next round holds.
-            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
-            Ok(g) if g.is_empty() => None,
-            Ok(g) => match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
-                Some(j) => Some(j),
-                None => continue,
-            },
+            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => {
+                filters.ok(&cfg.filter);
+                continue;
+            }
+            Ok(g) if g.is_empty() => {
+                filters.ok(&cfg.filter);
+                None
+            }
+            Ok(g) => {
+                filters.ok(&cfg.filter);
+                match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
+                    Some(j) => Some(j),
+                    None => continue,
+                }
+            }
             Err(e @ Error::Auth { .. }) => {
                 eprintln!("unpack: lock {}: {e}; stopping", cfg.filter, e = redact(&e.to_string()));
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            Err(e) if filters.refused("unpack", &cfg.filter, "lock", &e) => {
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
@@ -1385,14 +1399,17 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
         let Some(job) = job else {
             let ev = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
             match client.wait_events(ev, cursor.as_deref(), 55) {
-                Ok(e) => cursor = e.next.or(cursor),
+                Ok(e) => {
+                    filters.ok(ev);
+                    cursor = e.next.or(cursor);
+                }
                 Err(e) if e.error_id() == "events.gone" => cursor = None,
                 Err(e @ Error::Auth { .. }) => {
                     eprintln!("unpack: events {ev}: {e}; stopping", e = redact(&e.to_string()));
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
-                Err(e) if crate::job::events_refused("unpack", ev, &e) => {
+                Err(e) if filters.refused("unpack", ev, "events", &e) => {
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -1712,14 +1729,19 @@ mod tests {
     }
 
     #[test]
-    fn a_404_on_the_drone_s_own_filter_while_waiting_stops_the_drone() {
-        let (m, c, cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+    fn three_404_filter_unknown_in_a_row_on_the_events_stop_the_drone() {
+        // events on a filter of their own: the lock's successes on its filter
+        // do not start this count again (on one filter they would)
+        let (m, c, mut cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        cfg.events_filter = "@dms:otherEvents".into();
         m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
-        let ev = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
-        m.answer(&format!("GET /v1/filters/{}/events", ev.trim_start_matches('@')), 404, r#"{"error_id":"filter.not_found"}"#, false);
+        let ev = &cfg.events_filter;
+        let route = format!("GET /v1/filters/{}/events", ev.trim_start_matches('@'));
+        m.answer(&route, 404, r#"{"error_id":"filter.unknown"}"#, false);
         let stop = AtomicBool::new(false);
-        let (_, lines) = crate::job::tests::said(|| run(&c, &cfg, &work, Instant::now() + Duration::from_secs(5), &stop));
+        let (_, lines) = crate::job::tests::said(|| run(&c, &cfg, &work, Instant::now() + Duration::from_secs(40), &stop));
         assert!(stop.load(Ordering::Relaxed), "stopped: exit code 3");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with(&route)).count(), 3, "{:?}", m.log());
         assert!(lines.iter().any(|l| l.contains("check the account's profile")), "{lines:?}");
         let _ = std::fs::remove_dir_all(&work);
     }

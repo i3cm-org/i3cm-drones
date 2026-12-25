@@ -161,8 +161,8 @@ pub struct PartConfig {
     /// The files of an archive taken at most, as set (`--unpack-max-parts`):
     /// more is a final `archive.too_large` before anything is sent.
     pub max_parts: Option<usize>,
-    /// Without one set: the version of dms, whose default limit applies
-    /// (none without either).
+    /// The version of dms: its default limit applies without one set (none
+    /// without either), and its hard limit to the last finish always.
     pub dms: Option<Arc<crate::dms_version::Watch>>,
     /// Gone answers in a row.
     pub gone: Arc<crate::job::GoneStreak>,
@@ -1033,7 +1033,7 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
     let mut body = done_body(job, r, ids, files);
     let lock = job.grant.lock.clone();
     let op = job.op(&cfg.done_op);
-    let hard = crate::dms_version::hard_max_parts(cfg.dms.as_ref().map(|w| w.last()).as_ref().and_then(|r| r.version()));
+    let hard = hard_limit(client, cfg);
     job.sent = true;
     let res = finish_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id, files, job.tx.is_some(), hard);
     // `next` refused inside a transaction: the refusal aborted it; a new
@@ -1325,6 +1325,13 @@ fn end_line(e: &End) -> String {
         End::Step(Step::Infra(m)) | End::Step(Step::Stop(m)) => m.clone(),
         End::Interrupted => "a stop".into(),
     }
+}
+
+/// The parts per archive past which a `module.timeout` on the last finish
+/// is final: by the version of dms (watched also with `unpackMaxParts`
+/// set, so this and the start line agree), 25,000 while it is not known.
+fn hard_limit(client: &Client, cfg: &PartConfig) -> usize {
+    crate::dms_version::hard_max_parts(cfg.dms.as_ref().map(|w| w.now(client)).as_ref().and_then(|r| r.version()))
 }
 
 /// How long an archive rests that the default limit of parts would refuse
@@ -1619,6 +1626,7 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
 /// Works on archives until the deadline or `stop`. Answers (done, failed,
 /// infrastructure errors).
 pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, stop: &AtomicBool) -> (usize, usize, usize) {
+    let filters = crate::job::FilterRefusals::default();
     let (mut done, mut failed, mut infra) = (0, 0, 0);
     let denials = i3cm_core_client::Denials::default();
     let mut cursor: Option<String> = None;
@@ -1635,14 +1643,27 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             continue;
         }
         let job = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
-            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
-            Ok(g) if g.is_empty() => None,
-            Ok(g) => match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
-                Some(j) => Some(j),
-                None => continue,
-            },
+            Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => {
+                filters.ok(&cfg.filter);
+                continue;
+            }
+            Ok(g) if g.is_empty() => {
+                filters.ok(&cfg.filter);
+                None
+            }
+            Ok(g) => {
+                filters.ok(&cfg.filter);
+                match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
+                    Some(j) => Some(j),
+                    None => continue,
+                }
+            }
             Err(e @ Error::Auth { .. }) => {
                 eprintln!("unpack: lock {}: {e}; stopping", cfg.filter, e = redact(&e.to_string()));
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            Err(e) if filters.refused("unpack", &cfg.filter, "lock", &e) => {
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
@@ -1656,14 +1677,17 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
         let Some(job) = job else {
             let ev = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
             match client.wait_events(ev, cursor.as_deref(), 55) {
-                Ok(e) => cursor = e.next.or(cursor),
+                Ok(e) => {
+                    filters.ok(ev);
+                    cursor = e.next.or(cursor);
+                }
                 Err(e) if e.error_id() == "events.gone" => cursor = None,
                 Err(e @ Error::Auth { .. }) => {
                     eprintln!("unpack: events {ev}: {e}; stopping", e = redact(&e.to_string()));
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
-                Err(e) if crate::job::events_refused("unpack", ev, &e) => {
+                Err(e) if filters.refused("unpack", ev, "events", &e) => {
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -2157,16 +2181,22 @@ mod tests {
     }
 
     #[test]
-    fn a_404_on_the_drone_s_own_filter_while_waiting_stops_the_drone() {
-        // an account without the profile that names the filter
+    fn three_404_filter_unknown_in_a_row_on_the_lock_stop_the_drone() {
+        // the kernel's answer for a filter the account does not see; the lock
+        // and the events share the count. A proxy's 404 never stops.
         let (m, c, cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
-        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
-        let ev = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
-        m.answer(&format!("GET /v1/filters/{}/events", ev.trim_start_matches('@')), 404, r#"{"error_id":"filter.not_found"}"#, false);
+        m.answer("POST /v1/locks", 404, r#"{"error_id":"filter.unknown"}"#, false);
         let stop = AtomicBool::new(false);
-        let (_, lines) = crate::job::tests::said(|| run(&c, &cfg, &work, Instant::now() + Duration::from_secs(5), &stop));
+        let (_, lines) = crate::job::tests::said(|| run(&c, &cfg, &work, Instant::now() + Duration::from_secs(40), &stop));
         assert!(stop.load(Ordering::Relaxed), "stopped: exit code 3");
-        assert!(lines.iter().any(|l| l.contains("check the account's profile")), "{lines:?}");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("POST /v1/locks ")).count(), 3, "{:?}", m.log());
+        assert!(lines.iter().any(|l| l.contains("3 times in a row") && l.contains("check the account's profile")), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&work);
+        let (m, c, cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        m.answer("POST /v1/locks", 404, "404 page not found", false);
+        let stop = AtomicBool::new(false);
+        run(&c, &cfg, &work, Instant::now() + Duration::from_secs(25), &stop);
+        assert!(!stop.load(Ordering::Relaxed), "a 404 without the kernel's id is infrastructure");
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -2390,6 +2420,19 @@ mod tests {
         m.answer(FIN, 400, timeout, false);
         let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", files, false, crate::dms_version::NEW_DMS_MAX_PARTS);
         assert!(!matches!(refusal("arc", "dms:finishUnpack", res), Err(End::Package(_))));
+    }
+
+    #[test]
+    fn the_hard_limit_follows_the_version_of_dms_also_with_a_limit_set() {
+        let (_m, c, mut cfg, work) = setup(&zip_of(&[("a.txt", b"a")]));
+        cfg.max_parts = Some(20_000);
+        assert_eq!(hard_limit(&c, &cfg), 25_000, "no version watched: not known");
+        cfg.dms = Some(Arc::new(crate::dms_version::Watch::new(crate::dms_version::Reading::Version("0.7.0-alpha.14".into()))));
+        assert_eq!(hard_limit(&c, &cfg), 10_000, "set to 20,000 on alpha.14: a timeout past 10,000 is final");
+        assert!(parts_limit(&c, &cfg, 20_000).is_ok(), "the limit set still decides what is taken");
+        cfg.dms = Some(Arc::new(crate::dms_version::Watch::new(crate::dms_version::Reading::Version("0.7.0-alpha.13".into()))));
+        assert_eq!(hard_limit(&c, &cfg), 25_000);
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

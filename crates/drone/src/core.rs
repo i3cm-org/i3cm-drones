@@ -395,6 +395,8 @@ pub struct CoreSource {
     /// Named records instead of the filters (`--objects`): taken one by one,
     /// then the source ends.
     objects: Mutex<Option<VecDeque<String>>>,
+    /// `404 filter.unknown` in a row per filter (its lock and its events).
+    filters: crate::job::FilterRefusals,
 }
 
 /// Default limit for one content: the runner's scratch space is a tmpfs.
@@ -480,6 +482,7 @@ impl CoreSource {
             stage: stage_of(worker).to_string(),
             tool: worker.to_string(),
             objects: Mutex::new(None),
+            filters: Default::default(),
         });
         // Keep the locks alive at half their time.
         let me = Arc::downgrade(&s);
@@ -826,7 +829,12 @@ impl CoreSource {
             let granted = match self.client.lock_by_filter_held(&lane.filter, skip.limit(want, resting_here), self.ttl) {
                 Ok(g) => {
                     lane.st.lock().unwrap().errors = 0;
+                    self.filters.ok(&lane.filter);
                     g
+                }
+                Err(e) if self.filters.refused("core", &lane.filter, "lock", &e) => {
+                    self.stop.store(true, Ordering::Relaxed);
+                    return Err(e);
                 }
                 Err(e) => {
                     if i > 0 && !i3cm_core_client::stops_all(&e) {
@@ -1031,6 +1039,7 @@ impl Source for CoreSource {
                     }
                     match self.client.wait_events(self.ladder.filter(0), last_event.as_deref(), left) {
                         Ok(ev) => {
+                            self.filters.ok(self.ladder.filter(0));
                             if ev.next.is_some() {
                                 *last_event = ev.next;
                             }
@@ -1049,7 +1058,7 @@ impl Source for CoreSource {
                             self.stop.store(true, Ordering::Relaxed);
                             return None;
                         }
-                        Err(e) if crate::job::events_refused("core", self.ladder.filter(0), &e) => {
+                        Err(e) if self.filters.refused("core", self.ladder.filter(0), "events", &e) => {
                             self.stop.store(true, Ordering::Relaxed);
                             return None;
                         }

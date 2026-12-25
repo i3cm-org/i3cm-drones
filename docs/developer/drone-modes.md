@@ -96,10 +96,12 @@ gets one thread. The drone asks for locks with `POST /v1/locks {"filter", "limit
 "write", "ttl"}`, so that every record has a lock of its own. `--lock-ttl` (default 600 s, clamped
 to 10–3600 s) is refreshed at half its time while the work runs. With nothing to lock in any
 filter, the drone long-polls the first filter's events for at most 55 s and then asks all filters
-again; an expired cursor (`events.gone`) starts again at the end. A 404 on the filter's events
-(other than `route.not_found`) means the filter is not visible to the account: the drone stops
-(exit code 3, "check the account's profile"; the same in the unpackers and the job mode); any
-other refused wait is logged once per error id and asked again after a pause. `--objects ID,…` works on the
+again; an expired cursor (`events.gone`) starts again at the end. The kernel's `404
+filter.unknown` (the filter not visible to the account) 3 times in a row on one filter, its lock
+and its events counted together, with no success between, stops the drone (exit code 3, "check
+the account's profile"; the same in the unpackers and the job mode). A 404 with another id or
+none (a proxy during a redeploy) and `route.not_found` stay infrastructure; any other refused
+wait is logged once per error id and asked again after a pause. `--objects ID,…` works on the
 named records only (locked by id, the skip list not used) and then ends. Records on the
 [skip list](#skip-list) and records that rest are passed over: their locks are freed at the end of
 the round. Each lock gives one log line with the record's id and the filter.
@@ -1268,7 +1270,7 @@ so the drone checks the whole package before it stores anything. Per archive, un
    that takes the rest of the count: with no `next` for up to 5,000 parts, else the step after
    the last `counted`) of an archive past dms's hard limit (10,000 parts from dms 0.7.0-alpha.14
    on, 25,000 for alpha.11 to alpha.13 and a version not known; let through only by an
-   `unpackMaxParts` set higher) is a final `archive.too_large` (dms contract 9.4: the detach
+   `unpackMaxParts` set higher; the version of dms is watched also then) is a final `archive.too_large` (dms contract 9.4: the detach
    checks every part, and every repeat fails the same way). Within the limit, and on a counting
    call before it, a `module.timeout` stays a passing failure the kernel counts. The drone warns
    at start when `unpackMaxParts` is set above 10,000 against dms 0.7.0-alpha.11 or later

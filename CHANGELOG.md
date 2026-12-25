@@ -230,15 +230,18 @@ All notable changes to this project are documented here. The format follows
   final `archive.too_large` before the first `addParts`. The setting stays adjustable: above
   10,000 the start line warns that this is beyond dms's contract and works only on small
   tenants, above 25,000 as before. A `module.timeout` on the last finish is final past dms's hard
-  limit: 10,000 from dms 0.7.0-alpha.14 on, 25,000 for alpha.11 to alpha.13. With the default an
+  limit: 10,000 from dms 0.7.0-alpha.14 on, 25,000 for alpha.11 to alpha.13 (the version of dms
+  is watched also with `unpackMaxParts` set, so the rule and the start line agree). With the default an
   archive never has more files than one transaction takes; with a limit set higher such an
   archive still goes without a transaction, and the start line names that limit (10,000 files
   per transaction). **Upgrade order: the drone first, then dms.**
-- **Waiting for events: refusals are logged, a filter not visible stops.** A 404 on the drone's
-  own filter while it waits for events (other than `route.not_found`), as an account without the
-  profile that names the filter gets, stops the drone with exit code 3 and the line "check the
-  account's profile" (unpackers, the renderer and the job mode). Any other refused wait is
-  logged once per error id, then paused and asked again as before (it was silent).
+- **A filter not visible stops the drone; refused waits are logged.** The kernel's `404
+  filter.unknown` (an account without the profile that names the filter) 3 times in a row on the
+  same filter, its lock and its events counted together and any success starting again, stops
+  the drone with exit code 3 and the line "check the account's profile" (unpackers, the renderer
+  and the job mode). A 404 with another id or none (a proxy during a redeploy) and
+  `route.not_found` stay infrastructure. Any other refused wait for events is logged once per
+  error id, then paused and asked again as before (it was silent).
 - **Unpacker: no line for the lock of a gone archive.** Its release answering 404 (`lock.unknown`:
   the lock went with the object) is not logged any more.
 

@@ -344,26 +344,56 @@ pub(crate) fn log_warnings(job: &str, op: &str, answer: &Value) {
     }
 }
 
-/// A refused wait for a filter's events, other than `events.gone` and a
-/// refusal of the login: true when the drone has to stop. A 404 (other than
-/// `route.not_found`, a kernel without the route) says the filter is not
-/// visible to the drone's account, as for one without the profile that
-/// names it. Any other error is logged once per error id; the caller pauses
-/// and asks again.
-pub(crate) fn events_refused(who: &str, filter: &str, e: &Error) -> bool {
-    if matches!(e, Error::Refused { status: 404, error_id, .. } if error_id != "route.not_found") {
-        say(format!("{who}: events {filter}: 404 {}: the filter is not visible to this account; check the account's profile; stopping", e.error_id()));
-        return true;
+/// `404 filter.unknown` on the same filter this many times in a row (its
+/// lock or its events, no success between) stops the drone.
+pub const FILTER_UNKNOWN_IN_A_ROW: u32 = 3;
+
+/// `404 filter.unknown` in a row per filter, shared by its lock and its
+/// events: the kernel's answer for a filter the account does not see (no
+/// profile names it). Any success on the filter starts the count again.
+#[derive(Debug, Default)]
+pub(crate) struct FilterRefusals(std::sync::Mutex<std::collections::HashMap<String, u32>>);
+
+impl FilterRefusals {
+    /// A call on `filter` succeeded.
+    pub(crate) fn ok(&self, filter: &str) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(filter);
     }
-    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
-    let id = match e.error_id() {
-        "" => "infrastructure".to_string(),
-        id => id.to_string(),
-    };
-    if SEEN.lock().unwrap_or_else(|p| p.into_inner()).insert(format!("{who} {filter} {id}")) {
-        say(format!("{who}: events {filter}: {} (logged once per error id; the wait pauses and asks again)", i3cm_tickets::redact(&e.to_string())));
+
+    /// A refused call (`what`: lock or events) on `filter`, other than
+    /// `events.gone` and a refusal of the login: true when the drone has to
+    /// stop, after [`FILTER_UNKNOWN_IN_A_ROW`] times `404 filter.unknown`.
+    /// Any other answer (also a 404 with another or no id, as from a proxy
+    /// during a redeploy) is infrastructure: a refused wait for events is
+    /// logged once per error id (the caller logs a refused lock), and the
+    /// caller pauses and asks again.
+    pub(crate) fn refused(&self, who: &str, filter: &str, what: &str, e: &Error) -> bool {
+        if matches!(e, Error::Refused { status: 404, error_id, .. } if error_id == "filter.unknown") {
+            let n = {
+                let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                let n = m.entry(filter.to_string()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            if n >= FILTER_UNKNOWN_IN_A_ROW {
+                say(format!("{who}: {what} {filter}: 404 filter.unknown {n} times in a row: the filter is not visible to this account; check the account's profile; stopping"));
+                return true;
+            }
+            say(format!("{who}: {what} {filter}: 404 filter.unknown ({n} of {FILTER_UNKNOWN_IN_A_ROW} in a row before the drone stops)"));
+            return false;
+        }
+        if what == "events" {
+            static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+            let id = match e.error_id() {
+                "" => "infrastructure".to_string(),
+                id => id.to_string(),
+            };
+            if SEEN.lock().unwrap_or_else(|p| p.into_inner()).insert(format!("{who} {filter} {id}")) {
+                say(format!("{who}: events {filter}: {} (logged once per error id; the wait pauses and asks again)", i3cm_tickets::redact(&e.to_string())));
+            }
+        }
+        false
     }
-    false
 }
 
 /// A refused read of an input's content or text. Kernel 0.13.0-alpha.4
@@ -1450,6 +1480,7 @@ struct Tally {
     infra: AtomicUsize,
     denials: i3cm_core_client::Denials,
     gone: GoneStreak,
+    filters: FilterRefusals,
 }
 
 impl Tally {
@@ -1516,7 +1547,7 @@ impl Tally {
 /// of the events and returns at once, so the next round reads the filter
 /// after it (no gap). A filter without events, or an error, waits 30 s as
 /// before.
-fn wait_for_news(client: &Client, cfg: &JobConfig, cursor: &mut Option<String>, until: Instant, deadline: Instant, stop: &AtomicBool) {
+fn wait_for_news(client: &Client, cfg: &JobConfig, cursor: &mut Option<String>, until: Instant, deadline: Instant, stop: &AtomicBool, filters: &FilterRefusals) {
     let ev_filter = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
     let end = until.min(deadline);
     let fallback = |end: Instant| std::thread::sleep(Duration::from_secs(30).min(end.saturating_duration_since(Instant::now())));
@@ -1529,6 +1560,7 @@ fn wait_for_news(client: &Client, cfg: &JobConfig, cursor: &mut Option<String>, 
         let t = Instant::now();
         match client.wait_events(ev_filter, cursor.as_deref(), left.as_secs().clamp(1, 55) as u32) {
             Ok(ev) => {
+                filters.ok(ev_filter);
                 let news = ev.events.iter().any(|e| e.kind == "enter" && cfg.skip.reason(&e.object).is_none());
                 *cursor = ev.next.or(cursor.take());
                 if first || news {
@@ -1544,7 +1576,7 @@ fn wait_for_news(client: &Client, cfg: &JobConfig, cursor: &mut Option<String>, 
                 stop.store(true, Ordering::Relaxed);
                 return;
             }
-            Err(e) if events_refused("job", ev_filter, &e) => {
+            Err(e) if filters.refused("job", ev_filter, "events", &e) => {
                 stop.store(true, Ordering::Relaxed);
                 return;
             }
@@ -1562,10 +1594,17 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
         return Vec::new();
     }
     let grants = match client.lock_by_filter_held(&cfg.filter, limit, cfg.ttl) {
-        Ok(g) => g,
+        Ok(g) => {
+            tally.filters.ok(&cfg.filter);
+            g
+        }
         // Any refusal of the filter itself holds for every job.
         Err(e @ Error::Auth { .. }) => {
             eprintln!("job: lock {}: {e}; stopping", cfg.filter, e = i3cm_tickets::redact(&e.to_string()));
+            stop.store(true, Ordering::Relaxed);
+            return Vec::new();
+        }
+        Err(e) if tally.filters.refused("job", &cfg.filter, "lock", &e) => {
             stop.store(true, Ordering::Relaxed);
             return Vec::new();
         }
@@ -1585,13 +1624,16 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
         // waiting time ran out come back without an event.
         let ev_filter = if cfg.events_filter.is_empty() { &cfg.filter } else { &cfg.events_filter };
         match client.wait_events(ev_filter, cursor.as_deref(), 55) {
-            Ok(ev) => *cursor = ev.next.or(cursor.take()),
+            Ok(ev) => {
+                tally.filters.ok(ev_filter);
+                *cursor = ev.next.or(cursor.take());
+            }
             Err(e) if e.error_id() == "events.gone" => *cursor = None,
             Err(e @ Error::Auth { .. }) => {
                 eprintln!("job: events {ev_filter}: {e}; stopping", e = i3cm_tickets::redact(&e.to_string()));
                 stop.store(true, Ordering::Relaxed);
             }
-            Err(e) if events_refused("job", ev_filter, &e) => stop.store(true, Ordering::Relaxed),
+            Err(e) if tally.filters.refused("job", ev_filter, "events", &e) => stop.store(true, Ordering::Relaxed),
             Err(_) => std::thread::sleep(Duration::from_secs(10)),
         }
     }
@@ -1857,7 +1899,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
             // for the first rest to end.
             if count > 0 && resting.len() == count {
                 let left = cfg.skip.rest_left(&resting).unwrap_or(30).max(1);
-                wait_for_news(client, cfg, &mut cursor, Instant::now() + Duration::from_secs(left), deadline, stop);
+                wait_for_news(client, cfg, &mut cursor, Instant::now() + Duration::from_secs(left), deadline, stop, &tally.filters);
             }
         }
         // Closing the queues ends each lane after what it holds; then the
@@ -2933,31 +2975,42 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_refused_wait_for_events_is_logged_once_per_id_and_a_404_stops() {
+    fn three_404_filter_unknown_in_a_row_stop_and_other_answers_never_do() {
         let refused = |status: u16, id: &str| Error::Refused { status, error_id: id.into(), description: String::new(), params: json!({}), hint: String::new() };
-        // the filter not visible to the account: the drone stops
-        let (stop, lines) = said(|| events_refused("job", "@t:once1", &refused(404, "filter.not_found")));
-        assert!(stop && lines[0].contains("check the account's profile"), "{lines:?}");
-        // a kernel without the route: no stop, as before
-        let (stop, _) = said(|| events_refused("job", "@t:once1", &refused(404, "route.not_found")));
-        assert!(!stop);
-        // anything else: one line per error id, then quiet
+        let unknown = refused(404, "filter.unknown");
+        let f = FilterRefusals::default();
+        // the lock and the events share the count; the third in a row stops
+        let (stops, lines) = said(|| [f.refused("job", "@t:a", "lock", &unknown), f.refused("job", "@t:a", "events", &unknown), f.refused("job", "@t:a", "lock", &unknown)]);
+        assert_eq!(stops, [false, false, true]);
+        assert!(lines[2].contains("check the account's profile"), "{lines:?}");
+        // any success starts the count again; other filters count apart
+        let f = FilterRefusals::default();
+        for _ in 0..2 {
+            assert!(!f.refused("job", "@t:a", "lock", &unknown));
+        }
+        f.ok("@t:a");
+        assert!(!f.refused("job", "@t:b", "lock", &unknown) && !f.refused("job", "@t:b", "lock", &unknown));
+        for _ in 0..2 {
+            assert!(!f.refused("job", "@t:a", "events", &unknown));
+        }
+        assert!(f.refused("job", "@t:a", "events", &unknown));
+        // a 404 with another id or none (a proxy during a redeploy), the
+        // kernel without the route: infrastructure, never a stop
+        let f = FilterRefusals::default();
+        for _ in 0..10 {
+            for e in [refused(404, ""), refused(404, "filter.not_found"), refused(404, "route.not_found"), refused(400, "filter.bad"), Error::Infra("connection reset".into())] {
+                assert!(!f.refused("job", "@t:c", "events", &e) && !f.refused("job", "@t:c", "lock", &e));
+            }
+        }
+        // a refused wait: one line per error id, then quiet
+        let f = FilterRefusals::default();
         let (_, lines) = said(|| {
             for _ in 0..3 {
-                assert!(!events_refused("job", "@t:once2", &refused(400, "filter.bad")));
-                assert!(!events_refused("job", "@t:once2", &Error::Infra("connection reset".into())));
+                f.refused("job", "@t:once2", "events", &refused(400, "filter.bad"));
+                f.refused("job", "@t:once2", "events", &Error::Infra("connection reset".into()));
             }
         });
         assert_eq!(lines.len(), 2, "{lines:?}");
-        // the job mode's wait after an empty lock
-        let m = crate::job::test_mock();
-        m.answer("POST /v1/locks", 200, r#"{"objects":[]}"#, false);
-        m.answer("GET /v1/filters/tpl:openJobs/events", 404, r#"{"error_id":"filter.not_found"}"#, false);
-        let client = Client::new(&m.base(), "t");
-        let stop = AtomicBool::new(false);
-        let mut cursor = None;
-        let got = take(&client, &cfg("w"), 1, &mut cursor, &Tally::default(), &stop);
-        assert!(got.is_empty() && stop.load(Ordering::Relaxed), "{:?}", m.log());
     }
 
     #[test]

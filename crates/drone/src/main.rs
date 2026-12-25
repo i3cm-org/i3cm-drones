@@ -1246,9 +1246,8 @@ fn unpack_part_mode(url: &str, a: &Args) -> ! {
     }
     let dms_line = dms.line();
     cfg.max_parts = a.unpack_max_parts.map(|n| n as usize);
-    if cfg.max_parts.is_none() {
-        cfg.dms = Some(Arc::new(dms_version::Watch::new(dms.clone())));
-    }
+    // watched also with a limit set: the last finish's rule follows dms
+    cfg.dms = Some(Arc::new(dms_version::Watch::new(dms.clone())));
     cfg.set_skip(open_skip(&client, &work, &cfg.filter, "unpack-part", false));
     let stop = AtomicBool::new(false);
     let tx_line = tx_line(cfg.tx.as_ref());
