@@ -111,6 +111,24 @@
         }
       }
     },
+    "einvoice": {
+      "image": "ghcr.io/i3cm-org/i3cm-drone",
+      "size": "M",
+      "data": "required",
+      "dataMb": 256,
+      "stopGrace": 60,
+      "profiles": [
+        "dms:einvoiceReader"
+      ],
+      "droneConfig": {
+        "filters": [
+          "dms:einvoice"
+        ],
+        "settings": {
+          "mode": "einvoice"
+        }
+      }
+    },
     "tnef": {
       "image": "ghcr.io/i3cm-org/i3cm-drone",
       "size": "L",

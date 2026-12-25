@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **E-invoice reader** (`--mode einvoice`, manifest kind `einvoice`, profile
+  `dms:einvoiceReader`; dms 0.7.0-alpha.15 or later, section 10 of its drone contract in a first
+  form, kernel 0.13.0 or later). Documents of `@dms:einvoice` are locked, their content is checked
+  against the hash of `dms:EInvoicePending` and read for an e-invoice: XRechnung UBL (Invoice,
+  CreditNote), CII, and ZUGFeRD / Factur-X (CII embedded in a PDF). The work closes with
+  `dms:finishEInvoice` under the lock: `found`, `none` or `failed`, with notes of fixed codes and
+  EN 16931 business terms, never values of the document. With `einvoiceDataType` the invoice's
+  core (number, dates, type code, currency, seller and buyer, totals, line count) is attached to
+  the document as that type first; without it the note `einvoice.data_not_stored`. Failed
+  attempts go to the kernel (`einvoice.timeout`, `einvoice.read_refused`, …; `final` only for
+  content or a PDF beyond the reader's bounds). The answers of `finishEInvoice` follow the
+  contract's table: gone, closed, content changed and a failure open release the lock and report
+  nothing; `rights.denied` and `dms.bad_params` stop the drone; `lock.held` waits for the other
+  lock's expiry. Against an older dms the mode does not start. XML is read without DTDs or
+  entities; the PDF reader is the drone's own and bounded (nesting, objects, inflated bytes, time).
+- New dependency `roxmltree` 0.21 (MIT OR Apache-2.0); `flate2` becomes a normal dependency.
+
 ## [0.5.0] - 2026-12-25
 
 **Upgrade order: first this drone, then dms.** Drones before 0.5.0 know neither "404 means

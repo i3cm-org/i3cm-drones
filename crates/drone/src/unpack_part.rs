@@ -361,7 +361,7 @@ fn package(code: &str, summary: impl Into<String>, entries: &[String], detail: &
 
 /// Seconds until `params.expires` (RFC 3339) of a `lock.held`, between a
 /// minute and an hour; ten minutes without one.
-fn until_expires(params: &Value) -> u64 {
+pub(crate) fn until_expires(params: &Value) -> u64 {
     let at = params["expires"].as_str().or(params["expiresAt"].as_str()).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
     match at {
         Some(t) => (t.timestamp() - unix_now()).clamp(60, 3600) as u64,

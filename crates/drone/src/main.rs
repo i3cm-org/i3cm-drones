@@ -96,6 +96,13 @@
 //!                   (unpackMaxParts; default 1000 with dms older than 0.7.0-alpha.11, else
 //!                   10000, dms's contract; set higher it warns, works only on small tenants;
 //!                   above 10000 an archive goes without a transaction). Default --unpack-contract record (dms 0.5 and 0.6, unpacking records).
+//!        --mode einvoice (with --core; dms 0.7.0-alpha.15 and later, kernel 0.13.0 and later):
+//!                   documents of --filter (default @dms:einvoice) carry dms:EInvoicePending; the
+//!                   content is read for an e-invoice (XRechnung UBL, CII, ZUGFeRD / Factur-X in a
+//!                   PDF) and closed with dms:finishEInvoice (found, none or failed); with
+//!                   --einvoice-data-type ns:Type (setting einvoiceDataType) the invoice's core
+//!                   data is attached to the document as that type first. Failed attempts go to
+//!                   the kernel (type dms:EInvoicePending). An older dms: not started, exit code 3.
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
 //!                   that makes objects of their own for them); no effect in the core and unpack
@@ -112,6 +119,7 @@
 
 mod container;
 mod dms_version;
+mod einvoice;
 mod core;
 mod cut;
 mod dconfig;
@@ -240,6 +248,8 @@ struct Args {
     /// `--unpack-tx-minutes N`: the deadline asked for a transaction;
     /// `None`: the setting, else 60.
     unpack_tx_minutes: Option<u64>,
+    /// `einvoice`: the type the invoice data is written as (`ns:Type`).
+    einvoice_data_type: String,
     /// `--unpack-max-parts N`: files per archive at most (`part` only);
     /// `None`: the setting, else by the version of dms.
     unpack_max_parts: Option<u64>,
@@ -421,6 +431,7 @@ fn defaults() -> Args {
         unpack_group_mib: None,
         unpack_transaction: String::new(),
         unpack_tx_minutes: None,
+        einvoice_data_type: String::new(),
         unpack_max_parts: None,
     }
 }
@@ -486,6 +497,7 @@ fn parse_argv(v: &[String]) -> Args {
             "--unpack-max-parts" => a.unpack_max_parts = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_FILES).contains(n)).unwrap_or_else(|| die("--unpack-max-parts N (1 to 10000000)"))),
             "--unpack-group-mib" => a.unpack_group_mib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_GROUP_MIB).contains(n)).unwrap_or_else(|| die("--unpack-group-mib N (1 to 8192)"))),
             "--unpack-transaction" => a.unpack_transaction = unpack_tx::Mode::parse(&val).map(|_| val.clone()).unwrap_or_else(|| die("--unpack-transaction off|on|auto")),
+            "--einvoice-data-type" => a.einvoice_data_type = val,
             "--unpack-tx-minutes" => a.unpack_tx_minutes = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_TX_MINUTES).contains(n)).unwrap_or_else(|| die("--unpack-tx-minutes N (1 to 1440)"))),
             "--unpack-cpu-minutes" => a.unpack_cpu_minutes = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_CPU_MINUTES).contains(n)).unwrap_or_else(|| die("--unpack-cpu-minutes N (1 to 10080)"))),
             "--config-minutes" => a.config_minutes = Some(val.parse().ok().filter(|m| *m <= 1440).unwrap_or_else(|| die("--config-minutes N (0 to 1440)"))),
@@ -805,7 +817,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
     if a.closed_ids.is_empty() {
         a.closed_ids = setting(cfg, "closedIds").as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     }
-    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.step_op, "stepOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr"), (&mut a.fail_with, "failWith"), (&mut a.fail_type, "failType"), (&mut a.send_contract, "sendContract"), (&mut a.begin_op, "beginOp")] {
+    for (field, key) in [(&mut a.input_op, "inputOp"), (&mut a.done_op, "doneOp"), (&mut a.fail_op, "failOp"), (&mut a.step_op, "stepOp"), (&mut a.done_status, "doneStatus"), (&mut a.events_filter, "eventsFilter"), (&mut a.attempts_attr, "attemptsAttr"), (&mut a.fail_with, "failWith"), (&mut a.fail_type, "failType"), (&mut a.send_contract, "sendContract"), (&mut a.begin_op, "beginOp"), (&mut a.einvoice_data_type, "einvoiceDataType")] {
         if field.is_empty() {
             *field = text(key);
         }
@@ -816,6 +828,15 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
         }
         if a.filter.is_empty() && cfg["filters"].as_array().is_none_or(|f| f.is_empty()) {
             a.filter = unpack_filter(&a.unpack_contract).into();
+        }
+    }
+    if a.mode == "einvoice" {
+        // no worker: the reader is built in
+        if a.worker.is_empty() && cfg["worker"].is_null() {
+            a.worker = "einvoice".into();
+        }
+        if a.filter.is_empty() && cfg["filters"].as_array().is_none_or(|f| f.is_empty()) {
+            a.filter = einvoice::FILTER.into();
         }
     }
     if a.filter.is_empty() {
@@ -1258,6 +1279,62 @@ fn unpack_part_mode(url: &str, a: &Args) -> ! {
     std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
 }
 
+/// The e-invoice mode (dms 0.7.0-alpha.15 and later): reads the
+/// e-invoices of documents that carry `dms:EInvoicePending`.
+fn einvoice_mode(a: &Args) -> ! {
+    let url = a.core.as_deref().unwrap_or_else(|| die("--mode einvoice needs --core"));
+    let client = core_client(url, a);
+    let mut cfg = einvoice::EConfig::new(&a.filter);
+    cfg.events_filter = a.events_filter.clone();
+    cfg.ttl = a.lock_ttl;
+    let ty = a.einvoice_data_type.trim();
+    if !ty.is_empty() {
+        if !ty.split_once(':').is_some_and(|(m, t)| !m.is_empty() && !t.is_empty()) {
+            die(&format!("--einvoice-data-type {ty:?} (einvoiceDataType): ns:Type"));
+        }
+        cfg.data_type = Some(ty.to_string());
+    }
+    if !a.fail_with.is_empty() && a.fail_with != "kernel" {
+        die("--mode einvoice reports failures to the kernel: --fail-with module is not for it");
+    }
+    // the kernel must take `fail` (0.13.0 or later), else exit code 3
+    kernel_route(url, a, &client, &mut cfg.fail);
+    let dms = dms_version::read_at_start(&client, DMS_READS, DMS_READ_PAUSE);
+    if let Err(line) = einvoice::dms_fits(&dms) {
+        eprintln!("i3cm-drone: einvoice mode not started: {line}");
+        std::process::exit(STOPPED);
+    }
+    let dms_line = match &dms {
+        dms_version::Reading::Version(_) => dms.line(),
+        _ => format!("{}; no work is taken until it is read", dms.line()),
+    };
+    cfg.dms = Some(Arc::new(dms_version::Watch::new(dms)));
+    let work = a.out.join("work");
+    cfg.set_skip(open_skip(&client, &work, &cfg.filter, "einvoice", false));
+    let data = match &cfg.data_type {
+        Some(t) => format!("invoice data written as {t}"),
+        None => "no invoice data written (einvoiceDataType not set; note einvoice.data_not_stored)".into(),
+    };
+    let b = cfg.bounds;
+    eprintln!(
+        "i3cm-drone: einvoice mode, filter {}, op {}, failures to the kernel (type {}), {} {}; needs dms {} or later ({dms_line}); {data}; bounds: content {} MiB, XML {} MiB, inflated {} MiB, {} s per reading",
+        cfg.filter,
+        einvoice::FINISH,
+        cfg.fail.fail_type,
+        einvoice::TOOL,
+        einvoice::TOOL_VERSION,
+        einvoice::MIN_DMS,
+        b.content >> 20,
+        b.xml >> 20,
+        b.inflate >> 20,
+        b.time.as_secs()
+    );
+    let stop = AtomicBool::new(false);
+    let (done, failed, infra) = einvoice::run(&client, &cfg, run_until(), &stop);
+    eprintln!("i3cm-drone: einvoice mode done: {done} done, {failed} failed, {infra} infrastructure errors");
+    std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
+}
+
 /// The unpack mode: archives become parts; runs until the deadline.
 fn unpack_mode(a: &Args) -> ! {
     let url = a.core.as_deref().unwrap_or_else(|| die("--mode unpack needs --core"));
@@ -1416,6 +1493,14 @@ fn main() {
             a.filter = unpack_filter(&a.unpack_contract).into();
         }
     }
+    if a.mode == "einvoice" {
+        if a.worker.is_empty() {
+            a.worker = "einvoice".into();
+        }
+        if a.filter.is_empty() {
+            a.filter = einvoice::FILTER.into();
+        }
+    }
     if !a.mode.is_empty() && a.filters.len() > 1 {
         eprintln!("i3cm-drone: {} filters given; this mode works on the first, {}", a.filters.len(), a.filter);
     }
@@ -1444,6 +1529,9 @@ fn main() {
     }
     if a.mode == "unpack" {
         unpack_mode(&a);
+    }
+    if a.mode == "einvoice" {
+        einvoice_mode(&a);
     }
     let wk = make_worker(&a);
     check_runners(&mut a, wk.needs_runner());
@@ -1892,6 +1980,24 @@ mod tests {
         let mut a = parse_argv(&v);
         apply_drone_config(&mut a, &json!({"config": d["droneConfig"]}));
         assert!(send_ops(&a, &job_config(&a)).is_none());
+    }
+
+    #[test]
+    fn the_manifest_sets_up_the_e_invoice_reader() {
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
+        let d = &m["drones"]["einvoice"];
+        assert_eq!(d["profiles"], json!([einvoice::PROFILE]));
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"name": "einvoice-1", "config": d["droneConfig"]}));
+        assert_eq!((a.mode.as_str(), a.filter.as_str(), a.worker.as_str(), a.einvoice_data_type.as_str()), ("einvoice", einvoice::FILTER, "einvoice", ""));
+        // the type of the data: a flag, else the setting
+        let mut a = defaults();
+        apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "einvoice", "einvoiceDataType": "einvoice:Data"}}}));
+        assert_eq!((a.filter.as_str(), a.einvoice_data_type.as_str()), (einvoice::FILTER, "einvoice:Data"));
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--mode", "einvoice", "--einvoice-data-type", "x:Y"].map(String::from).to_vec();
+        let mut a = parse_argv(&v);
+        apply_drone_config(&mut a, &json!({"config": {"settings": {"einvoiceDataType": "einvoice:Data"}}}));
+        assert_eq!(a.einvoice_data_type, "x:Y");
     }
 
     #[test]

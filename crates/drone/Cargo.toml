@@ -34,10 +34,12 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
 imap-proto = "0.16"
 rustls-connector = { version = "0.19", default-features = false, features = ["native-certs"] }
+# The e-invoice reader: XML without DTDs, and the streams of a PDF.
+roxmltree = "0.21"
+flate2 = "1"
 
 [dev-dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"
-flate2 = "1"
 i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "8276f943036c3db706296c1d771c0ed01db08d52", features = ["mock"] }
 i3cm-unpack = { path = "../unpack", features = ["testdata"] }
