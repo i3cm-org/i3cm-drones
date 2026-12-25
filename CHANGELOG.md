@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+**The e-invoice reader needs dms 0.7.0-alpha.15 or later**; against an older dms the mode does
+not start, and the other modes are unchanged. The reader is a first form, following section 10
+of dms's drone contract in a first form. Writing the invoice data (`einvoiceDataType`) is
+untested until a module offers a data type for it; without the setting the work closes with the
+note `einvoice.data_not_stored`. Tested against dms 0.7.0-alpha.15.
+
 ### Added
 
 - **E-invoice reader** (`--mode einvoice`, manifest kind `einvoice`, profile
