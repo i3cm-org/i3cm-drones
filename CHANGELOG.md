@@ -99,12 +99,21 @@ All notable changes to this project are documented here. The format follows
 - **Operations contract** in the `op` executor with `--fail-with kernel`: `stepX {id, tx?,
   portion}`, the answer's `tx` carried to the next portion, numbered after the `portion` the
   answer names (a resumed transaction goes on from the module's count), keys `op:<id>:<tx>:<portion>`,
-  `op:<id>:<lock>:<portion>` without a `tx` and `op:<id>:new:<lock>` for a new start; a refusal
+  `op:<id>:<lock>:<n>` without a `tx` (`n` the drone's distinct calls under that lock, from 1,
+  so a rollback to portion 1 repeats no key) and `op:<id>:new:<lock>` for a new start; a refusal
   with `params.final: true` (or in `--failed-ids`) goes to `failX` with `kind: "failed"` and then
   to the kernel with `final`, any other one to `failX` with `kind: "retry"` and the kernel
   without `final`; `failX` is optional there and does not release the lock. The tpl 0.5
   configurations (renderers and `templates-run`) are documented in
   `docs/developer/drone-modes.md`.
+- **`later` from the step operation** (`op` executor, both failure paths): a 2xx answer
+  `{"later": true, "retryAfter": s}` (also with `more: true`, which it goes before) means the
+  module cannot go on now and is no failed attempt. The drone releases the lock, reports nothing
+  (no `failX`, no kernel `fail`), logs it and lets the object rest `s` seconds (60 when missing or
+  not a whole number, clamped to 5 to 3600, so minimum 5 s, in memory only; a `later` that is no
+  boolean is logged and ignored; ten in a row on one object bring a warning); the next run starts
+  anew, so the module resumes its open transaction, and its resuming call names the `portion` it
+  applied.
 - **Configuration read while running.** The drone's entry (`base:DroneConfig`) is read again every
   `--config-minutes` (setting `configMinutes`, default 5) and after a lock by filter that found
   nothing. While it says `paused`, the core, job and unpack modes take no new work, log "paused"
@@ -150,8 +159,6 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- The extraction child's report is read up to 64 MiB, more for limits that allow more entries
-  (at most 1 GiB).
 - On the kernel's failure path a lost lock (`lock.expired`, `lock.unknown`, `lock.not_in_lock`)
   is no longer reported to the kernel, the object rests on the skip list, and
   `drone.input_changed` is never final. `failedIds` follows the entry while running for the
@@ -181,6 +188,8 @@ All notable changes to this project are documented here. The format follows
 - Note for modules: on the kernel's path the `op` executor's fail operation gets the contract's
   fields `kind` and `error: {id, message}` (and `tx`) instead of `status`, `errorId`,
   `description` and `error` as one line; on the default path nothing changes.
+- The extraction child's report is read up to 64 MiB, more for limits that allow more entries
+  (at most 1 GiB).
 
 ### Fixed
 
