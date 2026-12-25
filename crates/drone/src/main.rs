@@ -1242,9 +1242,7 @@ fn take_stop_signals() {
         let deadline = Instant::now() + held::STOP_GRACE;
         let _ = thread::Builder::new().name("stop-release".into()).spawn(move || {
             let r = held::global().stop(deadline);
-            if r != held::Released::default() {
-                eprintln!("i3cm-drone: stopped by signal {sig}; locks released {}, already gone {}, unanswered {}", r.released, r.refused, r.unanswered);
-            }
+            eprintln!("i3cm-drone: stopped by signal {sig}; locks released {}, already gone {}, unanswered {}, left to expire {} (sends begun)", r.released, r.refused, r.unanswered, r.left_to_expire);
             // SAFETY: ends the process without running destructors, as before.
             unsafe { libc::_exit(128 + sig) }
         });

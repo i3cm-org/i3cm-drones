@@ -404,9 +404,9 @@ fn unfit(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job:
     }
     let mut attempt = attempt;
     if let Some(s) = started {
-        let begun_here = noted.is_some_and(|e| e.attempt == Some(s) && e.state == "begun");
-        if !begun_here {
-            match report_unclear(client, cfg, sender, job, attempt, s, input["resendIfUnclear"] == Value::Bool(true)) {
+        let here = noted.as_ref().filter(|e| e.attempt == Some(s)).map(|e| e.state.clone());
+        if here.as_deref() != Some("begun") {
+            match report_unclear(client, cfg, sender, job, attempt, s, here.as_deref(), input["resendIfUnclear"] == Value::Bool(true)) {
                 Ok(n) => attempt = n,
                 Err(next) => return next,
             }
@@ -461,7 +461,7 @@ fn one(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &SmtpSen
             // noted, but no server was asked: sent under the same number
             say(format!("job: {} attempt {s} was begun here and never reached a server; sent under the same number", job.object));
         } else {
-            match report_unclear(client, cfg, sender, job, attempt, s, j.resend_if_unclear) {
+            match report_unclear(client, cfg, sender, job, attempt, s, ours.map(|e| e.state.as_str()), j.resend_if_unclear) {
                 Ok(n) => attempt = n,
                 Err(next) => return next,
             }
@@ -654,10 +654,17 @@ fn unclear(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, jo
 }
 
 /// `unclear` for an attempt begun elsewhere.
-fn report_unclear(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job: &Granted, attempt: i64, started: i64, resend_if_unclear: bool) -> Result<i64, Next> {
-    say(format!("job: {} attempt {started} was begun and never reported, and no journal here tells its outcome: reported unclear (resendIfUnclear {resend_if_unclear})", job.object));
+/// `here` is the state this drone's journal notes for that attempt, if any
+/// (`taken`: the send began here and no answer of the server was noted).
+#[allow(clippy::too_many_arguments)]
+fn report_unclear(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job: &Granted, attempt: i64, started: i64, here: Option<&str>, resend_if_unclear: bool) -> Result<i64, Next> {
+    let journal = match here {
+        None => "this drone's journal has no entry for it".to_string(),
+        Some(state) => format!("this drone's journal notes it {state:?}, without an answer of the server"),
+    };
+    say(format!("job: {} attempt {started} was begun and never reported, and {journal}: reported unclear (resendIfUnclear {resend_if_unclear})", job.object));
     let body = json!({"id": job.object, "attempt": attempt, "result": "unclear", "errorId": "send.unclear",
-        "message": format!("attempt {started} was begun by an earlier holder and never reported; no journal of this drone tells its outcome")});
+        "message": format!("attempt {started} was begun and never reported; {journal}")});
     unclear(client, cfg, sender, job, &body, attempt)
 }
 

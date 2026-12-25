@@ -54,12 +54,14 @@ pub struct Held {
 }
 
 /// What a stop did: locks released, refused by the core (already gone),
-/// or not answered in time or not reached (a network error).
+/// not answered in time or not reached (a network error), and left to
+/// expire under a begun effect (a send whose dialogue runs).
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub struct Released {
     pub released: usize,
     pub refused: usize,
     pub unanswered: usize,
+    pub left_to_expire: usize,
 }
 
 #[cfg(test)]
@@ -205,14 +207,15 @@ impl Held {
     /// after this call are released as they come.
     pub fn stop(&self, deadline: Instant) -> Released {
         let now = Instant::now();
-        let todo: Vec<(String, Client)> = {
+        let (todo, left_to_expire): (Vec<(String, Client)>, usize) = {
             let mut i = self.inner();
             i.stopping = true;
-            i.locks.drain().filter(|(_, e)| e.until > now).map(|(l, e)| (l, e.client)).collect()
+            let effects = i.effects.values().filter(|t| now.duration_since(**t) < EFFECT_MAX).count();
+            (i.locks.drain().filter(|(_, e)| e.until > now).map(|(l, e)| (l, e.client)).collect(), effects)
         };
         let total = todo.len();
         if total == 0 {
-            return Released::default();
+            return Released { left_to_expire, ..Released::default() };
         }
         let todo = Arc::new(Mutex::new(todo));
         let (released, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -246,7 +249,7 @@ impl Held {
             done += 1;
         }
         let (released, refused) = (released.load(Ordering::SeqCst), refused.load(Ordering::SeqCst));
-        Released { released, refused, unanswered: total.saturating_sub(released + refused) }
+        Released { released, refused, unanswered: total.saturating_sub(released + refused), left_to_expire }
     }
 
     fn lock_object(&self, client: &Client, object: &str, ttl: u32) -> Result<Vec<Granted>, Error> {
@@ -409,7 +412,7 @@ mod tests {
         h.add(&c, &[grant("o5", "S5")], 600);
         h.gone("S5");
         let r = h.stop(Instant::now() + STOP_GRACE);
-        assert_eq!(r, Released { released: 3, refused: 1, unanswered: 0 });
+        assert_eq!(r, Released { released: 3, refused: 1, unanswered: 0, left_to_expire: 0 });
         assert_eq!(deletes(&m), ["S1", "S2", "S3", "S4"]);
         assert!(h.locks().is_empty());
     }
@@ -457,7 +460,7 @@ mod tests {
         assert!(h.begin_effect("E1"), "not stopping: the effect may begin");
         assert_eq!(h.locks(), ["E2"], "a lock under an effect is not released by a stop");
         let r = h.stop(Instant::now() + STOP_GRACE);
-        assert_eq!(r, Released { released: 1, refused: 0, unanswered: 0 });
+        assert_eq!(r, Released { released: 1, refused: 0, unanswered: 0, left_to_expire: 1 });
         assert_eq!(deletes(&m), ["E2"], "E1 is left to expire");
         assert!(!h.begin_effect("E2"), "no new effect while stopping");
         assert!(h.stops_for(Some("E2")) && h.stops_for(None) && !h.stops_for(Some("E1")));
@@ -485,7 +488,7 @@ mod tests {
         // a lock without an effect is left alone
         h.end_effect(&c, "F9", 600);
         assert_eq!(h.locks(), ["F1"]);
-        assert_eq!(h.stop(Instant::now() + STOP_GRACE), Released { released: 1, refused: 0, unanswered: 0 });
+        assert_eq!(h.stop(Instant::now() + STOP_GRACE), Released { released: 1, refused: 0, unanswered: 0, left_to_expire: 1 });
         assert_eq!(deletes(&m), ["F1"], "F2's send runs: left to expire");
         // after the stop an ended effect is released at once
         h.end_effect(&c, "F2", 600);
@@ -516,6 +519,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_with_only_a_begun_send_counts_it_as_left_to_expire() {
+        let m = crate::job::test_mock();
+        let c = client(&m);
+        let h = Held::default();
+        h.add(&c, &[grant("o1", "B1")], 600);
+        assert!(h.begin_effect("B1"));
+        let r = h.stop(Instant::now() + STOP_GRACE);
+        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 0, left_to_expire: 1 });
+        assert!(r != Released::default(), "the stop has something to say");
+        assert!(deletes(&m).is_empty());
+    }
+
+    #[test]
     fn stop_keeps_to_its_deadline() {
         let m = crate::job::test_mock();
         m.answer("DELETE /v1/locks/U1", 200, "{}", false);
@@ -527,7 +543,7 @@ mod tests {
         let t0 = Instant::now();
         let r = h.stop(t0 + Duration::from_millis(300));
         assert!(t0.elapsed() >= Duration::from_millis(250) && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
-        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1 });
+        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1, left_to_expire: 0 });
     }
 
     #[test]
@@ -539,7 +555,7 @@ mod tests {
         let h = Held::default();
         h.add(&c, &[grant("o1", "V1")], 600);
         let r = h.stop(Instant::now() + STOP_GRACE);
-        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1 });
+        assert_eq!(r, Released { released: 0, refused: 0, unanswered: 1, left_to_expire: 0 });
     }
 
     #[test]
