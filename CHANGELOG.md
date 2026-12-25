@@ -32,7 +32,8 @@ All notable changes to this project are documented here. The format follows
   archive being written; the archive rests until that lock expires), a full staging space
   (`upload.staging_full`, 30 minutes), a lost lock, a stop. Without `final`: another hash
   downloaded (`archive.hash_mismatch`), a refused read, the reading child killed (signal 9) or
-  past its wall time. `dms.too_deep`, `dms.container_chain` and `upload.too_large` are final,
+  past its wall time. `dms.too_deep`, `dms.container_chain` (a circle), `dms.nesting_limit` (32 levels, dms
+  0.7.0-alpha.7) and `upload.too_large` are final,
   `rights.denied` stops the drone; `dms.bad_params` and the other refusals for every archive
   count the archive once without `final`, then stop the drone. Inner archives are parts like any
   file and are unpacked as their own archives later. The drone clears old `unpack-*` work

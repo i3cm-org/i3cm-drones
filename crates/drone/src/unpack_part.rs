@@ -331,7 +331,8 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
         "dms.not_an_archive" => End::Settled(Outcome::Skipped(eid.clone()), format!("{op}: {eid}"), Some(Reason::Unreadable)),
         "dms.too_deep" => package(&eid, "the archive lies deeper than the kernel nests parts", &[], &[]),
-        "dms.container_chain" => package(&eid, "the chain of archives above runs in a circle or is too deep", &[], &[]),
+        "dms.container_chain" => package(&eid, "the chain of archives above runs in a circle", &[], &[]),
+        "dms.nesting_limit" => package(&eid, "32 or more archives lie above, or parts to replace lie deeper than 32 levels (a technical limit of dms)", &[], &[]),
         // Someone else holds a whole above (an outer archive being written):
         // not counted, the archive waits until that lock expires.
         "lock.held" => {
@@ -1649,6 +1650,19 @@ mod tests {
         assert_eq!(go(&c, &cfg, &work), Outcome::Failed("dms.container_chain".into()));
         let k = json_bodies(&m, KFAIL);
         assert_eq!(k[0]["final"], true);
+        no_names(&k[0]);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn nesting_limit_is_final() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(ADD, 422, r#"{"error_id":"dms.nesting_limit","params":{"max":32}}"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("dms.nesting_limit".into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!(k[0]["final"], true);
+        assert!(k[0]["message"].as_str().unwrap().contains("dms.nesting_limit"), "{}", k[0]);
         no_names(&k[0]);
         let _ = std::fs::remove_dir_all(&work);
     }

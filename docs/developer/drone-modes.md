@@ -1229,7 +1229,7 @@ Answers on either operation:
 | `lock.expired`, `lock.unknown`, a refresh refused | nothing is reported (the kernel counts an expired lock) |
 | `409 upload.staging_full`, `ticket.too_many` on an upload | not counted: tickets of the group given back, the lock freed, the archive rests 30 minutes; the third time in a row for the same archive it is reported without `final` (`upload.staging_full`) |
 | `422 dms.not_an_archive` | left alone; listed for 24 hours |
-| `422 dms.too_deep`, `422 dms.container_chain`, `413 upload.too_large` | a final failure to the kernel |
+| `422 dms.too_deep`, `422 dms.container_chain` (the chain of archives above runs in a circle), `422 dms.nesting_limit` (32 or more archives above, or parts deeper than 32 levels to replace; dms 0.7.0-alpha.7), `413 upload.too_large` | a final failure to the kernel |
 | `403 rights.denied` | the drone stops (exit code 3): the account lacks the profile |
 | `400 dms.bad_params`, `422 dms.unpack_outcome`, `422 dms.unpack_payload` (after the second finish), `dms.md_inline_image` | after parts were sent a failure without `final` for this archive (so it ends after three), then the drone stops |
 | `ticket.invalid` | passing; on 20 archives in a row the drone stops |
