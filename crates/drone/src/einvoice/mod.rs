@@ -566,7 +566,7 @@ pub fn run_one(client: &Client, cfg: &EConfig, grant: &Granted, stop: &AtomicBoo
                 eprintln!("einvoice: {id}: the work named other content {MISMATCHES} times in a row; left out for a while");
                 cfg.skip.add(id, Reason::ContentChanging);
             } else {
-                cfg.skip.add_exactly(id, Reason::ContentChanging, MISMATCH_REST);
+                cfg.skip.add_exactly(id, Reason::HashNotMoved, MISMATCH_REST);
             }
             Outcome::Infra(m)
         }

@@ -22,6 +22,9 @@ pub struct Limits {
     pub objects: usize,
     /// Bytes one stream inflates to at most.
     pub stream: usize,
+    /// Bytes one embedded file inflates to at most (the XML limit and one
+    /// byte: more is too large anyway).
+    pub file: usize,
     /// Bytes all streams inflate to at most, together.
     pub total: usize,
     /// Levels of the name tree at most.
@@ -507,7 +510,7 @@ impl<'a> Doc<'a> {
             .collect();
         for (d, s, e) in streams {
             self.check_time()?;
-            let data = match self.decode(&d, s, e) {
+            let data = match self.decode(&d, s, e, self.lim.stream) {
                 Ok(v) => v,
                 Err(FileError::TooLarge) => return Err(PdfError::Limit("inflate")),
                 Err(_) => continue,
@@ -551,7 +554,7 @@ impl<'a> Doc<'a> {
     }
 
     /// The decoded bytes of a stream (FlateDecode or none).
-    fn decode(&mut self, d: &Dict, s: usize, e: usize) -> Result<Vec<u8>, FileError> {
+    fn decode(&mut self, d: &Dict, s: usize, e: usize, max: usize) -> Result<Vec<u8>, FileError> {
         let raw = self.b.get(s..e).ok_or(FileError::Damaged)?;
         let filters: Vec<Vec<u8>> = match get(d, b"Filter").map(|f| self.resolve(f)) {
             None | Some(Obj::Null) => vec![],
@@ -567,7 +570,7 @@ impl<'a> Doc<'a> {
         if predicted(get(d, b"DecodeParms")) {
             return Err(FileError::Filter);
         }
-        let cap = self.lim.stream.min(self.lim.total.saturating_sub(self.inflated));
+        let cap = max.min(self.lim.stream).min(self.lim.total.saturating_sub(self.inflated));
         let mut data = raw.to_vec();
         if data.len() > cap {
             return Err(FileError::TooLarge);
@@ -768,7 +771,7 @@ pub fn embedded_files(b: &[u8], lim: &Limits) -> Result<Vec<Embedded>, PdfError>
             }
         }
         let data = match doc.resolve(&sref).clone() {
-            Obj::Stream(sd, s, e) => doc.decode(&sd, s, e),
+            Obj::Stream(sd, s, e) => doc.decode(&sd, s, e, lim.file),
             _ => Err(FileError::Damaged),
         };
         out.push(Embedded { name: name.unwrap_or_default(), data });
@@ -786,7 +789,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     pub(crate) fn limits() -> Limits {
-        Limits { depth: 64, objects: 10_000, stream: 1 << 20, total: 4 << 20, tree: 16, files: 100, elements: 2_000_000, deadline: Instant::now() + Duration::from_secs(10) }
+        Limits { depth: 64, objects: 10_000, stream: 1 << 20, total: 4 << 20, tree: 16, files: 100, file: 1 << 20, elements: 2_000_000, deadline: Instant::now() + Duration::from_secs(10) }
     }
 
     pub(crate) fn deflate(b: &[u8]) -> Vec<u8> {
@@ -902,6 +905,24 @@ pub(crate) mod tests {
         pdf.extend_from_slice(&stm);
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
         assert_eq!(embedded_files(&pdf, &limits()).unwrap_err(), PdfError::Limit("inflate"));
+    }
+
+    /// An embedded file inflates only to its own cap, below the whole
+    /// document's: a bomb of an attachment stops early, and the inflated
+    /// bytes left for other streams are not used up by it.
+    #[test]
+    fn an_embedded_file_inflates_only_to_its_own_cap() {
+        let mut l = limits();
+        l.file = 1000;
+        l.stream = 4 << 20;
+        let big = vec![b' '; 3 << 20];
+        let pdf = pdf_with(&[("factur-x.xml", &big), ("small.xml", b"<a/>")]);
+        let f = embedded_files(&pdf, &l).unwrap();
+        assert_eq!(f[0].data, Err(FileError::TooLarge));
+        assert_eq!(f[1].data.as_deref().unwrap(), b"<a/>");
+        // the cap stops the inflation itself, not a check after it
+        let cut = inflate(&deflate(&big), 1000);
+        assert_eq!(cut, Err(FileError::TooLarge));
     }
 
     #[test]

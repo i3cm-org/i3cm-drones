@@ -326,8 +326,24 @@ fn work_without_content_or_already_done() {
     m.answer(OBJ, 200, &json!({"id": "doc", "content": {"sha256": "b".repeat(64), "size": 1}, "parts": [{"type": PENDING, "attributes": {"einvoiceSha256": h}}]}).to_string(), false);
     assert!(matches!(go(&c, &cfg), Outcome::Infra(m) if m.starts_with(CONTENT_CHANGED)));
     assert!(finished(&m).is_empty() && released(&m));
-    // M4: it rests a minute on the skip list
-    assert_eq!(cfg.skip.reason("doc"), Some(Reason::ContentChanging));
+    // M4: it rests a minute on the skip list, the third time in a row it
+    // is listed as content that keeps changing
+    assert_eq!(cfg.skip.reason("doc"), Some(Reason::HashNotMoved));
+    assert!(Reason::HashNotMoved.hint().contains("not yet moved"));
+}
+
+/// M4: the count of mismatches in a row, on an id of its own (the count
+/// is the process's, shared by tests that run at once).
+#[test]
+fn a_work_naming_other_content_three_times_is_listed_as_changing() {
+    let (m, c, cfg) = setup(b"x", "application/xml");
+    m.answer("GET /v1/objects/mis", 200, &json!({"id": "mis", "content": {"sha256": "b".repeat(64), "size": 1}, "parts": [{"type": PENDING, "attributes": {"einvoiceSha256": "a".repeat(64)}}]}).to_string(), false);
+    m.answer("DELETE /v1/locks/lk2", 200, "{}", false);
+    let g = Granted { object: "mis".into(), lock: "lk2".into(), expires_at: String::new() };
+    for want in [Reason::HashNotMoved, Reason::HashNotMoved, Reason::ContentChanging] {
+        assert!(matches!(run_one(&c, &cfg, &g, &AtomicBool::new(false)), Outcome::Infra(m) if m.starts_with(CONTENT_CHANGED)));
+        assert_eq!(cfg.skip.reason("mis"), Some(want));
+    }
 }
 
 /// Every row of the table of `finishEInvoice` (contract 10.3).

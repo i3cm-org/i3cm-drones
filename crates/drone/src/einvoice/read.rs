@@ -42,7 +42,7 @@ impl Limits {
         Limits {
             xml,
             nodes: 1_000_000,
-            pdf: pdf::Limits { depth: 64, objects: 500_000, stream: inflate, total: inflate, tree: 32, files: 1000, elements: 2_000_000, deadline },
+            pdf: pdf::Limits { depth: 64, objects: 500_000, stream: inflate, file: xml.saturating_add(1), total: inflate, tree: 32, files: 1000, elements: 2_000_000, deadline },
         }
     }
 }

@@ -149,6 +149,10 @@ pub enum Reason {
     /// setup (`setup.login`, `setup.config`, `setup.secret`): resting as
     /// long as the pause, in memory only.
     LanePaused,
+    /// The work names other content than the object has: the hash has not
+    /// moved yet; a short rest, in memory only (three in a row list it as
+    /// [`Reason::ContentChanging`]).
+    HashNotMoved,
 }
 
 impl Reason {
@@ -156,7 +160,7 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
-            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable | Reason::FailureRefused | Reason::LanePaused => REST,
+            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable | Reason::FailureRefused | Reason::LanePaused | Reason::HashNotMoved => REST,
             Reason::NoMailbox => MAILBOX_REST,
             Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice => HELD_REST,
             Reason::Later => LATER_MAX,
@@ -165,12 +169,12 @@ impl Reason {
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused | Reason::HashNotMoved)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused | Reason::HashNotMoved)
     }
 
     /// For the log line of a halt.
@@ -199,6 +203,7 @@ impl Reason {
             Reason::FailureRefused => "failure report refused by the kernel (resting)",
             Reason::Later => "the module asked to come back later (resting)",
             Reason::LanePaused => "mailbox paused for a fault of its setup (resting)",
+            Reason::HashNotMoved => "content hash not yet moved; reading again in 60 s (resting)",
         }
     }
 }

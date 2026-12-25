@@ -28,9 +28,10 @@ All notable changes to this project are documented here. The format follows
   and the drone goes on. XML is read without DTDs or entities; XML with another root is `none`
   (`einvoice.no_invoice`). The PDF reader is the drone's own and bounded (nesting, elements of the
   whole document, string and name length, objects, inflated bytes, object-stream offsets, time
-  by bytes worked). One document is locked at a time. The invoice data is replaced by detach and
+  by bytes worked); an embedded file inflates only up to the XML limit and one byte. One document is locked at a time. The invoice data is replaced by detach and
   attach in one order, and taken off when new content holds no invoice. A work naming other
-  content rests 60 seconds. Rights refused on the data write stop the drone after three in a
+  content rests 60 seconds ("content hash not yet moved"); the third time in a row it is listed
+  as content that keeps changing. Rights refused on the data write stop the drone after three in a
   row.
 - New dependency `roxmltree` 0.21 (MIT OR Apache-2.0); `flate2` becomes a normal dependency.
 
