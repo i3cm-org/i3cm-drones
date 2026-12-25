@@ -185,6 +185,18 @@ fn a_crash_a_hang_and_exhausted_memory_end_one_document_only() {
     assert!(matches!(go(&c, &cfg), Outcome::Infra(m) if m.starts_with(RESTING)));
     assert_eq!(cfg.skip.reason("doc"), Some(Reason::Unavailable));
     assert!(m.bodies(KFAIL).is_empty());
+    // three in a row stop the drone; a reading that started between
+    // starts the count again
+    assert!(matches!(go(&c, &cfg), Outcome::Infra(_)));
+    assert!(matches!(go(&c, &cfg), Outcome::Stop(m) if m.contains("did not start 3 times")));
+    cfg.not_started.store(0, Ordering::Relaxed);
+    for _ in 0..2 {
+        cfg.reader = child::Reader::Fake(|| child::Ended::NotStarted("x".into()));
+        assert!(matches!(go(&c, &cfg), Outcome::Infra(_)));
+        cfg.reader = child::Reader::Fake(|| child::Ended::Timeout);
+        go(&c, &cfg);
+    }
+    assert_eq!(cfg.not_started.load(Ordering::Relaxed), 0);
 }
 
 #[test]

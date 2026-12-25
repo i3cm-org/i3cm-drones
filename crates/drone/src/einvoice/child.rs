@@ -137,7 +137,12 @@ fn in_child(content: &[u8], media: Media, xml: usize, inflate: usize, time: Dura
                 break c.wait().ok();
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => break None,
+            Err(_) => {
+                // not awaitable: it must not linger
+                let _ = c.kill();
+                let _ = c.wait();
+                break None;
+            }
         }
     };
     let _ = in_t.join();
@@ -167,7 +172,9 @@ pub fn classify(timed_out: bool, code: Option<i32>, signal: Option<i32>, stopped
         // SIGXCPU: the soft CPU limit
         Some(24) => Ended::Timeout,
         Some(2 | 15) if stopped => Ended::Stopped,
-        _ if crate::container::out_of_memory(stderr) => Ended::OutOfMemory,
+        // an allocation that failed aborts (SIGABRT); a panic that names
+        // the same words is a crash
+        Some(6) if crate::container::out_of_memory(stderr) && !stderr.contains("panicked at") => Ended::OutOfMemory,
         Some(sig) => Ended::Crashed(format!("the reading ended on signal {sig}")),
         // 2: a usage error, 3: the drone was gone before the limits held
         None if matches!(code, Some(2 | 3)) => Ended::NotStarted(format!("the reading did not start (exit code {})", code.unwrap_or(-1))),
@@ -225,6 +232,12 @@ mod tests {
         assert_eq!(classify(false, None, Some(24), false, "", ""), Ended::Timeout);
         assert_eq!(classify(false, None, Some(6), false, "", "memory allocation of 1073741824 bytes failed\n"), Ended::OutOfMemory);
         assert_eq!(classify(false, None, Some(6), false, "", "thread 'main' panicked at src/x.rs:1:1"), Ended::Crashed("the reading ended on signal 6".into()));
+        // the allocation line alone is not enough: by SIGABRT, and no panic
+        let oom = "memory allocation of 1073741824 bytes failed\n";
+        assert!(matches!(classify(false, None, Some(11), false, "", oom), Ended::Crashed(_)));
+        assert!(matches!(classify(false, Some(101), None, false, "", oom), Ended::Crashed(_)));
+        let panic = "thread 'main' panicked at src/x.rs:1:1:\nmemory allocation of 8 bytes failed\n";
+        assert!(matches!(classify(false, None, Some(6), false, "", panic), Ended::Crashed(_)));
         assert_eq!(classify(false, None, Some(11), false, "", ""), Ended::Crashed("the reading ended on signal 11".into()));
         assert_eq!(classify(false, Some(101), None, false, "", "panicked"), Ended::Crashed("the reading ended with exit code 101".into()));
         assert_eq!(classify(false, None, Some(15), true, "", ""), Ended::Stopped);

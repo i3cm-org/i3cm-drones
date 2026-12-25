@@ -53,6 +53,8 @@ pub const MIN_DMS: &str = "0.7.0-alpha.15";
 pub const LOCKS: u32 = 1;
 /// Refusals of rights on the data write in a row at which the drone stops.
 pub const DATA_DENIED_IN_A_ROW: usize = 3;
+/// Readings in a row whose child did not start, at which the drone stops.
+pub const NOT_STARTED_IN_A_ROW: usize = 3;
 /// Seconds a document rests whose work names other content than it has.
 pub const MISMATCH_REST: u64 = 60;
 
@@ -99,6 +101,8 @@ pub struct EConfig {
     pub reader: child::Reader,
     /// Refusals of rights on the data write in a row.
     pub data_denied: AtomicUsize,
+    /// Readings whose child did not start, in a row.
+    pub not_started: AtomicUsize,
 }
 
 impl EConfig {
@@ -116,6 +120,7 @@ impl EConfig {
             gone: Default::default(),
             reader: if cfg!(test) { child::Reader::InProcess } else { child::Reader::child() },
             data_denied: AtomicUsize::new(0),
+            not_started: AtomicUsize::new(0),
         }
     }
 
@@ -453,6 +458,9 @@ fn attempt(client: &Client, cfg: &EConfig, job: &Job) -> Result<String, End> {
     let media = read::Media::of(o["content"]["mediaType"].as_str().unwrap_or(""), &w.buf);
     let ended = child::run(cfg.reader, &w.buf, media, cfg.bounds.xml, cfg.bounds.inflate, cfg.bounds.time);
     drop(w);
+    if !matches!(ended, child::Ended::NotStarted(_)) {
+        cfg.not_started.store(0, Ordering::Relaxed);
+    }
     let r = match ended {
         child::Ended::Read(r) => r,
         child::Ended::Timeout => Read::Timeout,
@@ -461,7 +469,13 @@ fn attempt(client: &Client, cfg: &EConfig, job: &Job) -> Result<String, End> {
         // final after the last attempt
         child::Ended::Crashed(how) => return Err(End::Kernel(Fail { hint: Some(how), refusal_final: Some(false), ..fail("einvoice.read_crashed", "the reading ended abnormally") }, false)),
         child::Ended::Stopped => return Err(End::Step(Step::Infra("the reading was stopped with the drone".into()))),
-        child::Ended::NotStarted(why) => return Err(End::Rest(MISMATCH_REST, why)),
+        child::Ended::NotStarted(why) => {
+            let n = cfg.not_started.fetch_add(1, Ordering::Relaxed) + 1;
+            if n >= NOT_STARTED_IN_A_ROW {
+                return Err(End::Step(Step::Stop(format!("the reading child did not start {n} times in a row ({}): check the machine (memory, process limits, the drone's executable)", redact(&why)))));
+            }
+            return Err(End::Rest(MISMATCH_REST, why));
+        }
     };
     // new content without an invoice: data of an earlier reading goes
     let clear = |notes: Vec<Note>, outcome: &str| -> Result<String, End> {

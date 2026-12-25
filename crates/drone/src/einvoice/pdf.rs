@@ -450,10 +450,15 @@ impl<'a> Doc<'a> {
                     };
                     let end = match by_len {
                         Some(e) => e,
-                        None => match find(b, b"endstream", s) {
-                            Some(e) => e,
-                            None => continue,
-                        },
+                        None => {
+                            let found = find(b, b"endstream", s);
+                            // the bytes searched count, found or not
+                            self.worked(found.unwrap_or(b.len()).saturating_sub(s))?;
+                            match found {
+                                Some(e) => e,
+                                None => continue,
+                            }
+                        }
                     };
                     at = end;
                     Obj::Stream(d, s, end)
@@ -980,6 +985,10 @@ pub(crate) mod tests {
             }
             assert_eq!(embedded_files(&pdf, &l).unwrap_err(), PdfError::Timeout, "{:?}", std::str::from_utf8(start));
         }
+        // the search for `endstream` of a stream without a usable length
+        let mut pdf = b"%PDF-1.7\n1 0 obj << /Length 9 0 R >>\nstream\n".to_vec();
+        pdf.extend(std::iter::repeat_n(b'z', 2 << 20));
+        assert_eq!(embedded_files(&pdf, &l).unwrap_err(), PdfError::Timeout);
         let with = |x: usize| {
             let mut pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /X (".to_vec();
             pdf.extend(std::iter::repeat_n(b'a', x));

@@ -399,7 +399,11 @@ fn sniff_root(t: &str) -> Option<(String, String)> {
             s = &s[end + 1..];
         } else {
             let rest = s.strip_prefix('<')?;
-            let end = rest.find('>').unwrap_or(rest.len()).min(16 << 10);
+            let mut end = rest.find('>').unwrap_or(rest.len()).min(16 << 10);
+            // the cut on a char boundary: a long tag of wide characters
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
             break &rest[..end];
         }
     };
@@ -827,6 +831,16 @@ pub(crate) mod tests {
         // namespace on its own tag it is none
         let cii = format!("<rsm:CrossIndustryInvoice xmlns:rsm=\"{CII}\">&e;</rsm:CrossIndustryInvoice>");
         assert_eq!(read(cii.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.entity", "xml")]));
+    }
+
+    /// A first tag longer than the cut, of characters wider than a byte.
+    #[test]
+    fn a_long_wide_first_tag_is_cut_on_a_char_boundary() {
+        for pad in 0..4 {
+            let x = format!("<{}{}>", "a".repeat(pad), "\u{e4}\u{20ac}\u{1f600}".repeat(4000));
+            assert!(sniff_root(&x).is_some());
+            assert_eq!(read(x.as_bytes(), Media::Xml, &limits()), no_invoice());
+        }
     }
 
     /// H1: a declaration whose quote is no ASCII quote, or a character of
