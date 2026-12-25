@@ -162,7 +162,7 @@ pub(crate) fn build_test_worker(name: &str) -> Vec<u8> {
     };
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let st = std::process::Command::new(cargo)
-        .args(["build", "--release", "--target", "wasm32-wasip2", "-q", "--target-dir"])
+        .args(["build", "--locked", "--release", "--target", "wasm32-wasip2", "-q", "--target-dir"])
         .arg(&target)
         .current_dir(&root)
         .status()

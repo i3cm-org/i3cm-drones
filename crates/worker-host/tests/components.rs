@@ -17,13 +17,13 @@ fn build(name: &str) -> Vec<u8> {
         None => dir.join("target"),
     };
     let st = Command::new(cargo)
-        .args(["build", "--release", "--target", "wasm32-wasip2", "-q", "--target-dir"])
+        .args(["build", "--locked", "--release", "--target", "wasm32-wasip2", "-q", "--target-dir"])
         .arg(&target)
         .current_dir(&dir)
         .status()
         .expect("cargo");
     assert!(st.success(), "build of {name} failed");
-    std::fs::read(target.join(format!("wasm32-wasip2/release/i3cm_worker_{name}.wasm"))).unwrap()
+    std::fs::read(target.join(format!("wasm32-wasip2/release/i3cm_worker_{}.wasm", name.replace('-', "_")))).unwrap()
 }
 
 fn host() -> &'static WorkerHost {
@@ -47,6 +47,14 @@ fn file(name: &str, bytes: &[u8]) -> PathBuf {
 
 fn input(name: &str, bytes: &[u8]) -> Input {
     Input { name: name.into(), media_type: "application/octet-stream".into(), path: file(name, bytes) }
+}
+
+/// Every worker under `workers/` builds from its lock file as it stands
+/// (`--locked`): a lock file behind a path dependency's version fails here.
+#[test]
+fn the_archive_pdf_component_builds_locked() {
+    let wasm = build("archive-pdf");
+    assert!(wasm.starts_with(b"\0asm"), "a WebAssembly file");
 }
 
 #[test]
