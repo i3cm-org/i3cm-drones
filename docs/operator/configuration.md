@@ -194,10 +194,11 @@ already), then dms.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--mode einvoice` | setting `mode` | reads e-invoices of `@dms:einvoice` (dms 0.7.0-alpha.15 or later, kernel 0.13.0 or later); against an older dms the drone does not start (exit code 3) |
-| `--einvoice-data-type ns:Type` | setting `einvoiceDataType`, else none | the type the invoice's core data is attached to the document as, before `dms:finishEInvoice`; the drone's account needs `create` and `write` on it. None: nothing is written (note `einvoice.data_not_stored`) |
+| `--einvoice-data-type ns:Type` | setting `einvoiceDataType`, else none | the type the invoice's core data is attached to the document as, before `dms:finishEInvoice` (replacing a part of an earlier reading; taken off when new content holds no invoice); the drone's account needs `create` and `delete` on it. None: nothing is written (note `einvoice.data_not_stored`) |
 
 The bounds of a reading are fixed: content 64 MiB, XML 16 MiB, 256 MiB inflated from a PDF, 30
-seconds. See [drone-modes.md](../developer/drone-modes.md#e-invoice-mode).
+seconds; the reading runs in a child process with 2 GiB of address space. Give the container
+memory for the drone and one such child. See [drone-modes.md](../developer/drone-modes.md#e-invoice-mode).
 
 ### Environment
 

@@ -21,8 +21,17 @@ All notable changes to this project are documented here. The format follows
   content or a PDF beyond the reader's bounds). The answers of `finishEInvoice` follow the
   contract's table: gone, closed, content changed and a failure open release the lock and report
   nothing; `rights.denied` and `dms.bad_params` stop the drone; `lock.held` waits for the other
-  lock's expiry. Against an older dms the mode does not start. XML is read without DTDs or
-  entities; the PDF reader is the drone's own and bounded (nesting, objects, inflated bytes, time).
+  lock's expiry. Against an older dms the mode does not start. The reading runs in a child
+  process with the limits of the unpacker's reading child (CPU time, 2 GiB of address space, a
+  wall time after which it is killed): a crash is `einvoice.read_crashed` (not final; the kernel's
+  attempts end it), a hang `einvoice.timeout`, exhausted memory a final `einvoice.too_complex`,
+  and the drone goes on. XML is read without DTDs or entities; XML with another root is `none`
+  (`einvoice.no_invoice`). The PDF reader is the drone's own and bounded (nesting, elements of the
+  whole document, string and name length, objects, inflated bytes, object-stream offsets, time
+  by bytes worked). One document is locked at a time. The invoice data is replaced by detach and
+  attach in one order, and taken off when new content holds no invoice. A work naming other
+  content rests 60 seconds. Rights refused on the data write stop the drone after three in a
+  row.
 - New dependency `roxmltree` 0.21 (MIT OR Apache-2.0); `flate2` becomes a normal dependency.
 
 ## [0.5.0] - 2026-12-25

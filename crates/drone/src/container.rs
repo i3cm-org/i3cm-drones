@@ -249,6 +249,9 @@ pub const MAX_BODY_MD: usize = 2 << 20;
 /// `i3cm-drone --extract tnef|archive IN OUT LIMITS_JSON CPU_S MEMORY`: the
 /// child. Sets its own limits first, then extracts and prints the report.
 pub fn child_main(args: &[String]) -> ! {
+    if args.first().map(String::as_str) == Some(crate::einvoice::child::KIND) {
+        crate::einvoice::child::child_main(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some(crate::flatten::KIND) {
         crate::flatten::child_main(&args[1..]);
     }

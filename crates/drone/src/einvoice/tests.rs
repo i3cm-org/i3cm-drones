@@ -103,21 +103,88 @@ fn without_a_data_type_nothing_is_written_and_the_note_says_so() {
     assert_eq!(notes(&f[0]), ["einvoice.data_not_stored"]);
 }
 
+fn ops(o: &Value) -> Vec<String> {
+    o["ops"].as_array().unwrap().iter().map(|op| format!("{} {}", op["op"].as_str().unwrap(), op["type"].as_str().unwrap())).collect()
+}
+
+/// M3: data of an earlier reading is replaced in one order, detach and
+/// attach under the lock; nothing relies on `null` clearing a value.
 #[test]
-fn data_a_document_has_already_is_updated_with_every_attribute() {
+fn data_a_document_has_already_is_replaced_in_one_order() {
     let x = read::tests::UBL.as_bytes();
     let (m, c, cfg) = setup(x, "application/xml");
     m.answer(OBJ, 200, &doc_body(x, "application/xml", &[DATA]), false);
     assert_eq!(go(&c, &cfg), Outcome::Done);
     let o = json_bodies(&m, ORDER);
-    assert_eq!(o[0]["ops"][0]["op"], "update");
-    assert_eq!(o[0]["ops"][0]["types"][DATA]["buyerVatId"], Value::Null);
-    // attached meanwhile the other way round: once more as an attach
+    assert_eq!(o.len(), 1);
+    assert_eq!(ops(&o[0]), [format!("detach {DATA}"), format!("attach {DATA}")]);
+    assert_eq!(o[0]["locks"], json!(["lk"]));
+    assert!(o[0]["ops"][1]["values"].get("buyerVatId").is_none());
+    assert_eq!(o[0]["ops"][1]["values"]["invoiceNumber"], "R-2026-17");
+    // attached meanwhile: once more, replacing
     let (m, c, cfg) = setup(x, "application/xml");
     m.queue(ORDER, 409, r#"{"error_id":"type.already_attached"}"#);
     assert_eq!(go(&c, &cfg), Outcome::Done);
     let o = json_bodies(&m, ORDER);
-    assert_eq!((o[0]["ops"][0]["op"].as_str(), o[1]["ops"][0]["op"].as_str()), (Some("attach"), Some("update")));
+    assert_eq!((ops(&o[0]), ops(&o[1])), (vec![format!("attach {DATA}")], vec![format!("detach {DATA}"), format!("attach {DATA}")]));
+}
+
+/// M2: new content without an invoice takes the stale data off; without
+/// a data type nothing is touched.
+#[test]
+fn new_content_without_an_invoice_detaches_stale_data() {
+    for (content, outcome) in [(b"<note/>".as_slice(), "none"), (br#"<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"/>"#.as_slice(), "failed")] {
+        let (m, c, cfg) = setup(content, "application/xml");
+        m.answer(OBJ, 200, &doc_body(content, "application/xml", &[DATA]), false);
+        assert_eq!(go(&c, &cfg), Outcome::Done);
+        let o = json_bodies(&m, ORDER);
+        assert_eq!(o.len(), 1, "{outcome}");
+        assert_eq!(ops(&o[0]), [format!("detach {DATA}")]);
+        assert_eq!(o[0]["locks"], json!(["lk"]));
+        assert_eq!(finished(&m)[0]["outcome"], outcome);
+        // detached meanwhile: nothing more to do
+        let (m, c, cfg) = setup(content, "application/xml");
+        m.answer(OBJ, 200, &doc_body(content, "application/xml", &[DATA]), false);
+        m.answer(ORDER, 400, r#"{"error_id":"type.not_attached"}"#, false);
+        assert_eq!(go(&c, &cfg), Outcome::Done);
+        assert_eq!(json_bodies(&m, ORDER).len(), 1);
+        // no such part, or no data type: no order
+        let (m, c, cfg) = setup(content, "application/xml");
+        assert_eq!(go(&c, &cfg), Outcome::Done);
+        assert!(m.bodies(ORDER).is_empty());
+        let (m, c, mut cfg) = setup(content, "application/xml");
+        m.answer(OBJ, 200, &doc_body(content, "application/xml", &[DATA]), false);
+        cfg.data_type = None;
+        assert_eq!(go(&c, &cfg), Outcome::Done);
+        assert!(m.bodies(ORDER).is_empty());
+    }
+}
+
+/// The reading in its child: how it ended, per document.
+#[test]
+fn a_crash_a_hang_and_exhausted_memory_end_one_document_only() {
+    type End = fn() -> child::Ended;
+    let rows: [(End, &str, bool); 3] = [
+        (|| child::Ended::Crashed("the reading ended on signal 11".into()), "einvoice.read_crashed", false),
+        (|| child::Ended::Timeout, "einvoice.timeout", false),
+        (|| child::Ended::OutOfMemory, "einvoice.too_complex", true),
+    ];
+    for (f, code, fin) in rows {
+        let (m, c, mut cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
+        cfg.reader = child::Reader::Fake(f);
+        assert_eq!(go(&c, &cfg), Outcome::Retry(code.into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!((k[0]["final"].as_bool(), k[0]["message"].as_str().unwrap().starts_with(code)), (Some(fin), true), "{code}");
+        assert!(finished(&m).is_empty() && released(&m));
+    }
+    // stopped with the drone: nothing reported; not started: it rests
+    let (m, c, mut cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
+    cfg.reader = child::Reader::Fake(|| child::Ended::Stopped);
+    assert!(matches!(go(&c, &cfg), Outcome::Infra(_)));
+    cfg.reader = child::Reader::Fake(|| child::Ended::NotStarted("x".into()));
+    assert!(matches!(go(&c, &cfg), Outcome::Infra(m) if m.starts_with(RESTING)));
+    assert_eq!(cfg.skip.reason("doc"), Some(Reason::Unavailable));
+    assert!(m.bodies(KFAIL).is_empty());
 }
 
 #[test]
@@ -247,6 +314,8 @@ fn work_without_content_or_already_done() {
     m.answer(OBJ, 200, &json!({"id": "doc", "content": {"sha256": "b".repeat(64), "size": 1}, "parts": [{"type": PENDING, "attributes": {"einvoiceSha256": h}}]}).to_string(), false);
     assert!(matches!(go(&c, &cfg), Outcome::Infra(m) if m.starts_with(CONTENT_CHANGED)));
     assert!(finished(&m).is_empty() && released(&m));
+    // M4: it rests a minute on the skip list
+    assert_eq!(cfg.skip.reason("doc"), Some(Reason::ContentChanging));
 }
 
 /// Every row of the table of `finishEInvoice` (contract 10.3).
@@ -284,16 +353,37 @@ fn the_answers_of_finish_e_invoice() {
     assert!(m.bodies(KFAIL).is_empty());
 }
 
+/// L3: rights refused on the data write stop the drone only three times
+/// in a row; L2: the hint names the error and the attribute only.
 #[test]
 fn a_refused_data_write_stops_on_rights_and_counts_otherwise() {
     let (m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
-    m.answer(ORDER, 404, r#"{"error_id":"rights.denied"}"#, false);
+    m.answer(ORDER, 404, r#"{"error_id":"rights.denied","description":"no create on einvoice:Data for Seller GmbH"}"#, false);
+    for _ in 1..DATA_DENIED_IN_A_ROW {
+        assert_eq!(go(&c, &cfg), Outcome::Retry("einvoice.data_refused".into()));
+    }
     assert!(matches!(go(&c, &cfg), Outcome::Stop(m) if m.contains(DATA)));
     assert!(finished(&m).is_empty() && released(&m));
+    assert_eq!(json_bodies(&m, KFAIL).len(), DATA_DENIED_IN_A_ROW - 1);
+    assert!(!json_bodies(&m, KFAIL)[0].to_string().contains("Seller"));
+    // a success in between starts the count again
     let (m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
-    m.answer(ORDER, 400, r#"{"error_id":"value.invalid"}"#, false);
+    m.queue(ORDER, 404, r#"{"error_id":"rights.denied"}"#);
+    m.queue(ORDER, 404, r#"{"error_id":"rights.denied"}"#);
+    for _ in 0..2 {
+        assert_eq!(go(&c, &cfg), Outcome::Retry("einvoice.data_refused".into()));
+    }
+    assert_eq!(go(&c, &cfg), Outcome::Done);
+    assert_eq!(cfg.data_denied.load(Ordering::Relaxed), 0);
+    let _ = m;
+    let (m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
+    m.answer(ORDER, 400, r#"{"error_id":"value.invalid","description":"Seller GmbH is too long","params":{"attribute":"sellerName"}}"#, false);
     assert_eq!(go(&c, &cfg), Outcome::Retry("einvoice.data_refused".into()));
     assert!(finished(&m).is_empty());
+    let k = json_bodies(&m, KFAIL);
+    let log = k[0]["log"].as_str().unwrap();
+    assert!(log.contains("value.invalid (sellerName)"), "{log}");
+    assert!(!k[0].to_string().contains("Seller GmbH"), "{}", k[0]);
     let (_m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
     _m.answer(ORDER, 400, r#"{"error_id":"type.unknown"}"#, false);
     assert!(matches!(go(&c, &cfg), Outcome::Stop(m) if m.contains("einvoiceDataType")));

@@ -16,12 +16,13 @@
 //! `dms.bad_params` stop the drone; `lock.held` waits until the other
 //! lock's `params.expires`.
 
+pub mod child;
 pub mod pdf;
 pub mod read;
 
 use crate::held::HeldExt;
 use crate::job::{fail, infra_or_fail, is_stop, Executor, Fail, FailWith, JobConfig, Keeper, Outcome, Step, LOCK_LOST};
-use crate::record::done_mark;
+use crate::record::{done_mark, Streak, MISMATCHES};
 use crate::skip::{Reason, SkipList};
 use crate::unpack::{is_id, CONTENT_CHANGED, RESTING};
 use i3cm_core_client::{idempotency_key, Error, Granted, Reply};
@@ -31,7 +32,7 @@ use read::{Note, Read};
 use serde_json::{json, Map, Value};
 use sha2::Digest;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,8 +49,15 @@ pub const TOOL: &str = "i3cm-einvoice";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The first dms with the work (contract §10).
 pub const MIN_DMS: &str = "0.7.0-alpha.15";
-/// Documents locked per round (contract 10.2).
-pub const LOCKS: u32 = 5;
+/// Documents locked per round: one at a time, each under its own keeper.
+pub const LOCKS: u32 = 1;
+/// Refusals of rights on the data write in a row at which the drone stops.
+pub const DATA_DENIED_IN_A_ROW: usize = 3;
+/// Seconds a document rests whose work names other content than it has.
+pub const MISMATCH_REST: u64 = 60;
+
+/// Work naming other content than the document has, in a row per document.
+static WORK_MISMATCH: std::sync::LazyLock<Streak> = std::sync::LazyLock::new(Default::default);
 
 /// The bounds of one reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +95,10 @@ pub struct EConfig {
     pub dms: Option<Arc<crate::dms_version::Watch>>,
     /// Gone answers in a row.
     pub gone: Arc<crate::job::GoneStreak>,
+    /// Where the content is read.
+    pub reader: child::Reader,
+    /// Refusals of rights on the data write in a row.
+    pub data_denied: AtomicUsize,
 }
 
 impl EConfig {
@@ -102,6 +114,8 @@ impl EConfig {
             fail: fail_config(skip),
             dms: None,
             gone: Default::default(),
+            reader: if cfg!(test) { child::Reader::InProcess } else { child::Reader::child() },
+            data_denied: AtomicUsize::new(0),
         }
     }
 
@@ -171,6 +185,10 @@ enum End {
     Settled(Outcome, String, Option<Reason>),
     /// The content changed: it comes again with the new hash.
     ContentChanged(String),
+    /// The work names other content than the document has: it rests.
+    WorkMismatch(String),
+    /// The machine's trouble: released, it rests (seconds, why).
+    Rest(u64, String),
     /// Someone else holds the document: rests until that lock expires.
     Held(String, u64, String),
     /// The drone's lock is gone.
@@ -299,48 +317,87 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Writes the invoice data as a part of `ty` on the document, in one order
-/// under the drone's lock: `attach` when the document has none yet, else
-/// `update` (every attribute named, so what an earlier reading gave and
-/// this one does not is cleared). Kept apart from the rest: the type and
-/// its module are the deployment's choice.
-fn write_data(client: &Client, job: &Job, ty: &str, attached: bool, values: Map<String, Value>) -> Result<(), End> {
+/// What becomes of the invoice data on the document.
+enum Data {
+    /// The invoice's core: attached, replacing a part there already.
+    Put(Map<String, Value>),
+    /// No invoice in the new content: a part there goes.
+    Clear,
+}
+
+/// The hint of a refused data write for the kernel's log: the error id and
+/// the attribute it names, never the description.
+fn data_hint(e: &Error) -> String {
+    let attr = match e {
+        Error::Refused { params, .. } => ["attribute", "attr", "name"].iter().find_map(|k| params[*k].as_str()).filter(|a| !a.is_empty() && a.len() <= 64 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b))),
+        _ => None,
+    };
+    match attr {
+        Some(a) => format!("{} ({a})", e.error_id()),
+        None => e.error_id().to_string(),
+    }
+}
+
+fn data_refused(hint: String) -> End {
+    End::Kernel(Fail { hint: Some(hint), refusal_final: Some(false), ..fail("einvoice.data_refused", "writing the invoice data was refused") }, false)
+}
+
+/// Writes (or clears) the invoice data as a part of `ty` on the document,
+/// in one order under the drone's lock: `attach`, after a `detach` when
+/// the document has such a part already (so nothing of an earlier reading
+/// stays); for [`Data::Clear`] the `detach` alone. Kept apart from the
+/// rest: the type and its module are the deployment's choice.
+fn write_data(client: &Client, cfg: &EConfig, job: &Job, ty: &str, mut attached: bool, data: Data) -> Result<(), End> {
     let id = job.grant.object.as_str();
-    let mut attach = !attached;
+    let what = format!("writing the invoice data ({ty})");
     for round in 0..2 {
         job.go_on()?;
-        let op = if attach {
+        let mut ops = Vec::new();
+        if attached {
+            ops.push(json!({"op": "detach", "id": id, "type": ty}));
+        }
+        if let Data::Put(values) = &data {
             let present: Map<String, Value> = values.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
-            json!({"op": "attach", "id": id, "type": ty, "values": present})
-        } else {
-            json!({"op": "update", "id": id, "types": {ty: values}})
-        };
-        let body = json!({"ops": [op], "locks": [job.grant.lock]});
-        let e = match client.post("/v1/orders", &body, Some(&job.key(if attach { "data-attach" } else { "data-update" }))) {
-            Ok(_) => return Ok(()),
+            ops.push(json!({"op": "attach", "id": id, "type": ty, "values": present}));
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let body = json!({"ops": ops, "locks": [job.grant.lock]});
+        let key = job.key(&format!("data-{}{}", if attached { "replace" } else { "attach" }, if matches!(data, Data::Clear) { "-clear" } else { "" }));
+        let e = match client.post("/v1/orders", &body, Some(&key)) {
+            Ok(_) => {
+                cfg.data_denied.store(0, Ordering::Relaxed);
+                return Ok(());
+            }
             Err(e) => e,
         };
         let eid = e.error_id().to_string();
-        let what = format!("writing the invoice data ({ty})");
         match eid.as_str() {
             // a part attached or detached meanwhile: once the other way
-            "type.already_attached" if attach && round == 0 => attach = false,
-            "type.not_attached" if !attach && round == 0 => attach = true,
+            "type.already_attached" if !attached && round == 0 => attached = true,
+            "type.not_attached" if attached && round == 0 => attached = false,
             "object.not_found" => return Err(gone(&what, &e, id)),
             "lock.held" => return Err(held(&e, &what)),
             l if LOCK_LOST.contains(&l) => return Err(End::Lost(format!("{what}: {eid}"))),
             "type.unknown" => return Err(End::Step(Step::Stop(format!("{what}: type.unknown: set einvoiceDataType to a type of an active module")))),
             _ if is_stop(&e) => return Err(End::Step(Step::Stop(format!("{what}: {}", redact(&e.to_string()))))),
-            _ if i3cm_core_client::is_denied(&e) => return Err(End::Step(Step::Stop(format!("{what} refused ({eid}): the account lacks create or write on {ty}")))),
+            _ if eid == "rights.denied" || i3cm_core_client::is_denied(&e) => {
+                let n = cfg.data_denied.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= DATA_DENIED_IN_A_ROW {
+                    return Err(End::Step(Step::Stop(format!("{what} refused ({eid}) {n} times in a row: the account lacks create or delete on {ty}"))));
+                }
+                return Err(data_refused(data_hint(&e)));
+            }
             _ => {
-                return Err(match infra_or_fail(e, &what) {
-                    Step::Fail(f) => End::Kernel(Fail { hint: Some(format!("{}: {}", f.error_id, f.description)), refusal_final: Some(false), ..fail("einvoice.data_refused", "writing the invoice data was refused") }, false),
+                return Err(match infra_or_fail(e.clone(), &what) {
+                    Step::Fail(_) => data_refused(data_hint(&e)),
                     s => End::Step(s),
                 })
             }
         }
     }
-    Err(End::Kernel(Fail { refusal_final: Some(false), ..fail("einvoice.data_refused", "writing the invoice data was refused twice") }, false))
+    Err(data_refused("type.already_attached / type.not_attached twice".into()))
 }
 
 /// Works on one locked document.
@@ -374,7 +431,7 @@ fn attempt(client: &Client, cfg: &EConfig, job: &Job) -> Result<String, End> {
         return Err(kernel("einvoice.bad_work", "the document's content names no valid hash", false));
     };
     if !want.eq_ignore_ascii_case(have) {
-        return Err(End::ContentChanged(format!("{CONTENT_CHANGED}: {PENDING} names other content than the document has")));
+        return Err(End::WorkMismatch(format!("{CONTENT_CHANGED}: {PENDING} names other content than the document has")));
     }
     let size = o["content"]["size"].as_u64().unwrap_or(0);
     if size > cfg.bounds.content {
@@ -394,9 +451,27 @@ fn attempt(client: &Client, cfg: &EConfig, job: &Job) -> Result<String, End> {
     }
     job.go_on()?;
     let media = read::Media::of(o["content"]["mediaType"].as_str().unwrap_or(""), &w.buf);
-    let lim = read::Limits::with_deadline(cfg.bounds.xml, cfg.bounds.inflate, Instant::now() + cfg.bounds.time);
-    let r = read::read(&w.buf, media, &lim);
+    let ended = child::run(cfg.reader, &w.buf, media, cfg.bounds.xml, cfg.bounds.inflate, cfg.bounds.time);
     drop(w);
+    let r = match ended {
+        child::Ended::Read(r) => r,
+        child::Ended::Timeout => Read::Timeout,
+        child::Ended::OutOfMemory => return Err(End::Kernel(Fail { hint: Some("the reading ran out of memory".into()), refusal_final: Some(true), ..fail("einvoice.too_complex", "the content is beyond the reader's bounds") }, true)),
+        // counted by the kernel: the same document crashing again ends
+        // final after the last attempt
+        child::Ended::Crashed(how) => return Err(End::Kernel(Fail { hint: Some(how), refusal_final: Some(false), ..fail("einvoice.read_crashed", "the reading ended abnormally") }, false)),
+        child::Ended::Stopped => return Err(End::Step(Step::Infra("the reading was stopped with the drone".into()))),
+        child::Ended::NotStarted(why) => return Err(End::Rest(MISMATCH_REST, why)),
+    };
+    // new content without an invoice: data of an earlier reading goes
+    let clear = |notes: Vec<Note>, outcome: &str| -> Result<String, End> {
+        if let Some(ty) = &cfg.data_type {
+            if has_part(&o, ty) {
+                write_data(client, cfg, job, ty, true, Data::Clear)?;
+            }
+        }
+        finish(outcome, notes)
+    };
     match r {
         Read::Timeout => Err(kernel("einvoice.timeout", &format!("reading took more than {} s", cfg.bounds.time.as_secs()), false)),
         Read::TooComplex(what) => Err(End::Kernel(Fail { hint: Some(format!("bound: {what}")), refusal_final: Some(true), ..fail("einvoice.too_complex", "the PDF is beyond the reader's bounds") }, true)),
@@ -404,12 +479,12 @@ fn attempt(client: &Client, cfg: &EConfig, job: &Job) -> Result<String, End> {
             if !notes.iter().any(|n| n.code == "einvoice.none") {
                 notes.insert(0, Note::code("einvoice.none"));
             }
-            finish("none", notes)
+            clear(notes, "none")
         }
-        Read::Failed(notes) => finish("failed", notes),
+        Read::Failed(notes) => clear(notes, "failed"),
         Read::Found(inv, syntax, source, mut notes) => {
             match &cfg.data_type {
-                Some(ty) => write_data(client, job, ty, has_part(&o, ty), inv.attributes(syntax, source, &hash))?,
+                Some(ty) => write_data(client, cfg, job, ty, has_part(&o, ty), Data::Put(inv.attributes(syntax, source, &hash)))?,
                 None => notes.push(Note::code("einvoice.data_not_stored")),
             }
             finish("found", notes)
@@ -442,6 +517,9 @@ pub fn run_one(client: &Client, cfg: &EConfig, grant: &Granted, stop: &AtomicBoo
     let job = Job { grant, keeper: &keeper, stop };
     let r = attempt(client, cfg, &job);
     drop(keeper);
+    if !matches!(r, Err(End::WorkMismatch(_))) {
+        WORK_MISMATCH.clear(id);
+    }
     match r {
         Ok(outcome) => {
             release(false);
@@ -465,6 +543,24 @@ pub fn run_one(client: &Client, cfg: &EConfig, grant: &Granted, stop: &AtomicBoo
         Err(End::ContentChanged(m)) => {
             release(false);
             Outcome::Infra(m)
+        }
+        Err(End::WorkMismatch(m)) => {
+            release(false);
+            // as the part unpacker: three in a row leave it out for a while
+            if WORK_MISMATCH.bump(id) >= MISMATCHES {
+                WORK_MISMATCH.clear(id);
+                eprintln!("einvoice: {id}: the work named other content {MISMATCHES} times in a row; left out for a while");
+                cfg.skip.add(id, Reason::ContentChanging);
+            } else {
+                cfg.skip.add_exactly(id, Reason::ContentChanging, MISMATCH_REST);
+            }
+            Outcome::Infra(m)
+        }
+        Err(End::Rest(secs, why)) => {
+            release(false);
+            cfg.skip.add_exactly(id, Reason::Unavailable, secs);
+            eprintln!("einvoice: {id}: {}; nothing reported, it rests {secs} s", redact(&why));
+            Outcome::Infra(format!("{RESTING}{why}"))
         }
         Err(End::Held(holder, secs, why)) => {
             release(false);

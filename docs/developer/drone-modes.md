@@ -1396,54 +1396,76 @@ names no version) is refused with a line, and the drone ends with exit code 3. A
 at start is asked for again every 30 seconds; no work is taken until it is read. It is read again
 every 10 minutes, and a dms found older then stops the drone the same way.
 
-**Taking work.** Each round locks up to five documents of the named filter `@dms:einvoice`
-(`POST /v1/locks` with `"filter": "@dms:einvoice"`, one lock per document, as the core client
-does). Documents on the skip list are released at once; the others are worked on in turn, each
-under its own lock, kept alive while it is read. Without work the drone waits for events of the
-filter (or of `--events-filter`).
+**Taking work.** Each round locks one document of the named filter `@dms:einvoice`
+(`POST /v1/locks` with `"filter": "@dms:einvoice"`), kept alive while it is read; more only to
+pass over documents on the skip list, which are released at once. Without work the drone waits
+for events of the filter (or of `--events-filter`).
 
 **One document.**
 
 1. `GET /v1/objects/<id>`. The hash of the work is `sha256:` and the `einvoiceSha256` of the
    document's `dms:EInvoicePending`; it is the `contentHash` of the finish. A document without the
-   work type is settled (a filter that lags behind); one whose content names another hash is
-   released and comes again with the new content. A document without content gets one finish
+   work type is settled (a filter that lags behind); one whose content names another hash than
+   the work is released and rests 60 seconds on the skip list (three times in a row: for the
+   skip list's usual time), and comes again with the new content. A document without content gets one finish
    (outcome `none`), which dms answers with `done: "no_content"`.
 2. The content is downloaded, at most 64 MiB (more is a final `einvoice.too_large` at the kernel,
    before or during the download), and checked against the hash; a mismatch goes to the kernel
    without `final` (`einvoice.hash_mismatch`).
-3. The content is read (below). With `einvoiceDataType` set (`--einvoice-data-type ns:Type`) and
-   an invoice found, its core data is written to the document as a part of that type, in one order
-   under the drone's lock (`POST /v1/orders` with `locks`): `attach` when the document has no such
-   part, else `update` naming every attribute (`null` for what the invoice does not give, so that
-   an earlier reading's value goes). The attributes are `invoiceNumber`, `issueDate`, `typeCode`,
+3. The content is read (below), in a child process. With `einvoiceDataType` set
+   (`--einvoice-data-type ns:Type`) and an invoice found, its core data is written to the
+   document as a part of that type, in one order under the drone's lock (`POST /v1/orders` with
+   `locks`): `attach`, after a `detach` in the same order when the document has such a part
+   already, so nothing of an earlier reading stays (an attribute the invoice does not give is left
+   out). New content read as `none` or `failed` takes a part of an earlier reading off (`detach`
+   alone, the same way); without the setting nothing is touched. The attributes are `invoiceNumber`, `issueDate`, `typeCode`,
    `currency`, `sellerName`, `sellerVatId`, `buyerName`, `buyerVatId`, `netAmount`, `taxAmount`,
    `grossAmount`, `payableAmount` (decimals as text), `dueDate`, `lineCount`, `syntax` (`ubl` or
    `cii`), `source` (`xml` or `pdf`) and `contentHash`. That type belongs to the module that keeps
-   invoice data, and the drone's account needs `create` and `write` on it there. Without the
+   invoice data, and the drone's account needs `create` and `delete` on it there. Without the
    setting nothing is written and the finish carries the note `einvoice.data_not_stored`.
 4. `dms:finishEInvoice` under the lock (`I3cm-Lock`): `{"id", "contentHash", "outcome", "tool":
    "i3cm-einvoice", "toolVersion": <the drone's version>, "notes"?}`, then the lock is released.
 
+**Reading in a child.** The drone starts itself again (`i3cm-drone --extract einvoice`, as the
+unpacker's reading child) with limits on CPU time (the reading's 30 seconds plus 5), address
+space (2 GiB), file size, open files and processes, hands it the content on standard input and
+takes one line of JSON back, whose note codes and paths must be the reader's own fixed ones. A
+child still running 10 seconds after its time is killed. How the child ends is the outcome of
+that one document; the drone and its lock go on:
+
+| End of the child | Drone |
+|---|---|
+| its answer | the reading's result (below) |
+| out of time (its own deadline, the CPU limit, or killed) | to the kernel, not final: `einvoice.timeout` |
+| out of memory (an allocation failed) | to the kernel, final: `einvoice.too_complex` |
+| a panic, another signal, no usable answer | to the kernel, not final: `einvoice.read_crashed`; the kernel counts it, so a document that crashes the reader every time ends final after its last attempt |
+| stopped with the drone | nothing reported |
+| not started (the machine) | nothing reported, the document rests 60 seconds |
+
 **Reading.** The content is XML (`application/xml`, `text/xml`) or a PDF (`application/pdf`;
-another media type is taken by its first bytes). XML is parsed without a DTD: a document type
-declaration is the outcome `failed` with the note `einvoice.dtd`, an entity reference
-`einvoice.entity`; at most 16 MiB and one million nodes. An invoice is an XML whose root is a UBL
-2.1 `Invoice` or `CreditNote` (XRechnung UBL) or a CII `CrossIndustryInvoice` (XRechnung CII,
-ZUGFeRD 2, Factur-X). In a PDF the drone reads the files of the catalog's `EmbeddedFiles` name
+another media type is taken by its first bytes). An invoice is an XML whose root is a UBL 2.1
+`Invoice` or `CreditNote` (XRechnung UBL) or a CII `CrossIndustryInvoice` (XRechnung CII,
+ZUGFeRD 2, Factur-X). XML with another root, or that cannot be read far enough to see its root,
+is `none` with the note `einvoice.no_invoice`. XML is parsed without a DTD: on an invoice root a
+document type declaration is the outcome `failed` with the note `einvoice.dtd`, an entity
+reference `einvoice.entity`, other damage `einvoice.invalid` (path `xml`); at most 16 MiB and one
+million nodes. In a PDF the drone reads the files of the catalog's `EmbeddedFiles` name
 tree and its `AF` array: `factur-x.xml`, `zugferd-invoice.xml` and `xrechnung.xml` first, then any
 other embedded `.xml` whose root is one of those. The PDF reader is the drone's own and small: it
 finds objects by scanning for `N G obj`, expands object streams, and inflates `FlateDecode`
-streams only. It is bounded: nesting of 64, 500,000 objects, 256 MiB inflated in all, 32 levels of
-the name tree, 1000 embedded files, and 30 seconds per reading. An encrypted PDF is `none` with
+streams only. It is bounded: nesting of 64, two million elements (objects and their members) in
+the whole document, strings of 1 MiB and names of 256 bytes, 500,000 objects, 256 MiB inflated in
+all, 32 levels of the name tree, 1000 embedded files, and 30 seconds per reading (the clock read
+by bytes scanned and parsed). An object stream whose offsets repeat or do not rise is not taken. An encrypted PDF is `none` with
 the note `einvoice.pdf_encrypted`.
 
 | Result of the reading | Drone |
 |---|---|
 | an invoice whose core can be read | data written (or `einvoice.data_not_stored`), `found` |
-| no invoice (XML of another kind, a PDF without one) | `none`, note `einvoice.none` (and `einvoice.attachment_skipped` with a count for embedded XML that was no invoice) |
+| no invoice (XML of another kind, a PDF without one) | `none`, note `einvoice.none` (with `einvoice.no_invoice` for XML content, and `einvoice.attachment_skipped` with a count for embedded XML that was no invoice) |
 | an invoice that cannot be read | `failed`, notes `einvoice.invalid` with the business term of EN 16931 that is missing or malformed (`BT-1` the number, `BT-2` the issue date, `BT-3` the type code, `BT-5` the currency, `BT-27`/`BT-44` the seller's and the buyer's name, `BT-31`/`BT-48` their VAT ids, `BT-109`/`BT-110`/`BT-112`/`BT-115` the totals net, tax, gross and payable, `BT-9` the due date, `BG-25` no line) and `count`; a file under an invoice's name that is no invoice `pdf.root`; a DTD, an entity, too large (`einvoice.too_large`, path `xml`, `xml.nodes` or `pdf.attachment`) |
-| a PDF beyond the reader's bounds | to the kernel, final: `einvoice.too_complex` |
+| a PDF beyond the reader's bounds, or the child out of memory | to the kernel, final: `einvoice.too_complex` |
 | the time ran out | to the kernel, not final: `einvoice.timeout` |
 
 Notes never carry a name or a value of the document, only fixed codes, paths and counts; at
@@ -1464,10 +1486,12 @@ most 100.
 **Failed attempts** go to the kernel (`POST /v1/objects/<id>/fail`, type `dms:EInvoicePending`,
 then the lock is released), with a fixed code in the message: `einvoice.read_refused` (reading
 the document or its content refused), `einvoice.hash_mismatch`, `einvoice.timeout`,
-`einvoice.data_refused` (the write of the invoice data refused), `einvoice.finish_refused`
+`einvoice.read_crashed`, `einvoice.data_refused` (the write of the invoice data refused; the log
+names the error id and the attribute, never the description), `einvoice.finish_refused`
 (another refusal of the finish), `einvoice.bad_work` (the work names no valid hash), without
 `final`: the kernel counts three attempts. `einvoice.too_large` and `einvoice.too_complex` are
-final. A refusal of the data write for rights, or `type.unknown`, stops the drone. A lost lock, a
+final. Rights refused on the data write three times in a row (no success between) stop the
+drone; before that each is `einvoice.data_refused`. `type.unknown` stops it at once. A lost lock, a
 stop and passing trouble of the network release the lock and report nothing.
 
 ## Skip list

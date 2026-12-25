@@ -8,6 +8,7 @@
 //! arrays and dictionaries, the number of objects, the bytes inflated per
 //! stream and in all, the depth of the name tree, and the time.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::Instant;
@@ -27,6 +28,9 @@ pub struct Limits {
     pub tree: usize,
     /// Embedded files at most.
     pub files: usize,
+    /// Elements (objects and their members) parsed at most, in the whole
+    /// document.
+    pub elements: usize,
     pub deadline: Instant,
 }
 
@@ -94,7 +98,16 @@ struct Lexer<'a> {
     b: &'a [u8],
     pos: usize,
     depth: usize,
+    /// Elements the document may still parse, shared by all its lexers.
+    budget: &'a Cell<usize>,
 }
+
+/// A string at most, in bytes: a longer one is no object of this reader.
+const MAX_STRING: usize = 1 << 20;
+/// A name at most, in bytes (PDF allows 127).
+const MAX_NAME: usize = 256;
+/// Bytes scanned or lexed between two looks at the clock.
+const TIME_EVERY: usize = 1 << 20;
 
 type Res<T> = Result<T, PdfError>;
 
@@ -102,8 +115,8 @@ type Res<T> = Result<T, PdfError>;
 const BAD: PdfError = PdfError::Limit("syntax");
 
 impl<'a> Lexer<'a> {
-    fn new(b: &'a [u8], pos: usize, depth: usize) -> Self {
-        Lexer { b, pos, depth }
+    fn new(b: &'a [u8], pos: usize, depth: usize, budget: &'a Cell<usize>) -> Self {
+        Lexer { b, pos, depth, budget }
     }
 
     fn skip_ws(&mut self) {
@@ -134,6 +147,11 @@ impl<'a> Lexer<'a> {
         if level > self.depth {
             return Err(PdfError::Limit("depth"));
         }
+        let left = self.budget.get();
+        if left == 0 {
+            return Err(PdfError::Limit("elements"));
+        }
+        self.budget.set(left - 1);
         self.skip_ws();
         let c = self.peek().ok_or(BAD)?;
         match c {
@@ -168,6 +186,9 @@ impl<'a> Lexer<'a> {
                         continue;
                     }
                     let v = (c as char).to_digit(16).ok_or(BAD)? as u8;
+                    if out.len() >= MAX_STRING {
+                        return Err(BAD);
+                    }
                     match half.take() {
                         Some(h) => out.push(h << 4 | v),
                         None => half = Some(v),
@@ -211,6 +232,9 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     n.push(c);
+                    if n.len() > MAX_NAME {
+                        return Err(BAD);
+                    }
                 }
                 Ok(Obj::Name(n))
             }
@@ -274,6 +298,9 @@ impl<'a> Lexer<'a> {
         let mut out = Vec::new();
         let mut open = 1usize;
         loop {
+            if out.len() >= MAX_STRING {
+                return Err(BAD);
+            }
             let c = self.peek().ok_or(BAD)?;
             self.pos += 1;
             match c {
@@ -340,9 +367,23 @@ struct Doc<'a> {
     encrypted: bool,
     inflated: usize,
     lim: Limits,
+    /// Elements left for the whole document.
+    elems: &'a Cell<usize>,
+    /// Bytes scanned or lexed since the clock was last read.
+    work: usize,
 }
 
 impl<'a> Doc<'a> {
+    /// Counts `n` bytes of work; reads the clock every [`TIME_EVERY`].
+    fn worked(&mut self, n: usize) -> Res<()> {
+        self.work = self.work.saturating_add(n);
+        if self.work >= TIME_EVERY {
+            self.work = 0;
+            self.check_time()?;
+        }
+        Ok(())
+    }
+
     fn check_time(&self) -> Res<()> {
         if Instant::now() >= self.lim.deadline {
             return Err(PdfError::Timeout);
@@ -371,21 +412,20 @@ impl<'a> Doc<'a> {
     /// Scans the file for `N G obj` and `trailer`.
     fn scan(&mut self) -> Res<()> {
         let b = self.b;
+        let elems = self.elems;
         let mut at = 0;
-        let mut seen = 0usize;
         while let Some(p) = find(b, b"obj", at) {
+            // the bytes searched, then those lexed: the clock by work done
+            self.worked(p + 3 - at)?;
             at = p + 3;
-            seen += 1;
-            if seen >= 256 {
-                seen = 0;
-                self.check_time()?;
-            }
             if b.get(p + 3).is_some_and(|c| !is_ws(*c) && !is_delim(*c)) {
                 continue;
             }
             let Some(n) = obj_number(b, p) else { continue };
-            let mut lx = Lexer::new(b, p + 3, self.lim.depth);
-            let o = match lx.object(0) {
+            let mut lx = Lexer::new(b, p + 3, self.lim.depth, elems);
+            let o = lx.object(0);
+            self.worked(lx.pos.saturating_sub(p + 3))?;
+            let o = match o {
                 Ok(o) => o,
                 Err(PdfError::Limit("syntax")) => continue,
                 Err(e) => return Err(e),
@@ -402,7 +442,7 @@ impl<'a> Doc<'a> {
                     }
                     let by_len = match get(&d, b"Length") {
                         Some(Obj::Int(l)) if *l >= 0 => usize::try_from(*l).ok().and_then(|l| s.checked_add(l)).filter(|e| *e <= b.len() && {
-                            let mut t = Lexer::new(b, *e, 1);
+                            let mut t = Lexer::new(b, *e, 1, elems);
                             t.skip_ws();
                             t.starts(b"endstream")
                         }),
@@ -427,9 +467,15 @@ impl<'a> Doc<'a> {
         }
         let mut at = 0;
         while let Some(p) = find(b, b"trailer", at) {
+            self.worked(p + 7 - at)?;
             at = p + 7;
-            let mut lx = Lexer::new(b, at, self.lim.depth);
-            if let Ok(Obj::Dict(d)) = lx.object(0) {
+            let mut lx = Lexer::new(b, at, self.lim.depth, elems);
+            let o = lx.object(0);
+            self.worked(lx.pos.saturating_sub(at))?;
+            if let Err(e @ (PdfError::Limit("elements") | PdfError::Limit("depth"))) = o {
+                return Err(e);
+            }
+            if let Ok(Obj::Dict(d)) = o {
                 if get(&d, b"Encrypt").is_some() {
                     self.encrypted = true;
                 }
@@ -466,17 +512,30 @@ impl<'a> Doc<'a> {
             if n > self.lim.objects {
                 return Err(PdfError::Limit("objects"));
             }
-            let mut head = Lexer::new(&data, 0, 1);
-            let mut pairs = Vec::with_capacity(n.min(4096));
+            let elems = self.elems;
+            let mut head = Lexer::new(&data, 0, 1, elems);
+            let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
                 let (Ok(Obj::Int(num)), Ok(Obj::Int(off))) = (head.object(0), head.object(0)) else { break };
+                let (Ok(num), Ok(off)) = (u32::try_from(num), usize::try_from(off)) else { break };
                 pairs.push((num, off));
             }
-            for (num, off) in pairs {
-                let (Ok(num), Ok(off)) = (u32::try_from(num), usize::try_from(off)) else { continue };
-                let Some(at) = first.checked_add(off).filter(|a| *a < data.len()) else { continue };
-                let mut lx = Lexer::new(&data, at, self.lim.depth);
-                match lx.object(0) {
+            if !offsets_fit(&pairs, first, data.len()) {
+                // repeated or overlapping offsets: one object read again and
+                // again; the stream is not taken
+                continue;
+            }
+            for (i, &(num, off)) in pairs.iter().enumerate() {
+                if i % 256 == 255 {
+                    self.check_time()?;
+                }
+                // each object within its own span, up to the next one
+                let start = first + off;
+                let end = pairs.get(i + 1).map_or(data.len(), |p| first + p.1);
+                let mut lx = Lexer::new(&data[..end], start, self.lim.depth, elems);
+                let o = lx.object(0);
+                self.worked(lx.pos.saturating_sub(start))?;
+                match o {
                     Ok(o) => self.put(num, o, false)?,
                     Err(PdfError::Limit("syntax")) => {}
                     Err(e) => return Err(e),
@@ -584,6 +643,20 @@ impl<'a> Doc<'a> {
     }
 }
 
+/// Whether the offsets of an object stream rise strictly, each object
+/// number once, all inside the data.
+fn offsets_fit(pairs: &[(u32, usize)], first: usize, len: usize) -> bool {
+    let mut nums = HashSet::new();
+    let mut last: Option<usize> = None;
+    for &(num, off) in pairs {
+        if !nums.insert(num) || last.is_some_and(|l| off <= l) || first.checked_add(off).is_none_or(|a| a >= len) {
+            return false;
+        }
+        last = Some(off);
+    }
+    true
+}
+
 /// The object number before `obj` at `p` (`N G obj`), if the bytes say so.
 fn obj_number(b: &[u8], p: usize) -> Option<u32> {
     let mut i = p;
@@ -662,7 +735,8 @@ pub fn is_pdf(b: &[u8]) -> bool {
 /// The files embedded in the PDF `b`, in the order of the name tree and
 /// then of `AF`, each stream once.
 pub fn embedded_files(b: &[u8], lim: &Limits) -> Result<Vec<Embedded>, PdfError> {
-    let mut doc = Doc { b, objs: HashMap::new(), catalog: None, encrypted: false, inflated: 0, lim: *lim };
+    let elems = Cell::new(lim.elements);
+    let mut doc = Doc { b, objs: HashMap::new(), catalog: None, encrypted: false, inflated: 0, lim: *lim, elems: &elems, work: 0 };
     doc.scan()?;
     if doc.encrypted {
         return Err(PdfError::Encrypted);
@@ -707,7 +781,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     pub(crate) fn limits() -> Limits {
-        Limits { depth: 64, objects: 10_000, stream: 1 << 20, total: 4 << 20, tree: 16, files: 100, deadline: Instant::now() + Duration::from_secs(10) }
+        Limits { depth: 64, objects: 10_000, stream: 1 << 20, total: 4 << 20, tree: 16, files: 100, elements: 2_000_000, deadline: Instant::now() + Duration::from_secs(10) }
     }
 
     pub(crate) fn deflate(b: &[u8]) -> Vec<u8> {
@@ -831,7 +905,7 @@ pub(crate) mod tests {
         assert!(embedded_files(pdf, &limits()).unwrap().is_empty());
         let mut l = limits();
         l.deadline = Instant::now();
-        let many: Vec<u8> = (0..2000).flat_map(|i| format!("{i} 0 obj null endobj\n").into_bytes()).collect();
+        let many: Vec<u8> = (0..2000).flat_map(|i| format!("{i} 0 obj ({}) endobj\n", "x".repeat(1000)).into_bytes()).collect();
         assert_eq!(embedded_files(&many, &l).unwrap_err(), PdfError::Timeout);
     }
 
@@ -848,10 +922,84 @@ pub(crate) mod tests {
         assert_eq!(f[0].data, Err(FileError::Filter));
     }
 
+    /// A PDF with one object stream (object 3) of `n` objects.
+    fn objstm_pdf(head: &str, body: &str, n: usize) -> Vec<u8> {
+        let stm = deflate(format!("{head}{body}").as_bytes());
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        pdf.extend_from_slice(format!("3 0 obj\n<< /Type /ObjStm /N {n} /First {} /Filter /FlateDecode /Length {} >>\nstream\n", head.len(), stm.len()).as_bytes());
+        pdf.extend_from_slice(&stm);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf
+    }
+
+    /// H2: one object named again and again in an object stream would be
+    /// parsed each time; such a stream is not taken.
+    #[test]
+    fn an_object_stream_with_repeated_or_overlapping_offsets_is_not_taken() {
+        let body = "<< /Type /Catalog /K [1 2 3 4 5 6 7 8 9 10] >>";
+        let head: String = (0..2000).map(|i| format!("{} 0 ", i + 10)).collect();
+        let mut l = limits();
+        l.elements = 5000;
+        // 2000 x 12 elements read from the same offset would pass the bound
+        assert!(embedded_files(&objstm_pdf(&head, body, 2000), &l).unwrap().is_empty());
+        assert!(!offsets_fit(&[(1, 0), (2, 0)], 4, 100));
+        assert!(!offsets_fit(&[(1, 10), (2, 5)], 4, 100));
+        assert!(!offsets_fit(&[(1, 0), (1, 5)], 4, 100));
+        assert!(!offsets_fit(&[(1, 0), (2, 200)], 4, 100));
+        assert!(offsets_fit(&[(1, 0), (2, 5)], 4, 100));
+        // and the clock is read inside it
+        let head: String = (0..600).map(|i| format!("{} {} ", i + 10, i * 5)).collect();
+        let body = "null ".repeat(600);
+        let mut l = limits();
+        l.deadline = Instant::now();
+        assert_eq!(embedded_files(&objstm_pdf(&head, &body, 600), &l).unwrap_err(), PdfError::Timeout);
+    }
+
+    /// H3: one count of elements for the whole document, not per object.
+    #[test]
+    fn one_count_of_elements_for_the_whole_document() {
+        let many: Vec<u8> = (0..600).flat_map(|i| format!("{i} 0 obj [1 2] endobj\n").into_bytes()).collect();
+        let mut l = limits();
+        l.elements = 1000;
+        assert_eq!(embedded_files(&many, &l).unwrap_err(), PdfError::Limit("elements"));
+        l.elements = 2000;
+        assert!(embedded_files(&many, &l).unwrap().is_empty());
+    }
+
+    /// H4: the clock by bytes worked, in the scan and the trailer loop;
+    /// long strings and names are no objects.
+    #[test]
+    fn the_clock_runs_by_bytes_and_long_strings_are_no_objects() {
+        let mut l = limits();
+        l.deadline = Instant::now();
+        for start in [b"1 0 obj (".as_slice(), b"trailer (".as_slice()] {
+            let mut pdf = b"%PDF-1.7\n".to_vec();
+            for _ in 0..4 {
+                pdf.extend_from_slice(start);
+                pdf.extend(std::iter::repeat_n(b'a', 600_000));
+            }
+            assert_eq!(embedded_files(&pdf, &l).unwrap_err(), PdfError::Timeout, "{:?}", std::str::from_utf8(start));
+        }
+        let with = |x: usize| {
+            let mut pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /X (".to_vec();
+            pdf.extend(std::iter::repeat_n(b'a', x));
+            pdf.extend_from_slice(b") /Names << /EmbeddedFiles << /Names [(a.xml) 2 0 R] >> >> >> endobj\n2 0 obj << /F (a.xml) /EF << /F 3 0 R >> >> endobj\n3 0 obj << /Length 4 >>\nstream\n<a/>\nendstream endobj\n");
+            embedded_files(&pdf, &limits()).unwrap().len()
+        };
+        assert_eq!(with(10), 1);
+        assert_eq!(with(MAX_STRING + 10), 0);
+        let budget = Cell::new(10);
+        let name = format!("/{}", "n".repeat(MAX_NAME + 1));
+        assert_eq!(Lexer::new(name.as_bytes(), 0, 8, &budget).object(0), Err(BAD));
+        let hex = format!("<{}>", "41".repeat(MAX_STRING + 1));
+        assert_eq!(Lexer::new(hex.as_bytes(), 0, 8, &budget).object(0), Err(BAD));
+    }
+
     #[test]
     fn strings_and_names_decode() {
+        let budget = Cell::new(100);
         let mut lx = Lexer::new(br"(a\(b\)\101\
-c) <FEFF0041> /N#41me [1 0 R 2.5 -3]", 0, 8);
+c) <FEFF0041> /N#41me [1 0 R 2.5 -3]", 0, 8, &budget);
         assert_eq!(lx.object(0).unwrap(), Obj::Str(b"a(b)Ac".to_vec()));
         assert_eq!(text(match &lx.object(0).unwrap() { Obj::Str(s) => s, _ => unreachable!() }), "A");
         assert_eq!(lx.object(0).unwrap(), Obj::Name(b"NAme".to_vec()));

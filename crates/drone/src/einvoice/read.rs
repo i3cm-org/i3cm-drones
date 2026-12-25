@@ -42,7 +42,7 @@ impl Limits {
         Limits {
             xml,
             nodes: 1_000_000,
-            pdf: pdf::Limits { depth: 64, objects: 500_000, stream: inflate, total: inflate, tree: 32, files: 1000, deadline },
+            pdf: pdf::Limits { depth: 64, objects: 500_000, stream: inflate, total: inflate, tree: 32, files: 1000, elements: 2_000_000, deadline },
         }
     }
 }
@@ -94,7 +94,7 @@ impl Syntax {
 }
 
 /// The core of an invoice (EN 16931).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Invoice {
     pub number: String,
     pub issue_date: String,
@@ -158,6 +158,86 @@ pub enum Read {
     TooComplex(&'static str),
 }
 
+/// The codes of notes the reader gives; an answer of the reading child
+/// with another code is not taken.
+pub const CODES: &[&str] = &["einvoice.none", "einvoice.no_invoice", "einvoice.invalid", "einvoice.too_large", "einvoice.dtd", "einvoice.entity", "einvoice.pdf_encrypted", "einvoice.attachment_skipped"];
+
+/// The paths of notes: business terms of EN 16931 and fixed places.
+pub const PATHS: &[&str] = &[
+    "xml", "xml.encoding", "xml.nodes", "pdf.attachment", "pdf.filter", "pdf.root", "BT-1", "BT-2", "BT-3", "BT-5", "BT-9", "BT-27", "BT-31", "BT-44", "BT-48", "BT-109", "BT-110", "BT-112", "BT-115", "BG-25",
+];
+
+/// The bounds of the PDF reader, by name.
+pub const BOUNDS: &[&str] = &["depth", "objects", "inflate", "name tree", "files", "elements", "syntax"];
+
+fn known(list: &'static [&'static str], s: &str) -> Option<&'static str> {
+    list.iter().find(|k| **k == s).copied()
+}
+
+/// A reading as one line of JSON (the reading child's answer).
+pub fn answer(r: &Read) -> Value {
+    let notes = |n: &[Note]| Value::Array(n.iter().map(Note::json).collect());
+    match r {
+        Read::Found(i, syntax, source, n) => json!({"read": "found", "invoice": i, "syntax": syntax.name(), "source": source, "notes": notes(n)}),
+        Read::None(n) => json!({"read": "none", "notes": notes(n)}),
+        Read::Failed(n) => json!({"read": "failed", "notes": notes(n)}),
+        Read::Timeout => json!({"read": "timeout"}),
+        Read::TooComplex(b) => json!({"read": "too_complex", "bound": b}),
+    }
+}
+
+/// The reading an answer of the child names; `None` for one that does not
+/// fit (unknown codes or paths, a malformed invoice): the child's answer
+/// is not trusted further than the parent can check it.
+pub fn from_answer(v: &Value) -> Option<Read> {
+    let notes = || -> Option<Vec<Note>> {
+        let a = v["notes"].as_array()?;
+        if a.len() > MAX_NOTES {
+            return None;
+        }
+        a.iter()
+            .map(|n| {
+                let code = known(CODES, n["code"].as_str()?)?;
+                let path = match n.get("path") {
+                    None | Some(Value::Null) => None,
+                    Some(p) => Some(known(PATHS, p.as_str()?)?),
+                };
+                let count = match n.get("count") {
+                    None | Some(Value::Null) => None,
+                    Some(c) => Some(c.as_u64()?),
+                };
+                Some(Note { code, path, count })
+            })
+            .collect()
+    };
+    Some(match v["read"].as_str()? {
+        "found" => {
+            let inv: Invoice = serde_json::from_value(v["invoice"].clone()).ok()?;
+            let texts = [&inv.number, &inv.issue_date, &inv.type_code, &inv.currency, &inv.seller_name, &inv.buyer_name, &inv.net, &inv.gross, &inv.payable];
+            let optional = [&inv.seller_vat, &inv.buyer_vat, &inv.tax, &inv.due_date];
+            if texts.iter().any(|t| t.chars().count() > MAX_TEXT) || optional.iter().any(|t| t.as_ref().is_some_and(|t| t.chars().count() > MAX_TEXT)) {
+                return None;
+            }
+            let syntax = match v["syntax"].as_str()? {
+                "ubl" => Syntax::Ubl,
+                "cii" => Syntax::Cii,
+                _ => return None,
+            };
+            let source = match v["source"].as_str()? {
+                "xml" => "xml",
+                "pdf" => "pdf",
+                _ => return None,
+            };
+            Read::Found(Box::new(inv), syntax, source, notes()?)
+        }
+        "none" => Read::None(notes()?),
+        "failed" => Read::Failed(notes()?),
+        "timeout" => Read::Timeout,
+        "too_complex" => Read::TooComplex(known(BOUNDS, v["bound"].as_str()?)?),
+        _ => return None,
+    })
+}
+
 /// What the content is, by its media type, else by its first bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
@@ -186,12 +266,18 @@ pub fn read(bytes: &[u8], media: Media, lim: &Limits) -> Read {
 }
 
 fn read_xml_content(bytes: &[u8], lim: &Limits) -> Read {
+    let no_invoice = || Read::None(vec![Note::code("einvoice.none"), Note::code("einvoice.no_invoice")]);
     if bytes.len() > lim.xml {
-        return Read::Failed(vec![Note::at("einvoice.too_large", "xml")]);
+        // too large to parse: an invoice by its root fails, other XML is none
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(64 << 10)]);
+        return match sniff_root(&head) {
+            Some(r) if is_invoice_root(&r) => Read::Failed(vec![Note::at("einvoice.too_large", "xml")]),
+            _ => no_invoice(),
+        };
     }
     match xml_invoice(bytes, lim) {
         Xml::Invoice(inv, syntax) => found_or_failed(*inv, syntax, "xml", vec![]),
-        Xml::Other => Read::None(vec![Note::code("einvoice.none")]),
+        Xml::Other => no_invoice(),
         Xml::Bad(n) => Read::Failed(vec![n]),
     }
 }
@@ -247,8 +333,9 @@ fn read_pdf(bytes: &[u8], lim: &Limits) -> Read {
             }
             // a file under an invoice's name that holds none: named, not read
             Xml::Other if named => return Read::Failed(vec![Note::at("einvoice.invalid", "pdf.root")]),
-            Xml::Bad(n) if named => return Read::Failed(vec![n]),
-            Xml::Other | Xml::Bad(_) => skipped += 1,
+            // an invoice by its root that cannot be read
+            Xml::Bad(n) => return Read::Failed(vec![n]),
+            Xml::Other => skipped += 1,
         }
     }
     let mut n = vec![Note::code("einvoice.none")];
@@ -261,9 +348,9 @@ fn read_pdf(bytes: &[u8], lim: &Limits) -> Read {
 enum Xml {
     /// An invoice root: its core, or what is wrong with it.
     Invoice(Box<Result<Invoice, Vec<Note>>>, Syntax),
-    /// XML, but no invoice.
+    /// No invoice: another root, or XML not read far enough to know it.
     Other,
-    /// Not readable as XML (a DTD, an entity, damaged).
+    /// An invoice root, not readable as XML (a DTD, an entity, damaged).
     Bad(Note),
 }
 
@@ -279,8 +366,8 @@ fn decode(bytes: &[u8]) -> Option<String> {
         let h = &h[..h.find("?>")?];
         let at = h.find("encoding")?;
         let rest = h[at + 8..].trim_start().strip_prefix('=')?.trim_start();
-        let q = rest.chars().next()?;
-        let rest = &rest[1..];
+        let q = rest.chars().next().filter(|q| *q == '"' || *q == '\'')?;
+        let rest = &rest[q.len_utf8()..];
         Some(rest[..rest.find(q)?].to_string())
     });
     let enc = label.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())).unwrap_or(encoding_rs::UTF_8);
@@ -288,15 +375,82 @@ fn decode(bytes: &[u8]) -> Option<String> {
     (!bad).then(|| t.into_owned())
 }
 
+/// The root element of XML text as far as it can be seen without a
+/// parser: its namespace (from the root's own `xmlns` attributes) and
+/// local name. `None` when no root start tag is found.
+fn sniff_root(t: &str) -> Option<(String, String)> {
+    let mut s = t.trim_start_matches('\u{feff}');
+    let tag = loop {
+        s = s.trim_start();
+        if s.starts_with("<?") {
+            s = &s[s.find("?>")? + 2..];
+        } else if s.starts_with("<!--") {
+            s = &s[s.find("-->")? + 3..];
+        } else if s.starts_with("<!") {
+            // a document type, with an internal subset in brackets
+            let close = s.find('>')?;
+            let end = match s.find('[') {
+                Some(b) if b < close => {
+                    let c = b + s[b..].find(']')?;
+                    c + s[c..].find('>')?
+                }
+                _ => close,
+            };
+            s = &s[end + 1..];
+        } else {
+            let rest = s.strip_prefix('<')?;
+            let end = rest.find('>').unwrap_or(rest.len()).min(16 << 10);
+            break &rest[..end];
+        }
+    };
+    let name_end = tag.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(tag.len());
+    let name = &tag[..name_end];
+    if name.is_empty() {
+        return None;
+    }
+    let (prefix, local) = match name.split_once(':') {
+        Some((p, l)) => (Some(p), l),
+        None => (None, name),
+    };
+    let attr = match prefix {
+        Some(p) => format!("xmlns:{p}"),
+        None => "xmlns".to_string(),
+    };
+    let mut ns = String::new();
+    let mut rest = &tag[name_end..];
+    while let Some(at) = rest.find(&attr) {
+        let after = rest[at + attr.len()..].trim_start();
+        if let Some(v) = after.strip_prefix('=') {
+            let v = v.trim_start();
+            if let Some(q) = v.chars().next().filter(|q| *q == '"' || *q == '\'') {
+                let v = &v[q.len_utf8()..];
+                if let Some(e) = v.find(q) {
+                    ns = v[..e].to_string();
+                    break;
+                }
+            }
+        }
+        rest = &rest[at + attr.len()..];
+    }
+    Some((ns, local.to_string()))
+}
+
+fn is_invoice_root((ns, local): &(String, String)) -> bool {
+    matches!((ns.as_str(), local.as_str()), (UBL_INVOICE, "Invoice") | (UBL_CREDIT_NOTE, "CreditNote") | (CII, "CrossIndustryInvoice"))
+}
+
 fn xml_invoice(bytes: &[u8], lim: &Limits) -> Xml {
-    let Some(text) = decode(bytes) else { return Xml::Bad(Note::at("einvoice.invalid", "xml.encoding")) };
+    // what is wrong counts only for an invoice by its root; other XML,
+    // and XML whose root cannot be seen, holds no invoice
+    let bad = |text: &str, n: Note| if sniff_root(text).is_some_and(|r| is_invoice_root(&r)) { Xml::Bad(n) } else { Xml::Other };
+    let Some(text) = decode(bytes) else { return bad(&String::from_utf8_lossy(bytes), Note::at("einvoice.invalid", "xml.encoding")) };
     let opt = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: lim.nodes, ..roxmltree::ParsingOptions::default() };
     let doc = match roxmltree::Document::parse_with_options(&text, opt) {
         Ok(d) => d,
-        Err(roxmltree::Error::DtdDetected) => return Xml::Bad(Note::at("einvoice.dtd", "xml")),
-        Err(roxmltree::Error::UnknownEntityReference(..) | roxmltree::Error::EntityReferenceLoop(..)) => return Xml::Bad(Note::at("einvoice.entity", "xml")),
-        Err(roxmltree::Error::NodesLimitReached) => return Xml::Bad(Note::at("einvoice.too_large", "xml.nodes")),
-        Err(_) => return Xml::Bad(Note::at("einvoice.invalid", "xml")),
+        Err(roxmltree::Error::DtdDetected) => return bad(&text, Note::at("einvoice.dtd", "xml")),
+        Err(roxmltree::Error::UnknownEntityReference(..) | roxmltree::Error::EntityReferenceLoop(..)) => return bad(&text, Note::at("einvoice.entity", "xml")),
+        Err(roxmltree::Error::NodesLimitReached) => return bad(&text, Note::at("einvoice.too_large", "xml.nodes")),
+        Err(_) => return bad(&text, Note::at("einvoice.invalid", "xml")),
     };
     let root = doc.root_element();
     let ns = root.tag_name().namespace().unwrap_or("");
@@ -610,7 +764,7 @@ pub(crate) mod tests {
 
     #[test]
     fn none_without_an_invoice() {
-        assert_eq!(read(b"<?xml version=\"1.0\"?><note><to>x</to></note>", Media::Xml, &limits()), Read::None(vec![Note::code("einvoice.none")]));
+        assert_eq!(read(b"<?xml version=\"1.0\"?><note><to>x</to></note>", Media::Xml, &limits()), no_invoice());
         let pdf = pdf::tests::pdf_with(&[("photo.jpg", b"\xff\xd8")]);
         assert_eq!(read(&pdf, Media::Pdf, &limits()), Read::None(vec![Note::code("einvoice.none")]));
         assert_eq!(Media::of("application/octet-stream", &pdf), Media::Pdf);
@@ -626,7 +780,8 @@ pub(crate) mod tests {
         // a named file that is no invoice, and damaged XML
         let pdf = pdf::tests::pdf_with(&[("factur-x.xml", b"<a/>")]);
         assert_eq!(read(&pdf, Media::Pdf, &limits()), Read::Failed(vec![Note::at("einvoice.invalid", "pdf.root")]));
-        assert_eq!(read(b"<Invoice", Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.invalid", "xml")]));
+        let broken = format!(r#"<Invoice xmlns="{UBL_INVOICE}"><cbc:ID>"#);
+        assert_eq!(read(broken.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.invalid", "xml")]));
         // every note serialises without a value
         let n = Note::at("einvoice.invalid", "BT-2").json();
         assert_eq!(n, json!({"code": "einvoice.invalid", "path": "BT-2", "count": 1}));
@@ -638,16 +793,83 @@ pub(crate) mod tests {
         assert_eq!(read(bomb.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.dtd", "xml")]));
         let entity = r#"<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2">&ext;</Invoice>"#;
         assert_eq!(read(entity.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.entity", "xml")]));
-        let mut many = String::from("<a>");
-        for _ in 0..2000 {
-            many.push_str("<b/>");
-        }
-        many.push_str("</a>");
+        let many = |root: &str| format!("<{root}>{}</{}>", "<b/>".repeat(2000), root.split(' ').next().unwrap());
+        let inv = many(&format!(r#"Invoice xmlns="{UBL_INVOICE}""#));
         let mut l = limits();
         l.nodes = 1000;
-        assert_eq!(read(many.as_bytes(), Media::Xml, &l), Read::Failed(vec![Note::at("einvoice.too_large", "xml.nodes")]));
+        assert_eq!(read(inv.as_bytes(), Media::Xml, &l), Read::Failed(vec![Note::at("einvoice.too_large", "xml.nodes")]));
+        assert_eq!(read(many("a").as_bytes(), Media::Xml, &l), no_invoice());
         l.xml = 100;
-        assert_eq!(read(many.as_bytes(), Media::Xml, &l), Read::Failed(vec![Note::at("einvoice.too_large", "xml")]));
+        assert_eq!(read(inv.as_bytes(), Media::Xml, &l), Read::Failed(vec![Note::at("einvoice.too_large", "xml")]));
+        assert_eq!(read(many("a").as_bytes(), Media::Xml, &l), no_invoice());
+    }
+
+    fn no_invoice() -> Read {
+        Read::None(vec![Note::code("einvoice.none"), Note::code("einvoice.no_invoice")])
+    }
+
+    /// L1: XML of another kind, or not read far enough to see its root,
+    /// holds no invoice; a DTD there is no failure either.
+    #[test]
+    fn xml_that_is_no_invoice_is_none() {
+        for x in [
+            "<?xml version=\"1.0\"?><!DOCTYPE html [<!ENTITY x \"y\">]><html>&x;</html>".to_string(),
+            "<html><body>".into(),
+            "<Invoice".into(),
+            "<Invoice xmlns=\"urn:other\"><ID>1</ID></Invoice>".into(),
+            "just text".into(),
+            String::new(),
+        ] {
+            assert_eq!(read(x.as_bytes(), Media::Xml, &limits()), no_invoice(), "{x}");
+        }
+        assert_eq!(sniff_root("<?xml version='1.0'?><!-- c --><!DOCTYPE a [<!ENTITY b 'c'>]>\n<rsm:CrossIndustryInvoice xmlns:a='x' xmlns:rsm='urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100'>"), Some((CII.to_string(), "CrossIndustryInvoice".to_string())));
+        // an invoice root that is not readable stays failed, without a
+        // namespace on its own tag it is none
+        let cii = format!("<rsm:CrossIndustryInvoice xmlns:rsm=\"{CII}\">&e;</rsm:CrossIndustryInvoice>");
+        assert_eq!(read(cii.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.entity", "xml")]));
+    }
+
+    /// H1: a declaration whose quote is no ASCII quote, or a character of
+    /// more than one byte, reads as no encoding (and does not panic).
+    #[test]
+    fn an_odd_quote_in_the_declaration_does_not_panic() {
+        for x in ["<?xml version=\"1.0\" encoding=\u{ab}UTF-8\u{ab}?><a/>", "<?xml version=\"1.0\" encoding=\u{e4}?><a/>", "<?xml encoding=\"?><a/>", "<?xml encoding='latin1'?><a/>"] {
+            assert_eq!(read(x.as_bytes(), Media::Xml, &limits()), no_invoice(), "{x}");
+        }
+        assert!(decode("<?xml encoding=\u{ab}x\u{ab}?><a/>".as_bytes()).is_some());
+    }
+
+    /// L5: deeply nested elements are read without recursion; the child
+    /// bounds it further (tests/einvoice.rs).
+    #[test]
+    fn deeply_nested_elements_are_contained() {
+        let n = 300_000;
+        let x = format!(r#"<Invoice xmlns="{UBL_INVOICE}">{}{}</Invoice>"#, "<a>".repeat(n), "</a>".repeat(n));
+        match read(x.as_bytes(), Media::Xml, &limits()) {
+            Read::Failed(_) => {}
+            other => panic!("{other:?}"),
+        }
+        let x = format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert_eq!(read(x.as_bytes(), Media::Xml, &limits()), no_invoice());
+    }
+
+    #[test]
+    fn the_child_s_answer_goes_both_ways_and_only_with_known_codes() {
+        let pdf = pdf::tests::pdf_with(&[("factur-x.xml", CII_XML.as_bytes())]);
+        for r in [
+            read(&pdf, Media::Pdf, &limits()),
+            read(UBL.replace("<cbc:ID>R-2026-17</cbc:ID>", "").as_bytes(), Media::Xml, &limits()),
+            no_invoice(),
+            Read::Timeout,
+            Read::TooComplex("elements"),
+        ] {
+            let line = answer(&r).to_string();
+            assert_eq!(from_answer(&serde_json::from_str(&line).unwrap()).as_ref(), Some(&r), "{line}");
+        }
+        assert_eq!(from_answer(&json!({"read": "none", "notes": [{"code": "einvoice.secret"}]})), None);
+        assert_eq!(from_answer(&json!({"read": "failed", "notes": [{"code": "einvoice.invalid", "path": "Seller GmbH"}]})), None);
+        assert_eq!(from_answer(&json!({"read": "too_complex", "bound": "x"})), None);
+        assert_eq!(from_answer(&json!({"read": "found", "syntax": "ubl", "source": "xml", "notes": [], "invoice": {"number": "1"}})), None);
     }
 
     #[test]
@@ -659,7 +881,7 @@ pub(crate) mod tests {
         assert_eq!(read(&pdf, Media::Pdf, &limits()), Read::Failed(vec![Note::at("einvoice.too_large", "pdf.attachment")]));
         let mut l = limits();
         l.pdf.deadline = Instant::now();
-        let many: Vec<u8> = (0..2000).flat_map(|i| format!("{i} 0 obj null endobj\n").into_bytes()).collect();
+        let many: Vec<u8> = (0..2000).flat_map(|i| format!("{i} 0 obj ({}) endobj\n", "x".repeat(1000)).into_bytes()).collect();
         assert_eq!(read(&many, Media::Pdf, &l), Read::Timeout);
     }
 
