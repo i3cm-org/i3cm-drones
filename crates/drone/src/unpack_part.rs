@@ -138,6 +138,9 @@ pub struct PartConfig {
     /// The kernel's failure path (type `dms:UnpackPending`, its route):
     /// the job mode's, reused.
     pub fail: JobConfig,
+    /// The files of an archive taken at most (`None`: no limit of its
+    /// own): more is a final `archive.too_large` before anything is sent.
+    pub max_parts: Option<usize>,
 }
 
 impl PartConfig {
@@ -155,6 +158,7 @@ impl PartConfig {
             extractor: limits.extractor(),
             skip: skip.clone(),
             fail: fail_config(skip),
+            max_parts: None,
         }
     }
 
@@ -327,6 +331,10 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         Err(e) => e,
     };
     let eid = e.error_id().to_string();
+    // dms 0.7.0-alpha.10: a gone archive answers 404 object.not_found; done
+    if crate::job::gone_404(&e, &[id]) {
+        return Err(End::Settled(Outcome::Done, format!("{op}: {eid}: the archive is gone"), Some(Reason::Gone)));
+    }
     Err(match eid.as_str() {
         CONTENT_CHANGED => End::ContentChanged(format!("{CONTENT_CHANGED}: {op}")),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
@@ -765,6 +773,9 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
     }
     let out = dir.join("out");
     let files: Vec<usize> = (0..r.entries.len()).filter(|&i| r.entries[i].file.is_some()).collect();
+    if let Some(max) = cfg.max_parts.filter(|m| files.len() > *m) {
+        return Err(package("archive.too_large", format!("{} files: more parts than this unpacker takes per archive ({max} at most)", files.len()), &[], &[]));
+    }
     let mut ids = BTreeMap::new();
     for (n, group) in groups(&r, &files, cfg.batch, cfg.limits.group_bytes).iter().enumerate() {
         send_group(client, cfg, job, &r, &out, group, n, &mut ids)?;
@@ -784,7 +795,7 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
     let mut body = done_body(job, &r, &ids, files.len());
     let lock = job.grant.lock.clone();
     job.sent = true;
-    let res = op_more(client, &cfg.done_op, &body, &job.key(&["finish", "1"]), &lock, true, &id);
+    let res = finish_more(client, &cfg.done_op, &body, &job.key(&["finish", "1"]), &lock, true, &id, files.len());
     match refusal(&id, &cfg.done_op, res) {
         // The table of contents refused: once more without it.
         Err(End::Halt(code, m)) if body.get("md").is_some() && code == "dms.unpack_payload" => {
@@ -792,11 +803,51 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
             if let Some(o) = body.as_object_mut() {
                 o.remove("md");
             }
-            let res = op_more(client, &cfg.done_op, &body, &job.key(&["finish", "2"]), &lock, true, &id);
+            let res = finish_more(client, &cfg.done_op, &body, &job.key(&["finish", "2"]), &lock, true, &id, files.len());
             refusal(&id, &cfg.done_op, res)
         }
         r => r,
     }
+}
+
+/// The parts dms counts per call of the done op (since 0.7.0-alpha.11).
+pub const FINISH_STEP: usize = 5000;
+
+/// The done op, over several calls where dms counts the parts in steps
+/// (since 0.7.0-alpha.11): an answer `{more: true, next}` asks for the same
+/// call again with `next`, unchanged, until one without `more`; only the
+/// last one writes. At most `ceil(files / 5000) + 2` calls, then an
+/// infrastructure error (a failure without `final`). With `release` the
+/// lock goes after the last answer that is no `done`. An older dms answers
+/// in one call, as before.
+#[allow(clippy::too_many_arguments)]
+fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, release: bool, id: &str, files: usize) -> Result<Reply, Error> {
+    let bound = files.div_ceil(FINISH_STEP) + 2;
+    let mut b = body.clone();
+    let mut res = op_more(client, op, &b, key, lock, false, id);
+    let mut calls = 1;
+    while let Ok(r) = &res {
+        if r.body["more"].as_bool() != Some(true) {
+            break;
+        }
+        let next = r.body["next"].clone();
+        if next.is_null() {
+            return Err(Error::Infra(format!("{op}: more without next")));
+        }
+        if calls >= bound {
+            return Err(Error::Infra(format!("{op}: still more after {calls} calls ({} counted)", r.body["counted"])));
+        }
+        eprintln!("unpack: {id}: {op}: {} parts counted; once more with next", r.body["counted"]);
+        b["next"] = next;
+        res = op_more(client, op, &b, &format!("{key}-next{calls}"), lock, false, id);
+        calls += 1;
+    }
+    if release && res.is_ok() && done_mark(&res).is_none() {
+        if let Err(e) = client.release_lock_held(lock) {
+            eprintln!("unpack: {id}: lock not released: {}", redact(&e.to_string()));
+        }
+    }
+    res
 }
 
 /// Clears what earlier runs left in the work directory.
@@ -1409,6 +1460,98 @@ mod tests {
             assert!(released(&m));
             let _ = std::fs::remove_dir_all(&work);
         }
+    }
+
+    #[test]
+    fn a_gone_archive_answers_404_and_is_done_without_a_report() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        // on the query, on the upload, on the finish: params without an id or naming the archive
+        for (stage, params) in [(0, ""), (1, r#","params":{"id":"arc"}"#), (2, r#","params":{"id":"arc"}"#)] {
+            let (m, c, cfg, work) = setup(&z);
+            let gone = format!(r#"{{"error_id":"object.not_found"{params}}}"#);
+            match stage {
+                0 => m.answer(ADD, 404, &gone, false),
+                1 => {
+                    m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+                    m.answer(ADD, 404, &gone, false);
+                }
+                _ => {
+                    missing_then_stored(&m, &["a.txt"], 1);
+                    m.answer(FIN, 404, &gone, false);
+                }
+            }
+            assert_eq!(go(&c, &cfg, &work), Outcome::Done, "stage {stage}");
+            assert!(m.bodies(KFAIL).is_empty(), "nothing reported, stage {stage}");
+            assert!(released(&m));
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::Gone));
+            let _ = std::fs::remove_dir_all(&work);
+        }
+        // another object not found: as before, a failure to the kernel
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 404, r#"{"error_id":"object.not_found","params":{"id":"other"}}"#, false);
+        go(&c, &cfg, &work);
+        assert_eq!(m.bodies(KFAIL).len(), 1);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn more_files_than_the_limit_per_archive_fail_finally_before_anything_is_sent() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.max_parts = Some(1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], true);
+        assert!(m.bodies(ADD).is_empty() && m.bodies(FIN).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+        // at the limit: unpacked
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.max_parts = Some(2);
+        missing_then_stored(&m, &["a.txt", "b.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_finish_dms_counts_in_steps_goes_on_with_next_until_no_more() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"after":"p5000","n":1},"counted":5000}"#);
+        // a lost answer in the middle: the same call, the same key, once more
+        for _ in 0..i3cm_core_client::RETRIES {
+            m.queue(FIN, 502, "bad gateway");
+        }
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"after":"p10000","n":2},"counted":10000,"partsDeleted":3}"#);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let fin = json_bodies(&m, FIN);
+        let n = fin.len();
+        assert_eq!(n, 3 + i3cm_core_client::RETRIES as usize);
+        assert!(fin[0].get("next").is_none());
+        assert_eq!(fin[1]["next"], json!({"after": "p5000", "n": 1}));
+        assert_eq!(fin[n - 2]["next"], json!({"after": "p5000", "n": 1}), "the repeat is the same call");
+        assert_eq!(fin[n - 1]["next"], json!({"after": "p10000", "n": 2}));
+        let mut f0 = fin[0].clone();
+        f0["next"] = fin[n - 1]["next"].clone();
+        assert_eq!(f0, fin[n - 1], "the same arguments plus next");
+        let log = m.log();
+        let keys: Vec<&str> = log.iter().filter(|l| l.starts_with(FIN)).map(|l| l.split(" idem=").nth(1).unwrap().split(' ').next().unwrap()).collect();
+        assert_eq!(keys[1], keys[n - 2], "a lost answer goes again under the same key");
+        let last_fin = log.iter().rposition(|l| l.starts_with(FIN)).unwrap();
+        let rel: Vec<usize> = log.iter().enumerate().filter(|(_, l)| l.starts_with("DELETE /v1/locks/lk ")).map(|(i, _)| i).collect();
+        assert_eq!(rel.len(), 1);
+        assert!(rel[0] > last_fin, "the lock goes after the last call only");
+        assert!(m.bodies(KFAIL).is_empty() && m.bodies(ADD).len() == 2, "no addParts between the calls");
+        let _ = std::fs::remove_dir_all(&work);
+        // more than the bound: a failure without final
+        let (m, c, cfg, work) = setup(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(FIN, 200, r#"{"id":"arc","more":true,"next":{"n":9},"counted":5000}"#, false);
+        go(&c, &cfg, &work);
+        assert_eq!(m.bodies(FIN).len(), 3, "ceil(1 / 5000) + 2 calls at most");
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!((k[0]["final"].as_bool(), k[0]["message"].as_str().map(|s| s.starts_with("unpack.interrupted"))), (Some(false), Some(true)));
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

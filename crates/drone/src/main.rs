@@ -86,7 +86,9 @@
 //!                   --unpack-memory-mib 4096, --unpack-cpu-minutes 60, one file at most
 //!                   --unpack-max-entry-gib 8, uploads per group at most --unpack-group-mib 2048
 //!                   (settings unpackDiskGiB, unpackFiles, unpackMemoryMiB, unpackCpuMinutes,
-//!                   unpackMaxEntryGiB, unpackGroupMiB). Default --unpack-contract
+//!                   unpackMaxEntryGiB, unpackGroupMiB); files per archive at most
+//!                   --unpack-max-parts N (unpackMaxParts; default 1000 with dms older than
+//!                   0.7.0-alpha.11, else none). Default --unpack-contract
 //!                   record (dms 0.5 and 0.6, unpacking records).
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).
 //!        --work-on-frozen: TNEF parts go to frozen objects as to any other (only for a module
@@ -103,6 +105,7 @@
 //!        code 4.
 
 mod container;
+mod dms_version;
 mod core;
 mod cut;
 mod dconfig;
@@ -224,6 +227,9 @@ struct Args {
     unpack_cpu_minutes: Option<u64>,
     unpack_max_entry_gib: Option<u64>,
     unpack_group_mib: Option<u64>,
+    /// `--unpack-max-parts N`: files per archive at most (`part` only);
+    /// `None`: the setting, else by the version of dms.
+    unpack_max_parts: Option<u64>,
 }
 
 /// Largest `--max-mail-size` in MiB (1 TiB).
@@ -397,6 +403,7 @@ fn defaults() -> Args {
         unpack_cpu_minutes: None,
         unpack_max_entry_gib: None,
         unpack_group_mib: None,
+        unpack_max_parts: None,
     }
 }
 
@@ -458,6 +465,7 @@ fn parse_argv(v: &[String]) -> Args {
             "--unpack-files" => a.unpack_files = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_FILES).contains(n)).unwrap_or_else(|| die("--unpack-files N (1 to 10000000)"))),
             "--unpack-memory-mib" => a.unpack_memory_mib = Some(val.parse().ok().filter(|n| (256..=MAX_UNPACK_MEMORY_MIB).contains(n)).unwrap_or_else(|| die("--unpack-memory-mib N (256 to 1048576)"))),
             "--unpack-max-entry-gib" => a.unpack_max_entry_gib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_ENTRY_GIB).contains(n)).unwrap_or_else(|| die("--unpack-max-entry-gib N (1 to 16)"))),
+            "--unpack-max-parts" => a.unpack_max_parts = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_FILES).contains(n)).unwrap_or_else(|| die("--unpack-max-parts N (1 to 10000000)"))),
             "--unpack-group-mib" => a.unpack_group_mib = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_GROUP_MIB).contains(n)).unwrap_or_else(|| die("--unpack-group-mib N (1 to 8192)"))),
             "--unpack-cpu-minutes" => a.unpack_cpu_minutes = Some(val.parse().ok().filter(|n| (1..=MAX_UNPACK_CPU_MINUTES).contains(n)).unwrap_or_else(|| die("--unpack-cpu-minutes N (1 to 10080)"))),
             "--config-minutes" => a.config_minutes = Some(val.parse().ok().filter(|m| *m <= 1440).unwrap_or_else(|| die("--config-minutes N (0 to 1440)"))),
@@ -751,7 +759,7 @@ fn apply_drone_config(a: &mut Args, me: &serde_json::Value) {
             a.unpack_contract = unpack_contract(&c).map(String::from).unwrap_or_else(|| die(&format!("unpackContract {c:?}: part or record")));
         }
     }
-    for (field, key, range) in [(&mut a.unpack_disk_gib, "unpackDiskGiB", 1..=MAX_UNPACK_GIB), (&mut a.unpack_files, "unpackFiles", 1..=MAX_UNPACK_FILES), (&mut a.unpack_memory_mib, "unpackMemoryMiB", 256..=MAX_UNPACK_MEMORY_MIB), (&mut a.unpack_cpu_minutes, "unpackCpuMinutes", 1..=MAX_UNPACK_CPU_MINUTES), (&mut a.unpack_max_entry_gib, "unpackMaxEntryGiB", 1..=MAX_UNPACK_ENTRY_GIB), (&mut a.unpack_group_mib, "unpackGroupMiB", 1..=MAX_UNPACK_GROUP_MIB)] {
+    for (field, key, range) in [(&mut a.unpack_disk_gib, "unpackDiskGiB", 1..=MAX_UNPACK_GIB), (&mut a.unpack_files, "unpackFiles", 1..=MAX_UNPACK_FILES), (&mut a.unpack_memory_mib, "unpackMemoryMiB", 256..=MAX_UNPACK_MEMORY_MIB), (&mut a.unpack_cpu_minutes, "unpackCpuMinutes", 1..=MAX_UNPACK_CPU_MINUTES), (&mut a.unpack_max_entry_gib, "unpackMaxEntryGiB", 1..=MAX_UNPACK_ENTRY_GIB), (&mut a.unpack_group_mib, "unpackGroupMiB", 1..=MAX_UNPACK_GROUP_MIB), (&mut a.unpack_max_parts, "unpackMaxParts", 1..=MAX_UNPACK_FILES)] {
         if field.is_none() {
             let v = setting(cfg, key);
             if !v.is_null() {
@@ -1087,6 +1095,26 @@ fn package_limits(a: &Args) -> unpack_part::PackageLimits {
     l
 }
 
+/// The version of dms the kernel names, read once at start (`None`: not
+/// known), with a line for the log.
+fn dms_version(client: &i3cm_token::Client) -> (Option<String>, String) {
+    match client.get("/v1/modules").map_err(|e| e.to_string()).and_then(|r| dms_version::of_dms(&r.body)) {
+        Ok(v) => (Some(v.clone()), format!("dms {v}")),
+        Err(why) => (None, format!("dms version not known ({})", i3cm_tickets::redact(&why))),
+    }
+}
+
+/// The files per archive the unpacker takes at most: `--unpack-max-parts`
+/// (setting `unpackMaxParts`), else 1000 with dms older than
+/// 0.7.0-alpha.11 or not known (its `finishUnpack` runs into the kernel's
+/// `module.timeout` with more, D-27), else none of its own.
+fn unpack_max_parts(a: &Args, dms: Option<&str>) -> Option<usize> {
+    match a.unpack_max_parts {
+        Some(n) => Some(n as usize),
+        None => dms_version::default_max_parts(dms),
+    }
+}
+
 /// The unpack mode on the archive itself (dms 0.7.0 and later): failures
 /// to the kernel, the operator's limits per package.
 fn unpack_part_mode(url: &str, a: &Args) -> ! {
@@ -1117,9 +1145,15 @@ fn unpack_part_mode(url: &str, a: &Args) -> ! {
     if let Some(note) = frozen_switch_note(&a.mode, &a.unpack_contract, a.work_on_frozen) {
         eprintln!("{note}");
     }
+    let (dms, dms_line) = dms_version(&client);
+    cfg.max_parts = unpack_max_parts(a, dms.as_deref());
     cfg.set_skip(open_skip(&client, &work, &cfg.filter, "unpack-part", false));
     let stop = AtomicBool::new(false);
-    eprintln!("i3cm-drone: unpack mode (contract part), filter {}, ops {} / {}, failures to the kernel (type {}), {} {}; limits: {}", cfg.filter, cfg.parts_op, cfg.done_op, cfg.fail.fail_type, container::TOOL, container::TOOL_VERSION, cfg.limits.line());
+    let parts_line = match cfg.max_parts {
+        Some(n) => format!("at most {n} files per archive"),
+        None => "no limit of files per archive".into(),
+    };
+    eprintln!("i3cm-drone: unpack mode (contract part), filter {}, ops {} / {}, failures to the kernel (type {}), {} {}; {dms_line}, {parts_line}; limits: {}", cfg.filter, cfg.parts_op, cfg.done_op, cfg.fail.fail_type, container::TOOL, container::TOOL_VERSION, cfg.limits.line());
     let (done, failed, infra) = unpack_part::run(&client, &cfg, &work, run_until(), &stop);
     eprintln!("i3cm-drone: unpack mode done: {done} done, {failed} failed, {infra} infrastructure errors");
     std::process::exit(exit_code(stop.load(Ordering::Relaxed)))
@@ -1247,7 +1281,7 @@ fn take_stop_signals() {
             unsafe { libc::_exit(128 + sig) }
         });
         let left = deadline.saturating_duration_since(Instant::now());
-        let ts = libc::timespec { tv_sec: left.as_secs() as libc::time_t, tv_nsec: left.subsec_nanos() as _ };
+        let ts = libc::timespec { tv_sec: left.as_secs() as _, tv_nsec: left.subsec_nanos() as _ };
         // SAFETY: a valid set and timeout; a second signal or the deadline.
         unsafe {
             libc::sigtimedwait(&set, std::ptr::null_mut(), &ts);
@@ -1588,6 +1622,22 @@ mod tests {
         assert_eq!((a.mode.as_str(), a.unpack_contract.as_str(), a.filter.as_str(), a.worker.as_str()), ("unpack", "part", "@dms:unpack", "unpack"));
         let l = package_limits(&a);
         assert_eq!((l.disk, l.files, l.memory, l.cpu, l.max_entry, l.group_bytes), (20 << 30, 500, 1 << 30, Duration::from_secs(300), 4 << 30, 512 << 20));
+        // files per archive: by the version of dms, unless set
+        assert_eq!(unpack_max_parts(&a, Some("0.7.0-alpha.10")), Some(1000));
+        assert_eq!(unpack_max_parts(&a, None), Some(1000));
+        assert_eq!(unpack_max_parts(&a, Some("0.7.0-alpha.11")), None);
+        let mut me2 = me.clone();
+        me2["config"]["settings"]["unpackMaxParts"] = json!(300);
+        let mut b = defaults();
+        apply_drone_config(&mut b, &me2);
+        assert_eq!(unpack_max_parts(&b, Some("0.7.1")), Some(300));
+        let v: Vec<String> = ["--queue", "q", "--out", "o", "--unpack-max-parts", "40"].map(String::from).to_vec();
+        let mut b = parse_argv(&v);
+        apply_drone_config(&mut b, &me2);
+        assert_eq!(unpack_max_parts(&b, None), Some(40), "the flag wins");
+        let m = job::test_mock();
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.10"}]"#, false);
+        assert_eq!(dms_version(&i3cm_token::Client::new(&m.base(), "t")).0.as_deref(), Some("0.7.0-alpha.10"));
         // without one: the record contract, its filter, the default limits
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));

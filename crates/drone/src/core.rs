@@ -1407,6 +1407,15 @@ impl Sink for CoreSink {
         // is written in any of them, and the images' tickets stay unused.
         if let Err(e @ Error::Refused { .. }) = &res {
             let id = e.error_id().to_string();
+            // dms 0.7.0-alpha.10: the document (or the record) is gone; done
+            if crate::job::gone_404(e, &[document.as_str(), record]) {
+                drop_uploads(&id, &mut uploaded);
+                free(&format!("dms:render: {id}: {document} is gone (done)"));
+                self.ladder.success(record);
+                self.ladder.settled(record);
+                skip.add(record, Reason::Gone);
+                return Ok(());
+            }
             match id.as_str() {
                 // The stage is not on dms's ladder (OCR against dms 0.5): a
                 // setup error, not one of the document.
@@ -2100,6 +2109,26 @@ mod tests {
         m.answer(RENDER, 409, r#"{"error_id":"dms.md_present"}"#, false);
         s.write(&record("qm", "l"), &rendition(RenditionOutcome::Failed, "")).unwrap();
         assert_eq!(s.ladder.lanes[0].st.lock().unwrap().failed, 5);
+    }
+
+    #[test]
+    fn a_404_of_render_naming_the_document_or_nothing_is_done() {
+        for params in ["", r#","params":{"id":"d-q1"}"#] {
+            let m = crate::job::test_mock();
+            m.answer(RENDER, 404, &format!(r#"{{"error_id":"object.not_found"{params}}}"#), false);
+            m.answer("DELETE /v1/locks/l", 200, "{}", false);
+            let s = sink(&m);
+            s.write(&record("q1", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+            assert_eq!(freed(&m, "l"), 1, "{params}");
+            assert_eq!(s.ladder.skip(0).reason("q1"), Some(Reason::Gone), "{params}");
+            assert!(!s.stop.load(Ordering::Relaxed));
+        }
+        // another object: a refusal as before, not gone
+        let m = crate::job::test_mock();
+        m.answer(RENDER, 404, r#"{"error_id":"object.not_found","params":{"id":"img-1"}}"#, false);
+        let s = sink(&m);
+        s.write(&record("q2", "l"), &rendition(RenditionOutcome::Ok, "# t")).unwrap();
+        assert_ne!(s.ladder.skip(0).reason("q2"), Some(Reason::Gone));
     }
 
     #[test]
