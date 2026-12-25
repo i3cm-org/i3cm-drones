@@ -236,23 +236,28 @@ pub const GONE: &str = "gone: ";
 
 /// Why the drone stops after [`MAX_GONE_IN_A_ROW`] gone answers.
 pub fn gone_stop_line() -> String {
-    format!("every item answers gone ({MAX_GONE_IN_A_ROW} in a row with no success between, 404 object.not_found): check the account's profile")
+    format!("every item answers gone ({MAX_GONE_IN_A_ROW} different items in a row with no success between, 404 object.not_found): check the account's profile")
 }
 
-/// Gone answers in a row per drone; a success resets it. A gone answer
-/// is no success: it resets neither this count nor that of denials.
+/// The distinct items that answered gone in a row, per drone; whatever
+/// resets the count of denials (a success, a failure reported) resets it.
+/// A gone answer resets neither. One item that answers gone again and
+/// again counts once.
 #[derive(Debug, Default)]
-pub struct GoneStreak(std::sync::atomic::AtomicUsize);
+pub struct GoneStreak(std::sync::Mutex<std::collections::HashSet<String>>);
 
 impl GoneStreak {
-    /// Counts one gone answer; true at [`MAX_GONE_IN_A_ROW`] in a row.
-    pub fn seen(&self) -> bool {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 >= MAX_GONE_IN_A_ROW
+    /// Counts a gone answer of `item`; true once [`MAX_GONE_IN_A_ROW`]
+    /// different items answered gone in a row.
+    pub fn seen(&self, item: &str) -> bool {
+        let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        s.insert(item.to_string());
+        s.len() >= MAX_GONE_IN_A_ROW
     }
 
-    /// A success: the count starts again.
+    /// The count starts again.
     pub fn reset(&self) {
-        self.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 }
 
@@ -3137,5 +3142,19 @@ mod upload_name_tests {
         let long = format!("x/{}", "ä".repeat(200));
         let n = upload_name(&long);
         assert!(n.len() <= 255 && n.chars().all(|c| c == 'ä'), "{}", n.len());
+    }
+
+    #[test]
+    fn the_gone_streak_counts_different_items_and_starts_again_on_a_reset() {
+        let g = crate::job::GoneStreak::default();
+        for _ in 0..100 {
+            assert!(!g.seen("same"));
+        }
+        for i in 1..crate::job::MAX_GONE_IN_A_ROW - 1 {
+            assert!(!g.seen(&format!("i{i}")));
+        }
+        assert!(g.seen("last"));
+        g.reset();
+        assert!(!g.seen("last"));
     }
 }

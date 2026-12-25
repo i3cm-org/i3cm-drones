@@ -87,10 +87,10 @@ pub fn default_max_parts(dms: Option<&str>) -> Option<usize> {
 pub enum Reading {
     /// dms names this version.
     Version(String),
-    /// The modules were read, but they list no dms or no version of it.
-    Unlisted(String),
+    /// The modules list dms, but without a version (taken as older).
+    NoVersion(String),
     /// `GET /v1/modules` was not answered (a time-out, a busy core, a
-    /// refusal): the version is not known for now.
+    /// refusal) or does not list dms: the version is not known for now.
     Unanswered(String),
 }
 
@@ -99,7 +99,7 @@ impl Reading {
     pub fn line(&self) -> String {
         match self {
             Reading::Version(v) => format!("dms {v}"),
-            Reading::Unlisted(why) => format!("dms version not listed ({})", i3cm_tickets::redact(why)),
+            Reading::NoVersion(why) => format!("dms listed without a version ({})", i3cm_tickets::redact(why)),
             Reading::Unanswered(why) => format!("dms version not read ({})", i3cm_tickets::redact(why)),
         }
     }
@@ -113,13 +113,23 @@ impl Reading {
     }
 }
 
+/// What the modules the kernel lists say of dms: one not listed is as
+/// good as not answered (a kernel starting up, a module not yet loaded).
+pub fn of_modules(modules: &Value) -> Reading {
+    let list = modules.as_array().or_else(|| modules["modules"].as_array()).or_else(|| modules["items"].as_array());
+    if !list.into_iter().flatten().any(|m| m["name"].as_str() == Some("dms")) {
+        return Reading::Unanswered("dms is not listed".into());
+    }
+    match of_dms(modules) {
+        Ok(v) => Reading::Version(v),
+        Err(why) => Reading::NoVersion(why),
+    }
+}
+
 /// Reads the version of dms once (`GET /v1/modules`).
 pub fn read(client: &i3cm_token::Client) -> Reading {
     match client.get("/v1/modules") {
-        Ok(r) => match of_dms(&r.body) {
-            Ok(v) => Reading::Version(v),
-            Err(why) => Reading::Unlisted(why),
-        },
+        Ok(r) => of_modules(&r.body),
         Err(e) => Reading::Unanswered(e.to_string()),
     }
 }
@@ -199,6 +209,7 @@ impl Watch {
         let mut st = self.lock();
         let before = st.0.clone();
         st.1 = Instant::now();
+        // not answered (or dms not listed): what was known stays
         if matches!(r, Reading::Unanswered(_)) && !matches!(before, Reading::Unanswered(_)) {
             return before;
         }
@@ -251,9 +262,17 @@ mod tests {
         }
         m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.10"}]"#, false);
         assert_eq!(read_at_start(&c, 3, Duration::ZERO), Reading::Version("0.7.0-alpha.10".into()));
+        // not listed: as not answered
+        m.answer("GET /v1/modules", 200, r#"[{"name": "base", "version": "0.13.0"}]"#, false);
+        assert!(matches!(read(&c), Reading::Unanswered(_)));
+        let w = Watch::new(Reading::Version("0.7.0-alpha.11".into())).every(Duration::ZERO);
+        assert_eq!(w.now(&c), Reading::Version("0.7.0-alpha.11".into()), "a known version stays");
+        assert_eq!(w.limit(&c, 5000), None);
+        let w = Watch::new(read(&c));
+        assert_eq!(w.limit(&c, 5000), Some(Limit { max: OLD_DMS_MAX_PARTS, sure: false }));
         // listed without a version: read, the default limit is sure
         m.answer("GET /v1/modules", 200, r#"[{"name": "dms"}]"#, false);
-        assert!(matches!(read(&c), Reading::Unlisted(_)));
+        assert!(matches!(read(&c), Reading::NoVersion(_)));
         let w = Watch::new(read(&c));
         assert_eq!(w.limit(&c, 5000), Some(Limit { max: OLD_DMS_MAX_PARTS, sure: true }));
         // not read: below the limit nothing is asked; above it, asked again at once

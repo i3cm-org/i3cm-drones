@@ -952,7 +952,7 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             if !why.is_empty() {
                 eprintln!("unpack: {id}: settled ({}); nothing more sent", redact(&why));
             }
-            if matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)) && cfg.gone.seen() {
+            if matches!(&o, Outcome::Skipped(w) if w.starts_with(crate::job::GONE)) && cfg.gone.seen(id) {
                 return Outcome::Stop(crate::job::gone_stop_line());
             }
             o
@@ -1093,6 +1093,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             Outcome::Failed(id) | Outcome::Retry(id) => {
                 failed += 1;
                 denials.ok();
+                cfg.gone.reset();
                 eprintln!("unpack: {} failed: {id}", job.object);
             }
             Outcome::Stop(m) => {
@@ -1553,13 +1554,14 @@ mod tests {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
         m.answer(ADD, 404, r#"{"error_id":"object.not_found","params":{"id":"arc"}}"#, false);
-        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
+        // one archive gone again and again counts once
+        for _ in 0..2 * crate::job::MAX_GONE_IN_A_ROW {
             assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(_)));
         }
-        // a success between: the count starts again
+        // a reset, then 19 others gone: the 20th different one stops the drone
         cfg.gone.reset();
-        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
-            assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(_)));
+        for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+            assert!(!cfg.gone.seen(&format!("other-{i}")));
         }
         let o = go(&c, &cfg, &work);
         assert!(matches!(&o, Outcome::Stop(w) if w.contains("check the account's profile")), "{o:?}");
@@ -1609,7 +1611,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work);
         // listed without a version: sure, a final failure without reading again
         let (m, c, mut cfg, work) = setup(&z);
-        cfg.dms = Some(Arc::new(Watch::new(Reading::Unlisted("dms is not listed".into()))));
+        cfg.dms = Some(Arc::new(Watch::new(Reading::NoVersion("dms names no version".into()))));
         assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
         assert!(!m.log().iter().any(|l| l.starts_with("GET /v1/modules")));
         let _ = std::fs::remove_dir_all(&work);

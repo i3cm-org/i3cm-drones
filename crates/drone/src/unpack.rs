@@ -933,7 +933,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
                 cfg.skip.add(record, Reason::Gone);
             }
             eprintln!("unpack: {record}: archive {} settled ({why}); nothing more sent", job.archive);
-            return (gone_outcome(cfg, why), false);
+            return (gone_outcome(cfg, record, why), false);
         }
         Err(End::Rest(reason, why)) => {
             // After `lock.held`, the redo marker stays for later.
@@ -1038,7 +1038,7 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
                 cfg.skip.add(record, Reason::Gone);
             }
             eprintln!("unpack: {record}: archive {} settled on {} ({why})", job.archive, cfg.done_op);
-            return (gone_outcome(cfg, why), false);
+            return (gone_outcome(cfg, record, why), false);
         }
         Some(Settled::Stale) => {
             drop_pending(work, record);
@@ -1299,11 +1299,11 @@ impl<W: std::io::Write> std::io::Write for Capped<W> {
 /// The outcome of a record settled by `why`: done, or for a gone
 /// archive (404) left alone, no success; the drone stops at
 /// [`crate::job::MAX_GONE_IN_A_ROW`] of them in a row.
-fn gone_outcome(cfg: &UnpackConfig, why: String) -> Outcome {
+fn gone_outcome(cfg: &UnpackConfig, record: &str, why: String) -> Outcome {
     if !why.starts_with(crate::job::GONE) {
         return Outcome::Done;
     }
-    if cfg.gone.seen() {
+    if cfg.gone.seen(record) {
         return Outcome::Stop(crate::job::gone_stop_line());
     }
     Outcome::Skipped(why)
@@ -1388,6 +1388,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
             Outcome::Failed(id) | Outcome::Retry(id) => {
                 failed += 1;
                 denials.ok();
+                cfg.gone.reset();
                 eprintln!("unpack: {} failed: {id}", job.object);
             }
             Outcome::Stop(m) => {
@@ -1917,8 +1918,13 @@ mod tests {
         let (m, c, cfg, work) = setup(&z);
         m.answer("POST /v1/modules/dms/ops/addParts", 404, r#"{"error_id":"object.not_found","params":{"id":"arc"}}"#, false);
         m.answer("DELETE /v1/locks/lk", 200, "{}", false);
-        for _ in 1..crate::job::MAX_GONE_IN_A_ROW {
-            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)));
+        for _ in 0..2 * crate::job::MAX_GONE_IN_A_ROW {
+            assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Skipped(_)), "one record counts once");
+        }
+        // a reset, then 19 others gone: the 20th different one stops the drone
+        cfg.gone.reset();
+        for i in 1..crate::job::MAX_GONE_IN_A_ROW {
+            assert!(!cfg.gone.seen(&format!("other-{i}")));
         }
         assert!(matches!(run_one(&c, &cfg, &work, &job()), Outcome::Stop(w) if w.contains("check the account's profile")));
         let _ = std::fs::remove_dir_all(&work);
