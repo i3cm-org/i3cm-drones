@@ -164,7 +164,7 @@ pub fn classify(timed_out: bool, code: Option<i32>, signal: Option<i32>, stopped
     }
     if code == Some(0) {
         let line = stdout.lines().next().unwrap_or("");
-        return match serde_json::from_str::<serde_json::Value>(line).ok().as_ref().and_then(read::from_answer) {
+        return match read::from_answer(line) {
             Some(r) => Ended::Read(r),
             None => Ended::Crashed("no usable answer from the reading".into()),
         };

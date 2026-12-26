@@ -1464,7 +1464,9 @@ the note `einvoice.pdf_encrypted`.
 **Invoice data.** Every attribute carries the prefix `einvoice`. Amounts and quantities are text
 with a point and no thousands separator, a sign allowed (a leading `+` is dropped); amounts of
 the document level have two decimals at most; nothing is rounded. Dates are `YYYY-MM-DD`, also
-in lists. Required (a reading without one is `failed`):
+in lists; a date with a zone is not taken. A value is the text of its element (CDATA joined); an
+element with a comment, an element or a processing instruction inside is malformed. Integers
+(`einvoiceLineCount`, `days`) are JSON integers, decimals strings. Required (a reading without one is `failed`):
 
 | Attribute | Term |
 |---|---|
@@ -1492,21 +1494,28 @@ given, `holder`, `bic`) and `einvoiceLines` (BG-25 in the invoice's order: `id`,
 `priceBase`, `allowance` and `charge` (the sums of the position's allowances and charges),
 `net`, `category`, `rate`). In a list a member's absent values are left out.
 
-An optional value that is malformed is left out with the note `einvoice.invalid` and its term
-as the path, and the reading stays `found`. A list with a member that lacks a required value of
-its own (or with more than 200 members) is left out as a whole, with the note at the list's
-term; so is the list of positions when one position cannot be read. Up to 2000 positions are
+An optional value that is malformed is left out with the note `einvoice.value_left_out` and its
+term as the path, and the reading stays `found`. A list with a member that lacks a required value
+of its own (or with more than 200 members) is left out as a whole, with the note at the list's
+term; so is the list of positions when one position cannot be read, or when a position's
+`priceBase`, an allowance or a charge (BG-27, BG-28) is given but cannot be read (without it the
+price would be wrong); its other optional members go alone. `einvoiceSellerTaxNumber` is the
+seller's tax scheme `FC`, else the first scheme other than `VAT` (one without an id counts as
+none; CII: `schemeID="FC"`). `einvoicePaymentMeans` is written only when all payment means name
+the same code, else it is left out with a note; `einvoicePaymentReference` is the first payment
+means'; the accounts come from all of them. Up to 2000 positions are
 written; with more, `einvoiceLines` is left out as a whole (never a part), `einvoiceLineCount`
 names the true number, and the note `einvoice.lines_left_out` (path `BG-25`) counts them. The
 same happens when the positions would make the reading child's answer larger than 24 MiB. An
-invoice without positions is `found` with the note `einvoice.invalid` at `BG-25`. The drone
+invoice without positions is `found` with the note `einvoice.value_left_out` at `BG-25` and
+`einvoiceLineCount` 0. The drone
 checks the structure only, not the rules of EN 16931.
 
 | Result of the reading | Drone |
 |---|---|
 | an invoice whose required values can be read | data written (or `einvoice.data_not_stored`), `found`, with notes of what was left out |
 | no invoice (XML of another kind, a PDF without one) | `none`, note `einvoice.none` (with `einvoice.no_invoice` for XML content, and `einvoice.attachment_skipped` with a count for embedded XML that was no invoice) |
-| an invoice that cannot be read | `failed`, notes `einvoice.invalid` with the business term of EN 16931 of a required value that is missing or malformed (`BT-1`, `BT-2`, `BT-3`, `BT-5`, `BT-27`, `BT-109`, `BT-112`, `BT-115`), then those of optional values left out, each with a `count`; a file under an invoice's name that is no invoice `pdf.root`; a DTD, an entity, too large (`einvoice.too_large`, path `xml`, `xml.nodes` or `pdf.attachment`) |
+| an invoice that cannot be read | `failed`, notes `einvoice.invalid` with the business term of EN 16931 of a required value that is missing or malformed (`BT-1`, `BT-2`, `BT-3`, `BT-5`, `BT-27`, `BT-109`, `BT-112`, `BT-115`), then `einvoice.value_left_out` for optional values left out, each with a `count`; a file under an invoice's name that is no invoice `pdf.root`; a DTD, an entity, too large (`einvoice.too_large`, path `xml`, `xml.nodes` or `pdf.attachment`) |
 | a PDF beyond the reader's bounds, or the child out of memory | to the kernel, final: `einvoice.too_complex` |
 | the time ran out | to the kernel, not final: `einvoice.timeout` |
 

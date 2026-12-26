@@ -1,19 +1,17 @@
 //! The values of an invoice, from UBL or CII, checked by their business
 //! terms of EN 16931. A required value missing or malformed makes the
 //! reading `failed`; an optional one malformed is left out with the note
-//! `einvoice.invalid` and its path, and the reading stays `found`. A list
-//! with a member that lacks a required value is left out as a whole.
+//! `einvoice.value_left_out` and its path, and the reading stays `found`.
+//! A list with a member that lacks a required value is left out as a
+//! whole.
 
-use super::fields::{Account, Adjustment, Discount, Invoice, Line, Preceding, Tax, MAX_LINES};
+use super::fields::{Account, Adjustment, Discount, Invoice, Line, Preceding, Tax, MAX_ENTRIES, MAX_LINES};
 use super::read::{Note, MAX_TEXT};
 
 const CBC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
 const CAC: &str = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
 const RSM: &str = super::read::CII;
 const RAM: &str = "urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100";
-
-/// Members of a list other than the positions at most.
-const MAX_ENTRIES: usize = 200;
 
 /// Elements of one kind looked at, where only a few are expected.
 const FEW: usize = 16;
@@ -45,9 +43,23 @@ fn path<'a, 'i>(n: Option<Node<'a, 'i>>, steps: &[(&str, &str)]) -> Option<Node<
     Some(n)
 }
 
+/// Stands for a value that is not plain text (an element, a comment or a
+/// processing instruction inside it): every check fails on it, as XML
+/// text cannot hold U+0000.
+const MALFORMED: &str = "\u{0}";
+
+/// The text of a leaf: its text nodes (CDATA joined), trimmed; none when
+/// empty; [`MALFORMED`] when it has other children.
 fn text(n: Option<Node>) -> Option<String> {
-    let t: String = n?.text()?.trim().to_string();
-    (!t.is_empty()).then_some(t)
+    let mut t = String::new();
+    for c in n?.children() {
+        if !c.is_text() {
+            return Some(MALFORMED.into());
+        }
+        t.push_str(c.text().unwrap_or(""));
+    }
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_string())
 }
 
 /// An amount or a quantity: a leading `+` goes.
@@ -98,7 +110,7 @@ impl Check {
     }
 
     fn left_out(&mut self, path: &'static str) {
-        add(&mut self.notes, "einvoice.invalid", path, 1);
+        add(&mut self.notes, "einvoice.value_left_out", path, 1);
     }
 
     /// A list: none when empty; left out as a whole, with a note, when a
@@ -152,7 +164,16 @@ fn req(v: Option<String>, ok: fn(&str) -> bool) -> Option<String> {
 }
 
 fn fits(s: &str) -> bool {
-    s.chars().count() <= MAX_TEXT
+    s.chars().count() <= MAX_TEXT && !s.contains('\0')
+}
+
+/// An optional member that, when given, must be readable: `None` when it
+/// is given and is not (the member cannot be read), else what it is.
+fn given(v: Option<String>, ok: fn(&str) -> bool) -> Option<Option<String>> {
+    match v {
+        None => Some(None),
+        v => req(v, ok).map(Some),
+    }
 }
 
 fn any(_: &str) -> bool {
@@ -177,13 +198,18 @@ pub fn is_head_amount(s: &str) -> bool {
     decimal(s, 16, 2)
 }
 
-/// An amount, a quantity or a rate in a list member.
+/// An amount, a quantity, a rate or a percentage in a list member: no
+/// bound on its decimals but the length.
 pub fn is_decimal(s: &str) -> bool {
-    decimal(s, 24, 12)
+    decimal(s, 30, 30)
 }
 
+/// A date `YYYY-MM-DD`, its digits checked before the calendar. A date
+/// with a zone (`2026-12-01Z`, `…+01:00`) is not taken: EN 16931 dates
+/// carry none.
 pub fn is_date(s: &str) -> bool {
-    s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+    let b = s.as_bytes();
+    b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() }) && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
 fn is_currency(s: &str) -> bool {
@@ -223,19 +249,16 @@ fn sum(v: &[String]) -> Option<String> {
 }
 
 /// The sums of a position's allowances and charges (BT-136, BT-141), from
-/// its allowance or charge elements: (charge?, amount).
-fn sums(c: &mut Check, items: Vec<(Option<bool>, Option<String>)>) -> (Option<String>, Option<String>) {
+/// its allowance or charge elements: (charge?, amount). `None` when one
+/// cannot be read: without it the price would be wrong.
+fn sums(items: Vec<(Option<bool>, Option<String>)>) -> Option<(Option<String>, Option<String>)> {
     let mut out = (None, None);
-    for (charge, bt) in [(false, "BT-136"), (true, "BT-141")] {
-        let these: Vec<&Option<String>> = items.iter().filter(|(k, _)| *k == Some(charge)).map(|(_, a)| a).collect();
+    for charge in [false, true] {
+        let these: Vec<String> = items.iter().filter(|(k, _)| *k == Some(charge)).map(|(_, a)| req(a.clone(), is_decimal)).collect::<Option<_>>()?;
         if these.is_empty() {
             continue;
         }
-        let amounts: Option<Vec<String>> = these.into_iter().map(|a| req(a.clone(), is_decimal)).collect();
-        let s = amounts.as_deref().and_then(sum);
-        if s.is_none() {
-            c.left_out(bt);
-        }
+        let s = Some(sum(&these)?);
         if charge {
             out.1 = s;
         } else {
@@ -243,9 +266,9 @@ fn sums(c: &mut Check, items: Vec<(Option<bool>, Option<String>)>) -> (Option<St
         }
     }
     if items.iter().any(|(k, _)| k.is_none()) {
-        c.left_out("BG-27");
+        return None;
     }
-    out
+    Some(out)
 }
 
 fn indicator(t: Option<String>) -> Option<bool> {
@@ -310,6 +333,18 @@ fn amount_in<'a, 'i: 'a>(nodes: impl Iterator<Item = Node<'a, 'i>>, currency: &s
     amt(pick.copied())
 }
 
+/// The code all payment means name (BT-81); [`MALFORMED`] when they name
+/// different ones, or some none (left out with a note), none without any.
+fn one_code(codes: impl Iterator<Item = Option<String>>) -> Option<String> {
+    let codes: Vec<Option<String>> = codes.collect();
+    let first = codes.iter().flatten().next()?.clone();
+    if codes.iter().all(|c| c.as_deref() == Some(first.as_str())) {
+        Some(first)
+    } else {
+        Some(MALFORMED.into())
+    }
+}
+
 fn iban(v: Option<String>) -> Option<String> {
     v.map(|v| v.chars().filter(|c| !c.is_whitespace()).collect::<String>()).filter(|v| !v.is_empty())
 }
@@ -325,7 +360,8 @@ pub fn ubl(root: Node, credit: bool) -> Extracted {
     let buyer = party("AccountingCustomerParty");
     let ss = schemes(seller);
     let seller_vat = ss.iter().find(|(s, _)| s.as_deref() == Some("VAT")).and_then(|(_, id)| id.clone());
-    let seller_tax = ss.iter().find(|(s, _)| s.as_deref() != Some("VAT")).and_then(|(_, id)| id.clone());
+    // FC first, else the first other than VAT; a scheme without an id is none
+    let seller_tax = ss.iter().find(|(s, _)| s.as_deref() == Some("FC")).or_else(|| ss.iter().find(|(s, _)| s.as_deref().is_some_and(|s| s != "VAT"))).and_then(|(_, id)| id.clone());
     let bs = schemes(buyer);
     let buyer_vat = bs.iter().find(|(s, _)| s.as_deref() == Some("VAT")).or(bs.first()).and_then(|(_, id)| id.clone());
     let total = child(root, CAC, "LegalMonetaryTotal");
@@ -407,7 +443,7 @@ pub fn ubl(root: Node, credit: bool) -> Extracted {
         due_date: c.may("BT-9", due, is_date),
         payment_terms: c.may("BT-20", terms, any),
         discounts,
-        payment_means: c.may("BT-81", means.iter().find_map(|m| text(child(*m, CBC, "PaymentMeansCode"))), is_code),
+        payment_means: c.may("BT-81", one_code(means.iter().map(|m| text(child(*m, CBC, "PaymentMeansCode")))), is_code),
         payment_reference: c.may("BT-83", means.iter().find_map(|m| text(child(*m, CBC, "PaymentID"))), any),
         payee_name: c.may("BT-59", name(payee), any),
         accounts,
@@ -430,8 +466,9 @@ fn ubl_line(c: &mut Check, l: Node, credit: bool) -> Option<Line> {
     let price_v = req(amt(path(price, &[(CBC, "PriceAmount")])), is_decimal)?;
     let net = req(amt(child(l, CBC, "LineExtensionAmount")), is_decimal)?;
     let category = req(text(path(cat, &[(CBC, "ID")])), is_code)?;
+    let price_base = given(amt(path(price, &[(CBC, "BaseQuantity")])), is_decimal)?;
     let adj = children(l, CAC, "AllowanceCharge").take(FEW).map(|a| (indicator(text(child(a, CBC, "ChargeIndicator"))), amt(child(a, CBC, "Amount")))).collect();
-    let (allowance, charge) = sums(c, adj);
+    let (allowance, charge) = sums(adj)?;
     Some(Line {
         id,
         name,
@@ -443,7 +480,7 @@ fn ubl_line(c: &mut Check, l: Node, credit: bool) -> Option<Line> {
         quantity,
         unit,
         price: price_v,
-        price_base: c.may("BT-149", amt(path(price, &[(CBC, "BaseQuantity")])), is_decimal),
+        price_base,
         allowance,
         charge,
         net,
@@ -551,7 +588,7 @@ pub fn cii(root: Node) -> Extracted {
         due_date: c.may("BT-9", due, is_date),
         payment_terms: c.may("BT-20", terms, any),
         discounts,
-        payment_means: c.may("BT-81", means.iter().find_map(|m| text(child(*m, RAM, "TypeCode"))), is_code),
+        payment_means: c.may("BT-81", one_code(means.iter().map(|m| text(child(*m, RAM, "TypeCode")))), is_code),
         payment_reference: c.may("BT-83", text(path(settlement, &[(RAM, "PaymentReference")])), any),
         payee_name: c.may("BT-59", text(path(settlement, &[(RAM, "PayeeTradeParty"), (RAM, "Name")])), any),
         accounts,
@@ -581,7 +618,8 @@ fn cii_line(c: &mut Check, l: Node) -> Option<Line> {
         .take(FEW)
         .map(|a| (indicator(text(path(Some(a), &[(RAM, "ChargeIndicator")]).and_then(|i| i.children().find(|x| x.is_element() && x.tag_name().name() == "Indicator")))), amt(child(a, RAM, "ActualAmount"))))
         .collect();
-    let (allowance, charge) = sums(c, adj);
+    let price_base = given(amt(path(price, &[(RAM, "BasisQuantity")])), is_decimal)?;
+    let (allowance, charge) = sums(adj)?;
     Some(Line {
         id,
         name,
@@ -593,7 +631,7 @@ fn cii_line(c: &mut Check, l: Node) -> Option<Line> {
         quantity,
         unit,
         price: price_v,
-        price_base: c.may("BT-149", amt(path(price, &[(RAM, "BasisQuantity")])), is_decimal),
+        price_base,
         allowance,
         charge,
         net,
@@ -614,8 +652,12 @@ mod tests {
         assert_eq!(s(&["0.001", "0.01"]).as_deref(), Some("0.011"));
         assert_eq!(s(&[]), None);
         assert!(is_head_amount("-12.5") && is_head_amount("100") && !is_head_amount("1.234") && !is_head_amount("1,00") && !is_head_amount("1.") && !is_head_amount(""));
-        assert!(is_decimal("0.0001") && !is_decimal("1 000.00") && !is_decimal("+1"));
+        assert!(is_decimal("0.0001") && is_decimal("2.123456789012345") && !is_decimal("1 000.00") && !is_decimal("+1"));
         assert!(is_date("2026-12-01") && !is_date("2026-12-1") && !is_date("20261201"));
+        // L1: the bytes before the calendar; no zone
+        for d in ["2026- 1- 1", "+026-01-01", "2026-02-30", "2026-12-01Z", "\u{0}"] {
+            assert!(!is_date(d), "{d}");
+        }
     }
 
     #[test]
@@ -626,6 +668,6 @@ mod tests {
         assert!(c.notes.is_empty());
         let d = skonto(&mut c, "#SKONTO#TAGE=x#PROZENT=2#\n#SKONTO#TAGE=1#PROZENT=2#BASISBETRAG=1,0#");
         assert_eq!(d, vec![None, Some(Discount { days: 1, percent: "2".into(), base: None })]);
-        assert_eq!(c.notes, vec![Note::at("einvoice.invalid", "BT-20")]);
+        assert_eq!(c.notes, vec![Note::at("einvoice.value_left_out", "BT-20")]);
     }
 }

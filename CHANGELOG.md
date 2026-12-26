@@ -24,10 +24,18 @@ All notable changes to this project are documented here. The format follows
   drone's account (`procurement:einvoiceWriter`). The write is as in 0.6.0: detach and attach in
   one order, detach alone on `none` and `failed`.
 - An optional value that is malformed no longer makes the reading `failed`: it is left out with
-  the note `einvoice.invalid` and its term, and the reading stays `found`. The buyer's name
-  (BT-44) is optional, and an invoice without positions is `found` with a note. More than 2000
-  positions are left out as a whole with the note `einvoice.lines_left_out` and their count;
-  `einvoiceLineCount` names the true number.
+  the new note `einvoice.value_left_out` and its term, and the reading stays `found`. The buyer's
+  name (BT-44) is optional, and an invoice without positions is `found` with a note at `BG-25`.
+  A list with a member lacking a required value, or with more than 200 members, is left out as a
+  whole; so are the positions when a position's price base, allowance or charge is given but
+  unreadable. More than 2000 positions are left out as a whole with the note
+  `einvoice.lines_left_out` and their count; `einvoiceLineCount` names the true number.
+- A value whose element holds a comment, an element or a processing instruction is malformed
+  (CDATA is text). Dates are checked digit by digit before the calendar; a date with a zone is
+  not taken.
+- The reading child's answer is read straight into its types: unknown fields are refused, lists
+  are bounded while read (notes 100, positions 2000, other lists 200), and the parent checks the
+  formats of dates and amounts again.
 - A required value refused on the data write (`value.required`) is `einvoice.data_refused`, not
   final, its log naming the attribute.
 

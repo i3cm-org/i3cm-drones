@@ -217,7 +217,7 @@ fn left_out_values_and_positions_are_noted_on_a_found_reading() {
     assert_eq!((v["einvoiceLineCount"].as_u64(), v.get("einvoiceLines"), v.get("einvoiceDeliveryDate")), (Some(2001), None, None));
     let f = &finished(&m)[0];
     assert_eq!(f["outcome"], "found");
-    assert_eq!(f["notes"], json!([{"code": "einvoice.lines_left_out", "path": "BG-25", "count": 2001}, {"code": "einvoice.invalid", "path": "BT-72", "count": 1}]));
+    assert_eq!(f["notes"], json!([{"code": "einvoice.lines_left_out", "path": "BG-25", "count": 2001}, {"code": "einvoice.value_left_out", "path": "BT-72", "count": 1}]));
 }
 
 #[test]

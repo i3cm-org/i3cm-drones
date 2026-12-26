@@ -95,7 +95,7 @@ impl Syntax {
 }
 
 pub use super::fields::Invoice;
-use super::fields::{self, MAX_LINES};
+use super::fields;
 
 /// What reading the content gave.
 #[derive(Debug, PartialEq, Eq)]
@@ -114,7 +114,7 @@ pub enum Read {
 
 /// The codes of notes the reader gives; an answer of the reading child
 /// with another code is not taken.
-pub const CODES: &[&str] = &["einvoice.none", "einvoice.no_invoice", "einvoice.invalid", "einvoice.too_large", "einvoice.dtd", "einvoice.entity", "einvoice.pdf_encrypted", "einvoice.attachment_skipped", "einvoice.lines_left_out"];
+pub const CODES: &[&str] = &["einvoice.none", "einvoice.no_invoice", "einvoice.invalid", "einvoice.too_large", "einvoice.dtd", "einvoice.entity", "einvoice.pdf_encrypted", "einvoice.attachment_skipped", "einvoice.lines_left_out", "einvoice.value_left_out"];
 
 /// The paths of notes: business terms of EN 16931 and fixed places.
 pub const PATHS: &[&str] = &[
@@ -140,55 +140,78 @@ pub fn answer(r: &Read) -> Value {
     }
 }
 
+/// A note as the reading child sends it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireNote {
+    code: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    count: Option<u64>,
+}
+
+fn wire_notes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<WireNote>>, D::Error> {
+    fields::upto(d, MAX_NOTES)
+}
+
+/// The reading child's answer, read straight into its types: unknown
+/// fields and lists longer than allowed are refused while it is read.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wire {
+    read: String,
+    #[serde(default)]
+    invoice: Option<Invoice>,
+    #[serde(default)]
+    syntax: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default, deserialize_with = "wire_notes")]
+    notes: Option<Vec<WireNote>>,
+    #[serde(default)]
+    bound: Option<String>,
+}
+
 /// The reading an answer of the child names; `None` for one that does not
-/// fit (unknown codes or paths, a malformed invoice): the child's answer
-/// is not trusted further than the parent can check it.
-pub fn from_answer(v: &Value) -> Option<Read> {
-    let notes = || -> Option<Vec<Note>> {
-        let a = v["notes"].as_array()?;
-        if a.len() > MAX_NOTES {
-            return None;
-        }
-        a.iter()
+/// fit (unknown fields, codes or paths, a malformed invoice): the child's
+/// answer is not trusted further than the parent can check it.
+pub fn from_answer(line: &str) -> Option<Read> {
+    let w: Wire = serde_json::from_str(line).ok()?;
+    let notes = |n: Option<Vec<WireNote>>| -> Option<Vec<Note>> {
+        n?.into_iter()
             .map(|n| {
-                let code = known(CODES, n["code"].as_str()?)?;
-                let path = match n.get("path") {
-                    None | Some(Value::Null) => None,
-                    Some(p) => Some(known(PATHS, p.as_str()?)?),
+                let path = match n.path {
+                    None => None,
+                    Some(p) => Some(known(PATHS, &p)?),
                 };
-                let count = match n.get("count") {
-                    None | Some(Value::Null) => None,
-                    Some(c) => Some(c.as_u64()?),
-                };
-                Some(Note { code, path, count })
+                Some(Note { code: known(CODES, &n.code)?, path, count: n.count })
             })
             .collect()
     };
-    Some(match v["read"].as_str()? {
+    let only = |w: &Wire| w.invoice.is_none() && w.syntax.is_none() && w.source.is_none();
+    Some(match w.read.as_str() {
         "found" => {
-            if !fields::bounded(&v["invoice"], MAX_TEXT) {
+            let inv = w.invoice?;
+            if !inv.valid(MAX_TEXT) || w.bound.is_some() {
                 return None;
             }
-            let inv: Invoice = serde_json::from_value(v["invoice"].clone()).ok()?;
-            if inv.lines.as_ref().is_some_and(|l| l.len() > MAX_LINES || l.len() != inv.line_count) {
-                return None;
-            }
-            let syntax = match v["syntax"].as_str()? {
+            let syntax = match w.syntax.as_deref()? {
                 "ubl" => Syntax::Ubl,
                 "cii" => Syntax::Cii,
                 _ => return None,
             };
-            let source = match v["source"].as_str()? {
+            let source = match w.source.as_deref()? {
                 "xml" => "xml",
                 "pdf" => "pdf",
                 _ => return None,
             };
-            Read::Found(Box::new(inv), syntax, source, notes()?)
+            Read::Found(Box::new(inv), syntax, source, notes(w.notes)?)
         }
-        "none" => Read::None(notes()?),
-        "failed" => Read::Failed(notes()?),
-        "timeout" => Read::Timeout,
-        "too_complex" => Read::TooComplex(known(BOUNDS, v["bound"].as_str()?)?),
+        "none" if only(&w) && w.bound.is_none() => Read::None(notes(w.notes)?),
+        "failed" if only(&w) && w.bound.is_none() => Read::Failed(notes(w.notes)?),
+        "timeout" if only(&w) && w.notes.is_none() && w.bound.is_none() => Read::Timeout,
+        "too_complex" if only(&w) && w.notes.is_none() => Read::TooComplex(known(BOUNDS, w.bound.as_deref()?)?),
         _ => return None,
     })
 }
@@ -227,8 +250,8 @@ fn within_budget(r: Read, budget: usize) -> Read {
     match r {
         Read::Found(mut inv, syntax, source, mut notes) if inv.lines.is_some() && serde_json::to_vec(&inv).map_or(0, |v| v.len()) > budget => {
             inv.lines = None;
+            notes.truncate(MAX_NOTES - 1);
             notes.push(Note { code: "einvoice.lines_left_out", path: Some("BG-25"), count: Some(inv.line_count as u64) });
-            notes.truncate(MAX_NOTES);
             Read::Found(inv, syntax, source, notes)
         }
         r => r,
@@ -721,12 +744,12 @@ pub(crate) mod tests {
             Read::TooComplex("elements"),
         ] {
             let line = answer(&r).to_string();
-            assert_eq!(from_answer(&serde_json::from_str(&line).unwrap()).as_ref(), Some(&r), "{line}");
+            assert_eq!(from_answer(&line).as_ref(), Some(&r), "{line}");
         }
-        assert_eq!(from_answer(&json!({"read": "none", "notes": [{"code": "einvoice.secret"}]})), None);
-        assert_eq!(from_answer(&json!({"read": "failed", "notes": [{"code": "einvoice.invalid", "path": "Seller GmbH"}]})), None);
-        assert_eq!(from_answer(&json!({"read": "too_complex", "bound": "x"})), None);
-        assert_eq!(from_answer(&json!({"read": "found", "syntax": "ubl", "source": "xml", "notes": [], "invoice": {"number": "1"}})), None);
+        assert_eq!(from_answer(&json!({"read": "none", "notes": [{"code": "einvoice.secret"}]}).to_string()), None);
+        assert_eq!(from_answer(&json!({"read": "failed", "notes": [{"code": "einvoice.invalid", "path": "Seller GmbH"}]}).to_string()), None);
+        assert_eq!(from_answer(&json!({"read": "too_complex", "bound": "x"}).to_string()), None);
+        assert_eq!(from_answer(&json!({"read": "found", "syntax": "ubl", "source": "xml", "notes": [], "invoice": {"number": "1"}}).to_string()), None);
     }
 
     #[test]
@@ -834,16 +857,16 @@ pub(crate) mod tests {
         let r = read(x.as_bytes(), Media::Xml, &limits());
         let n = notes_of(&r);
         let (i, _, _) = found(r);
-        assert_eq!(n, vec![Note::at("einvoice.invalid", "BT-26"), Note::at("einvoice.invalid", "BT-149"), Note::at("einvoice.invalid", "BG-25"), Note::at("einvoice.invalid", "BT-72"), Note::at("einvoice.invalid", "BT-110")]);
+        assert_eq!(n, vec![Note::at("einvoice.value_left_out", "BT-26"), Note::at("einvoice.value_left_out", "BG-25"), Note::at("einvoice.value_left_out", "BT-72"), Note::at("einvoice.value_left_out", "BT-110")]);
         assert_eq!((i.delivery_date, i.tax, i.buyer_name, i.lines, i.line_count), (None, None, None, None, 2));
         assert_eq!(i.preceding.unwrap()[0].issue_date, None);
         // a required value of the type with more than two decimals fails
         let x = UBL.replace(r#"<cbc:PayableAmount currencyID="EUR">119.00</cbc:PayableAmount>"#, r#"<cbc:PayableAmount currencyID="EUR">119.001</cbc:PayableAmount>"#).replace("<cbc:ActualDeliveryDate>2026-11-28", "<cbc:ActualDeliveryDate>x");
-        assert_eq!(read(x.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.invalid", "BT-115"), Note::at("einvoice.invalid", "BT-72")]));
+        assert_eq!(read(x.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.invalid", "BT-115"), Note::at("einvoice.value_left_out", "BT-72")]));
         // without positions: noted, still found
         let x = UBL.split(" <cac:InvoiceLine>").next().unwrap().to_string() + "</Invoice>";
         let r = read(x.as_bytes(), Media::Xml, &limits());
-        assert_eq!(notes_of(&r), vec![Note::at("einvoice.invalid", "BG-25")]);
+        assert_eq!(notes_of(&r), vec![Note::at("einvoice.value_left_out", "BG-25")]);
         assert_eq!(found(r).0.line_count, 0);
     }
 
@@ -862,7 +885,7 @@ pub(crate) mod tests {
                 assert_eq!(notes, vec![]);
                 // the child's answer of it goes both ways
                 let r = Read::Found(Box::new(i), Syntax::Ubl, "xml", vec![]);
-                assert_eq!(from_answer(&serde_json::from_str(&answer(&r).to_string()).unwrap()).as_ref(), Some(&r));
+                assert_eq!(from_answer(&answer(&r).to_string()).as_ref(), Some(&r));
             } else {
                 assert_eq!(notes, vec![Note { code: "einvoice.lines_left_out", path: Some("BG-25"), count: Some(2001) }]);
                 assert!(i.attributes("ubl", "xml", "h")["einvoiceLines"].is_null());
@@ -881,12 +904,114 @@ pub(crate) mod tests {
         }
         let mut v = answer(&read(UBL.as_bytes(), Media::Xml, &limits()));
         v["invoice"]["line_count"] = json!(3);
-        assert_eq!(from_answer(&v), None);
+        assert_eq!(from_answer(&v.to_string()), None);
         v["invoice"]["line_count"] = json!(2);
         v["invoice"]["lines"][0]["name"] = json!("x".repeat(MAX_TEXT + 1));
-        assert_eq!(from_answer(&v), None);
+        assert_eq!(from_answer(&v.to_string()), None);
         v["invoice"]["lines"][0]["name"] = json!({"deep": [1]});
-        assert_eq!(from_answer(&v), None);
+        assert_eq!(from_answer(&v.to_string()), None);
+        // L2: formats checked again, unknown fields and long lists refused
+        let good = answer(&read(UBL.as_bytes(), Media::Xml, &limits()));
+        assert!(from_answer(&good.to_string()).is_some());
+        for (k, bad) in [("issue_date", json!("01.12.2026")), ("payable", json!("119.001")), ("due_date", json!("2026-12-31Z")), ("number", json!("")), ("secret", json!("x"))] {
+            let mut v = good.clone();
+            v["invoice"][k] = bad;
+            assert_eq!(from_answer(&v.to_string()), None, "{k}");
+        }
+        let mut v = good.clone();
+        v["invoice"]["taxes"] = json!(vec![v["invoice"]["taxes"][0].clone(); fields::MAX_ENTRIES + 1]);
+        assert_eq!(from_answer(&v.to_string()), None);
+        let mut v = good.clone();
+        v["notes"] = json!(vec![json!({"code": "einvoice.none"}); MAX_NOTES + 1]);
+        assert_eq!(from_answer(&v.to_string()), None);
+        let mut v = good.clone();
+        v["extra"] = json!(1);
+        assert_eq!(from_answer(&v.to_string()), None);
+        let mut v = good;
+        v["invoice"]["lines"][0]["unknown"] = json!(1);
+        assert_eq!(from_answer(&v.to_string()), None);
+    }
+
+    /// M1: a value with a comment or an element inside is malformed: a
+    /// required one fails, an optional one is left out; CDATA is text.
+    #[test]
+    fn a_value_with_a_comment_or_an_element_inside_is_malformed() {
+        let x = UBL.replace(r#"<cbc:PayableAmount currencyID="EUR">119.00</cbc:PayableAmount>"#, r#"<cbc:PayableAmount currencyID="EUR">1<!-- -->19.00</cbc:PayableAmount>"#);
+        assert_eq!(read(x.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.invalid", "BT-115")]));
+        let x = UBL.replace("<cbc:BuyerReference>04011000-12345-34</cbc:BuyerReference>", "<cbc:BuyerReference>0401<b>1</b></cbc:BuyerReference>").replace("<cbc:ID>PO-4711</cbc:ID>", "<cbc:ID><![CDATA[PO-]]>4711</cbc:ID>");
+        let r = read(x.as_bytes(), Media::Xml, &limits());
+        assert_eq!(notes_of(&r), vec![Note::at("einvoice.value_left_out", "BT-10")]);
+        let (i, _, _) = found(r);
+        assert_eq!((i.buyer_reference, i.order_number.as_deref()), (None, Some("PO-4711")));
+    }
+
+    /// The tax total in the invoice's currency among two; BT-32 is FC
+    /// first, else the first scheme other than VAT, never one without an
+    /// id; BT-81 only when all payment means name it.
+    #[test]
+    fn currencies_schemes_and_payment_means_are_picked() {
+        let x = UBL.replace(r#" <cac:TaxTotal><cbc:TaxAmount currencyID="EUR">19.00</cbc:TaxAmount>"#, r#" <cac:TaxTotal><cbc:TaxAmount currencyID="USD">21.00</cbc:TaxAmount></cac:TaxTotal>
+ <cac:TaxTotal><cbc:TaxAmount currencyID="EUR">19.00</cbc:TaxAmount>"#);
+        assert_eq!(found(read(x.as_bytes(), Media::Xml, &limits())).0.tax.as_deref(), Some("19.00"));
+        let scheme = |id: &str, s: &str| format!("<cac:PartyTaxScheme><cbc:CompanyID>{id}</cbc:CompanyID><cac:TaxScheme>{s}</cac:TaxScheme></cac:PartyTaxScheme>");
+        let fc = scheme("201/113/40209", "<cbc:ID>FC</cbc:ID>");
+        for (extra, want) in [(scheme("X-1", "<cbc:ID>TAX</cbc:ID>"), Some("X-1")), (scheme("X-2", ""), None)] {
+            let x = UBL.replace(&fc, &extra);
+            assert_eq!(found(read(x.as_bytes(), Media::Xml, &limits())).0.seller_tax_number.as_deref(), want);
+        }
+        let x = UBL.replace(&fc, &format!("{}{fc}", scheme("X-1", "<cbc:ID>TAX</cbc:ID>")));
+        assert_eq!(found(read(x.as_bytes(), Media::Xml, &limits())).0.seller_tax_number.as_deref(), Some("201/113/40209"));
+        let second = "<cac:PaymentMeans><cbc:PaymentMeansCode>30</cbc:PaymentMeansCode></cac:PaymentMeans>\n <cac:PaymentTerms>";
+        let x = UBL.replacen(" <cac:PaymentTerms>", &format!(" {second}"), 1);
+        let r = read(x.as_bytes(), Media::Xml, &limits());
+        assert_eq!(notes_of(&r), vec![Note::at("einvoice.value_left_out", "BT-81")]);
+        let (i, _, _) = found(r);
+        assert_eq!((i.payment_means, i.payment_reference.as_deref()), (None, Some("R-2026-17")));
+    }
+
+    /// A position whose price base, allowance or charge is given but
+    /// unreadable takes the positions out; a bad rate goes alone.
+    #[test]
+    fn an_unreadable_price_base_allowance_or_charge_takes_the_positions_out() {
+        for (from, to) in [
+            ("<cbc:BaseQuantity unitCode=\"H87\">1</cbc:BaseQuantity>", "<cbc:BaseQuantity unitCode=\"H87\">one</cbc:BaseQuantity>"),
+            ("<cbc:ChargeIndicator>true</cbc:ChargeIndicator><cbc:Amount currencyID=\"EUR\">7.50</cbc:Amount>", "<cbc:ChargeIndicator>true</cbc:ChargeIndicator><cbc:Amount currencyID=\"EUR\">7,50</cbc:Amount>"),
+            // BG-27/BG-28 neither allowance nor charge
+            ("<cbc:ChargeIndicator>true</cbc:ChargeIndicator><cbc:Amount currencyID=\"EUR\">7.50</cbc:Amount>", "<cbc:ChargeIndicator>maybe</cbc:ChargeIndicator><cbc:Amount currencyID=\"EUR\">7.50</cbc:Amount>"),
+        ] {
+            let x = UBL.replacen(from, to, 1);
+            assert_ne!(x, UBL);
+            let r = read(x.as_bytes(), Media::Xml, &limits());
+            assert_eq!(notes_of(&r), vec![Note::at("einvoice.value_left_out", "BG-25")], "{to}");
+            assert_eq!(found(r).0.lines, None);
+        }
+        let x = UBL.replacen("<cbc:ID>S</cbc:ID><cbc:Percent>19</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:ClassifiedTaxCategory></cac:Item>\n  <cac:Price><cbc:PriceAmount currencyID=\"EUR\">40.00", "<cbc:ID>S</cbc:ID><cbc:Percent>x</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:ClassifiedTaxCategory></cac:Item>\n  <cac:Price><cbc:PriceAmount currencyID=\"EUR\">40.00", 1);
+        assert_ne!(x, UBL);
+        let r = read(x.as_bytes(), Media::Xml, &limits());
+        assert_eq!(notes_of(&r), vec![Note::at("einvoice.value_left_out", "BT-152")]);
+        let l = found(r).0.lines.unwrap();
+        assert_eq!((l[0].rate.as_deref(), l[1].rate.as_deref()), (None, Some("19")));
+    }
+
+    /// CII discount terms in another unit than days take the list out.
+    #[test]
+    fn cii_discount_terms_in_other_units_are_left_out() {
+        let x = CII_XML.replace(r#"unitCode="DAY">10"#, r#"unitCode="WEE">2"#);
+        let r = read(x.as_bytes(), Media::Xml, &limits());
+        assert_eq!(notes_of(&r), vec![Note::at("einvoice.value_left_out", "BT-20")]);
+        assert_eq!(found(r).0.discounts, None);
+    }
+
+    /// L4: the budget's note fits among the notes kept.
+    #[test]
+    fn the_budget_note_is_kept_with_many_notes() {
+        let r = read(UBL.as_bytes(), Media::Xml, &limits());
+        let Read::Found(i, s, src, _) = r else { panic!() };
+        let many = vec![Note::code("einvoice.attachment_skipped"); MAX_NOTES];
+        match within_budget(Read::Found(i, s, src, many), 100) {
+            Read::Found(_, _, _, n) => assert_eq!((n.len(), n.last().map(|n| n.code)), (MAX_NOTES, Some("einvoice.lines_left_out"))),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
