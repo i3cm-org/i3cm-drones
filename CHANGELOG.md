@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+**The e-invoice reader writes its invoice data as `procurement:EInvoiceData`**, after the
+procurement module's interface in a first form: attribute names with the prefix `einvoice`,
+positions, payment, taxes, allowances and charges, and references. `einvoiceDataType` stays
+empty by default until the procurement module offers the type; until then nothing is written
+and the finish carries `einvoice.data_not_stored`. The write is untested against the real type.
+The attribute names differ from 0.6.0. Still needs dms 0.7.0-alpha.15 or later.
+
 ### Changed
 
 - **E-invoice data for the procurement module** (`procurement:EInvoiceData`, its paper of
