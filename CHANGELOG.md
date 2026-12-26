@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
+**Renderers wait on the event lists of dms 0.7.0-alpha.20 and later** instead of only asking
+their work lists in pauses. Older dms: unchanged.
+
 ### Changed
 
 - **Renderers wait on dms's event lists** (dms 0.7.0-alpha.20 and later, kernel
