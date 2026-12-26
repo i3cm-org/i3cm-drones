@@ -100,7 +100,7 @@
 //!                   documents of --filter (default @dms:einvoice) carry dms:EInvoicePending; the
 //!                   content is read for an e-invoice (XRechnung UBL, CII, ZUGFeRD / Factur-X in a
 //!                   PDF) and closed with dms:finishEInvoice (found, none or failed); with
-//!                   --einvoice-data-type ns:Type (setting einvoiceDataType) the invoice's core
+//!                   --einvoice-data-type ns:Type (setting einvoiceDataType) the invoice
 //!                   data is attached to the document as that type first. Failed attempts go to
 //!                   the kernel (type dms:EInvoicePending). An older dms: not started, exit code 3.
 //!        Containers, and images to flatten, are read in a child process with limits (--extract, internal).

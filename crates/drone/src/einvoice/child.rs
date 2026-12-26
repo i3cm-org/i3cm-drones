@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 /// The kind after `--extract` that runs [`child_main`].
 pub const KIND: &str = "einvoice";
 
-/// The answer of the child read at most.
-const MAX_ANSWER: u64 = 1 << 20;
+/// The answer of the child read at most: its invoice fits
+/// [`read::ANSWER_BUDGET`], the notes and the frame a little more.
+const MAX_ANSWER: u64 = (read::ANSWER_BUDGET as u64) + (1 << 20);
 
 /// Standard input taken by the child at most (the content's bound is
 /// lower; this only stops a runaway parent).

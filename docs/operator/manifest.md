@@ -91,9 +91,10 @@ suggestion, and pause the unpacker while `dms:upgradeStock` runs.
 
 The `einvoice` drone reads e-invoices (XRechnung, ZUGFeRD, Factur-X) in the drone itself, with
 no tool. dms gives it work only for channels with `einvoiceDetection` switched on. Set
-`einvoiceDataType` to the type of the module that keeps invoice data once that module is
-installed, and give the drone's account `create` and `delete` on that type; without it the drone
-only records the outcome in dms.
+`einvoiceDataType` to `procurement:EInvoiceData` once the procurement module offers that type,
+and give the drone's account `create` and `delete` on it (profile
+`procurement:einvoiceWriter`, at the same rooms as `dms:einvoiceReader`); until then leave it
+empty, and the drone only records the outcome in dms.
 
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see

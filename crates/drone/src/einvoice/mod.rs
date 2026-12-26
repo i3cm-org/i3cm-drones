@@ -2,8 +2,9 @@
 //! a first form): documents of the named filter `@dms:einvoice` carry the
 //! work type `dms:EInvoicePending {einvoiceSha256}`. The drone locks them,
 //! reads the content with that hash, looks for an e-invoice in it (XML,
-//! or XML embedded in a PDF), writes the invoice's core data as a part of
-//! the type `einvoiceDataType` names (when one is set), and closes the
+//! or XML embedded in a PDF), writes the invoice data as a part of the
+//! type `einvoiceDataType` names (when one is set; written for
+//! `procurement:EInvoiceData`, see `fields`), and closes the
 //! work with `dms:finishEInvoice` under its lock: `found`, `none` or
 //! `failed`, with notes of fixed codes. Trouble that may pass goes to the
 //! kernel's `fail` (type `dms:EInvoicePending`), with `final` only for what
@@ -17,6 +18,8 @@
 //! lock's `params.expires`.
 
 pub mod child;
+mod extract;
+pub mod fields;
 pub mod pdf;
 pub mod read;
 
@@ -498,7 +501,7 @@ fn attempt(client: &Client, cfg: &EConfig, job: &Job) -> Result<String, End> {
         Read::Failed(notes) => clear(notes, "failed"),
         Read::Found(inv, syntax, source, mut notes) => {
             match &cfg.data_type {
-                Some(ty) => write_data(client, cfg, job, ty, has_part(&o, ty), Data::Put(inv.attributes(syntax, source, &hash)))?,
+                Some(ty) => write_data(client, cfg, job, ty, has_part(&o, ty), Data::Put(inv.attributes(syntax.name(), source, &hash)))?,
                 None => notes.push(Note::code("einvoice.data_not_stored")),
             }
             finish("found", notes)

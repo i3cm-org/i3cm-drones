@@ -1413,17 +1413,18 @@ for events of the filter (or of `--events-filter`).
    before or during the download), and checked against the hash; a mismatch goes to the kernel
    without `final` (`einvoice.hash_mismatch`).
 3. The content is read (below), in a child process. With `einvoiceDataType` set
-   (`--einvoice-data-type ns:Type`) and an invoice found, its core data is written to the
+   (`--einvoice-data-type ns:Type`) and an invoice found, its data is written to the
    document as a part of that type, in one order under the drone's lock (`POST /v1/orders` with
    `locks`): `attach`, after a `detach` in the same order when the document has such a part
    already, so nothing of an earlier reading stays (an attribute the invoice does not give is left
    out). New content read as `none` or `failed` takes a part of an earlier reading off (`detach`
-   alone, the same way); without the setting nothing is touched. The attributes are `invoiceNumber`, `issueDate`, `typeCode`,
-   `currency`, `sellerName`, `sellerVatId`, `buyerName`, `buyerVatId`, `netAmount`, `taxAmount`,
-   `grossAmount`, `payableAmount` (decimals as text), `dueDate`, `lineCount`, `syntax` (`ubl` or
-   `cii`), `source` (`xml` or `pdf`) and `contentHash`. That type belongs to the module that keeps
-   invoice data, and the drone's account needs `create` and `delete` on it there. Without the
-   setting nothing is written and the finish carries the note `einvoice.data_not_stored`.
+   alone, the same way); without the setting nothing is touched. The data follows the type
+   `procurement:EInvoiceData` of the procurement module (below), the value to set once that
+   module offers it; until then the setting stays empty. The drone's account needs `create` and
+   `delete` on the type (procurement's profile `procurement:einvoiceWriter`, at the same rooms as
+   `dms:einvoiceReader`). Without the setting nothing is written and the finish carries the note
+   `einvoice.data_not_stored`. A refused write is `einvoice.data_refused` (below); a required
+   value refused (`value.required`) is one too, not final, its log naming the attribute.
 4. `dms:finishEInvoice` under the lock (`I3cm-Lock`): `{"id", "contentHash", "outcome", "tool":
    "i3cm-einvoice", "toolVersion": <the drone's version>, "notes"?}`, then the lock is released.
 
@@ -1460,11 +1461,52 @@ all, 32 levels of the name tree, 1000 embedded files, and 30 seconds per reading
 by bytes scanned and parsed). An object stream whose offsets repeat or do not rise is not taken. An encrypted PDF is `none` with
 the note `einvoice.pdf_encrypted`.
 
+**Invoice data.** Every attribute carries the prefix `einvoice`. Amounts and quantities are text
+with a point and no thousands separator, a sign allowed (a leading `+` is dropped); amounts of
+the document level have two decimals at most; nothing is rounded. Dates are `YYYY-MM-DD`, also
+in lists. Required (a reading without one is `failed`):
+
+| Attribute | Term |
+|---|---|
+| `einvoiceContentHash` | `sha256:<hex>` of the content read |
+| `einvoiceSyntax`, `einvoiceSource` | `ubl` or `cii`; `xml` or `pdf` |
+| `einvoiceNumber`, `einvoiceIssueDate`, `einvoiceTypeCode`, `einvoiceCurrency` | BT-1, BT-2, BT-3, BT-5 |
+| `einvoiceSellerName` | BT-27 |
+| `einvoiceNetAmount`, `einvoiceGrossAmount`, `einvoicePayableAmount` | BT-109, BT-112, BT-115 |
+| `einvoiceLineCount` | the number of positions in the invoice |
+
+Optional: `einvoiceBuyerReference` (BT-10), `einvoiceOrderNumber` (BT-13),
+`einvoiceDeliveryDate` (BT-72), `einvoicePreceding` (BG-3: `number`, `issueDate`),
+`einvoiceSellerVatId` (BT-31), `einvoiceSellerTaxNumber` (BT-32), `einvoiceBuyerName` (BT-44),
+`einvoiceBuyerVatId` (BT-48), `einvoiceLineTotal` (BT-106), `einvoiceTaxAmount` (BT-110, in the
+invoice's currency), `einvoicePrepaidAmount` (BT-113), `einvoiceRoundingAmount` (BT-114),
+`einvoiceTaxes` (BG-23: `category`, `rate`, `base`, `amount`, `reason`), `einvoiceAdjustments`
+(BG-20 and BG-21 of the document level: `charge`, `amount`, `category`, `rate`, `reason`),
+`einvoiceDueDate` (BT-9), `einvoicePaymentTerms` (BT-20 as written), `einvoiceDiscounts`
+(`days`, `percent`, `base`: from XRechnung's lines `#SKONTO#TAGE=…#PROZENT=…#` with an optional
+`BASISBETRAG=…#` in BT-20, else from CII's structured discount terms; other text is not
+interpreted), `einvoicePaymentMeans` (BT-81), `einvoicePaymentReference` (BT-83),
+`einvoicePayeeName` (BT-59), `einvoiceAccounts` (BG-17: `iban` without spaces and otherwise as
+given, `holder`, `bic`) and `einvoiceLines` (BG-25 in the invoice's order: `id`, `name`,
+`description`, `sellerArticle`, `buyerArticle`, `gtin`, `orderLine`, `quantity`, `unit`, `price`,
+`priceBase`, `allowance` and `charge` (the sums of the position's allowances and charges),
+`net`, `category`, `rate`). In a list a member's absent values are left out.
+
+An optional value that is malformed is left out with the note `einvoice.invalid` and its term
+as the path, and the reading stays `found`. A list with a member that lacks a required value of
+its own (or with more than 200 members) is left out as a whole, with the note at the list's
+term; so is the list of positions when one position cannot be read. Up to 2000 positions are
+written; with more, `einvoiceLines` is left out as a whole (never a part), `einvoiceLineCount`
+names the true number, and the note `einvoice.lines_left_out` (path `BG-25`) counts them. The
+same happens when the positions would make the reading child's answer larger than 24 MiB. An
+invoice without positions is `found` with the note `einvoice.invalid` at `BG-25`. The drone
+checks the structure only, not the rules of EN 16931.
+
 | Result of the reading | Drone |
 |---|---|
-| an invoice whose core can be read | data written (or `einvoice.data_not_stored`), `found` |
+| an invoice whose required values can be read | data written (or `einvoice.data_not_stored`), `found`, with notes of what was left out |
 | no invoice (XML of another kind, a PDF without one) | `none`, note `einvoice.none` (with `einvoice.no_invoice` for XML content, and `einvoice.attachment_skipped` with a count for embedded XML that was no invoice) |
-| an invoice that cannot be read | `failed`, notes `einvoice.invalid` with the business term of EN 16931 that is missing or malformed (`BT-1` the number, `BT-2` the issue date, `BT-3` the type code, `BT-5` the currency, `BT-27`/`BT-44` the seller's and the buyer's name, `BT-31`/`BT-48` their VAT ids, `BT-109`/`BT-110`/`BT-112`/`BT-115` the totals net, tax, gross and payable, `BT-9` the due date, `BG-25` no line) and `count`; a file under an invoice's name that is no invoice `pdf.root`; a DTD, an entity, too large (`einvoice.too_large`, path `xml`, `xml.nodes` or `pdf.attachment`) |
+| an invoice that cannot be read | `failed`, notes `einvoice.invalid` with the business term of EN 16931 of a required value that is missing or malformed (`BT-1`, `BT-2`, `BT-3`, `BT-5`, `BT-27`, `BT-109`, `BT-112`, `BT-115`), then those of optional values left out, each with a `count`; a file under an invoice's name that is no invoice `pdf.root`; a DTD, an entity, too large (`einvoice.too_large`, path `xml`, `xml.nodes` or `pdf.attachment`) |
 | a PDF beyond the reader's bounds, or the child out of memory | to the kernel, final: `einvoice.too_complex` |
 | the time ran out | to the kernel, not final: `einvoice.timeout` |
 

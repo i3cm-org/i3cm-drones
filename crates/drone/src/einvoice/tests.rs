@@ -8,7 +8,7 @@ const KFAIL: &str = "POST /v1/objects/doc/fail";
 const CONTENT: &str = "GET /v1/objects/doc/content";
 const OBJ: &str = "GET /v1/objects/doc";
 const ORDER: &str = "POST /v1/orders";
-const DATA: &str = "einvoice:Data";
+const DATA: &str = "procurement:EInvoiceData";
 
 fn sha_hex(b: &[u8]) -> String {
     i3cm_unpack::hex(&<sha2::Sha256 as sha2::Digest>::digest(b))
@@ -70,11 +70,15 @@ fn a_ubl_invoice_is_written_as_data_then_finished_found_under_the_lock() {
     assert_eq!(orders.len(), 1);
     let op = &orders[0]["ops"][0];
     assert_eq!((op["op"].as_str(), op["id"].as_str(), op["type"].as_str()), (Some("attach"), Some("doc"), Some(DATA)));
-    assert_eq!(op["values"]["invoiceNumber"], "R-2026-17");
-    assert_eq!(op["values"]["payableAmount"], "119.00");
-    assert_eq!(op["values"]["syntax"], "ubl");
+    assert_eq!(op["values"]["einvoiceNumber"], "R-2026-17");
+    assert_eq!(op["values"]["einvoicePayableAmount"], "119.00");
+    assert_eq!(op["values"]["einvoiceSyntax"], "ubl");
+    assert_eq!(op["values"]["einvoiceLineCount"], 2);
+    assert_eq!(op["values"]["einvoiceLines"][0]["allowance"], "7.50");
+    assert_eq!(op["values"]["einvoiceAccounts"][0]["iban"], "DE02120300000000202051");
+    assert!(op["values"]["einvoiceContentHash"].as_str().unwrap().starts_with("sha256:"));
     // a value the invoice does not give is left out of an attach
-    assert!(op["values"].get("buyerVatId").is_none());
+    assert!(op["values"].get("einvoiceBuyerVatId").is_none());
     assert_eq!(orders[0]["locks"], json!(["lk"]));
     let f = finished(&m);
     assert_eq!(f.len(), 1);
@@ -119,8 +123,8 @@ fn data_a_document_has_already_is_replaced_in_one_order() {
     assert_eq!(o.len(), 1);
     assert_eq!(ops(&o[0]), [format!("detach {DATA}"), format!("attach {DATA}")]);
     assert_eq!(o[0]["locks"], json!(["lk"]));
-    assert!(o[0]["ops"][1]["values"].get("buyerVatId").is_none());
-    assert_eq!(o[0]["ops"][1]["values"]["invoiceNumber"], "R-2026-17");
+    assert!(o[0]["ops"][1]["values"].get("einvoiceBuyerVatId").is_none());
+    assert_eq!(o[0]["ops"][1]["values"]["einvoiceNumber"], "R-2026-17");
     // attached meanwhile: once more, replacing
     let (m, c, cfg) = setup(x, "application/xml");
     m.queue(ORDER, 409, r#"{"error_id":"type.already_attached"}"#);
@@ -199,13 +203,30 @@ fn a_crash_a_hang_and_exhausted_memory_end_one_document_only() {
     assert_eq!(cfg.not_started.load(Ordering::Relaxed), 0);
 }
 
+/// Optional values left out and too many positions are noted on the
+/// finish; the reading stays found and the rest is written.
+#[test]
+fn left_out_values_and_positions_are_noted_on_a_found_reading() {
+    let line = read::tests::UBL.split(" <cac:InvoiceLine>").nth(2).unwrap().trim_end_matches("</Invoice>").to_string();
+    let head = read::tests::UBL.split(" <cac:InvoiceLine>").next().unwrap().replace("<cbc:ActualDeliveryDate>2026-11-28", "<cbc:ActualDeliveryDate>28.11.2026");
+    let x = format!("{head}{}</Invoice>", format!(" <cac:InvoiceLine>{line}").repeat(2001));
+    let (m, c, mut cfg) = setup(x.as_bytes(), "application/xml");
+    cfg.bounds.xml = 16 << 20;
+    assert_eq!(go(&c, &cfg), Outcome::Done);
+    let v = &json_bodies(&m, ORDER)[0]["ops"][0]["values"];
+    assert_eq!((v["einvoiceLineCount"].as_u64(), v.get("einvoiceLines"), v.get("einvoiceDeliveryDate")), (Some(2001), None, None));
+    let f = &finished(&m)[0];
+    assert_eq!(f["outcome"], "found");
+    assert_eq!(f["notes"], json!([{"code": "einvoice.lines_left_out", "path": "BG-25", "count": 2001}, {"code": "einvoice.invalid", "path": "BT-72", "count": 1}]));
+}
+
 #[test]
 fn factur_x_in_a_pdf_is_found() {
     let pdf = pdf::tests::pdf_with(&[("factur-x.xml", read::tests::CII_XML.as_bytes())]);
     let (m, c, cfg) = setup(&pdf, "application/pdf");
     assert_eq!(go(&c, &cfg), Outcome::Done);
     let o = json_bodies(&m, ORDER);
-    assert_eq!((o[0]["ops"][0]["values"]["source"].as_str(), o[0]["ops"][0]["values"]["syntax"].as_str()), (Some("pdf"), Some("cii")));
+    assert_eq!((o[0]["ops"][0]["values"]["einvoiceSource"].as_str(), o[0]["ops"][0]["values"]["einvoiceSyntax"].as_str()), (Some("pdf"), Some("cii")));
     assert_eq!(finished(&m)[0]["outcome"], "found");
 }
 
@@ -412,6 +433,16 @@ fn a_refused_data_write_stops_on_rights_and_counts_otherwise() {
     let log = k[0]["log"].as_str().unwrap();
     assert!(log.contains("value.invalid (sellerName)"), "{log}");
     assert!(!k[0].to_string().contains("Seller GmbH"), "{}", k[0]);
+    // a required value refused (`value.required`): not final, the
+    // attribute named, no value
+    let (m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
+    m.answer(ORDER, 400, r#"{"error_id":"value.required","description":"R-2026-17 lacks einvoiceNumber","params":{"attribute":"einvoiceNumber","type":"procurement:EInvoiceData"}}"#, false);
+    assert_eq!(go(&c, &cfg), Outcome::Retry("einvoice.data_refused".into()));
+    assert!(finished(&m).is_empty() && released(&m));
+    let k = json_bodies(&m, KFAIL);
+    assert_eq!(k[0]["final"], false);
+    assert!(k[0]["log"].as_str().unwrap().contains("value.required (einvoiceNumber)"), "{}", k[0]);
+    assert!(!k[0].to_string().contains("R-2026-17"), "{}", k[0]);
     let (_m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
     _m.answer(ORDER, 400, r#"{"error_id":"type.unknown"}"#, false);
     assert!(matches!(go(&c, &cfg), Outcome::Stop(m) if m.contains("einvoiceDataType")));

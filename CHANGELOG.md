@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **E-invoice data for the procurement module** (`procurement:EInvoiceData`, its paper of
+  2026-12-26 in a first form). The attributes carry the prefix `einvoice` (`einvoiceNumber`,
+  `einvoiceIssueDate`, `einvoiceSellerName`, `einvoicePayableAmount`, `einvoiceLineCount`,
+  `einvoiceContentHash`, …), replacing the names of 0.6.0. New: the order number (BT-13),
+  the buyer reference (BT-10), the delivery date (BT-72), preceding invoices (BG-3), the seller's
+  tax number (BT-32), the line total, prepaid and rounding amounts (BT-106, BT-113, BT-114), the
+  VAT breakdown (BG-23), allowances and charges of the document level (BG-20, BG-21), payment
+  terms (BT-20) with XRechnung's `#SKONTO#` lines (or CII's structured discount terms) as
+  `einvoiceDiscounts`, the payment means and reference (BT-81, BT-83), the payee (BT-59), the
+  accounts (BG-17, the IBAN without spaces and otherwise as given) and the positions
+  (`einvoiceLines`, BG-25). Amounts are text, those of the document level with two decimals at
+  most; nothing is rounded. `einvoiceDataType` stays empty by default; `procurement:EInvoiceData`
+  is the value to set once that module offers the type, with `create` and `delete` on it for the
+  drone's account (`procurement:einvoiceWriter`). The write is as in 0.6.0: detach and attach in
+  one order, detach alone on `none` and `failed`.
+- An optional value that is malformed no longer makes the reading `failed`: it is left out with
+  the note `einvoice.invalid` and its term, and the reading stays `found`. The buyer's name
+  (BT-44) is optional, and an invoice without positions is `found` with a note. More than 2000
+  positions are left out as a whole with the note `einvoice.lines_left_out` and their count;
+  `einvoiceLineCount` names the true number.
+- A required value refused on the data write (`value.required`) is `einvoice.data_refused`, not
+  final, its log naming the attribute.
+
 ## [0.6.0] - 2026-12-25
 
 **The e-invoice reader needs dms 0.7.0-alpha.15 or later**; against an older dms the mode does
