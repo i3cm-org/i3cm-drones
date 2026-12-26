@@ -23,6 +23,13 @@ pub const SMALL_CONTRACT_DMS: &str = "0.7.0-alpha.14";
 /// files ran into `module.timeout` in `dms:checkArchives` on a filled
 /// tenant).
 pub const CONTRACT_MAX_PARTS: usize = 10_000;
+/// The first dms with event lists for the renderers (`<list>Events` on
+/// the rendering records, `contentPendingEvents` on the documents); its
+/// work lists answer `filter.not_bindable` for events.
+pub const EVENT_LISTS_DMS: &str = "0.7.0-alpha.20";
+/// The first dms whose rendering work lists reach the document's mark of
+/// new content, so the kernel carries no events for them.
+pub const UNBINDABLE_LISTS_DMS: &str = "0.6.0-alpha.5";
 
 type Version = ((u64, u64, u64), Vec<String>);
 

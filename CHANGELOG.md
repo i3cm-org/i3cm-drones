@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Renderers wait on dms's event lists** (dms 0.7.0-alpha.20 and later, kernel
+  0.13.0-beta.2). dms's rendering work lists answer `400 filter.not_bindable` for events since
+  0.6.0-alpha.5, so renderers only asked them in pauses. The core mode now reads the version of
+  dms (at start and every 10 minutes) and, from 0.7.0-alpha.20 on, follows `<list>Events` for
+  each dms filter and `dms:contentPendingEvents`, each from its own cursor, asked in turn within
+  the longest wait of 55 s. Any event of `dms:contentPendingEvents` and an `enter` of its own
+  lists wake it; a `leave` of its own lists alone does not. It locks by its filters as before and
+  still asks them in pauses. A list that answers `filter.not_bindable` is dropped with one line
+  (pauses, no stop); `404 filter.unknown` counts towards the stop after three in a row as for
+  any filter. `--events-filter`, when set, replaces the derived lists. The start line names the
+  dms version and the event lists, or `no events (pauses)`. Older dms: unchanged.
+
 ## [0.7.0] - 2026-12-26
 
 **The e-invoice reader writes its invoice data as `procurement:EInvoiceData`**, after the

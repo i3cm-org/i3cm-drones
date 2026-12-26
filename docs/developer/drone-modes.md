@@ -96,8 +96,28 @@ Later filters protect the earlier ones:
 gets one thread. The drone asks for locks with `POST /v1/locks {"filter", "limit": 1, "mode":
 "write", "ttl"}`, so that every record has a lock of its own. `--lock-ttl` (default 600 s, clamped
 to 10–3600 s) is refreshed at half its time while the work runs. With nothing to lock in any
-filter, the drone long-polls the first filter's events for at most 55 s and then asks all filters
-again; an expired cursor (`events.gone`) starts again at the end. The kernel's `404
+filter, the drone waits for events for at most 55 s and then asks all filters again (the pause
+fetch, which also catches what an event stream missed); an expired cursor (`events.gone`) starts
+again at the end, after the filters are asked. Which events it waits on follows the version of dms
+(read at start and every 10 minutes, `GET /v1/modules`):
+
+* **dms 0.7.0-alpha.20 and later** (kernel 0.13.0-beta.2): dms's rendering work lists reach the
+  document's mark of new content, so the kernel carries no events for them (`400
+  filter.not_bindable`). The drone follows the event list of each dms filter, `<list>Events`
+  (`dms:needsMdDoclingEvents` for `@dms:needsMdDocling`, and so on; `--events-filter`, when set,
+  instead of them), and `dms:contentPendingEvents`, each from its own cursor, asked in turn for at
+  most 5 s each within the 55 s. Any event of `dms:contentPendingEvents` (`enter` or `leave`) and an
+  `enter` of its own lists wake it; a `leave` of its own lists alone does not. Woken, it locks by
+  its filters as always, never by the id of the event. The first answers without a cursor are
+  followed by a round on the filters (no gap). A list that answers `400 filter.not_bindable` is
+  dropped with one line; with none left the drone asks its filters in pauses. It never stops for
+  it.
+* **older dms, or a version not read:** as before, the first filter's events (or
+  `--events-filter`); dms 0.6.0-alpha.5 up to 0.7.0-alpha.20 answers `filter.not_bindable` for
+  them, logged once, and the drone asks its filters in pauses.
+
+The start line names the dms version and the event lists followed, or `no events (pauses)`. The
+kernel's `404
 filter.unknown` (the filter not visible to the account) 3 times in a row on one filter, its lock
 and its events counted together, with no non-empty grant and no answered wait between (an empty
 grant leaves the count as it is), stops the drone (exit code 3, "check

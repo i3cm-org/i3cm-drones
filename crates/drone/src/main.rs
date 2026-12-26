@@ -15,7 +15,10 @@
 //!        --filter more than once (core mode): the filters in their order of priority; each
 //!                   request starts at the first and asks the next only while the earlier
 //!                   ones give no work (one lock per request from a later one). Each filter
-//!                   at most once. The job and unpack modes take the first.
+//!                   at most once. The job and unpack modes take the first. Against dms
+//!                   0.7.0-alpha.20 and later it waits on each dms filter's event list
+//!                   (<list>Events; --events-filter instead, when set) and on
+//!                   dms:contentPendingEvents, and asks the filters in pauses as well.
 //!        --worker convert takes [--soffice PATH] (default: collabora/code image)
 //!        --worker docling takes [--docling-lang de,en] [--docling-args "--ocr-engine tesseract …"]
 //!        --worker text needs no --runner (text, Markdown, HTML, CSV inside the drone)
@@ -1558,6 +1561,7 @@ fn main() {
     let started = Instant::now();
     let deadline = run_until();
     let stop = Arc::new(AtomicBool::new(false));
+    let mut events_line = String::new();
     let (src, sink): (Arc<dyn Source>, Arc<dyn Sink>) = match &a.core {
         None => {
             let sink: Arc<dyn Sink> = Arc::new(DirSink::open(&a.out).unwrap_or_else(|e| die(&format!("out: {e}"))));
@@ -1572,6 +1576,11 @@ fn main() {
             if !a.objects.is_empty() {
                 cs.only_objects(a.objects.clone());
             }
+            // dms 0.7.0-alpha.20 and later: the drone follows its event lists
+            let dms = dms_version::read_at_start(&client, DMS_READS, DMS_READ_PAUSE);
+            events_line = format!("{}; {}", dms.line(), core::events_line(&a.filters, &a.events_filter, &dms));
+            cs.use_dms(Arc::new(dms_version::Watch::new(dms)));
+            cs.use_events_filter(&a.events_filter);
             cs.use_skips(open_skips(&client, &a.out.join("work"), &a.filters, wk.name()));
             let sink: Arc<dyn Sink> = Arc::new(core::CoreSink::new(client, cs.held(), a.metrics, stop.clone()).with_ladder(cs.ladder()).with_work(a.out.join("work")));
             (cs as Arc<dyn Source>, sink)
@@ -1581,7 +1590,7 @@ fn main() {
     let stats_path = a.out.join("stats.json");
     match &a.core {
         None => eprintln!("i3cm-drone: {} items queued, worker {}, {} runner(s)", src.remaining(), wk.name(), a.runners.len()),
-        Some(_) => eprintln!("i3cm-drone: filters {}, worker {}, {} runner(s)", a.filters.join(", "), wk.name(), a.runners.len()),
+        Some(_) => eprintln!("i3cm-drone: filters {}, worker {}, {} runner(s); {events_line}", a.filters.join(", "), wk.name(), a.runners.len()),
     }
 
     // Against the core only: there a poor result goes on to the next rung.
