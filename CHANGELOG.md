@@ -29,8 +29,8 @@ The attribute names differ from 0.6.0. Still needs dms 0.7.0-alpha.15 or later.
   accounts (BG-17, the IBAN without spaces and otherwise as given) and the positions
   (`einvoiceLines`, BG-25). Amounts are text, those of the document level with two decimals at
   most; nothing is rounded. `einvoiceDataType` stays empty by default; `procurement:EInvoiceData`
-  is the value to set once that module offers the type, with `create` and `delete` on it for the
-  drone's account (`procurement:einvoiceWriter`). The write is as in 0.6.0: detach and attach in
+  is the value to set once that module offers the type, with `read`, `create`, `write` and
+  `delete` on it for the drone's account (profile `procurement:einvoiceWriter`). The write is as in 0.6.0: detach and attach in
   one order, detach alone on `none` and `failed`.
 - An optional value that is malformed no longer makes the reading `failed`: it is left out with
   the new note `einvoice.value_left_out` and its term, and the reading stays `found`. The buyer's
@@ -38,7 +38,9 @@ The attribute names differ from 0.6.0. Still needs dms 0.7.0-alpha.15 or later.
   A list with a member lacking a required value, or with more than 200 members, is left out as a
   whole; so are the positions when a position's price base, allowance or charge is given but
   unreadable. More than 2000 positions are left out as a whole with the note
-  `einvoice.lines_left_out` and their count; `einvoiceLineCount` names the true number.
+  `einvoice.lines_left_out` and their count; `einvoiceLineCount` names the true number. The
+  positions are also left out, with the same note, when the reading child's answer would pass
+  24 MiB.
 - A value whose element holds a comment, an element or a processing instruction is malformed
   (CDATA is text), and so is a single value given twice. Payment terms left out take the
   discounts with them (a second note at BT-20). A tax scheme whose id is malformed is not taken
@@ -48,8 +50,8 @@ The attribute names differ from 0.6.0. Still needs dms 0.7.0-alpha.15 or later.
 - The reading child's answer is read straight into its types: unknown fields are refused, lists
   are bounded while read (notes 100, positions 2000, other lists 200), and the parent checks the
   formats of dates and amounts again.
-- A required value refused on the data write (`value.required`) is `einvoice.data_refused`, not
-  final, its log naming the attribute.
+- Tested: a required value refused on the data write (`value.required`) is
+  `einvoice.data_refused`, not final, its log naming the attribute (as in 0.6.0).
 
 ## [0.6.0] - 2026-12-25
 
