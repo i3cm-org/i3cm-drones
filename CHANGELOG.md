@@ -9,7 +9,7 @@ All notable changes to this project are documented here. The format follows
 ## [0.7.1] - 2026-12-26
 
 **Renderers wait on the event lists of dms 0.7.0-alpha.20 and later** instead of only asking
-their work lists in pauses. Older dms: unchanged.
+their work lists in pauses. Older dms: the same waits as 0.7.0.
 
 ### Changed
 
@@ -23,8 +23,8 @@ their work lists in pauses. Older dms: unchanged.
   pauses. A list that answers `filter.not_bindable`, and a derived list or
   `dms:contentPendingEvents` that answers `404 filter.unknown`, is dropped with one line (pauses,
   no stop); a change of the dms version asks them again. `--events-filter` replaces the derived
-  lists from 0.7.0-alpha.20 on; `404 filter.unknown` on it counts towards the stop after three in
-  a row, as in the job mode. The account must read the event lists of `dms:RenderRecord` and
+  lists from 0.7.0-alpha.20 on; `404 filter.unknown` on it, or on the events of a filter of another
+  module, counts towards the stop after three in a row, as in the job mode. The account must read the event lists of `dms:RenderRecord` and
   `dms:Document`; the profile `dms:renderer` does.
 - **Also on older dms:** the core mode now reads the version of dms (`GET /v1/modules`) at start,
   which delays the start by up to about 35 s when it is not answered, and again every 10 minutes.
