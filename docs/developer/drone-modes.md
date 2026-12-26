@@ -1465,7 +1465,9 @@ the note `einvoice.pdf_encrypted`.
 with a point and no thousands separator, a sign allowed (a leading `+` is dropped); amounts of
 the document level have two decimals at most; nothing is rounded. Dates are `YYYY-MM-DD`, also
 in lists; a date with a zone is not taken. A value is the text of its element (CDATA joined); an
-element with a comment, an element or a processing instruction inside is malformed. Integers
+element with a comment, an element or a processing instruction inside is malformed, and so is a
+single value given twice (two `PayableAmount`, say). Payment terms left out take all discounts
+with them, with a second note at `BT-20`. Integers
 (`einvoiceLineCount`, `days`) are JSON integers, decimals strings. Required (a reading without one is `failed`):
 
 | Attribute | Term |

@@ -48,9 +48,21 @@ fn path<'a, 'i>(n: Option<Node<'a, 'i>>, steps: &[(&str, &str)]) -> Option<Node<
 /// text cannot hold U+0000.
 const MALFORMED: &str = "\u{0}";
 
-/// The text of a leaf: its text nodes (CDATA joined), trimmed; none when
-/// empty; [`MALFORMED`] when it has other children.
+/// The text of a leaf that is given once: its text nodes (CDATA joined),
+/// trimmed; none when empty; [`MALFORMED`] when it has other children, or
+/// a sibling of its own name (a value given twice).
 fn text(n: Option<Node>) -> Option<String> {
+    let n = n?;
+    let same = |x: &Node| x.is_element() && x.tag_name() == n.tag_name();
+    if n.next_siblings().skip(1).any(|x| same(&x)) || n.prev_siblings().skip(1).any(|x| same(&x)) {
+        return Some(MALFORMED.into());
+    }
+    plain(Some(n))
+}
+
+/// The text of a leaf among others of its name (notes joined, amounts in
+/// several currencies).
+fn plain(n: Option<Node>) -> Option<String> {
     let mut t = String::new();
     for c in n?.children() {
         if !c.is_text() {
@@ -69,7 +81,7 @@ fn amt(n: Option<Node>) -> Option<String> {
 
 /// Texts of several elements, one per line.
 fn joined<'a, 'i: 'a>(nodes: impl Iterator<Item = Node<'a, 'i>>) -> Option<String> {
-    let t: Vec<String> = nodes.take(FEW).filter_map(|n| text(Some(n))).collect();
+    let t: Vec<String> = nodes.take(FEW).filter_map(|n| plain(Some(n))).collect();
     (!t.is_empty()).then(|| t.join("\n"))
 }
 
@@ -258,7 +270,8 @@ fn sums(items: Vec<(Option<bool>, Option<String>)>) -> Option<(Option<String>, O
         if these.is_empty() {
             continue;
         }
-        let s = Some(sum(&these)?);
+        // a sum beyond the decimals of a member: the position cannot be read
+        let s = Some(sum(&these).filter(|s| is_decimal(s))?);
         if charge {
             out.1 = s;
         } else {
@@ -303,6 +316,20 @@ fn skonto(c: &mut Check, terms: &str) -> Vec<Option<Discount>> {
     out
 }
 
+/// The payment terms (BT-20) and the discounts of their `#SKONTO#` lines.
+/// Terms left out take every discount with them (a second note at BT-20),
+/// also CII's structured ones: what the terms said cannot be known, and
+/// the two must not disagree. The flag says whether discounts went so.
+fn terms_and_skonto(c: &mut Check, terms: Option<String>) -> (Option<String>, Vec<Option<Discount>>, bool) {
+    let kept = c.may("BT-20", terms.clone(), any);
+    if terms.is_some() && kept.is_none() {
+        c.left_out("BT-20");
+        return (None, vec![], true);
+    }
+    let found = kept.as_deref().map(|t| skonto(c, t)).unwrap_or_default();
+    (kept, found, false)
+}
+
 fn discount(c: &mut Check, ok: bool, days: Option<String>, percent: Option<String>, base: Option<String>) -> Option<Discount> {
     if !ok {
         return None;
@@ -330,7 +357,7 @@ fn cii_date(n: Option<Node>) -> Option<String> {
 fn amount_in<'a, 'i: 'a>(nodes: impl Iterator<Item = Node<'a, 'i>>, currency: &str) -> Option<String> {
     let all: Vec<Node> = nodes.take(FEW).collect();
     let pick = all.iter().find(|n| n.attribute("currencyID") == Some(currency)).or(all.first());
-    amt(pick.copied())
+    plain(pick.copied()).map(|t| t.strip_prefix('+').map(str::to_string).unwrap_or(t))
 }
 
 /// The code all payment means name (BT-81); [`MALFORMED`] when they name
@@ -361,7 +388,7 @@ pub fn ubl(root: Node, credit: bool) -> Extracted {
     let ss = schemes(seller);
     let seller_vat = ss.iter().find(|(s, _)| s.as_deref() == Some("VAT")).and_then(|(_, id)| id.clone());
     // FC first, else the first other than VAT; a scheme without an id is none
-    let seller_tax = ss.iter().find(|(s, _)| s.as_deref() == Some("FC")).or_else(|| ss.iter().find(|(s, _)| s.as_deref().is_some_and(|s| s != "VAT"))).and_then(|(_, id)| id.clone());
+    let seller_tax = ss.iter().find(|(s, _)| s.as_deref() == Some("FC")).or_else(|| ss.iter().find(|(s, _)| s.as_deref().is_some_and(|s| s != "VAT" && fits(s)))).and_then(|(_, id)| id.clone());
     let bs = schemes(buyer);
     let buyer_vat = bs.iter().find(|(s, _)| s.as_deref() == Some("VAT")).or(bs.first()).and_then(|(_, id)| id.clone());
     let total = child(root, CAC, "LegalMonetaryTotal");
@@ -404,7 +431,7 @@ pub fn ubl(root: Node, credit: bool) -> Extracted {
         })
         .collect();
     let adjustments = c.list("BG-20", adjustments, MAX_ENTRIES);
-    let discounts = terms.as_deref().map(|t| skonto(&mut c, t)).unwrap_or_default();
+    let (payment_terms, discounts, _) = terms_and_skonto(&mut c, terms);
     let discounts = c.list("BT-20", discounts, MAX_ENTRIES);
     let accounts = means
         .iter()
@@ -441,7 +468,7 @@ pub fn ubl(root: Node, credit: bool) -> Extracted {
         taxes,
         adjustments,
         due_date: c.may("BT-9", due, is_date),
-        payment_terms: c.may("BT-20", terms, any),
+        payment_terms,
         discounts,
         payment_means: c.may("BT-81", one_code(means.iter().map(|m| text(child(*m, CBC, "PaymentMeansCode")))), is_code),
         payment_reference: c.may("BT-83", means.iter().find_map(|m| text(child(*m, CBC, "PaymentID"))), any),
@@ -539,8 +566,8 @@ pub fn cii(root: Node) -> Extracted {
         .collect();
     let adjustments = c.list("BG-20", adjustments, MAX_ENTRIES);
     // XRechnung's lines in BT-20; else the structured discount terms
-    let mut discounts = terms.as_deref().map(|t| skonto(&mut c, t)).unwrap_or_default();
-    if discounts.is_empty() {
+    let (payment_terms, mut discounts, dropped) = terms_and_skonto(&mut c, terms);
+    if discounts.is_empty() && !dropped {
         discounts = pterms
             .iter()
             .flat_map(|t| children(*t, RAM, "ApplicableTradePaymentDiscountTerms"))
@@ -586,7 +613,7 @@ pub fn cii(root: Node) -> Extracted {
         taxes,
         adjustments,
         due_date: c.may("BT-9", due, is_date),
-        payment_terms: c.may("BT-20", terms, any),
+        payment_terms,
         discounts,
         payment_means: c.may("BT-81", one_code(means.iter().map(|m| text(child(*m, RAM, "TypeCode")))), is_code),
         payment_reference: c.may("BT-83", text(path(settlement, &[(RAM, "PaymentReference")])), any),

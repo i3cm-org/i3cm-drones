@@ -1014,6 +1014,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// A value given twice is malformed; terms left out take their
+    /// discounts; a malformed scheme id is no "other than VAT"; a sum of
+    /// allowances beyond a decimal takes the positions out.
+    #[test]
+    fn values_given_twice_and_dependent_values_are_consistent() {
+        let pay = r#"<cbc:PayableAmount currencyID="EUR">119.00</cbc:PayableAmount>"#;
+        let x = UBL.replace(pay, &format!("{pay}{pay}"));
+        assert_eq!(read(x.as_bytes(), Media::Xml, &limits()), Read::Failed(vec![Note::at("einvoice.invalid", "BT-115")]));
+        let br = "<cbc:BuyerReference>04011000-12345-34</cbc:BuyerReference>";
+        let x = UBL.replace(br, &format!("{br}{br}"));
+        let r = read(x.as_bytes(), Media::Xml, &limits());
+        assert_eq!(notes_of(&r), vec![Note::at("einvoice.value_left_out", "BT-10")]);
+        assert_eq!(found(r).0.buyer_reference, None);
+        // terms with a comment inside: left out, and their discounts too
+        let x = UBL.replace("Zahlbar innerhalb von 30 Tagen", "Zahlbar <!-- x --> innerhalb von 30 Tagen");
+        let r = read(x.as_bytes(), Media::Xml, &limits());
+        assert_eq!(notes_of(&r), vec![Note { code: "einvoice.value_left_out", path: Some("BT-20"), count: Some(2) }]);
+        let (i, _, _) = found(r);
+        assert_eq!((i.payment_terms, i.discounts), (None, None));
+        let x = CII_XML.replace("Zahlbar binnen 30 Tagen", "Zahlbar <b/> binnen 30 Tagen\n#SKONTO#TAGE=5#PROZENT=1#");
+        let (i, _, _) = found(read(x.as_bytes(), Media::Xml, &limits()));
+        assert_eq!((i.payment_terms, i.discounts), (None, None));
+        // the structured terms go too: what the terms said is not known
+        let x = CII_XML.replace("Zahlbar binnen 30 Tagen", "Zahlbar <b/> binnen 30 Tagen");
+        let r = read(x.as_bytes(), Media::Xml, &limits());
+        assert_eq!(notes_of(&r), vec![Note { code: "einvoice.value_left_out", path: Some("BT-20"), count: Some(2) }]);
+        assert_eq!(found(r).0.discounts, None);
+        // BT-32: a scheme whose id is malformed is skipped
+        let fc = "<cac:PartyTaxScheme><cbc:CompanyID>201/113/40209</cbc:CompanyID><cac:TaxScheme><cbc:ID>FC</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>";
+        let x = UBL.replace(fc, "<cac:PartyTaxScheme><cbc:CompanyID>X-1</cbc:CompanyID><cac:TaxScheme><cbc:ID>V<!-- -->AT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme>");
+        assert_eq!(found(read(x.as_bytes(), Media::Xml, &limits())).0.seller_tax_number, None);
+        // allowances whose sum has more digits than a decimal may
+        let big = "9".repeat(30);
+        let x = UBL.replacen(r#"<cbc:Amount currencyID="EUR">5.00</cbc:Amount>"#, &format!(r#"<cbc:Amount currencyID="EUR">{big}</cbc:Amount>"#), 1).replacen(r#"<cbc:Amount currencyID="EUR">2.5</cbc:Amount>"#, &format!(r#"<cbc:Amount currencyID="EUR">{big}</cbc:Amount>"#), 1);
+        let r = read(x.as_bytes(), Media::Xml, &limits());
+        assert_eq!(notes_of(&r), vec![Note::at("einvoice.value_left_out", "BG-25")]);
+        assert_eq!(found(r).0.lines, None);
+    }
+
     #[test]
     fn other_encodings_are_read() {
         let latin = UBL.replace("encoding=\"UTF-8\"", "encoding=\"ISO-8859-1\"").replace("Buyer AG", "K\u{fc}nde AG");

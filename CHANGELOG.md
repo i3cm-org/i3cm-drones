@@ -31,7 +31,10 @@ All notable changes to this project are documented here. The format follows
   unreadable. More than 2000 positions are left out as a whole with the note
   `einvoice.lines_left_out` and their count; `einvoiceLineCount` names the true number.
 - A value whose element holds a comment, an element or a processing instruction is malformed
-  (CDATA is text). Dates are checked digit by digit before the calendar; a date with a zone is
+  (CDATA is text), and so is a single value given twice. Payment terms left out take the
+  discounts with them (a second note at BT-20). A tax scheme whose id is malformed is not taken
+  for BT-32. Allowances or charges of a position whose sum has more digits than a decimal may
+  take the positions out (note at BG-25). Dates are checked digit by digit before the calendar; a date with a zone is
   not taken.
 - The reading child's answer is read straight into its types: unknown fields are refused, lists
   are bounded while read (notes 100, positions 2000, other lists 200), and the parent checks the
