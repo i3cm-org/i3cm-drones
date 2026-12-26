@@ -400,7 +400,7 @@ pub struct CoreSource {
     /// The version of dms: from [`EVENT_LISTS_DMS`] on the drone follows
     /// the event lists; not set: the first filter's events as before.
     dms: std::sync::OnceLock<Arc<crate::dms_version::Watch>>,
-    /// `--events-filter`: followed instead of the filters' event lists.
+    /// `--events-filter` (from dms 0.7.0-alpha.20 on).
     events_filter: std::sync::OnceLock<String>,
 }
 
@@ -417,9 +417,7 @@ const EVENTS_SLICE: u32 = 5;
 #[derive(Debug, Clone, PartialEq)]
 struct Stream {
     name: String,
-    /// An event list of the drone's own work lists: only `enter` wakes.
-    /// Else (documents with new content) any event wakes.
-    own: bool,
+    kind: Listed,
     /// Its cursor.
     next: Option<String>,
 }
@@ -431,8 +429,36 @@ struct Waits {
     cursor: Option<String>,
     /// The event lists followed (dms 0.7.0-alpha.20 and later).
     streams: Vec<Stream>,
-    /// Event lists that answered `filter.not_bindable`: not asked again.
+    /// Derived event lists that answered `filter.unknown`, and lists that
+    /// answered `filter.not_bindable`: not asked again until the version
+    /// of dms changes.
     dropped: HashSet<String>,
+    /// The version of dms the lists were derived for.
+    dms: Option<String>,
+}
+
+impl Waits {
+    /// The version of dms now: a change asks the dropped lists again.
+    fn seen(&mut self, dms: Option<&str>) {
+        if self.dms.as_deref() != dms {
+            self.dropped.clear();
+            self.dms = dms.map(String::from);
+        }
+    }
+}
+
+/// What an event list stands for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Listed {
+    /// `<list>Events` of a dms filter: only `enter` wakes; `filter.unknown`
+    /// drops it (no event lists: the work lists in pauses).
+    Derived,
+    /// `--events-filter`, or the events of a filter of another module:
+    /// only `enter` wakes; `filter.unknown` counts towards the stop.
+    Named,
+    /// `dms:contentPendingEvents`: any event wakes; `filter.unknown`
+    /// drops it.
+    Pending,
 }
 
 /// What a wait on the event lists gave.
@@ -448,36 +474,41 @@ enum Woken {
 }
 
 /// The event lists a renderer follows for these filters against dms
-/// version `dms`, each with whether it is one of its own (`true`) or
-/// `dms:contentPendingEvents` (`false`): from [`EVENT_LISTS_DMS`] on
-/// `<list>Events` for each dms filter (or `events`, `--events-filter`,
-/// when set) and [`CONTENT_PENDING_EVENTS`]. Empty for an older dms, one
-/// not read, or no dms filter: the first filter's events, as before.
-pub fn event_lists(filters: &[String], events: &str, dms: Option<&str>) -> Vec<(String, bool)> {
-    if !dms.is_some_and(|v| crate::dms_version::at_least(v, EVENT_LISTS_DMS)) {
+/// version `dms`: from [`EVENT_LISTS_DMS`] on `<list>Events` for each dms
+/// filter (or `events`, `--events-filter`, when set, for all of them),
+/// the events of each filter of another module, and
+/// [`CONTENT_PENDING_EVENTS`]. Empty for an older dms, one not read, or no
+/// dms filter: the first filter's events, as before (`events` ignored).
+pub fn event_lists(filters: &[String], events: &str, dms: Option<&str>) -> Vec<(String, Listed)> {
+    if !dms.is_some_and(|v| crate::dms_version::at_least(v, EVENT_LISTS_DMS)) || !filters.iter().any(|f| is_dms_filter(f)) {
         return Vec::new();
     }
-    let mut lists: Vec<(String, bool)> = if events.is_empty() {
-        filters.iter().filter(|f| is_dms_filter(f)).map(|f| (format!("{}Events", f.trim_start_matches('@')), true)).collect()
-    } else {
-        vec![(events.trim_start_matches('@').to_string(), true)]
-    };
-    if !lists.is_empty() {
-        lists.push((CONTENT_PENDING_EVENTS.to_string(), false));
+    let mut lists: Vec<(String, Listed)> = Vec::new();
+    for f in filters {
+        let name = f.trim_start_matches('@');
+        let (name, kind) = match (is_dms_filter(f), events.is_empty()) {
+            (false, _) => (name.to_string(), Listed::Named),
+            (true, true) => (format!("{name}Events"), Listed::Derived),
+            (true, false) => (events.trim_start_matches('@').to_string(), Listed::Named),
+        };
+        if !lists.iter().any(|(n, _)| *n == name) {
+            lists.push((name, kind));
+        }
     }
+    lists.push((CONTENT_PENDING_EVENTS.to_string(), Listed::Pending));
     lists
 }
 
 /// The events of the start line: the event lists followed, else the
-/// first filter's events, or `no events (pauses)` where dms carries none
+/// first filter's events (`events` ignored), or `no events (pauses)` where dms carries none
 /// for its work lists (0.6.0-alpha.5 up to 0.7.0-alpha.20).
 pub fn events_line(filters: &[String], events: &str, dms: &crate::dms_version::Reading) -> String {
     let lists = event_lists(filters, events, dms.version());
     if !lists.is_empty() {
         return format!("events {}", lists.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
     }
-    let first = if events.is_empty() { filters.first().map(String::as_str).unwrap_or("") } else { events };
-    let unbindable = events.is_empty() && is_dms_filter(first) && dms.version().is_some_and(|v| crate::dms_version::at_least(v, UNBINDABLE_LISTS_DMS));
+    let first = filters.first().map(String::as_str).unwrap_or("");
+    let unbindable = is_dms_filter(first) && dms.version().is_some_and(|v| crate::dms_version::at_least(v, UNBINDABLE_LISTS_DMS));
     if unbindable {
         format!("no events (pauses): dms before {EVENT_LISTS_DMS} has no event lists")
     } else {
@@ -611,8 +642,8 @@ impl CoreSource {
         let _ = self.dms.set(dms);
     }
 
-    /// `--events-filter`: followed instead of the filters' event lists
-    /// (and instead of the first filter's events before 0.7.0-alpha.20).
+    /// `--events-filter`: from dms 0.7.0-alpha.20 on followed instead of
+    /// the dms filters' event lists; ignored before, as in 0.7.0.
     pub fn use_events_filter(&self, f: &str) {
         if !f.is_empty() {
             let _ = self.events_filter.set(f.to_string());
@@ -1096,31 +1127,29 @@ impl CoreSource {
         true
     }
 
-    /// The events the first filter's wait follows before 0.7.0-alpha.20.
-    fn first_events(&self) -> &str {
-        self.events_filter.get().map(String::as_str).unwrap_or_else(|| self.ladder.filter(0))
-    }
-
-    /// The event lists to follow now (empty: the first filter's events).
-    fn event_lists(&self) -> Vec<(String, bool)> {
-        let Some(w) = self.dms.get() else { return Vec::new() };
+    /// The version of dms now (none: not watched or not read) and the
+    /// event lists to follow for it (empty: the first filter's events).
+    fn event_lists(&self) -> (Option<String>, Vec<(String, Listed)>) {
+        let Some(w) = self.dms.get() else { return (None, Vec::new()) };
+        let r = w.now(&self.client);
         let filters: Vec<String> = self.ladder.lanes.iter().map(|l| l.filter.clone()).collect();
-        event_lists(&filters, self.events_filter.get().map(String::as_str).unwrap_or(""), w.now(&self.client).version())
+        let lists = event_lists(&filters, self.events_filter.get().map(String::as_str).unwrap_or(""), r.version());
+        (r.version().map(String::from), lists)
     }
 
-    /// Follows these lists (without those not bindable), keeping the
-    /// cursors of lists followed before.
-    fn follow(w: &mut Waits, lists: Vec<(String, bool)>) {
-        let lists: Vec<(String, bool)> = lists.into_iter().filter(|(n, _)| !w.dropped.contains(n)).collect();
-        if w.streams.iter().map(|s| (s.name.as_str(), s.own)).eq(lists.iter().map(|(n, o)| (n.as_str(), *o))) {
+    /// Follows these lists (without those dropped), keeping the cursors
+    /// of lists followed before.
+    fn follow(w: &mut Waits, lists: Vec<(String, Listed)>) {
+        let lists: Vec<(String, Listed)> = lists.into_iter().filter(|(n, _)| !w.dropped.contains(n)).collect();
+        if w.streams.iter().map(|s| (s.name.as_str(), s.kind)).eq(lists.iter().map(|(n, k)| (n.as_str(), *k))) {
             return;
         }
         let old = std::mem::take(&mut w.streams);
         w.streams = lists
             .into_iter()
-            .map(|(name, own)| {
+            .map(|(name, kind)| {
                 let next = old.iter().find(|s| s.name == name).and_then(|s| s.next.clone());
-                Stream { name, own, next }
+                Stream { name, kind, next }
             })
             .collect();
     }
@@ -1131,9 +1160,12 @@ impl CoreSource {
     /// `dms:contentPendingEvents`, on an `enter` of an own list (a `leave`
     /// does not wake), after the first answers without a cursor (the work
     /// lists are asked after them: no gap) and after `events.gone`.
-    /// `filter.not_bindable` drops the list (one line); with none left
-    /// the drone asks its work lists in pauses. `404 filter.unknown`
-    /// counts towards the stop as for the first filter's events.
+    /// `filter.not_bindable` drops the list (one line), and so does `404
+    /// filter.unknown` on a derived list or `dms:contentPendingEvents`
+    /// (dms has no event lists); with none left the drone asks its work
+    /// lists in pauses. `404 filter.unknown` on a named list
+    /// (`--events-filter`, another module's filter) counts towards the
+    /// stop as for the first filter's events.
     fn wait_lists(&self, w: &mut Waits, left: u32) -> Woken {
         let t = self.ladder.timing;
         let end = Instant::now() + Duration::from_secs(left as u64);
@@ -1145,7 +1177,6 @@ impl CoreSource {
                 return Woken::Quiet;
             }
             let round = Instant::now();
-            let several = w.streams.len() > 1;
             let mut heads = false;
             let mut i = 0;
             while i < w.streams.len() {
@@ -1156,7 +1187,8 @@ impl CoreSource {
                     return Woken::Quiet;
                 }
                 let mut wait = rest().as_secs().max(1) as u32;
-                if several {
+                // after a drop a single list left gets one long wait
+                if w.streams.len() > 1 {
                     wait = wait.min(EVENTS_SLICE);
                 }
                 let s = &mut w.streams[i];
@@ -1165,7 +1197,7 @@ impl CoreSource {
                         self.filters.ok(&s.name);
                         let first = s.next.is_none();
                         s.next = ev.next.or(s.next.take());
-                        let woke = if s.own { ev.events.iter().any(|e| e.kind == "enter") } else { !ev.events.is_empty() };
+                        let woke = if s.kind == Listed::Pending { !ev.events.is_empty() } else { ev.events.iter().any(|e| e.kind == "enter") };
                         if woke {
                             // Let a burst of events settle; another drone may be quicker.
                             std::thread::sleep(Duration::from_secs(2).min(t.retry));
@@ -1188,7 +1220,7 @@ impl CoreSource {
                         self.stop.store(true, Ordering::Relaxed);
                         return Woken::Stop;
                     }
-                    Err(e) if e.error_id() == "filter.not_bindable" => {
+                    Err(e) if e.error_id() == "filter.not_bindable" || (s.kind != Listed::Named && matches!(&e, Error::Refused { status: 404, error_id, .. } if error_id == "filter.unknown")) => {
                         say(format!("core: events {}: {}; not followed, the work lists are asked in pauses", s.name, i3cm_tickets::redact(&e.to_string())));
                         let gone = w.streams.remove(i);
                         w.dropped.insert(gone.name);
@@ -1259,7 +1291,8 @@ impl Source for CoreSource {
                         return None;
                     }
                     // dms 0.7.0-alpha.20 and later: its event lists.
-                    let lists = self.event_lists();
+                    let (dms, lists) = self.event_lists();
+                    waits.seen(dms.as_deref());
                     if !lists.is_empty() {
                         Self::follow(&mut waits, lists);
                         if self.wait_lists(&mut waits, left) == Woken::Stop {
@@ -1268,9 +1301,9 @@ impl Source for CoreSource {
                         continue;
                     }
                     let last_event = &mut waits.cursor;
-                    match self.client.wait_events(self.first_events(), last_event.as_deref(), left) {
+                    match self.client.wait_events(self.ladder.filter(0), last_event.as_deref(), left) {
                         Ok(ev) => {
-                            self.filters.ok(self.first_events());
+                            self.filters.ok(self.ladder.filter(0));
                             if ev.next.is_some() {
                                 *last_event = ev.next;
                             }
@@ -1289,7 +1322,7 @@ impl Source for CoreSource {
                             self.stop.store(true, Ordering::Relaxed);
                             return None;
                         }
-                        Err(e) if self.filters.refused("core", self.first_events(), "events", &e) => {
+                        Err(e) if self.filters.refused("core", self.ladder.filter(0), "events", &e) => {
                             self.stop.store(true, Ordering::Relaxed);
                             return None;
                         }
@@ -3111,7 +3144,7 @@ mod tests {
     /// The waits of `src` on its event lists, each with a cursor.
     fn following(src: &CoreSource) -> Waits {
         let mut w = Waits::default();
-        CoreSource::follow(&mut w, src.event_lists());
+        CoreSource::follow(&mut w, src.event_lists().1);
         for s in &mut w.streams {
             s.next = Some("1".into());
         }
@@ -3126,18 +3159,25 @@ mod tests {
     #[test]
     fn the_event_lists_follow_the_version_of_dms() {
         let f: Vec<String> = [AFTER, BACKLOG].iter().map(|s| s.to_string()).collect();
-        let own = |n: &str| (n.to_string(), true);
-        let pending = (CONTENT_PENDING_EVENTS.to_string(), false);
+        let own = |n: &str| (n.to_string(), Listed::Derived);
+        let named = |n: &str| (n.to_string(), Listed::Named);
+        let pending = (CONTENT_PENDING_EVENTS.to_string(), Listed::Pending);
         assert_eq!(event_lists(&f, "", Some("0.7.0-alpha.20")), [own("dms:needsMdDoclingAfterEvents"), own("dms:needsMdDoclingBacklogEvents"), pending.clone()]);
         assert_eq!(event_lists(&f, "", Some("0.7.0")), event_lists(&f, "", Some("0.7.0-alpha.20")));
         assert!(event_lists(&f, "", Some("0.7.0-alpha.18")).is_empty() && event_lists(&f, "", None).is_empty());
-        assert_eq!(event_lists(&f, "@dms:mine", Some("0.7.0-alpha.20")), [own("dms:mine"), pending]);
+        assert_eq!(event_lists(&f, "@dms:mine", Some("0.7.0-alpha.20")), [named("dms:mine"), pending.clone()]);
+        // eventsFilter ignored before alpha.20, as in 0.7.0
+        assert!(event_lists(&f, "@dms:mine", Some("0.7.0-alpha.18")).is_empty());
+        // a filter of another module keeps its own events; none at all: as before, no contentPending
+        let mixed: Vec<String> = ["@other:list", AFTER].iter().map(|s| s.to_string()).collect();
+        assert_eq!(event_lists(&mixed, "", Some("0.7.0-alpha.20")), [named("other:list"), own("dms:needsMdDoclingAfterEvents"), pending]);
         assert!(event_lists(&["@other:list".to_string()], "", Some("0.7.0-alpha.20")).is_empty(), "no dms filter: as before");
         use crate::dms_version::Reading;
         assert_eq!(events_line(&f, "", &Reading::Version("0.7.0-alpha.20".into())), "events dms:needsMdDoclingAfterEvents, dms:needsMdDoclingBacklogEvents, dms:contentPendingEvents");
         assert!(events_line(&f, "", &Reading::Version("0.7.0-alpha.18".into())).starts_with("no events (pauses)"));
         assert_eq!(events_line(&f, "", &Reading::Version("0.5.0".into())), "events dms:needsMdDoclingAfter");
         assert_eq!(events_line(&f, "", &Reading::Unanswered("502".into())), "events dms:needsMdDoclingAfter");
+        assert_eq!(events_line(&f, "@dms:mine", &Reading::Version("0.5.0".into())), "events dms:needsMdDoclingAfter", "eventsFilter ignored");
     }
 
     #[test]
@@ -3229,28 +3269,106 @@ mod tests {
         assert!(m.bodies(LOCKS).len() > 2, "the work list is asked in pauses");
     }
 
+    const NAMED_EVENTS: &str = "GET /v1/filters/dms:mine/events";
+
     #[test]
-    fn filter_unknown_on_an_event_list_three_times_in_a_row_stops() {
+    fn filter_unknown_on_a_derived_list_drops_it_without_a_stop() {
         let m = crate::job::test_mock();
-        nothing(&m);
         m.answer(OWN_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#, false);
         m.answer(PENDING_EVENTS, 200, r#"{"events":[],"next":"8"}"#, false);
         let src = source_dms(&m, "0.7.0-alpha.20", 5000);
+        let mut w = following(&src);
+        let (r, said) = capture(|| src.wait_lists(&mut w, 1));
+        assert_eq!(r, Woken::Quiet);
+        assert!(w.dropped.contains("dms:needsMdDoclingAfterEvents") && !src.stop.load(Ordering::Relaxed));
+        assert_eq!(said.iter().filter(|l| l.contains("filter.unknown")).count(), 1, "{said:?}");
+        // both unknown: the work list in pauses, no stop (no exit)
+        let m = crate::job::test_mock();
+        nothing(&m);
+        m.answer(OWN_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#, false);
+        m.answer(PENDING_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#, false);
+        let src = source_dms(&m, "0.7.0-alpha.20", 2500);
+        let (r, _) = capture(|| src.next());
+        assert!(r.is_none() && !src.stop.load(Ordering::Relaxed));
+        assert_eq!((asked(&m, OWN_EVENTS), asked(&m, PENDING_EVENTS)), (1, 1));
+        assert!(m.bodies(LOCKS).len() > 2, "the work list is asked in pauses");
+    }
+
+    #[test]
+    fn a_change_of_the_dms_version_asks_dropped_lists_again() {
+        let mut w = Waits::default();
+        w.seen(Some("0.7.0-alpha.20"));
+        w.dropped.insert("dms:needsMdDoclingAfterEvents".into());
+        w.seen(Some("0.7.0-alpha.20"));
+        assert_eq!(w.dropped.len(), 1, "same version: stays dropped");
+        w.seen(Some("0.7.0-alpha.18"));
+        assert!(w.dropped.is_empty(), "a rollback clears it");
+        w.dropped.insert(CONTENT_PENDING_EVENTS.into());
+        w.seen(Some("0.7.0-alpha.21"));
+        assert!(w.dropped.is_empty(), "an upgrade clears it");
+        // through the source: dropped, then dms changes and the list is followed again
+        let m = crate::job::test_mock();
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.21"}]"#, false);
+        let src = CoreSource::with_timing(client(&m), &[AFTER.into()], "docling", 600, 1, work_dir("ev"), Instant::now() + Duration::from_secs(5), Arc::new(AtomicBool::new(false)), quick()).unwrap();
+        src.use_dms(Arc::new(crate::dms_version::Watch::new(crate::dms_version::Reading::Version("0.7.0-alpha.20".into())).every(Duration::ZERO)));
+        let mut w = Waits { dms: Some("0.7.0-alpha.20".into()), ..Default::default() };
+        w.dropped.insert("dms:needsMdDoclingAfterEvents".into());
+        let (dms, lists) = src.event_lists();
+        w.seen(dms.as_deref());
+        CoreSource::follow(&mut w, lists);
+        assert_eq!(w.streams.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["dms:needsMdDoclingAfterEvents", CONTENT_PENDING_EVENTS]);
+    }
+
+    #[test]
+    fn events_filter_is_ignored_on_alpha_18() {
+        let m = crate::job::test_mock();
+        nothing(&m);
+        m.answer("GET /v1/filters/dms:needsMdDoclingAfter/events", 200, r#"{"events":[],"next":"5"}"#, false);
+        m.answer(NAMED_EVENTS, 200, r#"{"events":[],"next":"5"}"#, false);
+        let src = source_dms(&m, "0.7.0-alpha.18", 2500);
+        src.use_events_filter("@dms:mine");
+        assert!(src.next().is_none());
+        assert!(asked(&m, "GET /v1/filters/dms:needsMdDoclingAfter/events") > 0);
+        assert_eq!(asked(&m, NAMED_EVENTS), 0);
+    }
+
+    #[test]
+    fn a_non_dms_first_filter_keeps_its_events() {
+        let m = crate::job::test_mock();
+        nothing(&m);
+        m.answer("GET /v1/filters/other:list/events", 200, r#"{"events":[],"next":"4"}"#, false);
+        m.answer(OWN_EVENTS, 200, r#"{"events":[],"next":"5"}"#, false);
+        m.answer(PENDING_EVENTS, 200, r#"{"events":[],"next":"8"}"#, false);
+        let src = CoreSource::with_timing(client(&m), &["@other:list".into(), AFTER.into()], "docling", 600, 1, work_dir("ev"), Instant::now() + Duration::from_millis(2500), Arc::new(AtomicBool::new(false)), quick()).unwrap();
+        src.use_dms(Arc::new(crate::dms_version::Watch::new(crate::dms_version::Reading::Version("0.7.0-alpha.20".into()))));
+        assert!(src.next().is_none());
+        assert!(asked(&m, "GET /v1/filters/other:list/events") > 0 && asked(&m, OWN_EVENTS) > 0 && asked(&m, PENDING_EVENTS) > 0);
+    }
+
+    #[test]
+    fn filter_unknown_on_the_events_filter_three_times_in_a_row_stops() {
+        let m = crate::job::test_mock();
+        nothing(&m);
+        m.answer(NAMED_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#, false);
+        m.answer(PENDING_EVENTS, 200, r#"{"events":[],"next":"8"}"#, false);
+        let src = source_dms(&m, "0.7.0-alpha.20", 5000);
+        src.use_events_filter("@dms:mine");
         let (r, said) = crate::job::tests::said(|| src.next());
         assert!(r.is_none());
         assert!(src.stop.load(Ordering::Relaxed), "stops: exit code 3");
-        assert_eq!(asked(&m, OWN_EVENTS), crate::job::FILTER_UNKNOWN_IN_A_ROW as usize);
-        assert!(said.iter().any(|l| l.contains("dms:needsMdDoclingAfterEvents") && l.contains("3 times in a row")), "{said:?}");
+        assert_eq!(asked(&m, NAMED_EVENTS), crate::job::FILTER_UNKNOWN_IN_A_ROW as usize);
+        assert!(said.iter().any(|l| l.contains("dms:mine") && l.contains("3 times in a row")), "{said:?}");
         // an answered wait between starts the count again
         let m = crate::job::test_mock();
-        m.queue(OWN_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#);
-        m.queue(OWN_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#);
-        m.queue(OWN_EVENTS, 200, r#"{"events":[],"next":"6"}"#);
-        m.queue(OWN_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#);
-        m.queue(OWN_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#);
-        m.answer(OWN_EVENTS, 200, r#"{"events":[],"next":"6"}"#, false);
+        m.queue(NAMED_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#);
+        m.queue(NAMED_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#);
+        m.queue(NAMED_EVENTS, 200, r#"{"events":[],"next":"6"}"#);
+        m.queue(NAMED_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#);
+        m.queue(NAMED_EVENTS, 404, r#"{"error_id":"filter.unknown"}"#);
+        m.answer(NAMED_EVENTS, 200, r#"{"events":[],"next":"6"}"#, false);
         m.answer(PENDING_EVENTS, 200, r#"{"events":[],"next":"8"}"#, false);
         let src = source_dms(&m, "0.7.0-alpha.20", 5000);
+        src.use_events_filter("@dms:mine");
         let mut w = following(&src);
         let _ = capture(|| {
             for _ in 0..4 {

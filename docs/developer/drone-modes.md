@@ -99,24 +99,31 @@ to 10–3600 s) is refreshed at half its time while the work runs. With nothing 
 filter, the drone waits for events for at most 55 s and then asks all filters again (the pause
 fetch, which also catches what an event stream missed); an expired cursor (`events.gone`) starts
 again at the end, after the filters are asked. Which events it waits on follows the version of dms
-(read at start and every 10 minutes, `GET /v1/modules`):
+(read at start and every 10 minutes, `GET /v1/modules`; at start it is asked up to four times, so
+an unanswered read delays the start by up to about 35 s and leaves the drone as for an older dms
+until a later read succeeds):
 
 * **dms 0.7.0-alpha.20 and later** (kernel 0.13.0-beta.2): dms's rendering work lists reach the
   document's mark of new content, so the kernel carries no events for them (`400
   filter.not_bindable`). The drone follows the event list of each dms filter, `<list>Events`
   (`dms:needsMdDoclingEvents` for `@dms:needsMdDocling`, and so on; `--events-filter`, when set,
-  instead of them), and `dms:contentPendingEvents`, each from its own cursor, asked in turn for at
-  most 5 s each within the 55 s. Any event of `dms:contentPendingEvents` (`enter` or `leave`) and an
+  instead of them), the events of each filter of another module, and `dms:contentPendingEvents`,
+  each from its own cursor, asked in turn for at most 5 s each within the 55 s (one list left: one
+  long wait). The account reads the event lists of `dms:RenderRecord` and `dms:Document`; the
+  profile `dms:renderer` grants both. Any event of `dms:contentPendingEvents` (`enter` or `leave`) and an
   `enter` of its own lists wake it; a `leave` of its own lists alone does not. Woken, it locks by
   its filters as always, never by the id of the event. The first answers without a cursor are
-  followed by a round on the filters (no gap). A list that answers `400 filter.not_bindable` is
-  dropped with one line; with none left the drone asks its filters in pauses. It never stops for
-  it.
-* **older dms, or a version not read:** as before, the first filter's events (or
-  `--events-filter`); dms 0.6.0-alpha.5 up to 0.7.0-alpha.20 answers `filter.not_bindable` for
-  them, logged once, and the drone asks its filters in pauses.
+  followed by a round on the filters (no gap). A list that answers `400 filter.not_bindable`, and a
+  derived list or `dms:contentPendingEvents` that answers `404 filter.unknown` (dms without event
+  lists), is dropped with one line; with none left the drone asks its filters in pauses. It never
+  stops for them; a change of the dms version asks the dropped lists again. `404 filter.unknown`
+  on `--events-filter` or on another module's filter counts towards the stop below, as in the job
+  mode.
+* **older dms, a version not read, or no dms filter:** as in 0.7.0, the first filter's events
+  (`--events-filter` is ignored); dms 0.6.0-alpha.5 up to 0.7.0-alpha.20 answers
+  `filter.not_bindable` for them, logged once, and the drone asks its filters in pauses.
 
-The start line names the dms version and the event lists followed, or `no events (pauses)`. The
+The start line ends with `; dms <version>; events <lists>` (or `no events (pauses)`). The
 kernel's `404
 filter.unknown` (the filter not visible to the account) 3 times in a row on one filter, its lock
 and its events counted together, with no non-empty grant and no answered wait between (an empty
