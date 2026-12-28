@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-28
+
+**The unpacker follows the finish of dms 0.7.0-alpha.26** (2,000 parts counted per call, a close
+in a call of its own). With 0.7.3 such a finish of 10,000 parts failed after four calls.
+
+### Fixed
+
+- **Finish in steps of any size.** The number of `finishUnpack` calls no longer assumes 5,000
+  parts per call: another call goes as long as `counted` grew since the one before, plus at
+  most two closing answers (`next.close`), and never more than `ceil(files / 500) + 4` calls.
+  10,000 parts take six calls with dms 0.7.0-alpha.26; dms before it (5,000 a call, no close)
+  works as before. The `next` of a close goes back unchanged, as every `next`.
+- **The last call is the one after the close.** With dms 0.7.0-alpha.26 or later (as watched),
+  only a `module.timeout` on the call after an answer with `next.close` counts as the last one
+  (final `archive.too_large` past dms's limit); a timeout of a counting call stays passing.
+  Older dms, or a version not known: as before.
+- **A repeated close is the finish's success.** `dms.unpack_closed` on the finish outside a
+  transaction (a close that went through but whose answer was lost) ends the archive as
+  unpacked, with one line in the log, instead of a closed archive that rests.
+
+### Added
+
+- **Each finish call is logged with its time**, its count and whether it closes
+  (`unpack: <id>: dms:finishUnpack step 3: counted 6000, 1.2 s`).
+
 ## [0.7.3] - 2026-12-28
 
 **The unpacker waits for the answer of a transaction's end until the transaction's deadline**

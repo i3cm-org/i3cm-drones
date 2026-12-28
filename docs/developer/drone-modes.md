@@ -1298,16 +1298,25 @@ so the drone checks the whole package before it stores anything. Per archive, un
    note `{code: "link.skipped", path}`; when more than fit in 100 notes, the last is `{code:
    "link.skipped.more", count}` without a path. `partsMore` repeats the finish; the lock goes
    after the last answer. Since dms 0.7.0-alpha.11 the finish of a large archive goes over
-   several calls: an answer `{id, more: true, next, counted}` (dms counts 5,000 parts per call)
-   asks for the same finish again with `next` set to the answer's `next`, unchanged, until an
-   answer without `more`; only the last call writes the log and detaches the work type, so a
-   repeat after a lost answer (under the same key) is safe, and no `addParts` goes between them.
-   At most `ceil(files / 5000) + 2` calls; beyond that a failure without `final`
-   (`unpack.interrupted`). A `next` refused with `dms.bad_params` (`param: "next"`: not of the
+   several calls: an answer `{id, more: true, next, counted}` (dms counts 5,000 parts per call,
+   2,000 from 0.7.0-alpha.26 on) asks for the same finish again with `next` set to the answer's
+   `next`, unchanged, until an answer without `more`; no `addParts` goes between them, and a
+   repeat after a lost answer goes under the same key. From dms 0.7.0-alpha.26 on, for 500 parts
+   and more, the call that ends the count writes the log, `md` and the deletions and answers
+   `more` with a `next` that carries `close: true` (and `at`, `parts`, `bytes`); the call after it,
+   with that `next` unchanged, only detaches the work type (after it the kernel checks all
+   parts: the expensive call). 10,000 parts take six calls. Each call is logged with its time
+   (`finishUnpack step 3: counted 6000, 1.2 s`). Another call goes as long as `counted` grew
+   since the call before (or the answer names none), plus at most two answers with `close`, and
+   never more than `ceil(files / 500) + 4` calls; beyond that a failure without `final`
+   (`unpack.interrupted`). `dms.unpack_closed` outside a transaction (a close repeated after it
+   went through, its answer lost) is the finish's success: one line in the log, the archive
+   counts as unpacked, with the parts and bytes the close named. A `next` refused with `dms.bad_params` (`param: "next"`: not of the
    archive's current content) starts the finish again once without it; refused a second time,
-   a failure without `final` (`unpack.interrupted`). `module.timeout` on the last call (the one
-   that takes the rest of the count: with no `next` for up to 5,000 parts, else the step after
-   the last `counted`) of an archive past dms's hard limit (10,000 parts from dms 0.7.0-alpha.14
+   a failure without `final` (`unpack.interrupted`). `module.timeout` on the last call (from dms
+   0.7.0-alpha.26 on, as watched, the call after an answer with `close`; before, or with a
+   version not known, also the one that takes the rest of the count: with no `next` for up to
+   5,000 parts, else the step after the last `counted`) of an archive past dms's hard limit (10,000 parts from dms 0.7.0-alpha.14
    on, 25,000 for alpha.11 to alpha.13 and a version not known; let through only by an
    `unpackMaxParts` set higher; the version of dms is watched also then) is a final `archive.too_large` (dms contract 9.4: the detach
    checks every part, and every repeat fails the same way). Within the limit, and on a counting
