@@ -1284,9 +1284,18 @@ fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Inst
     let named = unpack_tx::secs_until(&t["deadline"]);
     let now = Instant::now();
     let lasts = named.unwrap_or(u64::from(txc.ttl)).min(u64::from(txc.ttl) + 60);
-    let own = sent + Duration::from_secs(u64::from(took));
-    let end_base = named.map_or(own, |s| own.max(now + Duration::from_secs(s)));
-    Ok((tx, now + Duration::from_secs(lasts), end_base))
+    Ok((tx, now + Duration::from_secs(lasts), end_base(sent, now, took, named)))
+}
+
+/// The deadline the end of a transaction is waited for: the begin's own
+/// time `sent` plus the deadline the kernel took (`took` seconds), or the
+/// deadline it named (`named` seconds from `now`) when later, but that one
+/// at most `took` and a minute (a clock far behind the kernel's, or a far
+/// deadline, never makes one end wait hours).
+fn end_base(sent: Instant, now: Instant, took: u32, named: Option<u64>) -> Instant {
+    let took = u64::from(took);
+    let own = sent + Duration::from_secs(took);
+    named.map_or(own, |s| own.max(now + Duration::from_secs(s.min(took + 60))))
 }
 
 /// A parameter of a refusal, for a log.
@@ -3346,6 +3355,13 @@ mod tests {
         assert_eq!(end_until(now, hour), hour + END_MARGIN);
         assert!(end_until(now, hour) > now + Duration::from_secs(300), "past 300 s when the deadline is later");
         assert_eq!(end_until(now, now), now + END_AT_LEAST, "never below the floor");
+        // the deadline: the begin's own time and the deadline taken, or the
+        // one named when later, at most a minute past the deadline taken
+        let sent = now - Duration::from_secs(2);
+        assert_eq!(end_base(sent, now, 3600, None), sent + Duration::from_secs(3600), "none named");
+        assert_eq!(end_base(sent, now, 3600, Some(3550)), sent + Duration::from_secs(3600), "named earlier");
+        assert_eq!(end_base(sent, now, 3600, Some(3630)), now + Duration::from_secs(3630), "named later");
+        assert_eq!(end_base(sent, now, 3600, Some(5 * 3600)), now + Duration::from_secs(3660), "a far deadline is clamped");
     }
 
     #[test]
