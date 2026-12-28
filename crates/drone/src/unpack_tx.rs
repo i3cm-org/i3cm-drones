@@ -160,8 +160,10 @@ fn post_once(client: &Client, route: Option<&FailRoute>, path: &str, body: &Valu
 /// What came of `begin`.
 #[derive(Debug)]
 pub enum Begun {
-    /// Open and in the registry: the transaction as answered.
-    Open(Value),
+    /// Open and in the registry: the transaction as answered, and the
+    /// deadline in seconds the kernel took (the one asked, or the tenant's
+    /// `max` after `tx.bad_ttl`).
+    Open(Value, u32),
     /// A stop began meanwhile: rolled back again.
     Stopping,
 }
@@ -205,7 +207,7 @@ pub fn begin(client: &Client, route: Option<&FailRoute>, ttl: u32, expect: &[(&s
         let _ = rollback(client, id);
         return Ok(Begun::Stopping);
     }
-    Ok(Begun::Open(t))
+    Ok(Begun::Open(t, asked))
 }
 
 /// Seconds since the epoch of an RFC 3339 time.
@@ -681,7 +683,7 @@ mod tests {
             true
         })
         .unwrap();
-        assert!(matches!(t, Begun::Open(ref t) if t["id"] == "aaaa-bbbb-cccc"));
+        assert!(matches!(t, Begun::Open(ref t, 900) if t["id"] == "aaaa-bbbb-cccc"), "the tenant's deadline taken");
         assert_eq!(*noted.borrow(), ["aaaa-bbbb-cccc"]);
         let b: Vec<Value> = m.bodies("POST /v1/transactions").iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
         assert_eq!(b, [json!({"ttl": 3600, "expect": {"arc": 7}}), json!({"ttl": 900, "expect": {"arc": 7}})]);
@@ -785,6 +787,7 @@ mod tests {
         assert!(matches!(end(&c, Some(&r), "t11", Instant::now() + Duration::from_millis(100)), Err(Error::Infra(ref s)) if s.contains("still ending")));
         assert_eq!(m.bodies("POST /v1/transactions/t11/end").len(), 1);
         // a long end is answered, not cut: one send waits up to the deadline
+        // (no cap of its own below that)
         m.before("POST /v1/transactions/t13/end", || std::thread::sleep(Duration::from_millis(1500)));
         m.answer("POST /v1/transactions/t13/end", 200, r#"{"txn": 14}"#, false);
         assert_eq!(end(&c, Some(&r), "t13", Instant::now() + Duration::from_secs(4)).unwrap()["txn"], 14);

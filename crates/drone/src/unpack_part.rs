@@ -1262,11 +1262,17 @@ fn settle_noted_for(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(), 
 /// expected, noted for a stop and a crash. It takes no locks of its own:
 /// the drone's lock by filter, presented by every call, keeps others off
 /// the archive.
-fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Instant, bool), End> {
+/// Answers the transaction's id, its deadline (bounded by the deadline
+/// asked, for reading its state), and the deadline its end is waited for:
+/// the later of the deadline the kernel named and the begin's own time plus
+/// the deadline the kernel took (the drone's clock may differ from the
+/// kernel's), or that alone when none is named.
+fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Instant, Instant), End> {
     let expect: Vec<(&str, u64)> = a.version.map(|v| vec![(a.id.as_str(), v)]).unwrap_or_default();
     let register = |tx: &str| crate::held::global().add_tx(client, tx, Some(&txc.memo));
-    let t = match unpack_tx::begin(client, txc.route.as_deref(), txc.ttl, &expect, &register) {
-        Ok(unpack_tx::Begun::Open(t)) => t,
+    let sent = Instant::now();
+    let (t, took) = match unpack_tx::begin(client, txc.route.as_deref(), txc.ttl, &expect, &register) {
+        Ok(unpack_tx::Begun::Open(t, took)) => (t, took),
         Ok(unpack_tx::Begun::Stopping) => return Err(End::Interrupted),
         Err(e) if e.error_id() == "tx.too_many" => return Err(End::Rest(Reason::Unavailable, TX_BUSY_REST, format!("begin: tx.too_many: the account has {} transactions open", e_param(&e, "max")))),
         Err(e) if i3cm_core_client::is_denied(&e) && !matches!(e, Error::Infra(_)) => return Err(End::Step(Step::Stop(format!("begin of a transaction refused: {}", redact(&e.to_string()))))),
@@ -1276,8 +1282,11 @@ fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Inst
     unpack_tx::remember(&txc.memo, &tx, &a.id);
     eprintln!("unpack: {}: transaction {tx} open until {}", a.id, t["deadline"].as_str().unwrap_or("?"));
     let named = unpack_tx::secs_until(&t["deadline"]);
+    let now = Instant::now();
     let lasts = named.unwrap_or(u64::from(txc.ttl)).min(u64::from(txc.ttl) + 60);
-    Ok((tx, Instant::now() + Duration::from_secs(lasts), named.is_some()))
+    let own = sent + Duration::from_secs(u64::from(took));
+    let end_base = named.map_or(own, |s| own.max(now + Duration::from_secs(s)));
+    Ok((tx, now + Duration::from_secs(lasts), end_base))
 }
 
 /// A parameter of a refusal, for a log.
@@ -1346,7 +1355,7 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
         }
         // a round begins with nothing stored: only its own calls count
         job.sent = false;
-        let (tx, tx_deadline, deadline_named) = match open_tx(client, txc, a) {
+        let (tx, tx_deadline, end_base) = match open_tx(client, txc, a) {
             Ok(t) => t,
             Err(e) => {
                 release_spare(client, job);
@@ -1360,7 +1369,7 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
         if let Ok(rp) = res {
             reply = Some(rp.clone());
             // a stop before the end: rolled back, nothing becomes valid
-            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, end_until(Instant::now(), deadline_named.then_some(tx_deadline))) {
+            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, end_until(Instant::now(), end_base)) {
                 Ok(_) => Ok(rp),
                 // kernel 0.13.0-beta.3: an old part of the archive in a
                 // folder of dms; dms keeps it on the path without a transaction
@@ -1477,15 +1486,14 @@ fn redo_left_out(job: &Job) -> String {
 }
 
 /// Until when the answer of a transaction's end is waited for, `now` as
-/// it is sent: the transaction's `deadline` (as the begin named it) and
-/// [`END_MARGIN`], at least [`END_AT_LEAST`]; without a deadline named,
-/// [`END_AT_LEAST`]. The kernel checks each object at the end (9 to 15
-/// minutes for 10,001 objects on a slow host); an answer cut earlier makes
-/// it abort the end, and the transaction stays `ending` until its deadline.
-/// Past this the state is read until the end settles.
-fn end_until(now: Instant, deadline: Option<Instant>) -> Instant {
-    let floor = now + END_AT_LEAST;
-    deadline.map_or(floor, |d| (d + END_MARGIN).max(floor))
+/// it is sent: the transaction's `deadline` (see [`open_tx`]) and
+/// [`END_MARGIN`], at least [`END_AT_LEAST`]. The end of thousands of
+/// objects took minutes in a test on a slow host; an answer cut earlier
+/// makes the kernel abort the end, and the transaction stays `ending` until
+/// its deadline. Past this the state is read until the end settles. Not
+/// bounded by a run's own time limit: cutting it would bring that back.
+fn end_until(now: Instant, deadline: Instant) -> Instant {
+    (deadline + END_MARGIN).max(now + END_AT_LEAST)
 }
 
 /// The end of a transaction is waited for at least this long (dms
@@ -3175,6 +3183,9 @@ mod tests {
         let (m, c, mut cfg, work) = setup(content);
         let mut t = TxConfig::new(&work);
         t.route = cfg.fail.fail_route.clone();
+        // a deadline of a second asked, as the kernel names below: an end
+        // is waited for about that long
+        t.ttl = 1;
         cfg.tx = Some(t);
         let h = sha_hex(content);
         let body = format!(r#"{{"id":"arc","_version":7,"content":{{"size":{},"mediaType":"application/zip","sha256":"{h}"}},"types":[{{"type":"dms:Document"}},{{"type":"{PENDING}"}}],"parts":[{{"type":"dms:Document","attributes":{{}}}},{{"type":"{PENDING}","attributes":{{"sha256":"{h}"}}}}]}}"#, content.len());
@@ -3204,7 +3215,7 @@ mod tests {
         missing_then_stored(&m, &["c.txt"], 3);
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         // begun once, with the archive's version expected; no locks of its own
-        assert_eq!(json_bodies(&m, BEGIN), [json!({"ttl": unpack_tx::TTL, "expect": {"arc": 7}})]);
+        assert_eq!(json_bodies(&m, BEGIN), [json!({"ttl": 1, "expect": {"arc": 7}})]);
         let log = m.log();
         assert!(!log.iter().any(|l| l.contains("/locks ") && l.contains("/v1/transactions/")), "{log:?}");
         let ops: Vec<&String> = log.iter().filter(|l| l.starts_with("POST /v1/modules/dms/ops/")).collect();
@@ -3332,10 +3343,9 @@ mod tests {
         // until the transaction's deadline and a margin, at least the floor
         let now = Instant::now();
         let hour = now + Duration::from_secs(3600);
-        assert_eq!(end_until(now, Some(hour)), hour + END_MARGIN);
-        assert!(end_until(now, Some(hour)) > now + Duration::from_secs(300), "past 300 s when the deadline is later");
-        assert_eq!(end_until(now, Some(now)), now + END_AT_LEAST, "never below the floor");
-        assert_eq!(end_until(now, None), now + END_AT_LEAST, "no deadline named: the floor");
+        assert_eq!(end_until(now, hour), hour + END_MARGIN);
+        assert!(end_until(now, hour) > now + Duration::from_secs(300), "past 300 s when the deadline is later");
+        assert_eq!(end_until(now, now), now + END_AT_LEAST, "never below the floor");
     }
 
     #[test]
@@ -4097,11 +4107,16 @@ mod tests {
     #[test]
     fn an_end_answered_past_the_floor_but_before_the_deadline_commits() {
         let z = zip_of(&[("a.txt", b"a")]);
-        let (m, c, cfg, work) = setup_tx(&z);
+        let (m, c, mut cfg, work) = setup_tx(&z);
+        cfg.tx.as_mut().unwrap().ttl = 3;
+        let deadline = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now() + Duration::from_secs(3)).to_rfc3339();
+        m.answer(BEGIN, 200, &json!({"id": TX, "state": "open", "deadline": deadline}).to_string(), false);
         missing_then_stored(&m, &["a.txt"], 1);
         // the kernel checks each object at the end: the answer comes after
-        // the floor (300 s, scaled in tests), within the deadline (a second)
-        m.before(TEND, || std::thread::sleep(Duration::from_millis(700)));
+        // the floor (300 s, 300 ms in tests) and after the least wait of one
+        // send (1 s), within the deadline (3 s). Waiting only the floor, as
+        // before, cut it and rolled the transaction back.
+        m.before(TEND, || std::thread::sleep(Duration::from_millis(1500)));
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         assert_eq!(m.bodies(TEND).len(), 1, "sent once, not cut");
         assert!(m.bodies(TBACK).is_empty() && m.bodies(KFAIL).is_empty());
