@@ -6,11 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-28
+
+**The unpacker waits for the answer of a transaction's end until the transaction's deadline**
+instead of 300 s, so large archives on slow hosts no longer rest and fail at every attempt.
+
 ### Fixed
 
+- **The end of a transaction is no longer cut after 300 s** (`--unpack-transaction on` or
+  `auto`). The kernel checks each object at the end; for 10,001 objects on a slow host that took
+  9 to 15 minutes (kernel 0.13.0-beta.3). The drone dropped the connection after 300 s, the
+  kernel then aborted the end, and the transaction stayed `ending` until its deadline
+  and ended `aborted`/`expired`; the drone, which rightly takes `ending` as undecided, let the
+  archive rest for the deadline and a minute, and the next attempt met the same. Now the answer
+  is waited for until the deadline the begin named plus 30 s, at least 300 s (300 s when no
+  deadline is named); only the read of the answer is bounded. The handling of an end not
+  answered stays as it was: `ending` never falls back, its state is read until it settles. A
+  proxy between drone and kernel must keep the request open as long.
 - `workers/archive-pdf/Cargo.lock` still named `i3cm-mailpage` 0.7.1, so the archive-pdf
   component did not build with `--locked` at the v0.7.2 tag. The drone binaries of 0.7.2 are
-  not affected.
+  not affected. Its lock file now names 0.7.3.
 
 ## [0.7.2] - 2026-12-28
 
