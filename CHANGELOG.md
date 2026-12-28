@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `workers/archive-pdf/Cargo.lock` still named `i3cm-mailpage` 0.7.1, so the archive-pdf
+  component did not build with `--locked` at the v0.7.2 tag. The drone binaries of 0.7.2 are
+  not affected.
+
 ## [0.7.2] - 2026-12-28
 
 **An archive whose transaction the kernel discards for `module.timeout` or `object.referenced`
