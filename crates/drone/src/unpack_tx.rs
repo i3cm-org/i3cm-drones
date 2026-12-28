@@ -603,14 +603,21 @@ pub fn without_tx_noted(dir: &Path, archive: &str, hash: &str) -> Option<String>
     (v["archive"].as_str() == Some(archive) && v["hash"].as_str() == Some(hash) && !ran_out(&v)).then(|| v["reason"].as_str().unwrap_or("?").to_string())
 }
 
-/// Deletes the notes of [`note_without_tx`] in `dir` that have run out
-/// (at a start). Answers how many.
+/// A note of [`note_without_tx`] without a time limit (after
+/// `object.referenced`) is deleted at a start once it is this old: its
+/// archive may be gone without the drone seeing it again.
+pub const OLD_NOTE: Duration = Duration::from_secs(90 * 24 * 3600);
+
+/// Deletes the notes of [`note_without_tx`] in `dir` that have run out, or
+/// without a limit are older than [`OLD_NOTE`] (at a start). Answers how
+/// many.
 pub fn prune_without_tx(dir: &Path) -> usize {
     let mut n = 0;
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(t) = std::fs::read_to_string(f.path()) else { continue };
         let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
-        if v.get("reason").is_some() && ran_out(&v) && std::fs::remove_file(f.path()).is_ok() {
+        let old = || v.get("until").is_none() && f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > OLD_NOTE);
+        if v.get("reason").is_some() && (ran_out(&v) || old()) && std::fs::remove_file(f.path()).is_ok() {
             n += 1;
         }
     }
@@ -871,6 +878,13 @@ mod tests {
         note_without_tx(&dir, "arc4", "sha256:aa", "module.timeout", Some(TIMEOUT_NOTE));
         assert!(without_tx_noted(&dir, "arc4", "sha256:aa").is_some());
         assert_eq!(prune_without_tx(&dir), 1);
+        // a note without a limit goes once it is older than OLD_NOTE
+        note_without_tx(&dir, "arc5", "sha256:aa", "object.referenced", None);
+        assert_eq!(prune_without_tx(&dir), 0);
+        let f = std::fs::File::options().write(true).open(without_file(&dir, "arc5")).unwrap();
+        f.set_modified(SystemTime::now() - OLD_NOTE - Duration::from_secs(60)).unwrap();
+        assert_eq!(prune_without_tx(&dir), 1);
+        assert!(without_tx_noted(&dir, "arc5", "sha256:aa").is_none());
         assert!(without_tx_noted(&dir, "arc4", "sha256:aa").is_some() && without_tx_noted(&dir, "arc", "sha256:aa").is_some());
         save_kept(&dir, "arc", "sha256:aa", &kept);
         assert_eq!(load_kept(&dir, "arc", "sha256:aa"), kept, "a note of its own beside the kept paths");

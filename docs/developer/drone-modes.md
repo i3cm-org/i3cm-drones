@@ -1280,8 +1280,10 @@ so the drone checks the whole package before it stores anything. Per archive, un
    as dms's contract asks, the group goes again in two halves (`3.0`, `3.1`: keys of their own),
    each halved again on another timeout, down to one file; the tickets of the call that timed
    out are used again, those left over released when the attempt ends. The groups after it are
-   cut at the size of the first half (the size that went through); after 20 groups through in
-   a row that cap doubles, up to `--batch`. A group of one file that times out, or a 17th
+   cut at the size of the first half (the size tried next); after 20 groups through in a row
+   that cap doubles, up to `--batch`, but never to the size of a group that timed out in the
+   attempt (at most one below it), so a size that failed is not tried again. Every timeout
+   counts towards the bound below, also one after a step up. A group of one file that times out, or a 17th
    timeout in one attempt, is a failure without `final` (`module.timeout`), as before. `partsMore`
    repeats the call under a new key. An archive among
    the files is a part like any other file: dms gives it a work type of its own, and it is
@@ -1461,7 +1463,9 @@ rolled back; this attempt goes on without a transaction`).
   content (also after a restart) go without a transaction at once. A note after
   `object.referenced` holds as long as the content; one after `module.timeout` holds 24 hours
   (the host may be faster or quieter then), after which a transaction is tried again; a start
-  deletes those that ran out. Both notes of an archive (the fallback and its kept paths) go
+  deletes those that ran out, and those without a limit once they are older than 90 days (the
+  archive may be gone without the drone seeing it again). A fallback with a stop already
+  pending sends nothing more and notes nothing. Both notes of an archive (the fallback and its kept paths) go
   when the archive is through (with or without a transaction) or settled for good: gone,
   closed, without a work type, a final failure, or new content (which tries a transaction
   again).

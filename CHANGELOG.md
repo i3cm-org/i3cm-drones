@@ -33,14 +33,16 @@ Without a transaction a group that runs into `module.timeout` goes again in smal
   later attempts on that content (also after a restart) skip the transaction, with the paths dms
   keeps learnt before: after `module.timeout` for 24 hours, after `object.referenced` as long as
   the content. The notes go when the archive is through or settled for good (gone, closed, no
-  work type, a final failure, new content); a start deletes timeout notes that ran out. All other reasons (`tx.expired`, `tx.too_large`, the refusals a new
+  work type, a final failure, new content); a start deletes timeout notes that ran out, and notes without a limit older than 90 days
+  (their archive may be gone unseen). All other reasons (`tx.expired`, `tx.too_large`, the refusals a new
   round avoids, a `module.timeout` of `finishUnpack`) are unchanged. Without a transaction the
   parts become valid group by group: an attempt that breaks off leaves some of them visible.
 - **A smaller group after `module.timeout`.** Without a transaction a `module.timeout` of
   `dms:addParts` (the query or the call with tickets) now sends the group again in two halves,
   each with keys of its own, down to one file, as dms's contract asks; the tickets already
   uploaded are used again. The groups after it are cut at the half, and that cap doubles after
-  20 groups through in a row, up to `--batch`; a fallback after `module.timeout` starts at half
+  20 groups through in a row, up to `--batch`, but never to the size of a group that timed out
+  in the attempt (at most one below it); a fallback after `module.timeout` starts at half
   of `--batch`. Before, the attempt failed without `final`. A group of one file that times out,
   or a 17th timeout in one attempt, still does. This applies with `--unpack-transaction off`
   as well.

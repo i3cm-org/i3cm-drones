@@ -474,12 +474,13 @@ struct Job<'a> {
     /// The done op without the table of contents (dms refused it inside
     /// a transaction).
     no_md: bool,
-    /// Where the tickets in `spare` came from, for the log.
-    spare_from: &'static str,
     /// Without a transaction, after a `module.timeout`: the files per group
     /// at most (the size that went through), until [`STEP_UP`] groups in a
     /// row go through, then twice that, never above `--batch`.
     cap: Option<usize>,
+    /// The smallest group that timed out in this attempt: the cap is never
+    /// raised to it.
+    failed_at: Option<usize>,
     /// Groups through in a row since the cap was set or raised.
     oks: u32,
     /// `module.timeout`s of the parts op in this attempt.
@@ -733,7 +734,7 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
             }
         }
         if !ups.is_empty() {
-            eprintln!("unpack: {id}: group {n}: {} tickets {} used again", ups.len(), if job.spare_from.is_empty() { "kept from before" } else { job.spare_from });
+            eprintln!("unpack: {id}: group {n}: {} tickets uploaded before used again (a rolled-back transaction, a call that timed out)", ups.len());
         }
         match upload(client, r, out, &fresh) {
             Ok(u) => ups.extend(u),
@@ -810,7 +811,6 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
                     if job.tx.is_none() && is_timeout(&e) {
                         // nothing was stored: the smaller groups use them
                         job.spare.extend(ups);
-                        job.spare_from = "of the call that timed out";
                     } else {
                         unused(client, job, "the parts op refused", ups);
                     }
@@ -1028,6 +1028,11 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
             Err(End::Fallback(reason, why)) => {
                 // rolled back, its tickets valid again and kept in `spare`
                 eprintln!("unpack: {}: {why}: the kernel discarded the transaction, which is rolled back; this attempt goes on without a transaction", a.id);
+                // a stop already pending: nothing more is sent, nothing noted
+                if let Err(e) = job.go_on() {
+                    release_spare(client, job);
+                    return Err(e);
+                }
                 // a timeout may pass on a faster or quieter host: a day; a
                 // reference stays with the content
                 let lasts = (reason == "module.timeout").then_some(unpack_tx::TIMEOUT_NOTE);
@@ -1035,6 +1040,7 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
                 if reason == "module.timeout" {
                     // a group of --batch timed out: start at the half
                     job.cap = Some((cfg.batch / 2).max(1));
+                    job.failed_at = Some(cfg.batch);
                 }
                 job.sent = false;
                 return without_tx(client, cfg, job, &r, &out, &files);
@@ -1130,6 +1136,7 @@ fn send_halves(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out
         Err(e) if job.tx.is_none() && is_timeout(&e) => {
             job.timeouts += 1;
             job.oks = 0;
+            job.failed_at = Some(job.failed_at.map_or(group.len(), |f| f.min(group.len())));
             let rest: Vec<usize> = group.iter().copied().filter(|&i| !ids.contains_key(&r.entries[i].name)).collect();
             if rest.len() < 2 || job.timeouts > MAX_TIMEOUTS {
                 return Err(e);
@@ -1145,17 +1152,23 @@ fn send_halves(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out
     }
 }
 
-/// A group went through: after [`STEP_UP`] in a row a cap is doubled, and
-/// dropped once it reaches `--batch`.
+/// A group went through: after [`STEP_UP`] in a row a cap is doubled, but
+/// never to the size of a group that timed out in this attempt (at most one
+/// below it), and dropped once it reaches `--batch`.
 fn went_through(cfg: &PartConfig, job: &mut Job) {
     let Some(c) = job.cap else { return };
     job.oks += 1;
-    if job.oks >= STEP_UP {
-        job.oks = 0;
-        let up = (c * 2).min(cfg.batch);
-        job.cap = (up < cfg.batch).then_some(up);
-        eprintln!("unpack: {}: {STEP_UP} groups through in a row; groups of at most {up} files again", job.grant.object);
+    if job.oks < STEP_UP {
+        return;
     }
+    job.oks = 0;
+    let limit = job.failed_at.map_or(cfg.batch, |f| f.saturating_sub(1).min(cfg.batch));
+    let up = (c * 2).min(limit);
+    if up <= c {
+        return;
+    }
+    job.cap = (up < cfg.batch).then_some(up);
+    eprintln!("unpack: {}: {STEP_UP} groups through in a row; groups of at most {up} files again", job.grant.object);
 }
 
 /// The done op (once more without the table of contents, should dms refuse
@@ -1372,7 +1385,6 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
                 eprintln!("unpack: {}: transaction {tx} rolled back ({state})", a.id);
                 // valid again: kept for the next round
                 job.spare.extend(job.held.drain(..).map(|(i, u, _)| (i, u)));
-                job.spare_from = "of the rolled-back transaction";
             }
             unpack_tx::Rolled::Committed if reply.is_some() => {
                 eprintln!("unpack: {}: transaction {tx}: the end went through after all", a.id);
@@ -1651,7 +1663,7 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
     let keeper = Keeper::start(client.clone(), grant.lock.clone(), cfg.ttl);
     let dir = work.join(format!("unpack-{id}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut job = Job { grant, keeper: &keeper, stop, hash: String::new(), sent: false, kept_other: Vec::new(), tx: None, held: Vec::new(), spare: BTreeMap::new(), kept_ids: BTreeMap::new(), no_md: false, spare_from: "", cap: None, oks: 0, timeouts: 0 };
+    let mut job = Job { grant, keeper: &keeper, stop, hash: String::new(), sent: false, kept_other: Vec::new(), tx: None, held: Vec::new(), spare: BTreeMap::new(), kept_ids: BTreeMap::new(), no_md: false, cap: None, failed_at: None, oks: 0, timeouts: 0 };
     let r = attempt(client, cfg, &mut job, &dir);
     // through, or settled for good (gone, closed, no work type, a final
     // failure, new content): the notes of the archive go, whichever path
@@ -3933,19 +3945,19 @@ mod tests {
 
     #[test]
     fn the_cap_doubles_after_groups_through_in_a_row() {
-        let names: Vec<String> = (0..(STEP_UP as usize * 2 + 8)).map(|i| format!("f{i:03}.txt")).collect();
+        let names: Vec<String> = (0..(STEP_UP as usize * 2 + 9)).map(|i| format!("f{i:03}.txt")).collect();
         let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x" as &[u8])).collect();
         let z = zip_of(&files);
         let (m, c, mut cfg, work) = setup(&z);
         cfg.batch = 4;
         let n: Vec<&str> = names.iter().map(String::as_str).collect();
         m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
-        // halves of two, each through; then groups of two until STEP_UP went through
+        // halves of two, each through; groups of two until STEP_UP went through, then of three (four timed out)
         let mut i = 0;
         let mut sizes = Vec::new();
         while i < n.len() {
             let through = sizes.len() as u32;
-            let size = if through < STEP_UP { 2 } else { 4 }.min(n.len() - i);
+            let size = if through < STEP_UP { 2 } else { 3 }.min(n.len() - i);
             missing_then_stored(&m, &n[i..i + size], i + 1);
             sizes.push(size);
             i += size;
@@ -3953,7 +3965,7 @@ mod tests {
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         let sent: Vec<usize> = json_bodies(&m, ADD).iter().skip(1).step_by(2).map(|b| b["parts"].as_array().unwrap().len()).collect();
         assert_eq!(sent, sizes);
-        assert_eq!(sent.last(), Some(&4), "back to --batch");
+        assert_eq!(sent.last(), Some(&3), "up, but below the 4 that timed out");
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -3971,6 +3983,7 @@ mod tests {
         assert!(dms_calls(&m).iter().all(|(_, t)| *t), "{:?}", dms_calls(&m));
         assert!(m.bodies(KFAIL).is_empty());
         assert_eq!(m.bodies("POST /v1/tickets/release").len(), 1, "the ticket kept for the fallback goes back");
+        assert!(unpack_tx::without_tx_noted(&work.join("tx-kept"), "arc", &format!("sha256:{}", sha_hex(&z))).is_none(), "no note while stopping");
         assert!(released(&m));
         assert!(memo_empty(&work));
         let _ = std::fs::remove_dir_all(&work);
@@ -4000,6 +4013,73 @@ mod tests {
         m.answer("GET /v1/objects/arc", 200, r#"{"id":"arc","parts":[]}"#, false);
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         assert!(unpack_tx::without_tx_noted(&work.join("tx-kept"), "arc", &hash).is_none());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn after_a_step_up_a_timed_out_size_is_never_tried_again() {
+        // (files in the group, whether its query times out), in order
+        let mut steps: Vec<(usize, bool)> = vec![(4, true), (2, false), (2, false)];
+        steps.extend(vec![(2, false); STEP_UP as usize - 2]);
+        // stepped up to 3, not 4 (4 timed out); 3 times out too
+        steps.extend([(3, true), (1, false), (2, false)]);
+        steps.extend(vec![(1, false); STEP_UP as usize - 2]);
+        // stepped up to 2 (below 3); and never above it again
+        steps.extend(vec![(2, false); STEP_UP as usize + 2]);
+        let total: usize = steps.iter().filter(|(_, t)| !t).map(|(n, _)| n).sum();
+        let names: Vec<String> = (0..total).map(|i| format!("f{i:03}.txt")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x" as &[u8])).collect();
+        let z = zip_of(&files);
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.batch = 4;
+        let n: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut i = 0;
+        for &(size, timeout) in &steps {
+            if timeout {
+                m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
+            } else {
+                missing_then_stored(&m, &n[i..i + size], i + 1);
+                i += size;
+            }
+        }
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        let asked: Vec<usize> = json_bodies(&m, ADD).iter().filter(|b| b["parts"].as_array().unwrap().iter().all(is_query)).map(|b| b["parts"].as_array().unwrap().len()).collect();
+        assert_eq!(asked, steps.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn past_max_timeouts_the_attempt_fails_without_final_and_releases_its_tickets() {
+        let names: Vec<String> = (0..32).map(|i| format!("f{i:02}.txt")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x" as &[u8])).collect();
+        let z = zip_of(&files);
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.batch = 32;
+        let n: Vec<&str> = names.iter().map(String::as_str).collect();
+        // every call with tickets for two or more files times out, one file goes through
+        fn plan(m: &Mock, n: &[&str], lo: usize, hi: usize, count: &mut u32, stored: &mut usize) -> bool {
+            if hi - lo >= 2 {
+                m.queue(ADD, 200, &json!({"parts": n[lo..hi].iter().map(|p| json!({"path": p, "needsUpload": true})).collect::<Vec<_>>()}).to_string());
+                m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
+                *count += 1;
+                if *count > MAX_TIMEOUTS {
+                    return true;
+                }
+                let mid = lo + (hi - lo) / 2;
+                return plan(m, n, lo, mid, count, stored) || plan(m, n, mid, hi, count, stored);
+            }
+            missing_then_stored(m, &[n[lo]], lo + 1);
+            *stored += 1;
+            false
+        }
+        let (mut count, mut stored) = (0, 0);
+        assert!(plan(&m, &n, 0, 32, &mut count, &mut stored), "the plan reaches the bound");
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Retry("module.timeout".into()));
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], false);
+        assert_eq!(uploads(&m), 32, "uploaded once");
+        assert_eq!(m.bodies("POST /v1/tickets/release").len(), 32 - stored, "the tickets of the files not stored go back");
+        assert!(m.bodies(FIN).is_empty());
         let _ = std::fs::remove_dir_all(&work);
     }
 }
