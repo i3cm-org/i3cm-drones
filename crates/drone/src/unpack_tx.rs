@@ -54,6 +54,11 @@ const ROLLBACK_TRIES: u32 = 4;
 /// its send or after its answer (the clocks of drone and kernel differ).
 const BEGIN_SKEW: i64 = 120;
 
+/// The oldest dms that keeps a referenced part on the path without a
+/// transaction (and names it in `referenced`): an `object.referenced` at
+/// the end falls back only with it.
+pub const MIN_DMS_REFERENCED: &str = "0.7.0-alpha.25";
+
 /// The parts of an archive one transaction takes at most (dms contract
 /// 9.4, 0.7.0-alpha.11: the work at the end grows with the parts; at about
 /// two objects per part also well within the tenant's default of 100,000
@@ -568,21 +573,48 @@ fn without_file(dir: &Path, archive: &str) -> PathBuf {
     dir.join(i3cm_core_client::idempotency_key(&["tx-none", archive]))
 }
 
+/// How long a fallback after a `module.timeout` holds: then a transaction
+/// is tried again (the host may be faster, the load lower).
+pub const TIMEOUT_NOTE: Duration = Duration::from_secs(24 * 3600);
+
 /// Notes that the kernel discarded a transaction on `archive` at content
-/// `hash` for a reason that comes again (a `module.timeout`, a reference):
-/// later attempts on that content go without a transaction at once.
-pub fn note_without_tx(dir: &Path, archive: &str, hash: &str) {
-    let v = json!({"archive": archive, "hash": hash});
+/// `hash` for `reason`: later attempts on that content go without a
+/// transaction at once, for `lasts` (none: as long as the content stays).
+pub fn note_without_tx(dir: &Path, archive: &str, hash: &str, reason: &str, lasts: Option<Duration>) {
+    let mut v = json!({"archive": archive, "hash": hash, "reason": reason});
+    if let Some(d) = lasts {
+        v["until"] = json!(secs(SystemTime::now() + d));
+    }
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(without_file(dir, archive), v.to_string())) {
         eprintln!("unpack: WARNING: the fallback for {archive} not noted in {}: {e}; the next attempt tries a transaction again", dir.display());
     }
 }
 
-/// Whether [`note_without_tx`] noted `archive` at content `hash`.
-pub fn without_tx_noted(dir: &Path, archive: &str, hash: &str) -> bool {
-    let Ok(t) = std::fs::read_to_string(without_file(dir, archive)) else { return false };
+/// A note of [`note_without_tx`] that has run out.
+fn ran_out(v: &Value) -> bool {
+    v["until"].as_i64().is_some_and(|t| t <= secs(SystemTime::now()))
+}
+
+/// The reason [`note_without_tx`] noted for `archive` at content `hash`,
+/// while it holds.
+pub fn without_tx_noted(dir: &Path, archive: &str, hash: &str) -> Option<String> {
+    let t = std::fs::read_to_string(without_file(dir, archive)).ok()?;
     let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
-    v["archive"].as_str() == Some(archive) && v["hash"].as_str() == Some(hash)
+    (v["archive"].as_str() == Some(archive) && v["hash"].as_str() == Some(hash) && !ran_out(&v)).then(|| v["reason"].as_str().unwrap_or("?").to_string())
+}
+
+/// Deletes the notes of [`note_without_tx`] in `dir` that have run out
+/// (at a start). Answers how many.
+pub fn prune_without_tx(dir: &Path) -> usize {
+    let mut n = 0;
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(t) = std::fs::read_to_string(f.path()) else { continue };
+        let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+        if v.get("reason").is_some() && ran_out(&v) && std::fs::remove_file(f.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// The archive is through: the note of its fallback goes.
@@ -828,15 +860,22 @@ mod tests {
         drop_kept(&dir, "arc");
         assert!(load_kept(&dir, "arc", "sha256:aa").is_empty());
         // the fallback without a transaction, per archive and content
-        assert!(!without_tx_noted(&dir, "arc", "sha256:aa"));
-        note_without_tx(&dir, "arc", "sha256:aa");
-        assert!(without_tx_noted(&dir, "arc", "sha256:aa"));
-        assert!(!without_tx_noted(&dir, "arc", "sha256:bb"), "other content");
-        assert!(!without_tx_noted(&dir, "arc2", "sha256:aa"), "another archive");
+        assert!(without_tx_noted(&dir, "arc", "sha256:aa").is_none());
+        note_without_tx(&dir, "arc", "sha256:aa", "object.referenced", None);
+        assert_eq!(without_tx_noted(&dir, "arc", "sha256:aa").as_deref(), Some("object.referenced"));
+        assert!(without_tx_noted(&dir, "arc", "sha256:bb").is_none(), "other content");
+        assert!(without_tx_noted(&dir, "arc2", "sha256:aa").is_none(), "another archive");
+        // a note after a timeout runs out: a transaction is tried again, the start prunes it
+        note_without_tx(&dir, "arc3", "sha256:aa", "module.timeout", Some(Duration::ZERO));
+        assert!(without_tx_noted(&dir, "arc3", "sha256:aa").is_none());
+        note_without_tx(&dir, "arc4", "sha256:aa", "module.timeout", Some(TIMEOUT_NOTE));
+        assert!(without_tx_noted(&dir, "arc4", "sha256:aa").is_some());
+        assert_eq!(prune_without_tx(&dir), 1);
+        assert!(without_tx_noted(&dir, "arc4", "sha256:aa").is_some() && without_tx_noted(&dir, "arc", "sha256:aa").is_some());
         save_kept(&dir, "arc", "sha256:aa", &kept);
         assert_eq!(load_kept(&dir, "arc", "sha256:aa"), kept, "a note of its own beside the kept paths");
         drop_without_tx(&dir, "arc");
-        assert!(!without_tx_noted(&dir, "arc", "sha256:aa"));
+        assert!(without_tx_noted(&dir, "arc", "sha256:aa").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
