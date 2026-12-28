@@ -46,7 +46,16 @@
 //! the work directory for the next attempt; tickets a rollback made valid
 //! again are used in the next round instead of a new upload. An archive
 //! with more files than one transaction takes ([`unpack_tx::MAX_PARTS`],
-//! dms contract 9.4) is unpacked without a transaction.
+//! dms contract 9.4) is unpacked without a transaction. So is the rest of
+//! an attempt whose transaction the kernel discarded for a reason the path
+//! without one does not meet ([`End::Fallback`]: a `module.timeout` of the
+//! parts op, `object.referenced` at the end), once the rollback is
+//! confirmed; an outcome not known never falls back. The fallback is noted
+//! per archive and content, so later attempts skip the transaction.
+//!
+//! Without a transaction a `module.timeout` of the parts op sends the group
+//! again in two halves, down to one file (dms contract: retry with a
+//! smaller group), with the tickets already uploaded.
 
 use crate::container::{Extractor, TOOL, TOOL_VERSION};
 use crate::job::{fail, infra_or_fail, is_stop, Executor, Fail, FailWith, JobConfig, Keeper, Outcome, Step, Up, LOCK_LOST};
@@ -284,6 +293,11 @@ enum End {
     /// lock goes back, the archive rests this long; the transaction stays
     /// noted for the next start.
     Undecided(String, u64),
+    /// Inside a transaction: the kernel discarded it for a reason the path
+    /// without a transaction does not meet (`module.timeout` of the parts
+    /// op, `object.referenced` at the end). Once it is rolled back, the
+    /// same attempt goes on without a transaction.
+    Fallback(String),
 }
 
 impl From<Step> for End {
@@ -631,7 +645,7 @@ fn unused(client: &Client, job: &mut Job, why: &str, ups: Vec<(usize, Up)>) {
 /// Inside a transaction, the answer of a call with tickets was lost (or
 /// its key is still running): whether the transaction took the tickets is
 /// not known, so they are not sent again; the entries are asked again.
-fn lost_answer(job: &mut Job, id: &str, n: usize, why: &str, asking: &mut Vec<usize>, ups: &mut Vec<(usize, Up)>) {
+fn lost_answer(job: &mut Job, id: &str, n: &str, why: &str, asking: &mut Vec<usize>, ups: &mut Vec<(usize, Up)>) {
     eprintln!("unpack: {id}: group {n}: the answer of the parts op was lost ({}); its {} entries asked again", redact(why), ups.len());
     *asking = ups.iter().map(|(i, _)| *i).collect();
     job.held.extend(std::mem::take(ups).into_iter().map(|(i, u)| (i, u, true)));
@@ -642,16 +656,16 @@ fn lost_answer(job: &mut Job, id: &str, n: usize, why: &str, asking: &mut Vec<us
 /// there belongs to it: after a lost answer of the parts op its entries
 /// are asked again as a query (once), the tickets never sent again.
 #[allow(clippy::too_many_arguments)]
-fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out: &Path, group: &[usize], n: usize, ids: &mut BTreeMap<String, String>) -> Result<(), End> {
+fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out: &Path, group: &[usize], n: &str, ids: &mut BTreeMap<String, String>) -> Result<(), End> {
     let id = job.grant.object.clone();
     let lock = job.grant.lock.clone();
-    let ns = n.to_string();
+    let ns = n;
     // The query: which of these files does the archive have already?
     let mut asking: Vec<usize> = group.to_vec();
     for pass in 0..2 {
         let key = |job: &Job, what: &str, round: usize| {
             let rs = round.to_string();
-            let mut k = vec![what, ns.as_str(), rs.as_str()];
+            let mut k = vec![what, ns, rs.as_str()];
             if pass > 0 {
                 k.push("again");
             }
@@ -683,7 +697,7 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
                 asking.retain(|&i| !known.contains(&r.entries[i].name));
                 continue;
             }
-            let reply = refusal(&id, &cfg.parts_op, res)?;
+            let reply = refusal(&id, &cfg.parts_op, res).map_err(|e| fallback(job, &cfg.parts_op, e))?;
             let mut there = std::collections::BTreeSet::new();
             for p in reply.body["parts"].as_array().into_iter().flatten() {
                 let (Some(path), Some(pid)) = (p["path"].as_str(), p["id"].as_str()) else { continue };
@@ -715,7 +729,7 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
             }
         }
         if !ups.is_empty() {
-            eprintln!("unpack: {id}: group {n}: {} tickets of the rolled-back transaction used again", ups.len());
+            eprintln!("unpack: {id}: group {n}: {} tickets kept from before used again (a rolled-back transaction, a larger group)", ups.len());
         }
         match upload(client, r, out, &fresh) {
             Ok(u) => ups.extend(u),
@@ -766,7 +780,7 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
                 ups = rest;
                 continue;
             }
-            match refusal(&id, &cfg.parts_op, res) {
+            match refusal(&id, &cfg.parts_op, res).map_err(|e| fallback(job, &cfg.parts_op, e)) {
                 Ok(reply) => {
                     let mut kept = std::collections::BTreeSet::new();
                     for p in reply.body["parts"].as_array().into_iter().flatten() {
@@ -789,7 +803,12 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
                     return Ok(());
                 }
                 Err(e) if refused => {
-                    unused(client, job, "the parts op refused", ups);
+                    if job.tx.is_none() && is_timeout(&e) {
+                        // nothing was stored: the smaller groups use them
+                        job.spare.extend(ups);
+                    } else {
+                        unused(client, job, "the parts op refused", ups);
+                    }
                     return Err(e);
                 }
                 Err(End::Step(Step::Infra(m))) if job.tx.is_some() && pass == 0 => {
@@ -988,16 +1007,48 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
         // a transaction noted for this archive (an earlier attempt) is
         // settled first, whichever path this one takes
         settle_noted_for(client, txc, &a)?;
-        if files.len() <= txc.max_parts {
-            return in_transaction(client, cfg, txc, job, &a, &r, &out, &files);
+        if unpack_tx::without_tx_noted(&txc.kept, &a.id, &a.hash) {
+            // an earlier attempt fell back: the transaction is not tried again
+            eprintln!("unpack: {}: a transaction was discarded for this content before; unpacked without a transaction", a.id);
+            return without_tx(client, cfg, Some(txc), job, &a, &r, &out, &files);
         }
-        // dms contract 9.4: one transaction at most 10,000 parts; a larger
-        // archive goes the path without a transaction
-        eprintln!("unpack: {}: {} files, more than one transaction takes ({} at most); unpacked without a transaction", a.id, files.len(), txc.max_parts);
+        if files.len() > txc.max_parts {
+            // dms contract 9.4: one transaction at most 10,000 parts; a larger
+            // archive goes the path without a transaction
+            eprintln!("unpack: {}: {} files, more than one transaction takes ({} at most); unpacked without a transaction", a.id, files.len(), txc.max_parts);
+            return without_tx(client, cfg, Some(txc), job, &a, &r, &out, &files);
+        }
+        match in_transaction(client, cfg, txc, job, &a, &r, &out, &files) {
+            Err(End::Fallback(why)) => {
+                // rolled back, its tickets valid again and kept in `spare`
+                eprintln!("unpack: {}: {why}: the kernel discarded the transaction, which is rolled back; this attempt goes on without a transaction", a.id);
+                unpack_tx::note_without_tx(&txc.kept, &a.id, &a.hash);
+                job.sent = false;
+                return without_tx(client, cfg, Some(txc), job, &a, &r, &out, &files);
+            }
+            res => return res,
+        }
     }
-    let mut ids = BTreeMap::new();
-    store(client, cfg, job, &r, &out, &files, &mut ids, true)?;
-    finish(client, cfg, job, &r, &ids, files.len(), true)
+    without_tx(client, cfg, None, job, &a, &r, &out, &files)
+}
+
+/// The groups and the done op without a transaction: each call is an order
+/// of its own. Paths dms keeps with other bytes, learnt inside a
+/// transaction, are not asked again; tickets a rolled-back transaction gave
+/// back are used first, those left over released at the end. Through (or
+/// settled for good), the notes of the archive go.
+#[allow(clippy::too_many_arguments)]
+fn without_tx(client: &Client, cfg: &PartConfig, txc: Option<&TxConfig>, job: &mut Job, a: &Archive, r: &Report, out: &Path, files: &[usize]) -> Result<Reply, End> {
+    let mut ids = job.kept_ids.clone();
+    let res = store(client, cfg, job, r, out, files, &mut ids, true).and_then(|_| finish(client, cfg, job, r, &ids, files.len(), true));
+    release_spare(client, job);
+    if let Some(txc) = txc {
+        if matches!(res, Ok(_) | Err(End::Settled(..) | End::Package(_) | End::ContentChanged(_))) {
+            unpack_tx::drop_kept(&txc.kept, &a.id);
+            unpack_tx::drop_without_tx(&txc.kept, &a.id);
+        }
+    }
+    res
 }
 
 /// The groups of parts: every file of `files` gets its part (ids into
@@ -1008,7 +1059,7 @@ fn store(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out: &Pat
     let id = job.grant.object.clone();
     let todo: Vec<usize> = files.iter().copied().filter(|&i| !ids.contains_key(&r.entries[i].name)).collect();
     for (n, group) in groups(r, &todo, cfg.batch, cfg.limits.group_bytes).iter().enumerate() {
-        send_group(client, cfg, job, r, out, group, n, ids)?;
+        send_halves(client, cfg, job, r, out, group, &n.to_string(), ids)?;
         eprintln!("unpack: {id} parts {}/{}", ids.len(), files.len());
         if drop_files {
             for &i in group {
@@ -1023,6 +1074,44 @@ fn store(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out: &Pat
         return Err(Step::Infra(format!("{missing} of {} files have no part after the parts op", files.len())).into());
     }
     Ok(())
+}
+
+/// Whether a refusal is the kernel's `module.timeout` (module code ran past
+/// its limit; the call stored nothing).
+fn is_timeout(e: &End) -> bool {
+    matches!(e, End::Step(Step::Fail(f)) if f.error_id == "module.timeout")
+}
+
+/// Inside a transaction a `module.timeout` of the parts op made the kernel
+/// discard it: the attempt goes on without a transaction (see
+/// [`End::Fallback`]). Any other end stays as it is.
+fn fallback(job: &Job, op: &str, e: End) -> End {
+    if job.tx.is_some() && is_timeout(&e) {
+        End::Fallback(format!("{op}: module.timeout"))
+    } else {
+        e
+    }
+}
+
+/// One group; outside a transaction a `module.timeout` of the parts op is
+/// sent again in two halves (dms contract: retry with a smaller group),
+/// down to one file. The halves have keys of their own (`3.0`, `3.1`);
+/// the tickets of the call that timed out are used again.
+#[allow(clippy::too_many_arguments)]
+fn send_halves(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out: &Path, group: &[usize], n: &str, ids: &mut BTreeMap<String, String>) -> Result<(), End> {
+    match send_group(client, cfg, job, r, out, group, n, ids) {
+        Err(e) if job.tx.is_none() && is_timeout(&e) => {
+            let rest: Vec<usize> = group.iter().copied().filter(|&i| !ids.contains_key(&r.entries[i].name)).collect();
+            if rest.len() < 2 {
+                return Err(e);
+            }
+            let (a, b) = rest.split_at(rest.len() / 2);
+            eprintln!("unpack: {}: group {n}: {}: module.timeout; again in two groups of {} and {} files", job.grant.object, cfg.parts_op, a.len(), b.len());
+            send_halves(client, cfg, job, r, out, a, &format!("{n}.0"), ids)?;
+            send_halves(client, cfg, job, r, out, b, &format!("{n}.1"), ids)
+        }
+        res => res,
+    }
 }
 
 /// The done op (once more without the table of contents, should dms refuse
@@ -1207,6 +1296,9 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
             // a stop before the end: rolled back, nothing becomes valid
             res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, (Instant::now() + if cfg!(test) { Duration::from_millis(300) } else { end_wait(files.len()) }).min(tx_deadline.max(Instant::now() + END_AT_LEAST))) {
                 Ok(_) => Ok(rp),
+                // kernel 0.13.0-beta.3: an old part of the archive in a
+                // folder of dms; dms keeps it on the path without a transaction
+                Err(e) if e.error_id() == "object.referenced" => Err(End::Fallback(format!("end: object.referenced ({})", redact(&e.to_string())))),
                 Err(e) => refusal(&a.id, "end", Err(e)).map(|_| Reply { status: 200, body: Value::Null, replay: false }),
             });
         }
@@ -1244,6 +1336,12 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
             }
         }
         match e {
+            // rolled back: the caller goes on without a transaction, with
+            // the tickets in `spare` and the paths learnt in `kept_ids`
+            End::Fallback(why) => {
+                unpack_tx::save_kept(&txc.kept, &a.id, &a.hash, &job.kept_ids);
+                return Err(End::Fallback(why));
+            }
             End::Redo(why) if round < TX_ROUNDS => {
                 unpack_tx::save_kept(&txc.kept, &a.id, &a.hash, &job.kept_ids);
                 eprintln!("unpack: {}: {why}; a new transaction{} (round {})", a.id, redo_left_out(job), round + 1);
@@ -1320,7 +1418,7 @@ fn release_spare(client: &Client, job: &mut Job) {
 /// A short line for what ended a round, for a log.
 fn end_line(e: &End) -> String {
     match e {
-        End::Settled(_, w, _) | End::Rest(_, _, w) | End::Held(_, _, w) | End::StagingFull(w) | End::Machine(w) | End::Halt(_, w) | End::Lost(w) | End::ContentChanged(w) | End::Redo(w) | End::Undecided(w, _) => w.clone(),
+        End::Settled(_, w, _) | End::Rest(_, _, w) | End::Held(_, _, w) | End::StagingFull(w) | End::Machine(w) | End::Halt(_, w) | End::Lost(w) | End::ContentChanged(w) | End::Redo(w) | End::Undecided(w, _) | End::Fallback(w) => w.clone(),
         End::Package(f) | End::Passing(f) | End::Step(Step::Fail(f)) => f.error_id.clone(),
         End::Step(Step::Infra(m)) | End::Step(Step::Stop(m)) => m.clone(),
         End::Interrupted => "a stop".into(),
@@ -1604,7 +1702,7 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             Outcome::Stop(m)
         }
         // converted inside the transaction's rounds; kept for completeness
-        Err(End::Redo(m)) => {
+        Err(End::Redo(m) | End::Fallback(m)) => {
             release();
             Outcome::Infra(m)
         }
@@ -3122,6 +3220,7 @@ mod tests {
         let log = m.log();
         assert!(at(&log, TBACK) < at(&log, KFAIL), "rolled back first: {log:?}");
         assert!(m.bodies(TEND).is_empty() && m.bodies(FIN).len() == 1);
+        assert!(dms_calls(&m).iter().all(|(_, t)| *t), "a timeout of the finish falls not back: {:?}", dms_calls(&m));
         assert!(memo_empty(&work));
         let _ = std::fs::remove_dir_all(&work);
     }
@@ -3207,6 +3306,8 @@ mod tests {
             assert!(at(&log, TBACK) < at(&log, KFAIL));
             // the attached ticket is valid again after the abort: released
             assert_eq!(m.bodies("POST /v1/tickets/release").len(), 1, "{body}");
+            // no fallback for these: nothing sent without the transaction
+            assert!(dms_calls(&m).iter().all(|(_, t)| *t), "{body}: {:?}", dms_calls(&m));
             assert!(memo_empty(&work));
             let _ = std::fs::remove_dir_all(&work);
         }
@@ -3500,6 +3601,145 @@ mod tests {
         assert_eq!(k[0]["final"], false);
         let log = m.log();
         assert!(at(&log, TBACK) < at(&log, KFAIL));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// The calls to dms, each with whether it ran inside a transaction.
+    fn dms_calls(m: &Mock) -> Vec<(String, bool)> {
+        m.log().iter().filter(|l| l.starts_with("POST /v1/modules/dms/ops/")).map(|l| (l.split(['?', ' ']).nth(1).unwrap_or("").to_string(), l.contains("?transaction="))).collect()
+    }
+
+    fn tickets_of(b: &Value) -> Vec<String> {
+        b["parts"].as_array().unwrap().iter().filter_map(|p| p["ticket"].as_str().map(String::from)).collect()
+    }
+
+    #[test]
+    fn a_module_timeout_of_the_parts_op_in_a_transaction_goes_on_without_one_in_the_same_attempt() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let hash = format!("sha256:{}", sha_hex(&z));
+        let (m, c, cfg, work) = setup_tx(&z);
+        // inside: the query, then the parts op runs past the kernel's limit
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
+        m.answer(TBACK, 409, r#"{"error_id":"tx.not_open","params":{"state":"aborted"}}"#, false);
+        // without: asked again, stored
+        missing_then_stored(&m, &["a.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert!(m.bodies(KFAIL).is_empty(), "no failure booked");
+        assert_eq!((m.bodies(BEGIN).len(), m.bodies(TBACK).len(), m.bodies(TEND).len()), (1, 1, 0));
+        let calls = dms_calls(&m);
+        assert_eq!(calls.iter().map(|(_, t)| *t).collect::<Vec<_>>(), [true, true, false, false, false], "{calls:?}");
+        assert_eq!(calls[4].0, "/v1/modules/dms/ops/finishUnpack");
+        let log = m.log();
+        assert!(at(&log, TBACK) < log.iter().position(|l| l.starts_with(ADD) && !l.contains("?transaction=")).unwrap(), "rolled back first: {log:?}");
+        // the ticket the rollback made valid again is used, not uploaded anew
+        let adds = json_bodies(&m, ADD);
+        assert_eq!(uploads(&m), 1);
+        assert_eq!(tickets_of(&adds[1]), tickets_of(&adds[3]));
+        assert!(m.bodies("POST /v1/tickets/release").is_empty());
+        // the keys of the path without a transaction are its own
+        let keys: Vec<String> = log.iter().filter(|l| l.starts_with(ADD)).map(|l| l.split(" idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len(), "{keys:?}");
+        assert!(memo_empty(&work));
+        assert!(!unpack_tx::without_tx_noted(&work.join("tx-kept"), "arc", &hash), "through: the note goes");
+        let _ = std::fs::remove_dir_all(&work);
+
+        // the path without a transaction fails as well: its own handling (a
+        // passing failure), and the next attempt begins no transaction
+        let (m, c, cfg, work) = setup_tx(&z);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Retry("module.timeout".into()));
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], false);
+        assert_eq!(m.bodies("POST /v1/tickets/release").len(), 1, "the ticket goes back at the end");
+        assert!(unpack_tx::without_tx_noted(&work.join("tx-kept"), "arc", &hash));
+        missing_then_stored(&m, &["a.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert_eq!(m.bodies(BEGIN).len(), 1, "no transaction in the next attempt");
+        assert!(!unpack_tx::without_tx_noted(&work.join("tx-kept"), "arc", &hash));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_reference_refused_at_the_end_goes_on_without_a_transaction_in_the_same_attempt() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.answer(TEND, 409, r#"{"error_id":"object.referenced","params":{"blockers":[],"more_hidden":true}}"#, false);
+        m.answer(TBACK, 409, r#"{"error_id":"tx.not_open","params":{"state":"aborted"}}"#, false);
+        missing_then_stored(&m, &["a.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert!(m.bodies(KFAIL).is_empty());
+        assert_eq!((m.bodies(BEGIN).len(), m.bodies(TEND).len(), m.bodies(TBACK).len()), (1, 1, 1));
+        let calls = dms_calls(&m);
+        assert_eq!(calls.iter().map(|(_, t)| *t).collect::<Vec<_>>(), [true, true, true, false, false, false], "{calls:?}");
+        let log = m.log();
+        assert!(at(&log, TBACK) < log.iter().position(|l| l.starts_with(ADD) && !l.contains("?transaction=")).unwrap());
+        // the ticket attached in the transaction is valid again and used
+        let adds = json_bodies(&m, ADD);
+        assert_eq!(uploads(&m), 1);
+        assert_eq!(tickets_of(&adds[1]), tickets_of(&adds[3]));
+        assert!(m.bodies("POST /v1/tickets/release").is_empty());
+        assert!(released(&m));
+        assert!(memo_empty(&work));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn an_unknown_outcome_of_the_transaction_never_falls_back() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        for (end_refused, rollback) in [
+            (true, (503, r#"{"error_id":"server.busy"}"#)),
+            (true, (409, r#"{"error_id":"tx.not_open","params":{"state":"ending"}}"#)),
+            (false, (503, r#"{"error_id":"server.busy"}"#)),
+        ] {
+            let (m, c, cfg, work) = setup_tx(&z);
+            if end_refused {
+                missing_then_stored(&m, &["a.txt"], 1);
+                m.answer(TEND, 409, r#"{"error_id":"object.referenced","params":{"blockers":[],"more_hidden":true}}"#, false);
+            } else {
+                m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+                m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
+            }
+            m.answer(TBACK, rollback.0, rollback.1, false);
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Infra(w) if w.starts_with(RESTING)), "{o:?}");
+            assert!(dms_calls(&m).iter().all(|(_, t)| *t), "nothing without the transaction: {:?}", dms_calls(&m));
+            assert!(m.bodies(KFAIL).is_empty(), "nothing reported");
+            assert!(!memo_empty(&work), "the transaction stays noted");
+            assert!(!unpack_tx::without_tx_noted(&work.join("tx-kept"), "arc", &format!("sha256:{}", sha_hex(&z))));
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::Unavailable));
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+
+    #[test]
+    fn a_module_timeout_of_the_parts_op_without_a_transaction_goes_again_in_halves() {
+        let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        let (m, c, mut cfg, work) = setup(&z);
+        cfg.batch = 3;
+        m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true},{"path":"b.txt","needsUpload":true},{"path":"c.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
+        missing_then_stored(&m, &["a.txt"], 1);
+        // the second half times out again: halved once more
+        m.queue(ADD, 200, r#"{"parts":[{"path":"b.txt","needsUpload":true},{"path":"c.txt","needsUpload":true}]}"#);
+        m.queue(ADD, 400, r#"{"error_id":"module.timeout"}"#);
+        missing_then_stored(&m, &["b.txt"], 2);
+        missing_then_stored(&m, &["c.txt"], 3);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert!(m.bodies(KFAIL).is_empty());
+        let adds = json_bodies(&m, ADD);
+        let sent: Vec<usize> = adds.iter().map(|b| b["parts"].as_array().unwrap().len()).collect();
+        assert_eq!(sent, [3, 3, 1, 1, 2, 2, 1, 1, 1, 1]);
+        // the tickets of the calls that timed out are used again
+        assert_eq!(uploads(&m), 3);
+        assert!(m.bodies("POST /v1/tickets/release").is_empty());
+        let keys: Vec<String> = m.log().iter().filter(|l| l.starts_with(ADD)).map(|l| l.split(" idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len(), "{keys:?}");
+        assert_eq!(json_bodies(&m, FIN)[0]["md"].as_str().map(|md| md.contains("`p3`")), Some(true));
         let _ = std::fs::remove_dir_all(&work);
     }
 }

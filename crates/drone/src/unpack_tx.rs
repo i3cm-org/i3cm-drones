@@ -306,10 +306,11 @@ fn ended(state: &Value) -> Error {
     let s = state["state"].as_str().unwrap_or("?");
     let cause = state["cause"].as_str().unwrap_or("");
     let inner = state["error"]["error_id"].as_str().or(state["error"].as_str()).unwrap_or("");
-    // the deadline and the limit of objects keep their own ids
+    // the deadline, the limit of objects and a reference keep their own ids
     let id = match (cause, inner) {
         ("expired", _) => "tx.expired",
         (_, "tx.too_large") => "tx.too_large",
+        (_, "object.referenced") => "object.referenced",
         _ => "tx.not_open",
     };
     Error::Refused {
@@ -561,6 +562,34 @@ pub fn drop_kept(dir: &Path, archive: &str) {
     let _ = std::fs::remove_file(kept_file(dir, archive));
 }
 
+/// The file noting that a transaction on `archive` was discarded and the
+/// archive went on without one.
+fn without_file(dir: &Path, archive: &str) -> PathBuf {
+    dir.join(i3cm_core_client::idempotency_key(&["tx-none", archive]))
+}
+
+/// Notes that the kernel discarded a transaction on `archive` at content
+/// `hash` for a reason that comes again (a `module.timeout`, a reference):
+/// later attempts on that content go without a transaction at once.
+pub fn note_without_tx(dir: &Path, archive: &str, hash: &str) {
+    let v = json!({"archive": archive, "hash": hash});
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(without_file(dir, archive), v.to_string())) {
+        eprintln!("unpack: WARNING: the fallback for {archive} not noted in {}: {e}; the next attempt tries a transaction again", dir.display());
+    }
+}
+
+/// Whether [`note_without_tx`] noted `archive` at content `hash`.
+pub fn without_tx_noted(dir: &Path, archive: &str, hash: &str) -> bool {
+    let Ok(t) = std::fs::read_to_string(without_file(dir, archive)) else { return false };
+    let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+    v["archive"].as_str() == Some(archive) && v["hash"].as_str() == Some(hash)
+}
+
+/// The archive is through: the note of its fallback goes.
+pub fn drop_without_tx(dir: &Path, archive: &str) {
+    let _ = std::fs::remove_file(without_file(dir, archive));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +718,10 @@ mod tests {
         m.answer("POST /v1/transactions/t4/end", 409, r#"{"error_id": "tx.not_open"}"#, false);
         m.answer("GET /v1/transactions/t4", 200, r#"{"state": "aborted", "cause": "expired"}"#, false);
         assert_eq!(end(&c, Some(&r), "t4", far).unwrap_err().error_id(), "tx.expired");
+        // aborted by a reference (the answer of the end lost): its own id
+        m.answer("POST /v1/transactions/t12/end", 409, r#"{"error_id": "tx.not_open"}"#, false);
+        m.answer("GET /v1/transactions/t12", 200, r#"{"state": "aborted", "cause": "rejected", "error": {"error_id": "object.referenced"}}"#, false);
+        assert_eq!(end(&c, Some(&r), "t12", far).unwrap_err().error_id(), "object.referenced");
         // a refusal of the end (a hook) is answered as it is
         m.answer("POST /v1/transactions/t5/end", 409, r#"{"error_id": "dms.archive_earlier_parts"}"#, false);
         assert_eq!(end(&c, Some(&r), "t5", far).unwrap_err().error_id(), "dms.archive_earlier_parts");
@@ -794,6 +827,16 @@ mod tests {
         assert!(load_kept(&dir, "arc2", "sha256:aa").is_empty(), "another archive");
         drop_kept(&dir, "arc");
         assert!(load_kept(&dir, "arc", "sha256:aa").is_empty());
+        // the fallback without a transaction, per archive and content
+        assert!(!without_tx_noted(&dir, "arc", "sha256:aa"));
+        note_without_tx(&dir, "arc", "sha256:aa");
+        assert!(without_tx_noted(&dir, "arc", "sha256:aa"));
+        assert!(!without_tx_noted(&dir, "arc", "sha256:bb"), "other content");
+        assert!(!without_tx_noted(&dir, "arc2", "sha256:aa"), "another archive");
+        save_kept(&dir, "arc", "sha256:aa", &kept);
+        assert_eq!(load_kept(&dir, "arc", "sha256:aa"), kept, "a note of its own beside the kept paths");
+        drop_without_tx(&dir, "arc");
+        assert!(!without_tx_noted(&dir, "arc", "sha256:aa"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
