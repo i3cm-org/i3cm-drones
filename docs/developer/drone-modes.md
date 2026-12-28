@@ -1275,7 +1275,13 @@ so the drone checks the whole package before it stores anything. Per archive, un
    "part.kept_other_bytes", path, id}` in the finish and a warning in the log; on an upload (a
    part of this run already there) only the warning. Tickets no
    operation took (a refusal, a kept part, an upload that failed in the group) are given back
-   (`POST /v1/tickets/release`). `partsMore` repeats the call under a new key. An archive among
+   (`POST /v1/tickets/release`). `module.timeout` on either call of a group (the kernel's limit
+   for module code, 10 s; on slow hosts from some thousand parts of an archive) stored nothing:
+   as dms's contract asks, the group goes again in two halves (`3.0`, `3.1`: keys of their own),
+   each halved again on another timeout, down to one file; the tickets of the call that timed
+   out are used again, those left over released when the attempt ends. A group of one file
+   that times out is a failure without `final` (`module.timeout`), as before. `partsMore`
+   repeats the call under a new key. An archive among
    the files is a part like any other file: dms gives it a work type of its own, and it is
    unpacked as its own archive later; nothing waits for the outer one. Before every call to dms
    the drone checks that its lock still holds (a refused refresh) and that it is not stopping;
@@ -1384,14 +1390,16 @@ What a transaction changes in the outcomes of the table above:
 
 | Case | What happens |
 |---|---|
-| a refusal of dms inside the transaction (any but `lock.held`, `order.retry`, `tenant.busy`, `value.reserved`) | the kernel aborted the transaction; rolled back, then as in the table above (final, passing, stop) |
+| a refusal of dms inside the transaction (any but `lock.held`, `order.retry`, `tenant.busy`, `value.reserved`, and `module.timeout` of `addParts` below) | the kernel aborted the transaction; rolled back, then as in the table above (final, passing, stop) |
+| `module.timeout` of `dms:addParts`, a query or a call with tickets (on slow hosts from some thousand parts: the kernel discards the transaction, `aborted`, cause `rejected`) | rolled back, then the same attempt goes on without a transaction ([fallback](#fallback-without-a-transaction)); no failure is booked for the transaction |
+| `409 object.referenced` at the end (kernel 0.13.0-beta.3: an old part of the archive lies in a folder of dms, which dms does not see inside the transaction; the answer carries `blockers: []`, `more_hidden: true`), also when read from the state of a transaction aborted so | rolled back, then the same attempt goes on without a transaction ([fallback](#fallback-without-a-transaction)): there dms keeps the part and names it in `referenced` (dms 0.7.0-alpha.25 and later) |
 | `dms.duplicate_part` on a query (a kept part with other bytes, such as a frozen one) | the refusal aborted the transaction: a new transaction without those paths, each noted `part.kept_other_bytes` in the finish. The paths are noted in `<out>/work/tx-kept/` per archive and content, so the next round and the next attempt leave them out (the next attempt first reads each part again: one gone or no longer frozen is dropped from the note and asked for as any other path); at most five transactions per attempt, then a failure without `final`, `unpack.interrupted` (the next attempt goes on from what was learnt) |
 | `dms.unpack_payload` on the finish with the table of contents | the refusal aborted the transaction: a new transaction whose finish goes without `md` (as the second finish outside a transaction) |
 | `lock.held` from a call inside the transaction, someone else's | rolled back, not counted, the archive rests until `params.expires` (1 to 60 minutes; the log names the holder) |
 | `lock.held` naming the drone's own account (the holder of the lock `GET /v1/objects/{id}/locks` marks `mine`) | rolled back; when the account has another transaction open (one noted in `<out>/work/tx-open/`, or any `GET /v1/transactions?state=open` lists), that one may hold it: not counted, the archive rests as for someone else's lock. Otherwise nothing is reported and the drone stops: the kernel does not take the lock by filter inside the transaction; set `unpackTransaction` off |
 | `tx.expired` (the transaction's deadline, the tenant's limit) | a failure without `final`, `unpack.timeout` |
 | `tx.too_large` (more objects than one transaction of the tenant takes) | a final failure, `archive.too_large`: the archive is in the failure list at once, where the administrator raises the tenant's limit (or switches the unpacker to `off`) and retries |
-| the end refused (a transaction hook of dms, `version.changed`, `integrity.violated`) | the transaction is aborted; a failure without `final` with the refusal's id |
+| the end refused otherwise (a transaction hook of dms, `version.changed`, `integrity.violated`) | the transaction is aborted; a failure without `final` with the refusal's id |
 | the transaction ended under the drone otherwise (`tx.not_open`, `tx.not_found`: an administrator aborted it) | a failure without `final`, `unpack.interrupted` |
 | `tx.unsupported` (dms writes something a transaction cannot hold) | a failure without `final` for this archive, then the drone stops: set `unpackTransaction` off |
 | `tx.too_many` at the begin (16 open transactions per account) | not counted: the lock goes back, the archive rests 5 minutes |
@@ -1412,6 +1420,44 @@ call of it, before the end; a `next` refused (`dms.bad_params`) aborted the tran
 rolled back and a new round, not counted, finishes from the start without `next` (at most five
 rounds, as for the other refusals a new round avoids); a stop that rolls a transaction back drops its note in
 `<out>/work/tx-open/`, so the next start does not ask for it again.
+
+##### Fallback without a transaction
+
+Two reasons for which the kernel discards a transaction do not come up on the path without one:
+`module.timeout` of `dms:addParts` (there a smaller group is sent instead) and `object.referenced`
+at the end (there dms keeps the referenced part). For these (since 0.7.2) the drone does not
+book a failed attempt; it unpacks the same archive in the same attempt, under the same lock, on
+the path without a transaction, and logs one line naming the reason and the fallback
+(`unpack: <id>: dms:addParts: module.timeout: the kernel discarded the transaction, which is
+rolled back; this attempt goes on without a transaction`).
+
+- **Only after a confirmed rollback.** The transaction is rolled back first (as for any other
+  way out); only a state of rolled back, `aborted` or unknown to the kernel leads to the
+  fallback. An outcome not known (`ending`, the rollback not answered) never falls back, since
+  the transaction may still become valid: it is handled as before (nothing reported, the note
+  and its tickets stay, the archive rests).
+- **Tickets.** The registry entry and the note in `<out>/work/tx-open/` go with the rollback, as
+  for a new round. The tickets the transaction held, and those no call took, are valid again
+  and used first by the groups without a transaction (no new upload); those left over are
+  released when the attempt ends.
+- **Keys.** Inside a transaction every idempotency key holds the transaction's id; without one
+  it does not, so no key of the fallback can meet one of the discarded transaction (and the lock
+  is new with each attempt).
+- **What was learnt.** Paths dms keeps with other bytes, learnt inside the transaction, are not
+  asked again and keep their notes in the finish; a table of contents refused inside it stays
+  left out. A group's files are still on disk (the transaction keeps them until its end).
+- **Afterwards.** The rest is the path without a transaction, with its own handling: if it
+  fails too, the attempt ends as it would there (for example a failure without `final`). The
+  fallback is noted in `<out>/work/tx-kept/` per archive and content, so later attempts on that
+  content (also after a restart) go without a transaction at once; the note goes when the
+  archive is through or settled for good. New content of the archive tries a transaction again.
+- Other reasons (`tx.expired`, `tx.too_large`, any other refusal, the refusals a new round
+  avoids) are unchanged; so is a `module.timeout` of `finishUnpack` (rolled back, then as
+  without a transaction).
+
+Without a transaction the archive's parts become valid group by group: should that attempt break
+off, some parts are visible before the archive is through, as on the path without a transaction
+in general.
 
 ## E-invoice mode
 
