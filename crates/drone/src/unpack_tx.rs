@@ -43,9 +43,6 @@ pub const TTL: u32 = 3600;
 pub const MIN_DMS: &str = "0.7.0-alpha.9";
 /// Tries of `end` at most (a lock it ran into, a lost answer).
 const END_TRIES: u32 = 10;
-/// The longest wait for the answer of one `end`; the whole end keeps to
-/// the deadline its caller gives.
-const END_READ: Duration = Duration::from_secs(300);
 /// The wait for the answer of `begin`.
 const BEGIN_READ: Duration = Duration::from_secs(60);
 /// Tries of a rollback at most, with growing pauses (1, 2, 4 s).
@@ -328,7 +325,10 @@ fn ended(state: &Value) -> Error {
 }
 
 /// Ends transaction `tx`: its parts become valid. Each `end` is sent once
-/// and waits at most [`END_READ`] (and never past `deadline`). A lock the
+/// and waits for its answer until `deadline` (the caller's: the
+/// transaction's own deadline and a margin; the kernel checks each object
+/// at the end, which takes minutes for thousands of them, and aborts the end
+/// when the connection is dropped). A lock the
 /// end ran into (`order.retry`, the transaction stays open) is sent again;
 /// a lost answer is settled by reading the transaction: `committed` is
 /// done, `open` and `ending` go on, `rolledBack` and `aborted` are the
@@ -344,7 +344,7 @@ pub fn end(client: &Client, route: Option<&FailRoute>, tx: &str, deadline: Insta
         if left.is_zero() {
             break;
         }
-        let lost = match post_once(client, route, &path, &json!({}), left.min(END_READ).max(Duration::from_secs(1))) {
+        let lost = match post_once(client, route, &path, &json!({}), left.max(Duration::from_secs(1))) {
             Sent::Answer(v) => return Ok(v),
             // the core did not take it (busy, a lock it ran into): again
             Sent::Refused(Error::Infra(m)) | Sent::Unsent(m) => {
@@ -784,7 +784,11 @@ mod tests {
         m.answer("GET /v1/transactions/t11", 200, r#"{"state": "ending"}"#, false);
         assert!(matches!(end(&c, Some(&r), "t11", Instant::now() + Duration::from_millis(100)), Err(Error::Infra(ref s)) if s.contains("still ending")));
         assert_eq!(m.bodies("POST /v1/transactions/t11/end").len(), 1);
-        assert!(END_READ >= Duration::from_secs(60), "a long end is answered, not cut");
+        // a long end is answered, not cut: one send waits up to the deadline
+        m.before("POST /v1/transactions/t13/end", || std::thread::sleep(Duration::from_millis(1500)));
+        m.answer("POST /v1/transactions/t13/end", 200, r#"{"txn": 14}"#, false);
+        assert_eq!(end(&c, Some(&r), "t13", Instant::now() + Duration::from_secs(4)).unwrap()["txn"], 14);
+        assert_eq!(m.bodies("POST /v1/transactions/t13/end").len(), 1, "sent once");
         // one end that hangs is cut at the deadline
         m.before("POST /v1/transactions/t7/end", || std::thread::sleep(Duration::from_secs(4)));
         m.answer("POST /v1/transactions/t7/end", 200, r#"{"txn": 11}"#, false);

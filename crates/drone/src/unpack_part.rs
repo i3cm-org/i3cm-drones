@@ -1262,7 +1262,7 @@ fn settle_noted_for(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(), 
 /// expected, noted for a stop and a crash. It takes no locks of its own:
 /// the drone's lock by filter, presented by every call, keeps others off
 /// the archive.
-fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Instant), End> {
+fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Instant, bool), End> {
     let expect: Vec<(&str, u64)> = a.version.map(|v| vec![(a.id.as_str(), v)]).unwrap_or_default();
     let register = |tx: &str| crate::held::global().add_tx(client, tx, Some(&txc.memo));
     let t = match unpack_tx::begin(client, txc.route.as_deref(), txc.ttl, &expect, &register) {
@@ -1275,8 +1275,9 @@ fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Inst
     let tx = t["id"].as_str().unwrap_or_default().to_string();
     unpack_tx::remember(&txc.memo, &tx, &a.id);
     eprintln!("unpack: {}: transaction {tx} open until {}", a.id, t["deadline"].as_str().unwrap_or("?"));
-    let lasts = unpack_tx::secs_until(&t["deadline"]).unwrap_or(u64::from(txc.ttl)).min(u64::from(txc.ttl) + 60);
-    Ok((tx, Instant::now() + Duration::from_secs(lasts)))
+    let named = unpack_tx::secs_until(&t["deadline"]);
+    let lasts = named.unwrap_or(u64::from(txc.ttl)).min(u64::from(txc.ttl) + 60);
+    Ok((tx, Instant::now() + Duration::from_secs(lasts), named.is_some()))
 }
 
 /// A parameter of a refusal, for a log.
@@ -1345,7 +1346,7 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
         }
         // a round begins with nothing stored: only its own calls count
         job.sent = false;
-        let (tx, tx_deadline) = match open_tx(client, txc, a) {
+        let (tx, tx_deadline, deadline_named) = match open_tx(client, txc, a) {
             Ok(t) => t,
             Err(e) => {
                 release_spare(client, job);
@@ -1359,7 +1360,7 @@ fn in_transaction(client: &Client, cfg: &PartConfig, txc: &TxConfig, job: &mut J
         if let Ok(rp) = res {
             reply = Some(rp.clone());
             // a stop before the end: rolled back, nothing becomes valid
-            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, (Instant::now() + if cfg!(test) { Duration::from_millis(300) } else { end_wait(files.len()) }).min(tx_deadline.max(Instant::now() + END_AT_LEAST))) {
+            res = job.go_on().and_then(|_| match unpack_tx::end(client, txc.route.as_deref(), &tx, end_until(Instant::now(), deadline_named.then_some(tx_deadline))) {
                 Ok(_) => Ok(rp),
                 // kernel 0.13.0-beta.3: an old part of the archive in a
                 // folder of dms; dms keeps it on the path without a transaction
@@ -1475,18 +1476,25 @@ fn redo_left_out(job: &Job) -> String {
     }
 }
 
-/// How long the end of a transaction of `files` parts is waited for: dms
-/// does the finish's work at the end (68 s at 5,000 parts; up to 300 s by
-/// its contract, 9.4), so 300 s, or 2 minutes and 30 ms per part when that
-/// is longer (7 minutes at 10,000), never past the transaction's deadline.
-/// Past it the state is read until the end settles.
-fn end_wait(files: usize) -> Duration {
-    END_AT_LEAST.max(Duration::from_secs(120) + Duration::from_millis(30) * files as u32)
+/// Until when the answer of a transaction's end is waited for, `now` as
+/// it is sent: the transaction's `deadline` (as the begin named it) and
+/// [`END_MARGIN`], at least [`END_AT_LEAST`]; without a deadline named,
+/// [`END_AT_LEAST`]. The kernel checks each object at the end (9 to 15
+/// minutes for 10,001 objects on a slow host); an answer cut earlier makes
+/// it abort the end, and the transaction stays `ending` until its deadline.
+/// Past this the state is read until the end settles.
+fn end_until(now: Instant, deadline: Option<Instant>) -> Instant {
+    let floor = now + END_AT_LEAST;
+    deadline.map_or(floor, |d| (d + END_MARGIN).max(floor))
 }
 
 /// The end of a transaction is waited for at least this long (dms
-/// contract 9.4).
-const END_AT_LEAST: Duration = Duration::from_secs(300);
+/// contract 9.4: up to 300 s for the finish's work at the end).
+const END_AT_LEAST: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(300) };
+
+/// Past the transaction's deadline the answer of its end is waited for
+/// this much longer (the clocks of drone and kernel differ).
+const END_MARGIN: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(30) };
 
 /// The tickets kept for a next round go back: the attempt ends.
 fn release_spare(client: &Client, job: &mut Job) {
@@ -3321,10 +3329,13 @@ mod tests {
 
     #[test]
     fn the_end_of_a_large_transaction_is_waited_for_long_enough() {
-        // dms measured 68 s at 5,000 parts for the work at the end
-        assert!(end_wait(5000) >= Duration::from_secs(300));
-        assert_eq!(end_wait(0), Duration::from_secs(300), "300 s whatever the parts");
-        assert_eq!(end_wait(10_000), Duration::from_secs(420), "the margin per part when longer");
+        // until the transaction's deadline and a margin, at least the floor
+        let now = Instant::now();
+        let hour = now + Duration::from_secs(3600);
+        assert_eq!(end_until(now, Some(hour)), hour + END_MARGIN);
+        assert!(end_until(now, Some(hour)) > now + Duration::from_secs(300), "past 300 s when the deadline is later");
+        assert_eq!(end_until(now, Some(now)), now + END_AT_LEAST, "never below the floor");
+        assert_eq!(end_until(now, None), now + END_AT_LEAST, "no deadline named: the floor");
     }
 
     #[test]
@@ -4080,6 +4091,22 @@ mod tests {
         assert_eq!(uploads(&m), 32, "uploaded once");
         assert_eq!(m.bodies("POST /v1/tickets/release").len(), 32 - stored, "the tickets of the files not stored go back");
         assert!(m.bodies(FIN).is_empty());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn an_end_answered_past_the_floor_but_before_the_deadline_commits() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        // the kernel checks each object at the end: the answer comes after
+        // the floor (300 s, scaled in tests), within the deadline (a second)
+        m.before(TEND, || std::thread::sleep(Duration::from_millis(700)));
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert_eq!(m.bodies(TEND).len(), 1, "sent once, not cut");
+        assert!(m.bodies(TBACK).is_empty() && m.bodies(KFAIL).is_empty());
+        assert!(!m.log().iter().any(|l| l.starts_with(TSTATE)), "no state read: the answer came");
+        assert!(memo_empty(&work));
         let _ = std::fs::remove_dir_all(&work);
     }
 }
