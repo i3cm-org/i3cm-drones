@@ -27,6 +27,11 @@ in a call of its own). With 0.7.3 such a finish of 10,000 parts failed after fou
   through and its answer was lost: the archive ends as unpacked, with one line in the log.
   On any other call, or inside a transaction, it stays a refusal: a closed archive that
   rests, as before.
+- **A refused `next` inside a transaction falls back once.** A `next` of the finish refused
+  (`dms.bad_params`, `param: "next"`) aborts the transaction; once it is rolled back the same
+  attempt goes on without a transaction (as after `module.timeout`, tickets used again),
+  instead of a new round of all parts that could meet the same refusal again and again. The
+  fallback is noted for 24 hours per archive and content.
 
 ### Added
 

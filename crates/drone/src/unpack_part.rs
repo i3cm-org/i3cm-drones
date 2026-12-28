@@ -49,7 +49,8 @@
 //! dms contract 9.4) is unpacked without a transaction. So is the rest of
 //! an attempt whose transaction the kernel discarded for a reason the path
 //! without one does not meet ([`End::Fallback`]: a `module.timeout` of the
-//! parts op, `object.referenced` at the end), once the rollback is
+//! parts op, a `next` of the finish refused, `object.referenced` at the
+//! end), once the rollback is
 //! confirmed; an outcome not known never falls back. The fallback is noted
 //! per archive and content, so later attempts skip the transaction.
 //!
@@ -295,9 +296,10 @@ enum End {
     Undecided(String, u64),
     /// Inside a transaction: the kernel discarded it for a reason the path
     /// without a transaction does not meet (`module.timeout` of the parts
-    /// op, `object.referenced` at the end). Once it is rolled back, the
-    /// same attempt goes on without a transaction. The reason
-    /// (`module.timeout`, `object.referenced`), and a line for the log.
+    /// op, a `next` of the finish refused, `object.referenced` at the end).
+    /// Once it is rolled back, the same attempt goes on without a
+    /// transaction. The reason (`module.timeout`, `dms.bad_params`,
+    /// `object.referenced`), and a line for the log.
     Fallback(&'static str, String),
 }
 
@@ -1033,9 +1035,10 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
                     release_spare(client, job);
                     return Err(e);
                 }
-                // a timeout may pass on a faster or quieter host: a day; a
-                // reference stays with the content
-                let lasts = (reason == "module.timeout").then_some(unpack_tx::TIMEOUT_NOTE);
+                // a timeout may pass on a faster or quieter host, a refused
+                // next with another dms: a day; a reference stays with the
+                // content
+                let lasts = (reason != "object.referenced").then_some(unpack_tx::TIMEOUT_NOTE);
                 unpack_tx::note_without_tx(&txc.kept, &a.id, &a.hash, reason, lasts);
                 if reason == "module.timeout" {
                     // a group of --batch timed out: start at the half
@@ -1183,10 +1186,12 @@ fn finish(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, ids: &BT
     job.sent = true;
     let closes = closes_apart(client, cfg);
     let res = finish_more(client, &op, &body, &job.key(&["finish", "1"]), &lock, release, &id, files, job.tx.is_some(), hard, closes);
-    // `next` refused inside a transaction: the refusal aborted it; a new
-    // round, not counted, finishes from the start
+    // `next` refused inside a transaction: the refusal aborted it. Once
+    // it is rolled back the attempt goes on without a transaction (a new
+    // round of all parts could meet the same refusal again and again),
+    // where a refused `next` starts the finish once more without it.
     if job.tx.is_some() && next_refused(&res) {
-        return Err(End::Redo(format!("{}: next refused (dms.bad_params)", cfg.done_op)));
+        return Err(End::Fallback("dms.bad_params", format!("{}: next refused (dms.bad_params)", cfg.done_op)));
     }
     match refusal(&id, &cfg.done_op, res) {
         // The table of contents refused inside a transaction: the refusal
@@ -1640,8 +1645,8 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
     loop {
         // `next` refused (not of the archive's current content): once more
         // from the start without it; a second time is passing
-        // Inside a transaction the refusal aborted it: the caller starts a
-        // new round, whose finish goes without next.
+        // Inside a transaction the refusal aborted it: the caller rolls it
+        // back and goes on without one, whose finish goes without next.
         if b.get("next").is_some() && next_refused(&res) {
             if in_tx {
                 break;
@@ -1922,7 +1927,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
     unpack_tx::roll_back_left(client, &memo, &kept);
     let pruned = unpack_tx::prune_without_tx(&kept);
     if pruned > 0 {
-        eprintln!("unpack: {pruned} notes of a fallback after module.timeout ran out; those archives try a transaction again");
+        eprintln!("unpack: {pruned} notes of a fallback ran out; those archives try a transaction again");
     }
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         // Paused by the drone's configuration (while dms:upgradeStock runs):
@@ -3385,8 +3390,9 @@ mod tests {
         assert!(at(&log, TBACK) < at(&log, KFAIL), "{log:?}");
         assert_ne!(cfg.skip.reason("arc"), Some(Reason::Gone));
         let _ = std::fs::remove_dir_all(&work);
-        // a refused next: the refusal aborted the transaction; a new round,
-        // not counted, whose finish goes without next
+        // a refused next: the refusal aborted the transaction; once rolled
+        // back the same attempt goes on without one, whose finish goes
+        // without next; not counted
         let (m, c, cfg, work) = setup_tx(&z);
         missing_then_stored(&m, &["a.txt"], 1);
         missing_then_stored(&m, &["a.txt"], 1);
@@ -3396,12 +3402,13 @@ mod tests {
         let fin = json_bodies(&m, FIN);
         assert_eq!(fin.len(), 3);
         assert_eq!(fin[1]["next"], json!({"n": 1}));
-        assert!(fin[2].get("next").is_none(), "the next round's finish goes without next");
-        assert_eq!(json_bodies(&m, BEGIN).len(), 2, "a new transaction");
+        assert!(fin[2].get("next").is_none(), "the finish without the transaction goes without next");
+        assert_eq!(dms_calls(&m).last().map(|(_, t)| *t), Some(false), "without a transaction");
+        assert_eq!((m.bodies(BEGIN).len(), m.bodies(TBACK).len(), m.bodies(TEND).len()), (1, 1, 0), "no new transaction");
         let log = m.log();
-        assert!(at(&log, TBACK) < log.iter().rposition(|l| l.starts_with(BEGIN)).unwrap(), "rolled back before the new round: {log:?}");
-        assert_eq!(m.bodies(TEND).len(), 1);
+        assert!(at(&log, TBACK) < log.iter().rposition(|l| l.starts_with(FIN)).unwrap(), "rolled back first: {log:?}");
         assert!(m.bodies(KFAIL).is_empty(), "not counted");
+        assert_eq!(uploads(&m), 1, "the ticket the rollback made valid again is used");
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -3868,6 +3875,37 @@ mod tests {
         assert_eq!(go(&c, &cfg, &work), Outcome::Done);
         assert_eq!(m.bodies(BEGIN).len(), 1, "no transaction in the next attempt");
         assert!(unpack_tx::without_tx_noted(&work.join("tx-kept"), "arc", &hash).is_none());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_next_refused_again_and_again_costs_one_transaction_and_is_noted() {
+        // a dms that refuses every close: inside the
+        // transaction once, then without one the restart is refused too
+        let z = zip_of(&[("a.txt", b"a")]);
+        let hash = format!("sha256:{}", sha_hex(&z));
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        missing_then_stored(&m, &["a.txt"], 1);
+        let close = r#"{"id":"arc","more":true,"next":{"after":"p1","close":true},"counted":1}"#;
+        let bad = r#"{"error_id":"dms.bad_params","params":{"param":"next"}}"#;
+        m.queue(FIN, 200, close);
+        m.queue(FIN, 400, bad);
+        m.queue(FIN, 200, close);
+        m.queue(FIN, 400, bad);
+        m.queue(FIN, 200, close);
+        m.queue(FIN, 400, bad);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(o, Outcome::Retry(_)), "{o:?}");
+        assert_eq!(json_bodies(&m, KFAIL)[0]["final"], false, "a failure without final");
+        assert_eq!((m.bodies(BEGIN).len(), m.bodies(TBACK).len()), (1, 1), "one transaction, no new round");
+        assert_eq!(m.bodies(FIN).len(), 6, "two inside, then four without: one restart without next");
+        assert_eq!(unpack_tx::without_tx_noted(&work.join("tx-kept"), "arc", &hash).as_deref(), Some("dms.bad_params"));
+        // the next attempt begins no transaction
+        missing_then_stored(&m, &["a.txt"], 1);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert_eq!(m.bodies(BEGIN).len(), 1, "no transaction in the next attempt");
         let _ = std::fs::remove_dir_all(&work);
     }
 

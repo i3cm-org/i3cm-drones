@@ -1432,14 +1432,17 @@ call with tickets inside a transaction. The pre-check counts files, not the obje
 them: an archive under the limit that still meets `tx.too_large` is a final failure as above.
 A finish in steps (dms 0.7.0-alpha.11, `more` and `next`) goes inside the transaction, every
 call of it, before the end; a `next` refused (`dms.bad_params`) aborted the transaction, so it is
-rolled back and a new round, not counted, finishes from the start without `next` (at most five
-rounds, as for the other refusals a new round avoids); a stop that rolls a transaction back drops its note in
+rolled back and the same attempt goes on without a transaction, not counted, whose finish
+starts without `next` ([fallback](#fallback-without-a-transaction); since 0.7.4: a new round of
+all parts could meet the same refusal again and again); a stop that rolls a transaction back drops its note in
 `<out>/work/tx-open/`, so the next start does not ask for it again.
 
 ##### Fallback without a transaction
 
-Two reasons for which the kernel discards a transaction do not come up on the path without one:
-`module.timeout` of `dms:addParts` (there a smaller group is sent instead) and `object.referenced`
+Three reasons for which the kernel discards a transaction do not come up on the path without
+one: `module.timeout` of `dms:addParts` (there a smaller group is sent instead), a `next` of the
+finish refused (`dms.bad_params`, `param: "next"`; there the finish starts once more without
+`next`, and a second refusal is a failure without `final`; since 0.7.4) and `object.referenced`
 at the end (there dms keeps the referenced part, from dms 0.7.0-alpha.25 on; with an older dms
 or a version not read this one does not fall back). For these (since 0.7.2) the drone does not
 book a failed attempt; it unpacks the same archive in the same attempt, under the same lock, on
@@ -1472,8 +1475,8 @@ rolled back; this attempt goes on without a transaction`).
   fails too, the attempt ends as it would there (for example a failure without `final`). The
   fallback is noted in `<out>/work/tx-kept/` per archive and content, so later attempts on that
   content (also after a restart) go without a transaction at once. A note after
-  `object.referenced` holds as long as the content; one after `module.timeout` holds 24 hours
-  (the host may be faster or quieter then), after which a transaction is tried again; a start
+  `object.referenced` holds as long as the content; one after `module.timeout` or a refused
+  `next` holds 24 hours (the host may be faster or quieter then, dms updated), after which a transaction is tried again; a start
   deletes those that ran out, and those without a limit once they are older than 90 days (the
   archive may be gone without the drone seeing it again). A fallback with a stop already
   pending sends nothing more and notes nothing. Both notes of an archive (the fallback and its kept paths) go
