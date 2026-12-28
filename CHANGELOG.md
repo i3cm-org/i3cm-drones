@@ -14,15 +14,18 @@ instead of 300 s, so large archives on slow hosts no longer rest and fail at eve
 ### Fixed
 
 - **The end of a transaction is no longer cut after 300 s** (`--unpack-transaction on` or
-  `auto`). The kernel checks each object at the end; for 10,001 objects on a slow host that took
-  9 to 15 minutes (kernel 0.13.0-beta.3). The drone dropped the connection after 300 s, the
-  kernel then aborted the end, and the transaction stayed `ending` until its deadline
-  and ended `aborted`/`expired`; the drone, which rightly takes `ending` as undecided, let the
-  archive rest for the deadline and a minute, and the next attempt met the same. Now the answer
-  is waited for until the deadline the begin named plus 30 s, at least 300 s (300 s when no
-  deadline is named); only the read of the answer is bounded. The handling of an end not
-  answered stays as it was: `ending` never falls back, its state is read until it settles. A
-  proxy between drone and kernel must keep the request open as long.
+  `auto`). For 10,001 objects on a slow host the end took 9 to 15 minutes in a test (kernel
+  0.13.0-beta.3). Up to 0.7.2 the drone dropped the connection after 300 s, the kernel then
+  aborted the end, and the transaction stayed `ending` until its deadline and ended
+  `aborted`/`expired`; the drone, which rightly takes `ending` as undecided, let the archive rest
+  for the deadline and a minute, and the next attempt met the same. Fixed in 0.7.3: the answer
+  is waited for until the transaction's deadline plus 30 s, at least 300 s; the deadline is the
+  later of the one the kernel named and the begin's time plus the deadline taken. Only the read
+  of the answer is bounded, not by `--max-minutes`: a run can last up to that deadline longer.
+  An end not answered is handled as before: `ending` never falls back, its state is read until
+  it settles. A proxy between drone and kernel must keep the request open as long; a stop or
+  restart during the end leaves the transaction `ending` and the archive resting up to its
+  deadline.
 - `workers/archive-pdf/Cargo.lock` still named `i3cm-mailpage` 0.7.1, so the archive-pdf
   component did not build with `--locked` at the v0.7.2 tag. The drone binaries of 0.7.2 are
   not affected. Its lock file now names 0.7.3.
