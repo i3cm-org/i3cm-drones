@@ -9,17 +9,20 @@ All notable changes to this project are documented here. The format follows
 ## [0.7.2] - 2026-12-28
 
 **An archive whose transaction the kernel discards for `module.timeout` or `object.referenced`
-is unpacked without a transaction in the same attempt** instead of failing three times. Only
-with `--unpack-transaction on` or `auto`.
+is unpacked without a transaction in the same attempt** instead of failing three times.
+Without a transaction a group that runs into `module.timeout` goes again in smaller groups.
 
 ### Changed
 
-- **Fallback without a transaction.** Two reasons for which the kernel discards the transaction
-  of an archive no longer count as a failed attempt: `module.timeout` of `dms:addParts` (on slow
+- **Fallback without a transaction** (only with `--unpack-transaction on` or `auto`). Two
+  reasons for which the kernel discards the transaction of an archive no longer count as a
+  failed attempt: `module.timeout` of `dms:addParts` (on slow
   hosts from some thousand parts; the attempt began anew in a transaction and failed for good
   after three) and `409 object.referenced` at the end (kernel 0.13.0-beta.3: an old part of the
   archive lies in a folder of dms, which dms does not see inside the transaction; without one dms
-  keeps the part and names it in `referenced`, from dms 0.7.0-alpha.25 on). Once the rollback is
+  keeps the part and names it in `referenced`, from dms 0.7.0-alpha.25 on; this one falls back
+  only with dms 0.7.0-alpha.25 or later as read by the drone, else it fails as before, with a
+  hint in the log). Once the rollback is
   confirmed (rolled back, `aborted`), the drone unpacks the same archive in the same attempt on
   the path without a transaction and logs one line naming the reason and the fallback. An outcome
   not known (`ending`, the rollback not answered) never falls back: as before, nothing is
@@ -27,15 +30,20 @@ with `--unpack-transaction on` or `auto`.
   without a new upload; the idempotency keys without a transaction hold no transaction id, so
   none meets a key of the discarded one. Should the path without a transaction fail too, its own
   handling applies. The fallback is noted per archive and content in `<out>/work/tx-kept/`, so
-  later attempts on that content (also after a restart) skip the transaction; the note goes when
-  the archive is through. All other reasons (`tx.expired`, `tx.too_large`, the refusals a new
+  later attempts on that content (also after a restart) skip the transaction, with the paths dms
+  keeps learnt before: after `module.timeout` for 24 hours, after `object.referenced` as long as
+  the content. The notes go when the archive is through or settled for good (gone, closed, no
+  work type, a final failure, new content); a start deletes timeout notes that ran out. All other reasons (`tx.expired`, `tx.too_large`, the refusals a new
   round avoids, a `module.timeout` of `finishUnpack`) are unchanged. Without a transaction the
   parts become valid group by group: an attempt that breaks off leaves some of them visible.
 - **A smaller group after `module.timeout`.** Without a transaction a `module.timeout` of
   `dms:addParts` (the query or the call with tickets) now sends the group again in two halves,
   each with keys of its own, down to one file, as dms's contract asks; the tickets already
-  uploaded are used again. Before, the attempt failed without `final`. A group of one file that
-  times out still does.
+  uploaded are used again. The groups after it are cut at the half, and that cap doubles after
+  20 groups through in a row, up to `--batch`; a fallback after `module.timeout` starts at half
+  of `--batch`. Before, the attempt failed without `final`. A group of one file that times out,
+  or a 17th timeout in one attempt, still does. This applies with `--unpack-transaction off`
+  as well.
 - **Status line of the README** corrected (it still named 0.4.0).
 
 ## [0.7.1] - 2026-12-26
