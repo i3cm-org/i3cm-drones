@@ -22,9 +22,11 @@ in a call of its own). With 0.7.3 such a finish of 10,000 parts failed after fou
   only a `module.timeout` on the call after an answer with `next.close` counts as the last one
   (final `archive.too_large` past dms's limit); a timeout of a counting call stays passing.
   Older dms, or a version not known: as before.
-- **A repeated close is the finish's success.** `dms.unpack_closed` on the finish outside a
-  transaction (a close that went through but whose answer was lost) ends the archive as
-  unpacked, with one line in the log, instead of a closed archive that rests.
+- **A repeated close is the finish's success.** `dms.unpack_closed` in answer to the close
+  itself (the call that carried `next.close`), outside a transaction, means the close went
+  through and its answer was lost: the archive ends as unpacked, with one line in the log.
+  On any other call, or inside a transaction, it stays a refusal: a closed archive that
+  rests, as before.
 
 ### Added
 

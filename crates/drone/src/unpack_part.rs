@@ -1574,8 +1574,9 @@ fn next_refused(res: &Result<Reply, Error>) -> bool {
 /// drone: the final `archive.too_large` (dms contract 9.4).
 const LAST_TIMEOUT: &str = "module.timeout.last_finish";
 
-/// The parts dms counts per call of the done op (0.7.0-alpha.11 to
-/// alpha.25; alpha.26 counts 2,000 and closes in a call of its own).
+/// The parts dms counts per call of the done op, for dms before
+/// [`CLOSE_DMS`] only (0.7.0-alpha.11 to alpha.25): only the last-call rule
+/// for those uses it. alpha.26 counts 2,000 and closes in a call of its own.
 pub const FINISH_STEP: usize = 5000;
 
 /// The oldest dms whose finish closes in a call of its own: from 500 parts
@@ -1611,8 +1612,9 @@ fn finish_cap(files: usize) -> usize {
 /// names no count), plus at most [`CLOSE_STEPS`] closing answers, and never
 /// more than [`finish_cap`] calls; else an infrastructure error (a failure
 /// without `final`). Each call is logged with its time. Outside a
-/// transaction `dms.unpack_closed` (a close repeated after it went through)
-/// is the finish's success. With `release` the lock goes after the last
+/// transaction `dms.unpack_closed` on the close (the call that carried
+/// `next.close`, repeated after it went through) is the finish's success;
+/// on any other call it stays a refusal. With `release` the lock goes after the last
 /// answer that is no `done`. An older dms answers in one call, as before.
 #[allow(clippy::too_many_arguments)]
 fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, release: bool, id: &str, files: usize, in_tx: bool, hard: usize, closes: bool) -> Result<Reply, Error> {
@@ -1659,11 +1661,13 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
             closing = 0;
             continue;
         }
-        // A close repeated after it went through (a lost answer, a new
-        // attempt): dms closed the archive, the finish is done. Inside a
-        // transaction the refusal aborted it: the caller rolls back.
-        if !in_tx && matches!(&res, Err(Error::Refused { error_id, .. }) if error_id == "dms.unpack_closed") {
-            eprintln!("unpack: {id}: {op}: dms.unpack_closed: the archive was closed already (a repeated close); taken as the finish");
+        // The close (the call that carried `next.close`) repeated after it
+        // went through, its answer lost: dms closed the archive, the finish
+        // is done. On any other call `dms.unpack_closed` stays the
+        // refusal it was (the archive closed by someone else, it rests).
+        // Inside a transaction the refusal aborted it: the caller rolls back.
+        if !in_tx && b["next"]["close"].as_bool() == Some(true) && matches!(&res, Err(Error::Refused { error_id, .. }) if error_id == "dms.unpack_closed") {
+            eprintln!("unpack: {id}: {op}: dms.unpack_closed on the close: closed already (its answer lost); taken as the finish");
             let next = &b["next"];
             res = Ok(Reply { status: 200, body: json!({"id": id, "closed": true, "parts": next["parts"], "bytes": next["bytes"]}), replay: true });
             break;
@@ -2400,6 +2404,7 @@ mod tests {
             assert_eq!(go(&c, &cfg, &work), Outcome::Done, "{id}");
             assert!(m.bodies(KFAIL).is_empty());
             assert!(released(&m));
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::Closed), "{id} on the first finish call: settled, it rests");
             let _ = std::fs::remove_dir_all(&work);
         }
     }
@@ -4271,6 +4276,62 @@ mod tests {
         assert!(m.bodies(KFAIL).is_empty() && released(&m));
         assert_eq!(cfg.skip.reason("arc"), None, "unpacked, not a closed one that rests");
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn unpack_closed_on_a_call_that_carried_no_close_stays_a_refusal() {
+        let body = json!({"id": "arc", "contentHash": "sha256:00", "outcome": "ok"});
+        // on the first call, and on a counting call with a next: as before
+        let m = crate::job::test_mock();
+        let c = fin_client(&m);
+        m.answer(FIN, 409, r#"{"error_id":"dms.unpack_closed"}"#, false);
+        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", 600, false, crate::dms_version::CONTRACT_MAX_PARTS, true);
+        assert!(matches!(refusal("arc", "dms:finishUnpack", res), Err(End::Settled(Outcome::Done, _, Some(Reason::Closed)))));
+        let m = crate::job::test_mock();
+        let c = fin_client(&m);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"after":"p2000"},"counted":2000}"#);
+        m.answer(FIN, 409, r#"{"error_id":"dms.unpack_closed"}"#, false);
+        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", 5000, false, crate::dms_version::CONTRACT_MAX_PARTS, true);
+        assert!(matches!(refusal("arc", "dms:finishUnpack", res), Err(End::Settled(Outcome::Done, _, Some(Reason::Closed)))));
+        assert_eq!(m.bodies(FIN).len(), 2);
+    }
+
+    #[test]
+    fn in_a_transaction_unpack_closed_on_the_close_rolls_back_and_settles() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        missing_then_stored(&m, &["a.txt"], 1);
+        m.queue(FIN, 200, r#"{"id":"arc","more":true,"next":{"after":"p1","close":true,"parts":1,"bytes":1},"counted":1}"#);
+        m.answer(FIN, 409, r#"{"error_id":"dms.unpack_closed"}"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Done);
+        assert_eq!(m.bodies(FIN).len(), 2);
+        assert_eq!(m.bodies(TBACK).len(), 1, "the refusal aborted the transaction: rolled back");
+        assert!(m.bodies(TEND).is_empty() && m.bodies(KFAIL).is_empty());
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Closed));
+        assert!(memo_empty(&work));
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_refused_close_starts_the_finish_again_without_next() {
+        let body = json!({"id": "arc", "contentHash": "sha256:00", "outcome": "ok"});
+        let m = crate::job::test_mock();
+        let c = fin_client(&m);
+        let stale = json!({"after": "p600", "close": true, "at": "2026-12-28T10:00:00Z", "parts": 600, "bytes": 77});
+        let fresh = json!({"after": "p600", "close": true, "at": "2026-12-28T10:05:00Z", "parts": 600, "bytes": 77});
+        m.queue(FIN, 200, &json!({"id": "arc", "more": true, "next": stale, "counted": 600}).to_string());
+        m.queue(FIN, 400, r#"{"error_id":"dms.bad_params","params":{"param":"next","hint":"not of the current content"}}"#);
+        m.queue(FIN, 200, &json!({"id": "arc", "more": true, "next": fresh, "counted": 600}).to_string());
+        m.queue(FIN, 200, r#"{"id":"arc","parts":600,"bytes":77}"#);
+        let r = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", 600, false, crate::dms_version::CONTRACT_MAX_PARTS, true).unwrap();
+        assert_eq!(r.body["parts"], 600);
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin.len(), 4);
+        assert_eq!(fin[1]["next"], stale);
+        assert!(fin[2].get("next").is_none(), "the new start goes without next");
+        assert_eq!(fin[3]["next"], fresh, "the new close goes back unchanged");
+        let keys: Vec<String> = m.log().iter().filter(|l| l.starts_with(FIN)).map(|l| l.split(" idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), 4, "a key per call");
     }
 
     #[test]

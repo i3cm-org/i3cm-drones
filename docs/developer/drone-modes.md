@@ -1309,9 +1309,11 @@ so the drone checks the whole package before it stores anything. Per archive, un
    (`finishUnpack step 3: counted 6000, 1.2 s`). Another call goes as long as `counted` grew
    since the call before (or the answer names none), plus at most two answers with `close`, and
    never more than `ceil(files / 500) + 4` calls; beyond that a failure without `final`
-   (`unpack.interrupted`). `dms.unpack_closed` outside a transaction (a close repeated after it
-   went through, its answer lost) is the finish's success: one line in the log, the archive
-   counts as unpacked, with the parts and bytes the close named. A `next` refused with `dms.bad_params` (`param: "next"`: not of the
+   (`unpack.interrupted`). `dms.unpack_closed` on the close itself (the call that carried
+   `next.close`), outside a transaction, is the finish's success: the close went through and
+   its answer was lost. One line in the log, the archive counts as unpacked, with the parts and
+   bytes the close named. On any other call, or inside a transaction, it stays the refusal in
+   the table below. A `next` refused with `dms.bad_params` (`param: "next"`: not of the
    archive's current content) starts the finish again once without it; refused a second time,
    a failure without `final` (`unpack.interrupted`). `module.timeout` on the last call (from dms
    0.7.0-alpha.26 on, as watched, the call after an answer with `close`; before, or with a
@@ -1347,7 +1349,7 @@ Answers on either operation:
 | success with `done` (`document_gone`, `no_content`) | nothing more is sent; the lock is freed; with a mark other than `document_gone` the archive rests for 10 minutes |
 | `404 object.not_found` whose `params.id` names the archive (dms 0.7.0-alpha.10: a deleted archive always answers so, never `done: "document_gone"`) | settled: the archive is gone; the lock is freed, nothing is reported, the archive rests for 10 minutes. Naming another object, or none: as "anything else". After 20 different archives gone in a row (one gone again and again counts once) with no success or reported failure between, the drone stops: every item answering gone means the account lacks the profile. A gone answer counts as no success (the count of refusals of rights goes on). |
 | `409 dms.content_changed` | the lock is freed without a report; the archive comes again with the new hash; three in a row list it for 4 hours |
-| `409 dms.unpack_closed`, `409 dms.failure_open` | nothing more is sent; done; the archive rests for 10 minutes |
+| `409 dms.unpack_closed`, `409 dms.failure_open` | nothing more is sent; done; the archive rests for 10 minutes. Exception: `dms.unpack_closed` on the finish's close call outside a transaction is the finish's success (see the finish above) |
 | `409 lock.held` (another holder write-locks a whole above, an outer archive being written) | not counted: the lock is freed without a report, the archive rests until that lock expires (`params.expires`, 1 to 60 minutes) |
 | `lock.expired`, `lock.unknown`, a refresh refused | nothing is reported (the kernel counts an expired lock) |
 | `409 upload.staging_full`, `ticket.too_many` on an upload | not counted: tickets of the group given back, the lock freed, the archive rests 30 minutes; the third time in a row for the same archive it is reported without `final` (`upload.staging_full`) |
