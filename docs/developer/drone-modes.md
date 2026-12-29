@@ -1299,13 +1299,18 @@ so the drone checks the whole package before it stores anything. Per archive, un
    "link.skipped.more", count}` without a path. `partsMore` repeats the finish; the lock goes
    after the last answer. Since dms 0.7.0-alpha.11 the finish of a large archive goes over
    several calls: an answer `{id, more: true, next, counted}` (dms counts 5,000 parts per call,
-   2,000 from 0.7.0-alpha.26 on) asks for the same finish again with `next` set to the answer's
+   2,000 from 0.7.0-alpha.26 on, 1,000 from 0.7.0-alpha.28 on) asks for the same finish again with `next` set to the answer's
    `next`, unchanged, until an answer without `more`; no `addParts` goes between them, and a
-   repeat after a lost answer goes under the same key. From dms 0.7.0-alpha.26 on, for 500 parts
-   and more, the call that ends the count writes the log, `md` and the deletions and answers
-   `more` with a `next` that carries `close: true` (and `at`, `parts`, `bytes`); the call after it,
-   with that `next` unchanged, only detaches the work type (after it the kernel checks all
-   parts: the expensive call). 10,000 parts take six calls. Each call is logged with its time
+   repeat after a lost answer goes under the same key. From dms 0.7.0-alpha.28 on, for more than
+   500 parts: counting calls of 1,000 parts each; the call that ends the count writes nothing
+   and answers `more` with a `next` that carries `counted: true`; the call with that `next`
+   writes the log, `md` and the deletions and answers `more` with a `next` that carries
+   `close: true` (and `at`, `parts`, `bytes`); the call after it, the close, with that `next`
+   unchanged, only detaches the work type (after it the kernel checks all parts: the expensive
+   call). 10,000 parts take 12 calls (10 counting, the log, the close), well within the drone's
+   cap of `ceil(files / 500) + 4` (24). dms 0.7.0-alpha.26 and alpha.27 counted 2,000 parts a call
+   and wrote the log in the call that ended the count (six calls for 10,000). The drone reads
+   none of it: every `next` goes back unchanged. Each call is logged with its time
    (`finishUnpack step 3: counted 6000, 1.2 s`). Another call goes as long as `counted` grew
    since the call before (or the answer names none), plus at most two answers with `close`, and
    never more than `ceil(files / 500) + 4` calls; beyond that a failure without `final`
@@ -1389,7 +1394,11 @@ same (dms drone contract 9.2); the drone account needs no other right. `on` with
 does not list `module-transactions` ends the drone with exit code 3; `auto` takes transactions
 when the kernel lists the feature and `GET /v1/modules` names dms 0.7.0-alpha.9 or later
 (semantic-version order: `0.7.0-alpha.8` is older, `0.7.0` newer), and says at start why not
-otherwise. `auto` is decided once, at start, from the version read then (asked again while not
+otherwise. With kernel 0.13.0-beta.4.1 or later an archive of 10,000 files goes through inside
+one transaction (tested at run time); before it the kernel limited the end of a transaction to
+300 s in all, so large archives needed `--unpack-transaction off` (dms's advice to unpack
+archives of more than about 3,000 files without a transaction applies only to those kernels).
+The drone's default stays `off`. `auto` is decided once, at start, from the version read then (asked again while not
 answered): a version not read at start means no transactions for the whole run, even when a
 later reading (for the limit of parts) finds a dms that fits; restart the drone, or set `on`.
 

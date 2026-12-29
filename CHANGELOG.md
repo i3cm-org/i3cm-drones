@@ -25,6 +25,12 @@ ended as `skipped` and no document was created.
 
 - **`--channel ID` names the scanner's channel**; `--source ID`, its former name, is still taken,
   with a line on stderr. The JSON line of each round names `channel` instead of `source`.
+- **Docs: the finish of dms 0.7.0-alpha.28** (`docs/developer/drone-modes.md`): 1,000 parts per
+  counting call, a call that ends the count (`next` with `counted: true`), a call that writes
+  the log (`next` with `close: true`), then the close: 12 calls for 10,000 files, within the
+  drone's cap of `ceil(files / 500) + 4`. With kernel 0.13.0-beta.4.1 or later 10,000 files go
+  through inside one transaction; before it the end of a transaction was limited to 300 s, so
+  large archives needed `--unpack-transaction off`. The default stays `off`.
 - **New library crate `crates/dms-version` (`i3cm-dms-version`)**: the reading of dms's version
   (`GET /v1/modules`), its order and the watch that reads it again every 10 minutes, moved out of
   the drone so that the drone and `i3cm-scan` share it. No change in the drone's behaviour.
