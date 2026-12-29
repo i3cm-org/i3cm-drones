@@ -10,7 +10,9 @@ All notable changes to this project are documented here. The format follows
 
 **The scan importer names its channel as dms expects it.** dms 0.7.0-alpha.3 and later refuse
 the former parameter `source` of `dms:import` (`dms.bad_params`), so with those every scanned file
-ended as `skipped` and no document was created.
+ended as `skipped` and no document was created. Those files stay `skipped` after the update;
+to import them, keep the state file and touch the files (`docs/operator/importers.md`, "Files an
+earlier version skipped"). A fresh state file would upload the files that did arrive once more.
 
 ### Fixed
 

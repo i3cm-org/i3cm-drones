@@ -106,6 +106,14 @@ file do not depend on the name sent: a state file of an earlier version goes on 
 uploads. The JSON line of each round names the channel as `channel` and, in 0.7.5 only, also
 as `source`.
 
+**Files an earlier version skipped.** i3cm-scan 0.7.4 and earlier sent `source` to every dms;
+dms 0.7.0-alpha.3 and later refused it, so those files are booked `skipped`, which is final. A
+skipped file is taken again only when its size or modification time changes. To import them,
+keep the state file and touch the skipped files (for example `touch` on each path the state file
+books as `skipped` with `dms.bad_params`); the next round imports them, and files that did arrive
+are left alone. Do not start over with a fresh state file: files that arrived before are then
+uploaded again, and dms may keep the repeated content as a second document.
+
 The state file names its channel; a state file of another channel is refused. With
 `--receipt DIR` an imported or duplicate file is moved there, keeping its relative path and never
 overwriting (a taken name gets a number before its extension: `a.pdf`, `a.1.pdf`, `a.2.pdf`, …). The receipt folder must be outside `--dir` and on
