@@ -1,11 +1,11 @@
 //! i3cm-scan: the scan folder importer drone.
 //!
 //! Walks a folder, waits until a file has settled, uploads it and hands it to
-//! `dms:import` with the scan source. By default the folder is never changed
+//! `dms:import` into the scanner's channel. By default the folder is never changed
 //! (`--readonly`): a state file remembers what was taken. With `--receipt DIR`
 //! an imported file is moved there instead.
 //!
-//! usage: i3cm-scan --dir D --source ID --server URL --token-file F --state S
+//! usage: i3cm-scan --dir D --channel ID --server URL --token-file F --state S
 //!                  [--receipt DIR] [--watch SECONDS] [--settle SECONDS]
 //!                  [--max N] [--max-uploads N] [--dry-run]
 //!
@@ -17,6 +17,13 @@
 //! uploaded at most `--max-uploads` times (default 3) in 24 hours, a failed
 //! file as well.
 //!
+//! The channel goes as `channel` to dms 0.7.0-alpha.3 and later (which
+//! refuses the former name), as `source` to an older dms (which may not
+//! know `channel`), by the version of dms read at start and every 10
+//! minutes; a version not read sends `channel`. `--source ID` is the
+//! former name of `--channel ID`. The idempotency keys and the state file
+//! do not depend on the name sent.
+//!
 //! The token file is read again every 60 s and after a refused token; the
 //! first request of the run (`GET /v1/drones/me`) acknowledges the token, and
 //! a new one is confirmed the same way (see `i3cm-token`).
@@ -27,6 +34,7 @@
 //! waiting up to 120 s for a new token file; the state is saved).
 
 use i3cm_core_client::{idempotency_key, sha256_file, write_private, Error, StateLock};
+use i3cm_dms_version::{at_least, Reading, Watch};
 use i3cm_token::Client;
 use i3cm_tickets::{redact, Ticket};
 use serde::{Deserialize, Serialize};
@@ -35,6 +43,35 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The first dms whose `import` takes the scanner as `channel` only and
+/// refuses the former name `source` (`dms.bad_params`, `param: "source"`):
+/// there a scan source became a channel with the same id. An older dms
+/// gets `source`.
+pub const CHANNEL_DMS: &str = "0.7.0-alpha.3";
+
+/// The name under which the scanner's channel goes to `dms:import` with
+/// the dms read: `channel` from [`CHANNEL_DMS`] on, and while the version
+/// is not read (the current line); `source` before it, also for a dms
+/// listed without a version (taken as older). With a line for the log.
+fn channel_param(r: &Reading) -> (&'static str, String) {
+    match r {
+        Reading::Version(v) if at_least(v, CHANNEL_DMS) => ("channel", r.line()),
+        Reading::Unanswered(_) => ("channel", format!("{}; the current line is assumed", r.line())),
+        _ => ("source", format!("{}, before {CHANNEL_DMS}", r.line())),
+    }
+}
+
+/// The parameter name for this call: by the version of dms as watched
+/// (read again every 10 minutes); a change is logged once.
+fn param(c: &Client, a: &Args) -> &'static str {
+    let Some(w) = &a.dms else { return "channel" };
+    let (name, why) = channel_param(&w.now(c));
+    if a.said.replace(name) != name {
+        eprintln!("i3cm-scan: the channel goes as `{name}` now ({why})");
+    }
+    name
+}
 
 /// Five failures in a row with the same error: the cause is not the file.
 const SAME_FAILURE_STOP: u32 = 5;
@@ -140,6 +177,8 @@ impl Entry {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
+    /// The channel the state belongs to (the field keeps its former name,
+    /// so a state file of an earlier version goes on).
     source: String,
     /// Relative path → what happened to it.
     files: BTreeMap<String, Entry>,
@@ -168,7 +207,8 @@ impl State {
 
 struct Args {
     dir: PathBuf,
-    source: String,
+    /// The scanner's channel (`--channel`, formerly `--source`).
+    channel: String,
     server: String,
     token_file: PathBuf,
     state: PathBuf,
@@ -178,6 +218,11 @@ struct Args {
     max: usize,
     max_uploads: usize,
     dry_run: bool,
+    /// The version of dms, which names the channel's parameter; none in a
+    /// dry run (and in tests that send `channel`).
+    dms: Option<Watch>,
+    /// The parameter name last logged.
+    said: std::cell::Cell<&'static str>,
 }
 
 fn die(msg: &str) -> ! {
@@ -200,7 +245,7 @@ fn start_client(server: &str, token_file: &Path) -> Client {
 fn parse_args(v: &[String]) -> Result<Args, String> {
     let mut a = Args {
         dir: PathBuf::new(),
-        source: String::new(),
+        channel: String::new(),
         server: String::new(),
         token_file: PathBuf::new(),
         state: PathBuf::new(),
@@ -210,6 +255,8 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         max: usize::MAX,
         max_uploads: MAX_UPLOADS,
         dry_run: false,
+        dms: None,
+        said: std::cell::Cell::new(""),
     };
     let mut i = 0;
     while i < v.len() {
@@ -218,7 +265,11 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         let mut step = 2;
         match v[i].as_str() {
             "--dir" => a.dir = val.into(),
-            "--source" => a.source = val,
+            "--channel" => a.channel = val,
+            "--source" => {
+                eprintln!("i3cm-scan: --source is the former name of --channel; use --channel");
+                a.channel = val;
+            }
             "--server" => a.server = val.trim_end_matches('/').into(),
             "--token-file" => a.token_file = val.into(),
             "--state" => a.state = val.into(),
@@ -239,8 +290,8 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         }
         i += step;
     }
-    if a.dir.as_os_str().is_empty() || a.state.as_os_str().is_empty() || a.source.is_empty() {
-        return Err("--dir, --source and --state are required".into());
+    if a.dir.as_os_str().is_empty() || a.state.as_os_str().is_empty() || a.channel.is_empty() {
+        return Err("--dir, --channel and --state are required".into());
     }
     if !a.dry_run && (a.server.is_empty() || a.token_file.as_os_str().is_empty()) {
         return Err("--server and --token-file are required unless --dry-run".into());
@@ -401,9 +452,9 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
     e.uploads.retain(|t| now - t < DAY);
     let key = |second: bool| {
         if second {
-            idempotency_key(&["i3cm-scan", "v1", &a.source, &sha, "conflict"])
+            idempotency_key(&["i3cm-scan", "v1", &a.channel, &sha, "conflict"])
         } else {
-            idempotency_key(&["i3cm-scan", "v1", &a.source, &sha])
+            idempotency_key(&["i3cm-scan", "v1", &a.channel, &sha])
         }
     };
     let mut renewed = false;
@@ -456,7 +507,8 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
             }
         }
         let ticket = e.ticket.clone().unwrap_or_default();
-        let body = json!({"ticket": ticket.as_str(), "mediaType": mt, "filename": name, "source": a.source});
+        let mut body = json!({"ticket": ticket.as_str(), "mediaType": mt, "filename": name});
+        body[param(c, a)] = json!(a.channel);
         let refused = |e: Entry, status, err: &Error| {
             i3cm_tickets::forgotten("i3cm-scan", &format!("dms:import refused ({})", err.error_id()), size);
             let note = redact(&err.to_string()).chars().take(400).collect::<String>();
@@ -649,10 +701,24 @@ fn main() {
     };
     let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
     let mut state = State::read(&a.state).unwrap_or_else(|e| die(&e));
-    if !state.source.is_empty() && state.source != a.source {
-        die("state file belongs to another scan source; use a new state file");
+    if !state.source.is_empty() && state.source != a.channel {
+        die("state file belongs to another channel; use a new state file");
     }
-    state.source = a.source.clone();
+    state.source = a.channel.clone();
+    let mut a = a;
+    if let Some(c) = &client {
+        a.dms = Some(Watch::new(i3cm_dms_version::read_at_start(c, 4, Duration::from_secs(5))).named("i3cm-scan"));
+    }
+    let a = a;
+    let sends = match &a.dms {
+        Some(w) => {
+            let (name, why) = channel_param(&w.last());
+            a.said.set(name);
+            format!("sends the channel as `{name}` ({why})")
+        }
+        None => "dry run".into(),
+    };
+    eprintln!("i3cm-scan: {} into channel {}; {sends}", a.dir.display(), a.channel);
     let mut first = true;
     loop {
         if let Some(c) = client.as_ref().filter(|_| !first) {
@@ -663,7 +729,7 @@ fn main() {
         let r = round(client.as_ref(), &a, &mut state);
         println!(
             "{}",
-            json!({"dir": a.dir, "source": a.source, "counts": r.counts, "files_known": state.files.len(),
+            json!({"dir": a.dir, "channel": a.channel, "counts": r.counts, "files_known": state.files.len(),
                    "stopped": r.stopped.is_some(), "infra": r.infra})
         );
         if r.stopped.is_some() {
@@ -692,7 +758,7 @@ mod tests {
     fn args(dir: &Path, state: &Path, server: &str) -> Args {
         parse_args(&[
             "--dir".into(), dir.to_string_lossy().into(),
-            "--source".into(), "src1".into(),
+            "--channel".into(), "src1".into(),
             "--server".into(), server.into(),
             "--token-file".into(), "/dev/null".into(),
             "--state".into(), state.to_string_lossy().into(),
@@ -763,11 +829,12 @@ mod tests {
         assert_eq!(r.counts.get("imported"), Some(&2));
         assert_eq!(r.counts.get("skipped"), Some(&1));
         assert_eq!(state.files["a.pdf"].document.as_deref(), Some("doc1"));
-        // The import call carries media type, file name and source.
+        // The import call carries media type, file name and channel.
         let imports: Vec<String> = m.log().into_iter().filter(|l| l.contains("/ops/import")).collect();
         assert_eq!(imports.len(), 2);
         let b: serde_json::Value = serde_json::from_slice(&m.bodies("POST /v1/modules/dms/ops/import")[0]).unwrap();
-        assert_eq!((b["mediaType"].as_str(), b["filename"].as_str(), b["source"].as_str()), (Some("application/pdf"), Some("a.pdf"), Some("src1")));
+        assert_eq!((b["mediaType"].as_str(), b["filename"].as_str(), b["channel"].as_str()), (Some("application/pdf"), Some("a.pdf"), Some("src1")));
+        assert!(b.get("source").is_none(), "never both names");
         assert!(b.get("upload").is_none());
         assert_eq!(m.assembled(b["ticket"].as_str().unwrap()), b"%PDF-1.4 a");
         // Second round: nothing new.
@@ -918,6 +985,62 @@ mod tests {
 
     fn keys(m: &Mock) -> Vec<String> {
         m.log().iter().filter(|l| l.contains("/ops/import")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn the_channel_is_named_by_the_version_of_dms() {
+        let v = |s: &str| channel_param(&Reading::Version(s.into())).0;
+        assert_eq!((v("0.5.3"), v("0.6.0-alpha.1"), v("0.7.0-alpha.2")), ("source", "source", "source"));
+        assert_eq!((v(CHANNEL_DMS), v("0.7.0-alpha.31"), v("0.7.0")), ("channel", "channel", "channel"));
+        assert_eq!(channel_param(&Reading::Unanswered("502".into())).0, "channel", "not read: the current line");
+        assert_eq!(channel_param(&Reading::NoVersion("dms names no version".into())).0, "source", "listed without a version: older");
+    }
+
+    #[test]
+    fn source_is_the_former_name_of_channel() {
+        let with = |flag: &str| parse_args(&["--dir".into(), "/in".into(), flag.into(), "c1".into(), "--state".into(), "/s".into(), "--dry-run".into()]).unwrap().channel;
+        assert_eq!((with("--channel"), with("--source")), ("c1".to_string(), "c1".to_string()));
+        let e = parse_args(&["--dir".into(), "/in".into(), "--state".into(), "/s".into(), "--dry-run".into()]).err().unwrap();
+        assert!(e.contains("--channel"), "{e}");
+    }
+
+    #[test]
+    fn old_dms_gets_source_new_dms_channel_and_the_state_goes_on_across_the_switch() {
+        let (m, dir, st, c) = one_file("switch");
+        let mut a = args(&dir, &st, &m.base());
+        // dms 0.5.3: the call names `source`; its answer is lost, the ticket stays
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.5.3"}]"#, false);
+        a.dms = Some(Watch::new(i3cm_dms_version::read(&c)).every(Duration::ZERO));
+        for _ in 0..3 {
+            m.queue("POST /v1/modules/dms/ops/import", 503, r#"{"error_id":"server.busy"}"#);
+        }
+        let r = round(Some(&c), &a, &mut State::default());
+        assert!(r.infra.is_some());
+        let b = import_bodies(&m);
+        assert_eq!((b[0]["source"].as_str(), b[0].get("channel")), (Some("src1"), None));
+        // dms updated meanwhile: the same file, the same ticket and key, now as `channel`
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.7.0-alpha.31"}]"#, false);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let mut state = State::load(&st);
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!(r.counts.get("imported"), Some(&1));
+        assert_eq!(uploads(&m), 1, "no new upload after the switch");
+        let b = import_bodies(&m);
+        let last = b.last().unwrap();
+        assert_eq!((last["channel"].as_str(), last.get("source")), (Some("src1"), None));
+        assert_eq!(last["ticket"], b[0]["ticket"], "the same ticket");
+        let k = keys(&m);
+        assert!(k.iter().all(|x| *x == k[0]), "the same key: {k:?}");
+        let sha = sha256_file(&dir.join("a.pdf")).unwrap();
+        assert_eq!(k[0], idempotency_key(&["i3cm-scan", "v1", "src1", &sha]), "the key of earlier versions");
+        // the version not read: `channel`
+        let (m, dir, st, c) = one_file("unread");
+        let mut a = args(&dir, &st, &m.base());
+        m.answer("GET /v1/modules", 503, r#"{"error_id":"server.busy"}"#, false);
+        a.dms = Some(Watch::new(i3cm_dms_version::read(&c)));
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        round(Some(&c), &a, &mut State::default());
+        assert_eq!(import_bodies(&m)[0]["channel"].as_str(), Some("src1"));
     }
 
     #[test]

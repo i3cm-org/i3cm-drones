@@ -22,7 +22,7 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 
 Helpers for i3cm: a static runner that drives unmodified official tool images, a generic drone frame, and workers for tools such as OCRmyPDF and docling.
 
-Status: 0.7.4. Licensed under Apache-2.0. Works with kernel 0.13.0 or later (the pre-release 0.13.0-alpha.1 included) and hands over files as pickup tickets only; kernel 0.11 is served by the 0.1.x releases.
+Status: 0.7.5. Licensed under Apache-2.0. Works with kernel 0.13.0 or later (the pre-release 0.13.0-alpha.1 included) and hands over files as pickup tickets only; kernel 0.11 is served by the 0.1.x releases.
 
 **Documentation:** [docs/](docs/README.md) holds the reference: architecture, operator and tenant administrator guides, developer references and the design decisions. Where this README and `docs/` differ, `docs/` is the more precise.
 
@@ -58,6 +58,7 @@ Workers: `ocrmypdf` (scans and images via `img2pdf`, an image with transparent p
 | `crates/scan-import` | `i3cm-scan`: scan folder → upload → `dms:import`; read-only with a state file, or with a receipt folder |
 | `crates/egress` | `i3cm-egress`: the way out of a drone network and the relay to the core, static; see *Egress* |
 | `crates/imap-import` | `i3cm-imap`: mailbox folders, read-only (EXAMINE, BODY.PEEK) → `mail:import`; resumes after an abort; special folders go to mail as `Trash`, `Drafts`, `Junk` (by attribute, else by a list of names); `--folders all` takes junk and drafts, leaves trash out (`--include-trash`, `--skip-junk`) |
+| `crates/dms-version` | the version of dms the kernel names (`GET /v1/modules`), its order, and a watch that reads it again every 10 minutes; the drone and `i3cm-scan` choose what they send by it |
 | `crates/token` | the bearer token while drone and importers run: the token file is read again every 60 s and after a refused token, a new token is confirmed with `GET /v1/drones/me` and the previous one kept until then, and with no token accepted the program waits up to 120 s for a new file, then ends with exit code 4; see [docs/operator/tokens.md](docs/operator/tokens.md) |
 
 From the core repository [`i3cm-org/i3cm-base`](https://github.com/i3cm-org/i3cm-base) (over HTTPS, pinned to a commit): `i3cm-core-client`, the client for the core as drones use it (uploads with upload tokens, pickup tickets and resume, idempotent calls, error classes, locks by filter, events; see [docs/developer/core-client.md](docs/developer/core-client.md)), and `i3cm-text`, the `md` → `mdplain` cutter, the verdict on a rendition (characters per page, replacement characters, empty) and HTML → Markdown, within limits for untrusted HTML. Apart from the core repository, drones depend on no other repository.
@@ -79,7 +80,7 @@ The drone takes objects of the filter by lock (each with its own lock, kept aliv
 Both importers keep a state file and a lock file next to it (the state file's extension replaced by `.lock`, held with `flock`: one importer per state file; the operating system drops the lock when the process ends, so a lock file left behind does not block). Every write carries an idempotency key derived from business facts, and the pickup tickets of an item stay in the state file until an answer settles them, so a retry after a break sends the same body under the same key and never imports twice (`docs/operator/importers.md`, `docs/decisions/0015-idempotency-with-pickup-tickets.md`). They stop with exit code 1 on `401`/`403` and after five equal failures in a row; network and server trouble end the round with nothing booked.
 
 ```sh
-i3cm-scan --dir /srv/scans --source <scan source id> --server https://i3cm.example \
+i3cm-scan --dir /srv/scans --channel <scanner channel id> --server https://i3cm.example \
           --token-file ~/.config/i3cm/drone.token --state scan.json [--receipt /srv/scans-done] [--watch 60]
 
 i3cm-imap --secrets secrets.json --folders all \

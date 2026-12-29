@@ -1,0 +1,224 @@
+//! The version of dms the kernel names (`GET /v1/modules`), and its order
+//! (semantic versions: a release after its pre-releases). Shared by the
+//! drone and the importers, which choose what they send by it.
+
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// A parsed version: `major.minor.patch` and its pre-release identifiers.
+pub type Version = ((u64, u64, u64), Vec<String>);
+
+/// A version text as `major.minor.patch` and its pre-release identifiers
+/// (`v` and a build suffix ignored).
+pub fn parse(v: &str) -> Option<Version> {
+    let v = v.trim().trim_start_matches('v').split('+').next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, p.split('.').map(String::from).collect()),
+        None => (v, Vec::new()),
+    };
+    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
+    Some(((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)), pre))
+}
+
+/// Semantic-version order: a release after its pre-releases, numeric
+/// identifiers by number and before alphanumeric ones.
+pub fn cmp(a: &Version, b: &Version) -> Ordering {
+    a.0.cmp(&b.0).then_with(|| match (a.1.is_empty(), b.1.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (x, y) in a.1.iter().zip(&b.1) {
+                let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(m), Ok(n)) => m.cmp(&n),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            a.1.len().cmp(&b.1.len())
+        }
+    })
+}
+
+/// Whether version text `v` is `min` or later (false for no version).
+pub fn at_least(v: &str, min: &str) -> bool {
+    match (parse(v), parse(min)) {
+        (Some(a), Some(b)) => cmp(&a, &b).is_ge(),
+        _ => false,
+    }
+}
+
+/// The version dms names in `GET /v1/modules` (a list, or one under
+/// `modules` or `items`); `Err` with why there is none.
+pub fn of_dms(modules: &Value) -> Result<String, String> {
+    let list = modules.as_array().or_else(|| modules["modules"].as_array()).or_else(|| modules["items"].as_array());
+    let Some(dms) = list.into_iter().flatten().find(|m| m["name"].as_str() == Some("dms")) else {
+        return Err("dms is not listed".into());
+    };
+    match dms["version"].as_str() {
+        Some(v) if parse(v).is_some() => Ok(v.to_string()),
+        v => Err(format!("dms names no version ({v:?})")),
+    }
+}
+
+/// What reading the version of dms gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reading {
+    /// dms names this version.
+    Version(String),
+    /// The modules list dms, but without a version (taken as older).
+    NoVersion(String),
+    /// `GET /v1/modules` was not answered (a time-out, a busy core, a
+    /// refusal) or does not list dms: the version is not known for now.
+    Unanswered(String),
+}
+
+impl Reading {
+    /// A line for the log.
+    pub fn line(&self) -> String {
+        match self {
+            Reading::Version(v) => format!("dms {v}"),
+            Reading::NoVersion(why) => format!("dms listed without a version ({})", i3cm_tickets::redact(why)),
+            Reading::Unanswered(why) => format!("dms version not read ({})", i3cm_tickets::redact(why)),
+        }
+    }
+
+    /// The version, when known.
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Reading::Version(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// What the modules the kernel lists say of dms: one not listed is as
+/// good as not answered (a kernel starting up, a module not yet loaded).
+pub fn of_modules(modules: &Value) -> Reading {
+    let list = modules.as_array().or_else(|| modules["modules"].as_array()).or_else(|| modules["items"].as_array());
+    if !list.into_iter().flatten().any(|m| m["name"].as_str() == Some("dms")) {
+        return Reading::Unanswered("dms is not listed".into());
+    }
+    match of_dms(modules) {
+        Ok(v) => Reading::Version(v),
+        Err(why) => Reading::NoVersion(why),
+    }
+}
+
+/// Reads the version of dms once (`GET /v1/modules`).
+pub fn read(client: &i3cm_token::Client) -> Reading {
+    match client.get("/v1/modules") {
+        Ok(r) => of_modules(&r.body),
+        Err(e) => Reading::Unanswered(e.to_string()),
+    }
+}
+
+/// Reads the version of dms at start: one not read is asked again up to
+/// `tries` times in all, pausing `pause`, twice as long each time.
+pub fn read_at_start(client: &i3cm_token::Client, tries: u32, pause: Duration) -> Reading {
+    let mut r = read(client);
+    for n in 1..tries {
+        if !matches!(r, Reading::Unanswered(_)) {
+            break;
+        }
+        std::thread::sleep(pause * 2u32.pow(n - 1));
+        r = read(client);
+    }
+    r
+}
+
+/// How often the version is read again during a run, so that an update of
+/// dms is noticed.
+pub const REFRESH: Duration = Duration::from_secs(600);
+
+/// The version of dms during a run: read at start, again every
+/// [`REFRESH`], and at once before a limit that depends on it is applied
+/// while it is not read.
+#[derive(Debug)]
+pub struct Watch {
+    state: Mutex<(Reading, Instant)>,
+    every: Duration,
+    who: &'static str,
+}
+
+impl Watch {
+    pub fn new(r: Reading) -> Self {
+        Watch { state: Mutex::new((r, Instant::now())), every: REFRESH, who: "i3cm-drone" }
+    }
+
+    /// The program named in the log line of a change (`i3cm-drone` by
+    /// default).
+    pub fn named(mut self, who: &'static str) -> Self {
+        self.who = who;
+        self
+    }
+
+    /// How often it is read again (tests).
+    pub fn every(mut self, d: Duration) -> Self {
+        self.every = d;
+        self
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Reading, Instant)> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What was read last.
+    pub fn last(&self) -> Reading {
+        self.lock().0.clone()
+    }
+
+    /// The version, read again when the last reading is older than the
+    /// refresh time (a reading not answered keeps the one before, unless
+    /// that was not read either).
+    pub fn now(&self, client: &i3cm_token::Client) -> Reading {
+        let stale = self.lock().1.elapsed() >= self.every;
+        if stale {
+            self.reread(client)
+        } else {
+            self.last()
+        }
+    }
+
+    /// Reads the version again at once.
+    pub fn reread(&self, client: &i3cm_token::Client) -> Reading {
+        let r = read(client);
+        let mut st = self.lock();
+        let before = st.0.clone();
+        st.1 = Instant::now();
+        // not answered (or dms not listed): what was known stays
+        if matches!(r, Reading::Unanswered(_)) && !matches!(before, Reading::Unanswered(_)) {
+            return before;
+        }
+        if r != before {
+            eprintln!("{}: {} (before: {})", self.who, r.line(), before.line());
+        }
+        st.0 = r.clone();
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn versions_in_order() {
+        for (a, b) in [("0.7.0-alpha.9", "0.7.0-alpha.10"), ("0.7.0-alpha", "0.7.0-alpha.1"), ("0.7.0-alpha.11", "0.7.0-beta.1"), ("0.7.0-beta.1", "0.7.0"), ("0.7.0", "v0.7.1"), ("0.6.99", "0.7.0-alpha.1")] {
+            assert!(cmp(&parse(a).unwrap(), &parse(b).unwrap()).is_lt(), "{a} < {b}");
+        }
+        assert!(at_least("0.8.1+build.3", "0.7.0-alpha.11") && !at_least("x", "0.7.0"));
+        assert_eq!(of_dms(&json!([{"name": "dms", "version": "0.7.0-alpha.10"}])), Ok("0.7.0-alpha.10".into()));
+        assert_eq!(of_dms(&json!({"modules": [{"name": "base"}, {"name": "dms", "version": "0.8.1"}]})), Ok("0.8.1".into()));
+        assert!(of_dms(&json!([{"name": "mail", "version": "0.16.0"}])).is_err() && of_dms(&json!([{"name": "dms"}])).is_err());
+        assert!(matches!(of_modules(&json!([{"name": "base"}])), Reading::Unanswered(_)));
+        assert!(matches!(of_modules(&json!([{"name": "dms"}])), Reading::NoVersion(_)));
+    }
+}

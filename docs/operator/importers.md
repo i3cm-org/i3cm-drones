@@ -68,7 +68,7 @@ Both share these rules:
 ## i3cm-scan
 
 ```sh
-i3cm-scan --dir /srv/scans --source <scan source id> --server https://i3cm.example \
+i3cm-scan --dir /srv/scans --channel <scanner channel id> --server https://i3cm.example \
           --token-file /etc/i3cm/scan.token --state /var/lib/i3cm-scan/scan.json \
           [--receipt /srv/scans-done] [--watch 60]
 ```
@@ -82,7 +82,7 @@ that is new, changed (size or modification time) or failed before (within the up
 |---|---|
 | media type | from the first bytes (PDF, TIFF, JPEG, PNG, WebP, GIF; BMP only with the extension `.bmp`), else from the extension checked against the content (DOCX, XLSX, PPTX, ODT, ODS, ODP, DOC, XLS, PPT, RTF), else from the extension (TXT, MD, CSV, HTML); otherwise `skipped` |
 | upload | with media type and file name, no key; an interrupted session is resumed with the missing parts only (same content only) |
-| import | `dms:import {ticket, mediaType, filename, source}`, key from `i3cm-scan`, `v1`, source, SHA-256; on `dms.duplicate` the ticket is forgotten with a log line |
+| import | `dms:import {ticket, mediaType, filename, channel}`, key from `i3cm-scan`, `v1`, channel, SHA-256; on `dms.duplicate` the ticket is forgotten with a log line |
 
 | Status in the state file | When |
 |---|---|
@@ -92,12 +92,22 @@ that is new, changed (size or modification time) or failed before (within the up
 | `failed` | any other refusal; tried again in the next round, at most `--max-uploads` uploads in 24 hours, then it waits for `retry_at` |
 | `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at` |
 
-The state file names its scan source; a state file of another source is refused. With
+**Channel.** A scanner is a dms channel (of kind `scanner`); since dms 0.7.0-alpha.3 a scan
+source of an earlier version is a channel with the same id. `--channel ID` names it; `--source ID`,
+its former name, is still taken (with a line on stderr). The importer reads the version of dms at
+start and every 10 minutes and names the channel in `dms:import` as dms expects it: `channel` from
+dms 0.7.0-alpha.3 on (which refuses `source` with `dms.bad_params`), `source` before it (dms 0.5.x
+and 0.6.x); while the version cannot be read, `channel`. So the importer and dms can be updated in
+either order. The start line on stderr names the parameter chosen and why. The key and the state
+file do not depend on the name sent: a state file of an earlier version goes on without new
+uploads.
+
+The state file names its channel; a state file of another channel is refused. With
 `--receipt DIR` an imported or duplicate file is moved there, keeping its relative path and never
 overwriting (a taken name gets a number before its extension: `a.pdf`, `a.1.pdf`, `a.2.pdf`, …). The receipt folder must be outside `--dir` and on
 the same file system. Each round prints one JSON line with the counts.
 
-The key follows the content, not the name: the same content under two names in one source is one
+The key follows the content, not the name: the same content under two names in one channel is one
 document. The second file sends another body (its own ticket and name) under the same key, so it
 gets `idempotency.conflict`, waits 15 minutes, goes under its second key and ends as `duplicate`
 (or `imported` with `duplicateOf`, as dms decides); its ticket is forgotten with a log line.
@@ -265,10 +275,10 @@ access falls back to `credentialRef` (no `smtpCredentialRef`) needs its SMTP hos
 
 ## Running the importers
 
-* Run one importer per state file; give each mailbox and each scan source a state file of its own.
+* Run one importer per state file; give each mailbox and each scanner channel a state file of its own.
 * `i3cm-scan --watch N` runs until stopped; `i3cm-imap` runs once per call, so start it on a timer.
 * Both keep the state after every item; killing them at any point loses at most the item in hand,
   which the idempotency key makes safe to repeat.
 * Their drone accounts need the right profiles: the dms module's profile that may call
-  `dms:import` for a scan source, the mail module's profile that may call `mail:import` into the
+  `dms:import` into the scanner's channel, the mail module's profile that may call `mail:import` into the
   mailbox. The profile names belong to those modules; see their documentation.

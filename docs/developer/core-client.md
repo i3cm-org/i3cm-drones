@@ -54,7 +54,7 @@ build keys from business facts:
 
 | Caller | Key parts |
 |---|---|
-| `i3cm-scan`, `dms:import` | `i3cm-scan`, `v1`, scan source, SHA-256 |
+| `i3cm-scan`, `dms:import` | `i3cm-scan`, `v1`, channel (the former scan source, same id), SHA-256 |
 | `i3cm-imap`, a message | `i3cm-imap`, `v3`, target, mailbox, folder, UIDVALIDITY, UID |
 | drone, `dms:render` | object, content SHA-256, stage, object version when taken, tool, tool version |
 | drone, job step | job, lock, step |

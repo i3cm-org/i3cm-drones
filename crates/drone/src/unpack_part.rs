@@ -1564,7 +1564,7 @@ pub const NOT_READ_REST: u64 = 600;
 fn parts_limit(client: &Client, cfg: &PartConfig, files: usize) -> Result<(), End> {
     let limit = match (cfg.max_parts, &cfg.dms) {
         (Some(max), _) => Some(crate::dms_version::Limit { max, sure: true }),
-        (None, Some(w)) => w.limit(client, files),
+        (None, Some(w)) => crate::dms_version::LimitOf::limit(w.as_ref(), client, files),
         (None, None) => None,
     };
     match limit {

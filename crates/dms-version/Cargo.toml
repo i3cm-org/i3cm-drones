@@ -1,0 +1,14 @@
+[package]
+name = "i3cm-dms-version"
+description = "The version of dms the kernel names (GET /v1/modules) and its order, shared by the drone and the importers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+i3cm-tickets = { path = "../tickets" }
+i3cm-token = { path = "../token" }
+serde_json = "1"
+
+[dev-dependencies]
+i3cm-core-client = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "8276f943036c3db706296c1d771c0ed01db08d52", features = ["mock"] }

@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-29
+
+**The scan importer names its channel as dms expects it.** dms 0.7.0-alpha.3 and later refuse
+the former parameter `source` of `dms:import` (`dms.bad_params`), so with those every scanned file
+ended as `skipped` and no document was created.
+
+### Fixed
+
+- **`i3cm-scan` sends `channel` to dms 0.7.0-alpha.3 and later, `source` to an older dms.** The
+  importer reads the version of dms at start and every 10 minutes and chooses the name by it;
+  while the version cannot be read it sends `channel` (the current line), with a line in the log.
+  The start line on stderr names the parameter chosen and why. Importer and dms can be updated in
+  either order. The idempotency keys and the state file are unchanged: a state file of 0.7.4 goes
+  on without new uploads, and a ticket it holds goes under the same key.
+
+### Changed
+
+- **`--channel ID` names the scanner's channel**; `--source ID`, its former name, is still taken,
+  with a line on stderr. The JSON line of each round names `channel` instead of `source`.
+- **New library crate `crates/dms-version` (`i3cm-dms-version`)**: the reading of dms's version
+  (`GET /v1/modules`), its order and the watch that reads it again every 10 minutes, moved out of
+  the drone so that the drone and `i3cm-scan` share it. No change in the drone's behaviour.
+
+### Checked
+
+- The other dms operations the drones call (`render`, `addParts`, `finishUnpack`,
+  `finishEInvoice`, the work and event lists) against the drone contract of dms
+  0.7.0-alpha.31: no other parameter the drones send was renamed or removed.
+
 ## [0.7.4] - 2026-12-28
 
 **The unpacker follows the finish of dms 0.7.0-alpha.26** (2,000 parts counted per call, a close

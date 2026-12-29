@@ -56,6 +56,7 @@ flowchart LR
 | library | `crates/worker-host` | host for worker components |
 | library | `crates/unpack` | TNEF, ZIP, tar, gzip reader within counted limits |
 | library | `crates/mailpage` | a mail (`.eml`) as one HTML page, input of `archive-pdf` |
+| library | `crates/dms-version` | the version of dms the kernel names, its order, a watch that reads it again; what drone and scan importer send depends on it |
 | library | `crates/token` | the bearer token while a program runs: token file read again on a timer, new token confirmed, previous one in reserve, exit code 4 |
 
 Apart from the kernel repository (`i3cm-text`, pinned to a commit: the `md` → `mdplain` cutter,
@@ -186,7 +187,7 @@ and [decision 0009](decisions/0009-egress-by-server-name.md).
 IMAP folders into mail (`mail:import`). Both are read-only towards their source: the scan importer
 remembers what it took in a state file (or moves files to a receipt folder), the IMAP importer
 opens folders with `EXAMINE` and fetches with `BODY.PEEK`. Every write carries an idempotency key
-derived from business facts (scan source and SHA-256; mailbox, folder, UIDVALIDITY and UID), so a
+derived from business facts (scanner channel and SHA-256; mailbox, folder, UIDVALIDITY and UID), so a
 retry after a break resends the same body with the same tickets, kept in the state file
 ([decision 0015](decisions/0015-idempotency-with-pickup-tickets.md)). Passwords stay in a local secrets file and can be bound
 to hosts. See [operator/importers.md](operator/importers.md).
