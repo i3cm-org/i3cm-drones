@@ -1709,6 +1709,9 @@ fn finish_more(client: &Client, op: &str, body: &Value, key: &str, lock: &str, r
             if closing > CLOSE_STEPS {
                 return Err(Error::Infra(format!("{op}: still closing after {closing} answers")));
             }
+        } else if next["counted"].as_bool() == Some(true) {
+            // the call that ended the count (dms 0.7.0-alpha.28): the log
+            // comes next; on a page boundary `counted` did not grow
         } else if let (Some(now), Some(before)) = (now_counted, counted) {
             if now <= before {
                 return Err(Error::Infra(format!("{op}: more without progress ({now} counted, {before} before)")));
@@ -4297,6 +4300,27 @@ mod tests {
         m.queue(FIN, 200, r#"{"id":"arc","parts":10000}"#);
         assert!(finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", 10_000, false, crate::dms_version::CONTRACT_MAX_PARTS, false).is_ok());
         assert_eq!(m.bodies(FIN).len(), 2);
+    }
+
+    #[test]
+    fn dms_alpha_28_ends_the_count_in_a_call_of_its_own_even_on_a_page_boundary() {
+        let m = crate::job::test_mock();
+        let c = fin_client(&m);
+        for n in 1..=3 {
+            m.queue(FIN, 200, &json!({"id": "arc", "more": true, "next": {"after": format!("p{}", n * 1000)}, "counted": n * 1000}).to_string());
+        }
+        // the last page was full: the call that ends the count counts nothing more
+        let ended = json!({"counted": true});
+        m.queue(FIN, 200, &json!({"id": "arc", "more": true, "next": ended, "counted": 3000}).to_string());
+        let close = json!({"close": true, "at": "2026-12-29T10:00:00Z", "parts": 3000, "bytes": 99});
+        m.queue(FIN, 200, &json!({"id": "arc", "more": true, "next": close, "counted": 3000}).to_string());
+        m.queue(FIN, 200, r#"{"id":"arc","parts":3000,"bytes":99}"#);
+        let body = json!({"id": "arc", "contentHash": "sha256:00", "outcome": "ok"});
+        let res = finish_more(&c, "dms:finishUnpack", &body, "k", "lk", false, "arc", 3000, false, crate::dms_version::CONTRACT_MAX_PARTS, true);
+        assert_eq!(res.unwrap().body["parts"], 3000);
+        let fin = json_bodies(&m, FIN);
+        assert_eq!(fin.len(), 6, "three counting calls, the end of the count, the log, the close");
+        assert_eq!((fin[4]["next"].clone(), fin[5]["next"].clone()), (ended, close), "each next goes back unchanged");
     }
 
     #[test]

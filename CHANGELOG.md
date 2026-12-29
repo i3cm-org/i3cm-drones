@@ -16,15 +16,24 @@ ended as `skipped` and no document was created.
 
 - **`i3cm-scan` sends `channel` to dms 0.7.0-alpha.3 and later, `source` to an older dms.** The
   importer reads the version of dms at start and every 10 minutes and chooses the name by it;
-  while the version cannot be read it sends `channel` (the current line), with a line in the log.
+  while the version cannot be read, or dms is listed without one, it sends `channel` (the
+  current line) and reads the version again before each import. When dms refuses the very name
+  sent (`dms.bad_params` naming `source` or `channel`), the call goes once more with the other
+  name under the same key, with a line in the log; refused again, as any refusal.
   The start line on stderr names the parameter chosen and why. Importer and dms can be updated in
   either order. The idempotency keys and the state file are unchanged: a state file of 0.7.4 goes
   on without new uploads, and a ticket it holds goes under the same key.
+- **The unpacker takes the end of the count as progress.** An answer whose `next` carries
+  `counted: true` (dms 0.7.0-alpha.28: the call that ended the count) goes on to the log call
+  even when `counted` did not grow (the last page was full), instead of failing with "more
+  without progress". The cap of calls stays.
 
 ### Changed
 
 - **`--channel ID` names the scanner's channel**; `--source ID`, its former name, is still taken,
-  with a line on stderr. The JSON line of each round names `channel` instead of `source`.
+  with a line on stderr; both given must name the same channel. The JSON line of each round
+  names the channel as `channel` and, for this release only, also as `source` (to be dropped
+  in a later release).
 - **Docs: the finish of dms 0.7.0-alpha.28** (`docs/developer/drone-modes.md`): 1,000 parts per
   counting call, a call that ends the count (`next` with `counted: true`), a call that writes
   the log (`next` with `close: true`), then the close: 12 calls for 10,000 files, within the

@@ -282,8 +282,8 @@ i3cm-scan --dir D --channel ID --server URL --token-file F --state S
 | Flag | Default | Meaning |
 |---|---|---|
 | `--dir D` | required | the scan folder, walked recursively; symlinks not followed |
-| `--channel ID` | required | the dms channel of the scanner (a scan source of dms before 0.7.0-alpha.3 has the same id), part of every key; sent as `channel`, or as `source` to dms before 0.7.0-alpha.3 |
-| `--source ID` | — | the former name of `--channel`, still taken (a line on stderr) |
+| `--channel ID` | required | the dms channel of the scanner (a scan source of dms before 0.7.0-alpha.3 has the same id), part of every key; sent as `channel`, or as `source` to dms before 0.7.0-alpha.3 (a version not read, or none named: `channel`, read again before each import); a refusal of the name sent goes once more with the other name under the same key |
+| `--source ID` | — | the former name of `--channel`, still taken (a line on stderr); given with `--channel`, both must name the same channel |
 | `--state S` | required | the state file; its lock file replaces the extension by `.lock` (`scan.json` → `scan.lock`) |
 | `--server URL`, `--token-file F` | required unless `--dry-run` | the core and the drone's token |
 | `--receipt DIR` | — | move imported files there (same file system as `--dir`, outside it) |

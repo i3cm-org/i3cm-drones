@@ -1309,10 +1309,12 @@ so the drone checks the whole package before it stores anything. Per archive, un
    unchanged, only detaches the work type (after it the kernel checks all parts: the expensive
    call). 10,000 parts take 12 calls (10 counting, the log, the close), well within the drone's
    cap of `ceil(files / 500) + 4` (24). dms 0.7.0-alpha.26 and alpha.27 counted 2,000 parts a call
-   and wrote the log in the call that ended the count (six calls for 10,000). The drone reads
-   none of it: every `next` goes back unchanged. Each call is logged with its time
+   and wrote the log in the call that ended the count (six calls for 10,000). Every `next` goes
+   back unchanged; the drone reads only its `close` and `counted` flags, and the answer's
+   `counted` (the parts counted so far). Each call is logged with its time
    (`finishUnpack step 3: counted 6000, 1.2 s`). Another call goes as long as `counted` grew
-   since the call before (or the answer names none), plus at most two answers with `close`, and
+   since the call before (or the answer names none, or its `next` carries `counted: true`: the
+   end of the count, where on a page boundary `counted` stays), plus at most two answers with `close`, and
    never more than `ceil(files / 500) + 4` calls; beyond that a failure without `final`
    (`unpack.interrupted`). `dms.unpack_closed` on the close itself (the call that carried
    `next.close`), outside a transaction, is the finish's success: the close went through and

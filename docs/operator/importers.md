@@ -97,10 +97,14 @@ source of an earlier version is a channel with the same id. `--channel ID` names
 its former name, is still taken (with a line on stderr). The importer reads the version of dms at
 start and every 10 minutes and names the channel in `dms:import` as dms expects it: `channel` from
 dms 0.7.0-alpha.3 on (which refuses `source` with `dms.bad_params`), `source` before it (dms 0.5.x
-and 0.6.x); while the version cannot be read, `channel`. So the importer and dms can be updated in
-either order. The start line on stderr names the parameter chosen and why. The key and the state
+and 0.6.x); while the version cannot be read, or dms is listed without a version, `channel`, and
+the version is read again before each import until it is known. When dms refuses the very name
+sent (`dms.bad_params` naming `source` or `channel`), the importer reads the version again, logs
+one line and sends the call once more with the other name under the same key; refused again,
+the file is handled as for any refusal. So the importer and dms can be updated in either order. The start line on stderr names the parameter chosen and why. The key and the state
 file do not depend on the name sent: a state file of an earlier version goes on without new
-uploads.
+uploads. The JSON line of each round names the channel as `channel` and, in 0.7.5 only, also
+as `source`.
 
 The state file names its channel; a state file of another channel is refused. With
 `--receipt DIR` an imported or duplicate file is moved there, keeping its relative path and never

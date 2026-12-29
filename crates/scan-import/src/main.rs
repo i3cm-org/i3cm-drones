@@ -51,26 +51,47 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const CHANNEL_DMS: &str = "0.7.0-alpha.3";
 
 /// The name under which the scanner's channel goes to `dms:import` with
-/// the dms read: `channel` from [`CHANNEL_DMS`] on, and while the version
-/// is not read (the current line); `source` before it, also for a dms
-/// listed without a version (taken as older). With a line for the log.
+/// the dms read: `source` before [`CHANNEL_DMS`]; `channel` from it on,
+/// and also while the version is not read or dms names none (the current
+/// line: a dms that refuses `source` would make every file `skipped`).
+/// With a line for the log.
 fn channel_param(r: &Reading) -> (&'static str, String) {
     match r {
-        Reading::Version(v) if at_least(v, CHANNEL_DMS) => ("channel", r.line()),
-        Reading::Unanswered(_) => ("channel", format!("{}; the current line is assumed", r.line())),
-        _ => ("source", format!("{}, before {CHANNEL_DMS}", r.line())),
+        Reading::Version(v) if !at_least(v, CHANNEL_DMS) => ("source", format!("{}, before {CHANNEL_DMS}", r.line())),
+        Reading::Version(_) => ("channel", r.line()),
+        _ => ("channel", format!("{}; the current line is assumed", r.line())),
     }
 }
 
 /// The parameter name for this call: by the version of dms as watched
-/// (read again every 10 minutes); a change is logged once.
+/// (read again every 10 minutes, and before each import while no version
+/// is known); a change is logged once.
 fn param(c: &Client, a: &Args) -> &'static str {
     let Some(w) = &a.dms else { return "channel" };
-    let (name, why) = channel_param(&w.now(c));
+    let r = match w.last() {
+        Reading::Version(_) => w.now(c),
+        _ => w.reread(c),
+    };
+    let (name, why) = channel_param(&r);
     if a.said.replace(name) != name {
         eprintln!("i3cm-scan: the channel goes as `{name}` now ({why})");
     }
     name
+}
+
+/// The other name of the channel's parameter.
+fn other_name(name: &str) -> &'static str {
+    if name == "channel" {
+        "source"
+    } else {
+        "channel"
+    }
+}
+
+/// Whether dms refused the very name sent for the channel
+/// (`dms.bad_params` with `params.param` that name).
+fn name_refused(res: &Result<i3cm_core_client::Reply, Error>, sent: &str) -> bool {
+    matches!(res, Err(Error::Refused { error_id, params, .. }) if error_id == "dms.bad_params" && params["param"].as_str() == Some(sent))
 }
 
 /// Five failures in a row with the same error: the cause is not the file.
@@ -265,9 +286,13 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         let mut step = 2;
         match v[i].as_str() {
             "--dir" => a.dir = val.into(),
-            "--channel" => a.channel = val,
-            "--source" => {
-                eprintln!("i3cm-scan: --source is the former name of --channel; use --channel");
+            "--channel" | "--source" => {
+                if v[i] == "--source" {
+                    eprintln!("i3cm-scan: --source is the former name of --channel; use --channel");
+                }
+                if !a.channel.is_empty() && a.channel != val {
+                    return Err(format!("--channel and --source name different channels ({} and {val}); give one", a.channel));
+                }
                 a.channel = val;
             }
             "--server" => a.server = val.trim_end_matches('/').into(),
@@ -508,13 +533,30 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
         }
         let ticket = e.ticket.clone().unwrap_or_default();
         let mut body = json!({"ticket": ticket.as_str(), "mediaType": mt, "filename": name});
-        body[param(c, a)] = json!(a.channel);
+        let sent = param(c, a);
+        body[sent] = json!(a.channel);
         let refused = |e: Entry, status, err: &Error| {
             i3cm_tickets::forgotten("i3cm-scan", &format!("dms:import refused ({})", err.error_id()), size);
             let note = redact(&err.to_string()).chars().take(400).collect::<String>();
             Outcome::Done(if status == Status::Failed { e.fail(note, a.max_uploads) } else { e.settle(status, note) })
         };
-        return match c.module_op("dms", "import", &body, &key(e.second_key), None) {
+        let mut res = c.module_op("dms", "import", &body, &key(e.second_key), None);
+        // dms refused the name of the channel's parameter (a version not
+        // known, or one that does not say what it takes): the version is
+        // read again, and the call goes once more with the other name under
+        // the same key (the refused call left it free). Refused again, as
+        // any refusal.
+        if name_refused(&res, sent) {
+            let other = other_name(sent);
+            let line = a.dms.as_ref().map_or_else(|| "dms version not watched".to_string(), |w| w.reread(c).line());
+            eprintln!("i3cm-scan: {name}: dms refused the channel as `{sent}` (dms.bad_params, {line}); once more as `{other}`");
+            if let Some(o) = body.as_object_mut() {
+                o.remove(sent);
+            }
+            body[other] = json!(a.channel);
+            res = c.module_op("dms", "import", &body, &key(e.second_key), None);
+        }
+        return match res {
             Ok(r) => {
                 let mut done = e.settle(Status::Imported, if r.replay { "replay" } else { "" });
                 done.document = r.body.get("id").and_then(|x| x.as_str()).map(String::from);
@@ -729,7 +771,7 @@ fn main() {
         let r = round(client.as_ref(), &a, &mut state);
         println!(
             "{}",
-            json!({"dir": a.dir, "channel": a.channel, "counts": r.counts, "files_known": state.files.len(),
+            json!({"dir": a.dir, "channel": a.channel, "source": a.channel, "counts": r.counts, "files_known": state.files.len(),
                    "stopped": r.stopped.is_some(), "infra": r.infra})
         );
         if r.stopped.is_some() {
@@ -993,7 +1035,7 @@ mod tests {
         assert_eq!((v("0.5.3"), v("0.6.0-alpha.1"), v("0.7.0-alpha.2")), ("source", "source", "source"));
         assert_eq!((v(CHANNEL_DMS), v("0.7.0-alpha.31"), v("0.7.0")), ("channel", "channel", "channel"));
         assert_eq!(channel_param(&Reading::Unanswered("502".into())).0, "channel", "not read: the current line");
-        assert_eq!(channel_param(&Reading::NoVersion("dms names no version".into())).0, "source", "listed without a version: older");
+        assert_eq!(channel_param(&Reading::NoVersion("dms names no version".into())).0, "channel", "listed without a version: the current line");
     }
 
     #[test]
@@ -1002,13 +1044,16 @@ mod tests {
         assert_eq!((with("--channel"), with("--source")), ("c1".to_string(), "c1".to_string()));
         let e = parse_args(&["--dir".into(), "/in".into(), "--state".into(), "/s".into(), "--dry-run".into()]).err().unwrap();
         assert!(e.contains("--channel"), "{e}");
+        let two = |s: &str| parse_args(&["--dir".into(), "/in".into(), "--channel".into(), "c1".into(), "--source".into(), s.into(), "--state".into(), "/s".into(), "--dry-run".into()]);
+        assert_eq!(two("c1").unwrap().channel, "c1", "the same channel twice is fine");
+        assert!(two("c2").err().unwrap().contains("different channels"));
     }
 
     #[test]
     fn old_dms_gets_source_new_dms_channel_and_the_state_goes_on_across_the_switch() {
         let (m, dir, st, c) = one_file("switch");
         let mut a = args(&dir, &st, &m.base());
-        // dms 0.5.3: the call names `source`; its answer is lost, the ticket stays
+        // dms 0.5.3: the call names `source`; the core is busy, the ticket stays
         m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.5.3"}]"#, false);
         a.dms = Some(Watch::new(i3cm_dms_version::read(&c)).every(Duration::ZERO));
         for _ in 0..3 {
@@ -1041,6 +1086,51 @@ mod tests {
         m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
         round(Some(&c), &a, &mut State::default());
         assert_eq!(import_bodies(&m)[0]["channel"].as_str(), Some("src1"));
+    }
+
+    #[test]
+    fn a_refused_name_goes_once_more_with_the_other_under_the_same_key() {
+        let bad = |p: &str| format!(r#"{{"error_id":"dms.bad_params","params":{{"param":"{p}"}}}}"#);
+        // a current dms whose version reads as older refuses `source`: once more as `channel`
+        let (m, dir, st, c) = one_file("refused-source");
+        let mut a = args(&dir, &st, &m.base());
+        m.answer("GET /v1/modules", 200, r#"[{"name": "dms", "version": "0.6.9"}]"#, false);
+        a.dms = Some(Watch::new(i3cm_dms_version::read(&c)));
+        m.queue("POST /v1/modules/dms/ops/import", 400, &bad("source"));
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let r = round(Some(&c), &a, &mut State::default());
+        assert_eq!(r.counts.get("imported"), Some(&1));
+        let b = import_bodies(&m);
+        assert_eq!((b.len(), b[0]["source"].as_str(), b[1]["channel"].as_str(), b[1].get("source")), (2, Some("src1"), Some("src1"), None));
+        let k = keys(&m);
+        assert_eq!(k[0], k[1], "the same key");
+        // an old dms not read refuses `channel`: once more as `source`
+        let (m, dir, st, c) = one_file("refused-channel");
+        let mut a = args(&dir, &st, &m.base());
+        m.answer("GET /v1/modules", 503, r#"{"error_id":"server.busy"}"#, false);
+        a.dms = Some(Watch::new(i3cm_dms_version::read(&c)));
+        m.queue("POST /v1/modules/dms/ops/import", 400, &bad("channel"));
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let r = round(Some(&c), &a, &mut State::default());
+        assert_eq!(r.counts.get("imported"), Some(&1));
+        let b = import_bodies(&m);
+        assert_eq!((b[0]["channel"].as_str(), b[1]["source"].as_str(), b[1].get("channel")), (Some("src1"), Some("src1"), None));
+        assert!(m.log().iter().filter(|l| l.starts_with("GET /v1/modules")).count() >= 3, "read again before the import and after the refusal");
+        // refused again: as before, skipped
+        let (m, dir, st, c) = one_file("refused-twice");
+        let a = args(&dir, &st, &m.base());
+        m.queue("POST /v1/modules/dms/ops/import", 400, &bad("channel"));
+        m.answer("POST /v1/modules/dms/ops/import", 400, &bad("source"), false);
+        let r = round(Some(&c), &a, &mut State::default());
+        assert_eq!(r.counts.get("skipped"), Some(&1));
+        assert_eq!(import_bodies(&m).len(), 2, "one more call, not more");
+        // another parameter refused: final at once, no second call
+        let (m, dir, st, c) = one_file("refused-other");
+        let a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/modules/dms/ops/import", 400, &bad("mediaType"), false);
+        let r = round(Some(&c), &a, &mut State::default());
+        assert_eq!(r.counts.get("skipped"), Some(&1));
+        assert_eq!(import_bodies(&m).len(), 1);
     }
 
     #[test]
