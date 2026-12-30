@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Sending drone, order contract: `send: false` no longer drops a send the journal knows.**
+  From mail 0.22.3 on, `sendJob` also answers `{send: false, state: "unclear"}` when it marks an
+  earlier, unreported attempt unclear; the order then waits for a person. Until now the drone
+  released the lock and dropped its journal entry, so the only proof that the server had taken the
+  mail was lost. It now treats `send: false` like `mail.not_waiting`: a send the journal knows as
+  accepted is first reported `sent` under the journal's number (mail 0.22.3 takes that report),
+  and the entry goes only once the module took it. Without such an entry nothing is reported, as
+  before. The log line names the module's `state` instead of always saying "reported sent before".
+
 ## [0.7.5] - 2026-12-29
 
 **The scan importer names its channel as dms expects it.** dms 0.7.0-alpha.3 and later refuse

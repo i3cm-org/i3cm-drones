@@ -6,7 +6,8 @@
 //! * input op (`mail:sendJob {id}`) → `{attempt, eml, messageId, rcpt,
 //!   mailbox: {id, smtpServer, smtpSecurity, account, secretRef, sendFrom,
 //!   rate}, sentCopy: {wanted, folder}, resendIfUnclear, sendRate,
-//!   started?}`, or `{send: false}` (the module closed the order itself);
+//!   started?}`, or `{send: false}` (the module closed the order itself, or
+//!   an earlier attempt waits for a person as unclear);
 //! * begin op (`mail:beginAttempt {id, attempt}`) before the SMTP dialogue;
 //! * record op (`mail:recordAttempt {id, attempt, result, serverAnswer?,
 //!   errorId?, message?, final?, sentCopy?, at?}`) with `sent`, `retry`,
@@ -194,7 +195,12 @@ pub(crate) fn send_job(client: &Client, cfg: &crate::job::JobConfig, sender: &Sm
     match client.module_op_held(m, op, &json!({"id": job.object}), &key(job, "job", round), Some((&job.lock, false))) {
         Ok(r) if r.body["send"] == Value::Bool(false) => {
             log_warnings(&job.object, &cfg.input_op, &r.body);
-            Err(closed(client, cfg, sender, job, &format!("{}: send false (reported sent before; the module closed the order)", cfg.input_op)))
+            // The module closed the order (`state: "sent"`) or, from mail
+            // 0.22.3 on, marked an earlier attempt unclear and the order waits
+            // for a person (`state: "unclear"`). Either way a send the journal
+            // knows as accepted is reported first, as for `mail.not_waiting`.
+            let state = r.body["state"].as_str().unwrap_or("?");
+            Err(not_waiting(client, cfg, sender, job, &format!("{}: send false (state {state})", cfg.input_op)))
         }
         Ok(r) => Ok(r.body),
         Err(e) => {
@@ -1145,6 +1151,29 @@ mod tests {
         e.m.answer(JOB, 200, r#"{"mail": "o1", "state": "sent", "send": false, "hint": "release"}"#, false);
         assert_eq!(go(&e), Outcome::Done);
         assert!(released(&e.m) && e.m.bodies(BEGIN).is_empty() && e.m.bodies(RECORD).is_empty() && e.m.bodies(KFAIL).is_empty());
+        // send false with an earlier attempt marked unclear (mail 0.22.3):
+        // a send the journal knows as accepted is reported first
+        let e = env("send-false-unclear");
+        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(3), copy: Some("skipped".into()), at: Some("2026-12-30T10:00:00Z".into()), error_id: None }).unwrap();
+        e.m.answer(JOB, 200, r#"{"mail": "o1", "state": "unclear", "send": false}"#, false);
+        e.m.answer(RECORD, 200, r#"{"state": "sent"}"#, false);
+        assert_eq!(go(&e), Outcome::Done);
+        let r = bodies(&e.m, RECORD);
+        assert_eq!((r.len(), r[0]["attempt"].as_i64(), r[0]["result"].as_str(), r[0]["at"].as_str()), (1, Some(3), Some("sent"), Some("2026-12-30T10:00:00Z")));
+        assert!(e.m.bodies(BEGIN).is_empty() && e.m.bodies(KFAIL).is_empty());
+        assert!(e.sender.noted("o1").is_none(), "the entry goes once the module took it");
+        // without such an entry: nothing reported, as before
+        let e = env("send-false-unclear-none");
+        e.m.answer(JOB, 200, r#"{"mail": "o1", "state": "unclear", "send": false}"#, false);
+        assert_eq!(go(&e), Outcome::Done);
+        assert!(released(&e.m) && e.m.bodies(RECORD).is_empty() && e.m.bodies(KFAIL).is_empty());
+        // a refusal of the late report keeps the entry
+        let e = env("send-false-unclear-refused");
+        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(3), ..Default::default() }).unwrap();
+        e.m.answer(JOB, 200, r#"{"mail": "o1", "state": "unclear", "send": false}"#, false);
+        e.m.answer(RECORD, 422, r#"{"error_id": "mail.bad_report", "description": "no"}"#, false);
+        assert!(matches!(go(&e), Outcome::Infra(_)));
+        assert!(e.sender.noted("o1").is_some());
         // a module of the earlier contract: the drone stops
         let e = env("old-module");
         e.m.answer(JOB, 200, r#"{"eml": "eA==", "rcpt": ["a@example.org"], "mailbox": "mb1"}"#, false);
