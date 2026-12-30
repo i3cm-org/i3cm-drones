@@ -37,19 +37,23 @@ contract says so. Job settings come from the drone account's free settings or fr
 ## Update 2026-12-30: the order contract
 
 Since 0.5.0 the SMTP executor also speaks the order contract (`--send-contract order`), which the
-mail module offers from 0.22 on; the earlier contract stays the default (`--send-contract mail`).
-Points 1, 3 and 4 hold unchanged. Point 2 is widened:
+mail module offers from 0.16 on; the earlier contract stays the default (`--send-contract mail`).
+Points 3 and 4 hold unchanged. Point 1 holds with one condition: the order contract needs the
+kernel's failure path (`--fail-with kernel --fail-type …`), and a `retry` goes to the kernel's
+`fail`. Point 2 is widened:
 
 - The input operation (`sendJob`) also returns the attempt number, `sentCopy`, `resendIfUnclear`
   and `started`. `beginAttempt` is called before the drone talks to a server, and the done
   operation (`recordAttempt`) receives one of `sent`, `retry`, `failed`, `unclear`, `not_sent`.
 - With `sentCopy.wanted` the drone appends the sent mail to the mailbox's sent folder over IMAP,
-  once, before it reports `sent`. It reads the IMAP server, account and credential from the
-  mailbox object itself, not from the job. The earlier sentence "storing a copy … is not built"
+  once, before it reports `sent`; the outcome of the copy travels inside that report, and a failed
+  copy does not hold the report back: the mail stays sent. It reads the IMAP server, account and
+  credential reference from the mailbox object itself, not from the job; the password comes from
+  the drone's secrets file. The earlier sentence "storing a copy … is not built"
   no longer holds.
 - A refusal from `sendJob` with `params.final` and an attempt number is recorded as a final
-  failure; an answer with `send: false` ends the lock without sending or reporting.
+  failure; an answer with `send: false` ends the lock without sending or reporting, and the
+  drone drops its journal entry for the order.
 
 The full contract is in [drone-modes.md](../developer/drone-modes.md), section
 "Mail's order contract".
-
