@@ -13,8 +13,10 @@ All notable changes to this project are documented here. The format follows
   earlier, unreported attempt unclear; the order then waits for a person. Until now the drone
   released the lock and dropped its journal entry, so the only proof that the server had taken the
   mail was lost. It now treats `send: false` like `mail.not_waiting`: a send the journal knows as
-  accepted is first reported `sent` under the journal's number (mail 0.22.3 takes that report),
-  and the entry goes only once the module took it. Without such an entry nothing is reported, as
+  accepted is first reported `sent` under the journal's number (mail 0.22.3 takes that report when
+  the number is the one it holds), and the entry goes only once the module took it; on any other
+  refusal, a stale number included, the entry stays, the order rests and a stale number is logged
+  as a warning. Without such an entry nothing is reported, as
   before. The log line names the module's `state` instead of always saying "reported sent before".
 
 ## [0.7.5] - 2026-12-29

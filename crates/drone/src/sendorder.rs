@@ -199,8 +199,8 @@ pub(crate) fn send_job(client: &Client, cfg: &crate::job::JobConfig, sender: &Sm
             // 0.22.3 on, marked an earlier attempt unclear and the order waits
             // for a person (`state: "unclear"`). Either way a send the journal
             // knows as accepted is reported first, as for `mail.not_waiting`.
-            let state = r.body["state"].as_str().unwrap_or("?");
-            Err(not_waiting(client, cfg, sender, job, &format!("{}: send false (state {state})", cfg.input_op)))
+            let state = r.body["state"].as_str().map_or_else(|| "state not named".to_string(), |s| format!("state {s}"));
+            Err(not_waiting(client, cfg, sender, job, &format!("{}: send false ({state})", cfg.input_op)))
         }
         Ok(r) => Ok(r.body),
         Err(e) => {
@@ -266,6 +266,9 @@ fn not_waiting(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender
         Err(Next::Again(w)) => {
             release(client, job);
             cfg.skip.add(&job.object, Reason::Unavailable);
+            if w.contains(STALE) {
+                say(format!("job: WARNING: {}: the server accepted the mail under attempt {attempt} (journal), but the module holds another attempt; not reported, the journal keeps it", job.object));
+            }
             Outcome::Infra(format!("{w}; the journal keeps the attempt"))
         }
     }
@@ -1174,6 +1177,28 @@ mod tests {
         e.m.answer(RECORD, 422, r#"{"error_id": "mail.bad_report", "description": "no"}"#, false);
         assert!(matches!(go(&e), Outcome::Infra(_)));
         assert!(e.sender.noted("o1").is_some());
+        // a stale number for the late report: the entry stays, the lock goes
+        let e = env("send-false-unclear-stale");
+        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(3), ..Default::default() }).unwrap();
+        e.m.answer(JOB, 200, r#"{"mail": "o1", "state": "unclear", "send": false}"#, false);
+        e.m.answer(RECORD, 409, r#"{"error_id": "mail.stale_attempt", "description": "attempt 4 expected"}"#, false);
+        assert!(matches!(go(&e), Outcome::Infra(m) if m.contains("mail.stale_attempt")));
+        assert!(released(&e.m));
+        assert!(e.sender.noted("o1").is_some(), "the journal keeps the proof");
+        // mail.not_waiting for the late report: the entry goes
+        let e = env("send-false-unclear-gone");
+        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(3), ..Default::default() }).unwrap();
+        e.m.answer(JOB, 200, r#"{"mail": "o1", "state": "unclear", "send": false}"#, false);
+        e.m.answer(RECORD, 409, r#"{"error_id": "mail.not_waiting", "description": "no order"}"#, false);
+        assert_eq!(go(&e), Outcome::Done);
+        assert!(e.sender.noted("o1").is_none());
+        // state sent with a leftover entry: the report is repeated, the entry goes
+        let e = env("send-false-sent-leftover");
+        e.sender.note("o1", &Entry { message_id: "<o1@example.org>".into(), state: "accepted".into(), response: "250 ok".into(), attempt: Some(2), ..Default::default() }).unwrap();
+        e.m.answer(JOB, 200, r#"{"mail": "o1", "state": "sent", "send": false}"#, false);
+        e.m.answer(RECORD, 200, r#"{"mail": "o1", "attempt": 2, "result": "sent", "state": "sent", "repeated": true}"#, false);
+        assert_eq!(go(&e), Outcome::Done);
+        assert!(e.sender.noted("o1").is_none());
         // a module of the earlier contract: the drone stops
         let e = env("old-module");
         e.m.answer(JOB, 200, r#"{"eml": "eA==", "rcpt": ["a@example.org"], "mailbox": "mb1"}"#, false);
