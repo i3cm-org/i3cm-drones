@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-30
+
 ### Fixed
 
 - **Sending drone, order contract: `send: false` no longer drops a send the journal knows.**
