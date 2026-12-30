@@ -672,8 +672,9 @@ drone knows whether the message was on the wire when the connection broke.
   order rests for 10 minutes (the module takes it out of the send window meanwhile). An answer
   `{send: false}` (the module found the mail reported sent and closed the order itself, or, from
   mail 0.22.3 on, `state: "unclear"`: it marked an earlier unreported attempt unclear and the
-  order waits for a person): the lock goes, nothing is sent or reported, and the journal entry
-  for the order is dropped. The drone does not read `state`. `mail.not_waiting` (the order is gone, or waits for a
+  order waits for a person): handled like `mail.not_waiting` below. When the journal knows the
+  mail as accepted, it is first reported `sent` under the journal's number (mail 0.22.3 takes it
+  while the order waits for a person); otherwise the lock goes and nothing is sent or reported. `mail.not_waiting` (the order is gone, or waits for a
   person): when the journal knows the mail as accepted, it is first reported `sent` under the
   journal's number (the module takes that while the order waits for a person); the entry goes
   when the module took it or answers `mail.not_waiting` again, and stays on any other refusal.

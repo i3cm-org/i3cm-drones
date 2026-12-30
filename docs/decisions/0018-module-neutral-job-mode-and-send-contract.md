@@ -52,8 +52,8 @@ kernel's failure path (`--fail-with kernel --fail-type …`), and a `retry` goes
   the drone's secrets file. The earlier sentence "storing a copy … is not built"
   no longer holds.
 - A refusal from `sendJob` with `params.final` and an attempt number is recorded as a final
-  failure; an answer with `send: false` ends the lock without sending or reporting, and the
-  drone drops its journal entry for the order.
+  failure; an answer with `send: false` ends the lock without sending, after a send the journal
+  knows as accepted has been reported `sent`.
 
 The full contract is in [drone-modes.md](../developer/drone-modes.md), section
 "Mail's order contract".
