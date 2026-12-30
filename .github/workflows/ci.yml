@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   ci:
-    uses: i3cm-org/.github/.github/workflows/push.yml@29bc570e83d6ad6dc507e58fe564dd6b85eaf7f2
+    uses: i3cm-org/.github/.github/workflows/push.yml@fc33d99b1bb1b0bdc4be16c7c1a18efa057a2d04
     with:
       kind: rust-workspace
       public: true
