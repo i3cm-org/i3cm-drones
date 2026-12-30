@@ -1,6 +1,6 @@
 # 0018 — The job mode knows no module, and a send job is stable
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-11-29
 
 ## Context
@@ -32,5 +32,24 @@ and its report.
 ## Consequences
 
 A module that rebuilds the mail on each call breaks the journal and may cause double sends; the
-contract says so. Storing a copy of the sent mail in an IMAP folder is not built. Job settings come
-from the drone account's free settings or from flags.
+contract says so. Job settings come from the drone account's free settings or from flags.
+
+## Update 2026-12-30: the order contract
+
+Since 0.5.0 the SMTP executor also speaks the order contract (`--send-contract order`), which the
+mail module offers from 0.22 on; the earlier contract stays the default (`--send-contract mail`).
+Points 1, 3 and 4 hold unchanged. Point 2 is widened:
+
+- The input operation (`sendJob`) also returns the attempt number, `sentCopy`, `resendIfUnclear`
+  and `started`. `beginAttempt` is called before the drone talks to a server, and the done
+  operation (`recordAttempt`) receives one of `sent`, `retry`, `failed`, `unclear`, `not_sent`.
+- With `sentCopy.wanted` the drone appends the sent mail to the mailbox's sent folder over IMAP,
+  once, before it reports `sent`. It reads the IMAP server, account and credential from the
+  mailbox object itself, not from the job. The earlier sentence "storing a copy … is not built"
+  no longer holds.
+- A refusal from `sendJob` with `params.final` and an attempt number is recorded as a final
+  failure; an answer with `send: false` ends the lock without sending or reporting.
+
+The full contract is in [drone-modes.md](../developer/drone-modes.md), section
+"Mail's order contract".
+
