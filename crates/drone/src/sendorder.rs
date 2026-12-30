@@ -690,7 +690,11 @@ fn report_sent(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender
             "failed".to_string()
         }
         (Some(c), _) => c,
-        (None, _) if !c.wanted => "skipped".to_string(),
+        (None, _) if !c.wanted => {
+            // noted, so that a late report from the journal says the same
+            warn_unnoted(job, sender.note(&job.object, &accepted("skipped")));
+            "skipped".to_string()
+        }
         (None, None) => {
             body["message"] = json!("copy to the sent folder failed: the job could not be read");
             "failed".to_string()
@@ -1062,6 +1066,7 @@ mod tests {
         assert!(released(&e.m));
         assert_eq!(s.mails.lock().unwrap().len(), 1);
         assert_eq!(e.sender.noted("o1").map(|n| n.state), Some("accepted".into()), "the journal keeps it");
+        assert_eq!(e.sender.noted("o1").and_then(|n| n.copy), Some("skipped".into()), "no copy wanted: noted as skipped");
         // the next holder (this drone) finds `started` and its journal: sent, repeated
         let mut j = send_job_answer(1, s.port);
         j["started"] = json!({"attempt": 1, "at": "2026-12-24T10:00:00Z"});

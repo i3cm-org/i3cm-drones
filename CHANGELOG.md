@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
   refusal, a stale number included, the entry stays, the order rests and a stale number is logged
   as a warning. Without such an entry nothing is reported, as
   before. The log line names the module's `state` instead of always saying "reported sent before".
+- **Sending drone, order contract: the journal notes `skipped` when no copy is wanted.** A late
+  `sent` report from the journal said `sentCopy: failed` for a mail that wanted no copy.
 
 ## [0.7.5] - 2026-12-29
 
