@@ -10,13 +10,24 @@ All notable changes to this project are documented here. The format follows
 
 - **`room.protected` is a pending report, never a failure.** Kernel 0.13.0-beta.6 refuses
   writes into a protected room while it is protected (`room.protected`, `400`; `403` from
-  beta.7, recognised by its id, never as a refusal of rights). On any write or report of a drone (the done or fail operation, the kernel's `fail`, a step portion,
-  `dms:render`, the unpacker's calls, the SMTP drone's begin and record) nothing is counted: the
-  lock goes back and the object rests 5 minutes, doubled each time in a row up to an hour, then
-  the same report goes again. The SMTP drone keeps its journal: a mail that went out is reported
-  again, never sent again; a refused begin counts no attempt. A long protection never stops a
-  drone; a lock by filter refused so takes nothing that round, without a stop or a count. `i3cm-scan` and `i3cm-imap` keep the item `pending` with its tickets and import it
-  again after 15 minutes: no new upload, nothing booked as `failed`.
+  beta.7). Every drone recognises it by its id before any status: a `403` of it is never a
+  refusal of rights, never counts towards a stop and never stops a drone.
+  - On a write or report (the done or fail operation, the kernel's `fail`, a step portion and
+    the re-lock between portions, `dms:render` with or without text and the `skipped` report
+    of a document too large, the unpacker's parts, finish and transaction begin, the
+    e-invoice reader's finish and data writes, the mail cutter's and re-check's reports) the
+    lock goes back, nothing is reported or counted, and the object rests 5 minutes, doubled
+    each time in a row up to an hour (in memory); a report that goes through ends the streak.
+  - The SMTP drone keeps its journal: a mail that went out is reported again, never sent
+    again; a refused begin counts no attempt. The mail cutter keeps its report and its
+    uploads: the next run reads the mail again but sends the same report, nothing uploaded
+    again.
+  - A lock by filter refused so takes nothing, without a stop or a count; the next lock
+    waits 10 seconds, doubled each time in a row up to an hour, logged once per streak.
+  - `i3cm-scan` and `i3cm-imap` keep the item `pending` with its tickets and import the same
+    body under the same key again after 15, 30, then 60 minutes: no new upload, nothing
+    booked as `failed`. A pickup ticket that expires during a long protection is answered
+    `ticket.invalid`; then the same body is uploaded once more, under the same key.
 
 ## [0.7.6] - 2026-12-30
 
