@@ -680,12 +680,11 @@ pub fn run(client: &Client, cfg: &EConfig, deadline: Instant, stop: &AtomicBool)
             }
             continue;
         }
-        let grants = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(LOCKS, 0), cfg.ttl) {
+        let grants = match crate::job::lock_seen(&cfg.filter, client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(LOCKS, 0), cfg.ttl)) {
             Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
             // an empty grant leaves the count of `filter.unknown` as it is
             Ok(g) if g.is_empty() => vec![],
             Ok(g) => {
-                crate::job::lock_not_protected();
                 filters.ok(&cfg.filter);
                 let g = take_unlisted(client, &cfg.skip, g, stop);
                 if g.is_empty() {
@@ -697,7 +696,7 @@ pub fn run(client: &Client, cfg: &EConfig, deadline: Instant, stop: &AtomicBool)
                 g
             }
             Err(e) if crate::job::lock_protected(&e, &cfg.skip, "einvoice", &cfg.filter) => {
-                crate::job::pause_lock_protected(stop);
+                crate::job::pause_lock_protected(stop, &cfg.filter);
                 continue;
             }
             Err(e @ Error::Auth { .. }) => {

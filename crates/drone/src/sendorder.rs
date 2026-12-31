@@ -1084,7 +1084,7 @@ mod tests {
         e.m.answer(BEGIN, 200, "{}", false);
         e.m.answer(RECORD, 200, r#"{"state": "sent"}"#, false);
         let o = go(&e);
-        assert!(matches!(&o, Outcome::Infra(m) if m.contains("room.protected")), "{o:?}");
+        assert!(matches!(&o, Outcome::Infra(m) if crate::job::is_protected(m) && !m.starts_with(crate::job::DENIED)), "{o:?}");
         assert!(s.mails.lock().unwrap().is_empty(), "not sent");
         assert!(e.m.bodies(KFAIL).is_empty() && e.m.bodies(RECORD).is_empty(), "no attempt counted, nothing recorded");
         assert!(released(&e.m));
@@ -1101,7 +1101,7 @@ mod tests {
         e.m.queue(RECORD, 403, protected);
         e.m.answer(RECORD, 200, r#"{"state": "sent"}"#, false);
         let o = go(&e);
-        assert!(matches!(&o, Outcome::Infra(m) if m.contains("room.protected")), "{o:?}");
+        assert!(matches!(&o, Outcome::Infra(m) if crate::job::is_protected(m) && !m.starts_with(crate::job::DENIED)), "{o:?}");
         assert_eq!(e.sender.noted("o1").map(|n| n.state), Some("accepted".into()), "the journal keeps it");
         assert!(e.m.bodies(KFAIL).is_empty() && released(&e.m));
         assert_eq!(e.cfg.skip.reason("o1"), Some(Reason::Protected));

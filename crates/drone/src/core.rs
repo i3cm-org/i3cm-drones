@@ -967,9 +967,8 @@ impl CoreSource {
                 let origin = self.ladder.origin.lock().unwrap();
                 resting.iter().filter(|r| origin.get(*r) == Some(&i)).count() as u32
             };
-            let granted = match self.client.lock_by_filter_held(&lane.filter, skip.limit(want, resting_here), self.ttl) {
+            let granted = match crate::job::lock_seen(&lane.filter, self.client.lock_by_filter_held(&lane.filter, skip.limit(want, resting_here), self.ttl)) {
                 Ok(g) => {
-                    crate::job::lock_not_protected();
                     lane.st.lock().unwrap().errors = 0;
                     // an empty grant leaves the count of `filter.unknown` as it is
                     if !g.is_empty() {
@@ -979,7 +978,7 @@ impl CoreSource {
                 }
                 // a protected area: this lane pauses, growing up to an hour
                 Err(e) if crate::job::lock_protected(&e, &skip, "core", &lane.filter) => {
-                    lane.st.lock().unwrap().blocked_until = Some(Instant::now() + crate::job::lock_protected_wait());
+                    lane.st.lock().unwrap().blocked_until = Some(Instant::now() + crate::job::lock_protected_wait(&lane.filter));
                     Vec::new()
                 }
                 Err(e) if self.filters.refused("core", &lane.filter, "lock", &e) => {

@@ -340,6 +340,30 @@ fn a_report_after_a_lost_answer_goes_again_with_the_same_key_and_tickets() {
 }
 
 #[test]
+fn a_report_into_a_protected_room_goes_again_with_the_same_key_and_tickets() {
+    let m = setup("c8");
+    m.answer(CUT_MAIL, 403, r#"{"error_id": "room.protected", "description": "the room is protected"}"#, false);
+    let w = work("protected");
+    let f = Fake::new().part("2", b"PDF");
+    let c = cfg();
+    let out = run_one(&Client::new(&m.base(), "t"), &c, &cutter(f.clone()), &w, &job("c8"));
+    assert!(matches!(&out, Outcome::Infra(s) if job::is_protected(s) && !s.starts_with(job::DENIED)), "{out:?}");
+    assert!(m.log().iter().any(|l| l.starts_with("DELETE /v1/locks/L1")));
+    assert!(m.bodies(FAIL_CUT).is_empty(), "nothing reported");
+    assert_eq!(c.skip.reason("c8"), Some(Reason::Protected));
+    assert!(w.join("pending.cut").join("c8.json").exists(), "the report is kept");
+    let first = m.bodies(CUT_MAIL).last().unwrap().clone();
+    let ups = uploads(&m);
+    m.answer(CUT_MAIL, 200, r#"{"done": true}"#, false);
+    let out = run_one(&Client::new(&m.base(), "t"), &c, &cutter(f), &w, &job("c8"));
+    assert_eq!(out, Outcome::Done);
+    assert_eq!(m.bodies(CUT_MAIL).last().unwrap(), &first, "the same body");
+    assert_eq!(uploads(&m), ups, "no new upload");
+    assert!(lines(&m, CUT_MAIL).iter().all(|l| l.contains(&format!("idem={}", key("c8", 1, 1)))));
+    assert!(m.bodies(FAIL_CUT).is_empty());
+}
+
+#[test]
 fn refusals_of_a_report() {
     let run = |id: &str, answer: &str| {
         let m = setup(id);

@@ -1044,7 +1044,9 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     // the lock; if that is not enough, keep the finish for later.
     let closed = |r: &Result<Reply, Error>| matches!(r, Err(Error::Refused { status: 409, error_id, .. }) if !PASSING.contains(&error_id.as_str()));
     let mut extra = 0u64;
-    while sent && res.is_err() && settled(&res, &[record, job.archive.as_str()]).is_none() && !permanent(&res) && !closed(&res) && extra < FINISH_REPEATS {
+    // A protected room is not repeated here: the record rests instead.
+    let protected = |r: &Result<Reply, Error>| matches!(r, Err(e) if e.error_id() == crate::job::PROTECTED);
+    while sent && res.is_err() && settled(&res, &[record, job.archive.as_str()]).is_none() && !permanent(&res) && !closed(&res) && !protected(&res) && extra < FINISH_REPEATS {
         extra += 1;
         eprintln!("unpack: {record}: {} not through ({}); again", cfg.done_op, res.as_ref().err().map(|e| redact(&e.to_string())).unwrap_or_default());
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 10_000 } * extra.min(6)));
@@ -1379,13 +1381,12 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
         if crate::dconfig::hold_while_paused(stop, deadline) {
             continue;
         }
-        let job = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
+        let job = match crate::job::lock_seen(&cfg.filter, client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl)) {
             // An empty lock is how a pause shows: the next round holds.
             Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
             // an empty grant leaves the count of `filter.unknown` as it is
             Ok(g) if g.is_empty() => None,
             Ok(g) => {
-                crate::job::lock_not_protected();
                 filters.ok(&cfg.filter);
                 match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
                     Some(j) => Some(j),
@@ -1393,7 +1394,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 }
             }
             Err(e) if crate::job::lock_protected(&e, &cfg.skip, "unpack", &cfg.filter) => {
-                crate::job::pause_lock_protected(stop);
+                crate::job::pause_lock_protected(stop, &cfg.filter);
                 continue;
             }
             Err(e @ Error::Auth { .. }) => {

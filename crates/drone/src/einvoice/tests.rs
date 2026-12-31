@@ -449,6 +449,23 @@ fn a_refused_data_write_stops_on_rights_and_counts_otherwise() {
 }
 
 #[test]
+fn a_protected_room_rests_the_document_without_a_report_or_a_stop() {
+    let protected = r#"{"error_id":"room.protected","description":"the room is protected"}"#;
+    for (route, status) in [(FIN, 400), (FIN, 403), (ORDER, 400), (ORDER, 403)] {
+        let (m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
+        m.answer(route, status, protected, false);
+        for _ in 0..DATA_DENIED_IN_A_ROW + 1 {
+            let o = go(&c, &cfg);
+            assert!(matches!(&o, Outcome::Infra(s) if crate::job::is_protected(s)), "{route} {status}: {o:?}");
+        }
+        assert!(m.bodies(KFAIL).is_empty(), "{route} {status}: nothing reported");
+        assert!(released(&m));
+        assert_eq!(cfg.skip.reason("doc"), Some(Reason::Protected), "{route} {status}");
+        assert_eq!(cfg.data_denied.load(Ordering::Relaxed), 0, "{route} {status}: no rights counted");
+    }
+}
+
+#[test]
 fn gone_documents_count_towards_the_stop() {
     let (m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
     m.answer(FIN, 404, r#"{"error_id":"object.not_found","params":{"id":"doc"}}"#, false);

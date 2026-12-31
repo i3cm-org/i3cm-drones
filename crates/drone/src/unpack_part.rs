@@ -1955,12 +1955,11 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
         if crate::dconfig::hold_while_paused(stop, deadline) {
             continue;
         }
-        let job = match client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl) {
+        let job = match crate::job::lock_seen(&cfg.filter, client.lock_by_filter_held(&cfg.filter, cfg.skip.limit(1, 0), cfg.ttl)) {
             Ok(g) if g.is_empty() && crate::dconfig::noticed_empty() => continue,
             // an empty grant leaves the count of `filter.unknown` as it is
             Ok(g) if g.is_empty() => None,
             Ok(g) => {
-                crate::job::lock_not_protected();
                 filters.ok(&cfg.filter);
                 match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
                     Some(j) => Some(j),
@@ -1968,7 +1967,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
                 }
             }
             Err(e) if crate::job::lock_protected(&e, &cfg.skip, "unpack", &cfg.filter) => {
-                crate::job::pause_lock_protected(stop);
+                crate::job::pause_lock_protected(stop, &cfg.filter);
                 continue;
             }
             Err(e @ Error::Auth { .. }) => {

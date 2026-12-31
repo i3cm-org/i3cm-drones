@@ -251,7 +251,12 @@ pub(crate) fn lock_protected(e: &Error, skip: &SkipList, who: &str, filter: &str
         Error::Refused { params, .. } => params["id"].as_str().or(params["object"].as_str()).filter(|id| crate::unpack::is_id(id)).map(String::from),
         _ => None,
     };
-    let n = LOCK_PROTECTED_IN_A_ROW.fetch_add(1, Ordering::Relaxed) + 1;
+    let n = {
+        let mut m = LOCK_PROTECTED_IN_A_ROW.lock().unwrap();
+        let c = m.entry(filter.to_string()).or_insert(0);
+        *c += 1;
+        *c
+    };
     match named {
         Some(id) => rest_protected(skip, &id, &format!("lock {filter}")),
         // once per streak
@@ -261,8 +266,9 @@ pub(crate) fn lock_protected(e: &Error, skip: &SkipList, who: &str, filter: &str
     true
 }
 
-/// Locks by filter refused with [`PROTECTED`] in a row (the process).
-static LOCK_PROTECTED_IN_A_ROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Locks by filter refused with [`PROTECTED`] in a row, per filter (in the
+/// core: per lane, each lane has its own filter).
+static LOCK_PROTECTED_IN_A_ROW: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = std::sync::LazyLock::new(Default::default);
 
 /// The pause after the `n`-th lock by filter refused with [`PROTECTED`] in
 /// a row: 10 s, doubled each time, at most an hour.
@@ -270,26 +276,35 @@ pub(crate) fn lock_protected_pause(n: u32) -> Duration {
     Duration::from_secs((10u64 << n.saturating_sub(1).min(9)).min(3600))
 }
 
-/// The pause due now after locks by filter refused with [`PROTECTED`].
-pub(crate) fn lock_protected_wait() -> Duration {
-    lock_protected_pause(LOCK_PROTECTED_IN_A_ROW.load(Ordering::Relaxed))
+/// The pause due now after locks by `filter` refused with [`PROTECTED`].
+pub(crate) fn lock_protected_wait(filter: &str) -> Duration {
+    lock_protected_pause(LOCK_PROTECTED_IN_A_ROW.lock().unwrap().get(filter).copied().unwrap_or(0))
 }
 
 /// Sleeps the pause after a lock by filter refused with [`PROTECTED`],
 /// until `stop` or the end of the run.
-pub(crate) fn pause_lock_protected(stop: &AtomicBool) {
-    let end = Instant::now() + lock_protected_wait().min(crate::run_until().saturating_duration_since(Instant::now()));
+pub(crate) fn pause_lock_protected(stop: &AtomicBool, filter: &str) {
+    let end = Instant::now() + lock_protected_wait(filter).min(crate::run_until().saturating_duration_since(Instant::now()));
     while !cfg!(test) && !stop.load(Ordering::Relaxed) && Instant::now() < end {
         std::thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));
     }
 }
 
-/// A lock by filter went through: the pause after `room.protected` starts
-/// small again.
-pub(crate) fn lock_not_protected() {
-    if LOCK_PROTECTED_IN_A_ROW.swap(0, Ordering::Relaxed) > 0 {
-        say("lock: room.protected is over; locks are taken again".to_string());
+/// A lock by `filter` went through (an empty grant too): its pause after
+/// `room.protected` starts small again.
+pub(crate) fn lock_not_protected(filter: &str) {
+    if LOCK_PROTECTED_IN_A_ROW.lock().unwrap().remove(filter).is_some() {
+        say(format!("lock {filter}: room.protected is over; locks are taken again"));
     }
+}
+
+/// The answer of a lock by `filter`, passed on; any success ends the
+/// filter's `room.protected` streak.
+pub(crate) fn lock_seen<T>(filter: &str, r: Result<T, Error>) -> Result<T, Error> {
+    if r.is_ok() {
+        lock_not_protected(filter);
+    }
+    r
 }
 
 /// The object's job went through: its `room.protected` streak starts again.
@@ -1736,9 +1751,8 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
     if crate::dconfig::hold_while_paused(stop, crate::run_until()) {
         return Vec::new();
     }
-    let grants = match client.lock_by_filter_held(&cfg.filter, limit, cfg.ttl) {
+    let grants = match lock_seen(&cfg.filter, client.lock_by_filter_held(&cfg.filter, limit, cfg.ttl)) {
         Ok(g) => {
-            lock_not_protected();
             // an empty grant leaves the count of `filter.unknown` as it is
             if !g.is_empty() {
                 tally.filters.ok(&cfg.filter);
@@ -1746,7 +1760,7 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
             g
         }
         Err(e) if lock_protected(&e, &cfg.skip, "job", &cfg.filter) => {
-            pause_lock_protected(stop);
+            pause_lock_protected(stop, &cfg.filter);
             return Vec::new();
         }
         // Any refusal of the filter itself holds for every job.
@@ -2541,8 +2555,18 @@ pub(crate) mod tests {
         // the pause after a refused lock: 10 s, doubled, at most an hour
         let secs = |n| lock_protected_pause(n).as_secs();
         assert_eq!((secs(1), secs(2), secs(6), secs(9), secs(30)), (10, 20, 320, 2560, 3600));
-        // a successful lock by filter ends it
-        lock_not_protected();
+        // per filter: another filter's success does not end it; its own does
+        let n = |f: &str| LOCK_PROTECTED_IN_A_ROW.lock().unwrap().get(f).copied().unwrap_or(0);
+        let e = Error::Auth { status: 403, error_id: PROTECTED.into(), description: String::new() };
+        assert!(lock_protected(&e, &skip, "job", "@t:a") && lock_protected(&e, &skip, "job", "@t:a") && lock_protected(&e, &skip, "job", "@t:b"));
+        assert_eq!((n("@t:a"), n("@t:b")), (2, 1));
+        assert_eq!(lock_protected_wait("@t:a").as_secs(), 20);
+        assert!(lock_seen::<()>("@t:b", Ok(())).is_ok());
+        assert_eq!((n("@t:a"), n("@t:b")), (2, 0));
+        assert!(lock_seen::<()>("@t:a", Err(e)).is_err());
+        assert_eq!(n("@t:a"), 2, "a refusal ends nothing");
+        let _ = lock_seen("@t:a", Ok(Vec::<Granted>::new()));
+        assert_eq!(n("@t:a"), 0, "an empty grant ends it too");
     }
 
     const PROTECTED_ANSWER: &str = r#"{"error_id": "room.protected", "description": "the room is protected"}"#;
@@ -2586,6 +2610,22 @@ pub(crate) mod tests {
             assert!(matches!(&o, Outcome::Infra(m) if is_protected(m) && !m.starts_with(DENIED)), "{st}: {o:?}");
             assert_eq!(c.skip.reason("jprot2"), Some(Reason::Protected), "{st}");
         }
+    }
+
+    #[test]
+    fn a_protected_outcome_rests_its_object_once_where_it_is_tallied() {
+        let skip = SkipList::default();
+        rest_if_protected(&skip, "jnet1", &Outcome::Infra("tpl:store: server.busy".into()));
+        rest_if_protected(&skip, "jnet1", &Outcome::Done);
+        assert_eq!(skip.reason("jnet1"), None, "only protected outcomes");
+        let o = Outcome::Infra(format!("{PROTECTED_MARK}tpl:store: room.protected"));
+        rest_if_protected(&skip, "jnet1", &o);
+        assert_eq!(skip.reason("jnet1"), Some(Reason::Protected));
+        let first = skip.rest_left(&["jnet1".to_string()]).unwrap();
+        // resting already: not rested again (the streak does not grow twice)
+        rest_if_protected(&skip, "jnet1", &o);
+        assert!(skip.rest_left(&["jnet1".to_string()]).unwrap() <= first);
+        protected_over("jnet1");
     }
 
     #[test]
