@@ -22,7 +22,7 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 
 Helpers for i3cm: a static runner that drives unmodified official tool images, a generic drone frame, and workers for tools such as OCRmyPDF and docling.
 
-Status: 0.7.7. Licensed under Apache-2.0. Works with kernel 0.13.0 or later (the pre-release 0.13.0-alpha.1 included) and hands over files as pickup tickets only; kernel 0.11 is served by the 0.1.x releases.
+Status: 0.7.8. Licensed under Apache-2.0. Works with kernel 0.13.0 or later (the pre-release 0.13.0-alpha.1 included) and hands over files as pickup tickets only; kernel 0.11 is served by the 0.1.x releases.
 
 **Documentation:** [docs/](docs/README.md) holds the reference: architecture, operator and tenant administrator guides, developer references and the design decisions. Where this README and `docs/` differ, `docs/` is the more precise.
 
@@ -128,7 +128,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 
 ## Image
 
-`ghcr.io/i3cm-org/i3cm-drone` holds `/i3cm/i3cm-drone` (the entrypoint), `/i3cm/i3cm-runner`, `/i3cm/i3cm-egress` and, from 0.7.7, the importers `/i3cm/i3cm-scan` and `/i3cm/i3cm-imap` (`i3cm-imap` needs a CA bundle mounted and named by `SSL_CERT_FILE`), all static, for amd64 and arm64, with no shell and user 10001; `/target` and `/data` (the drone's own volume, mode 0700) are empty directories of that user, so a new volume mounted there can be written by the runner and the drone. `.github/workflows/image.yml` builds it on a version tag from `deploy/Containerfile` and signs it by digest with cosign; check with `cosign verify --key deploy/cosign.pub --insecure-ignore-tlog=true ghcr.io/i3cm-org/i3cm-drone@sha256:…` (the signature is not in a public transparency log, so the flag is deliberate). Take the key from a trusted copy (SHA-256 of the file `deploy/cosign.pub`: `8838b4e2f29b68a294bb1a9dd23726758dac33780a323ddd84c1cdd96cf757ef`), and verify the exact digest you run: a tag can be moved, the signature covers the digest only. Signatures are made with cosign v2 and lie under the tag `sha256-<digest>.sig`. The runner reaches a tool container through a read-only volume, filled once from the image:
+`ghcr.io/i3cm-org/i3cm-drone` holds `/i3cm/i3cm-drone` (the entrypoint), `/i3cm/i3cm-runner`, `/i3cm/i3cm-egress` and, from 0.7.8, the importers `/i3cm/i3cm-scan` and `/i3cm/i3cm-imap` (`i3cm-imap` needs a CA bundle mounted and named by `SSL_CERT_FILE`), all static, for amd64 and arm64, with no shell and user 10001; `/target` and `/data` (the drone's own volume, mode 0700) are empty directories of that user, so a new volume mounted there can be written by the runner and the drone. `.github/workflows/image.yml` builds it on a version tag from `deploy/Containerfile` and signs it by digest with cosign; check with `cosign verify --key deploy/cosign.pub --insecure-ignore-tlog=true ghcr.io/i3cm-org/i3cm-drone@sha256:…` (the signature is not in a public transparency log, so the flag is deliberate). Take the key from a trusted copy (SHA-256 of the file `deploy/cosign.pub`: `8838b4e2f29b68a294bb1a9dd23726758dac33780a323ddd84c1cdd96cf757ef`), and verify the exact digest you run: a tag can be moved, the signature covers the digest only. Signatures are made with cosign v2 and lie under the tag `sha256-<digest>.sig`. The runner reaches a tool container through a read-only volume, filled once from the image:
 
 ```sh
 docker run --rm --network none --entrypoint /i3cm/i3cm-runner \

@@ -120,7 +120,7 @@ for amd64 and arm64. It holds:
 | `/i3cm/i3cm-drone` | the entrypoint |
 | `/i3cm/i3cm-runner` | for `install` into a volume |
 | `/i3cm/i3cm-egress` | for a relay or egress container (`--entrypoint /i3cm/i3cm-egress`) |
-| `/i3cm/i3cm-scan`, `/i3cm/i3cm-imap` | the importers, from 0.7.7 (`--entrypoint /i3cm/i3cm-scan` or `/i3cm/i3cm-imap`); see [importers.md](importers.md) |
+| `/i3cm/i3cm-scan`, `/i3cm/i3cm-imap` | the importers, from 0.7.8 (`--entrypoint /i3cm/i3cm-scan` or `/i3cm/i3cm-imap`); see [importers.md](importers.md) |
 | `/i3cm/LICENSE` | Apache-2.0 |
 | `/target` | empty, owned by 10001, mode 0755: a new volume mounted here takes this owner |
 | `/data` | empty, owned by 10001, mode 0700: the drone's own volume |

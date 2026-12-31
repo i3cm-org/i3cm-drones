@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.8] - 2026-12-31
+
+Everything of 0.7.7, which has no image: its release missed a lock file.
+
+### Fixed
+
+- **The lock file of the `archive-pdf` component names the current version** of the
+  workspace crate it uses (`i3cm-mailpage`). In 0.7.7 it still named 0.7.6, so the locked
+  test build failed and the image workflow published no image for 0.7.7.
+
+### Changed
+
+- **The importers are in the image from this version** (they were meant for 0.7.7, which
+  has no image).
+
 ## [0.7.7] - 2026-12-31
 
 ### Changed
