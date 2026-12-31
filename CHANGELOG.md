@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **`room.protected` is a pending report, never a failure.** Kernel 0.13.0-beta.6 refuses
+  writes into a protected room while it is protected (`room.protected`, `400`; `403` from
+  beta.7, recognised by its id, never as a refusal of rights). On any write or report of a drone (the done or fail operation, the kernel's `fail`, a step portion,
+  `dms:render`, the unpacker's calls, the SMTP drone's begin and record) nothing is counted: the
+  lock goes back and the object rests 5 minutes, doubled each time in a row up to an hour, then
+  the same report goes again. The SMTP drone keeps its journal: a mail that went out is reported
+  again, never sent again; a refused begin counts no attempt. A long protection never stops a
+  drone; a lock by filter refused so takes nothing that round, without a stop or a count. `i3cm-scan` and `i3cm-imap` keep the item `pending` with its tickets and import it
+  again after 15 minutes: no new upload, nothing booked as `failed`.
+
 ## [0.7.6] - 2026-12-30
 
 ### Fixed

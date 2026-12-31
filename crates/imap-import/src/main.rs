@@ -87,6 +87,12 @@ const DAY: i64 = 24 * 3600;
 /// After `idempotency.conflict` the call under the key may still run; the
 /// message waits this long before it goes under its second key.
 const CONFLICT_WAIT: i64 = 15 * 60;
+/// The kernel's refusal of a write into a protected room (kernel
+/// 0.13.0-beta.6): temporary. The message is neither failed nor uploaded
+/// again: its tickets stay and it goes again after [`PROTECTED_WAIT`].
+const PROTECTED: &str = "room.protected";
+/// How long a message refused with [`PROTECTED`] waits.
+const PROTECTED_WAIT: i64 = 15 * 60;
 /// Messages an earlier version booked as skipped for their size or parts,
 /// tried again in one run at most.
 const REQUEUE_PER_RUN: usize = 20;
@@ -982,6 +988,12 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
                 renewed = true;
                 continue;
             }
+            // A protected room: nothing booked, nothing counted; the tickets
+            // stay, the same body goes again after a wait.
+            Import::Again(e) if e.error_id() == PROTECTED => {
+                h.retry_at = Some(now + PROTECTED_WAIT);
+                Import::Done(pend(&h, "room.protected; the same import again later"))
+            }
             // Another body under the key, finished or still running: nothing
             // is booked; the tickets stay. After a while the second key; a
             // second conflict waits a day.
@@ -1062,6 +1074,9 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
             )
         }
         Err(Error::Infra(m)) => Import::Infra(redact(&m), None),
+        // a protected room (400 up to kernel 0.13.0-beta.6, 403 from beta.7):
+        // never a refusal of rights
+        Err(e) if e.error_id() == PROTECTED => Import::Again(e),
         Err(e @ Error::Auth { .. }) => Import::Stop(redact(&e.to_string()), None),
         // The call under the key still runs after the client's own repeats:
         // maybe done, maybe not; the same body goes again later.
@@ -1224,6 +1239,15 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                                 t.stopped = true;
                                 return;
                             }
+                            Import::Again(e) if e.error_id() == PROTECTED => Entry {
+                                status: Status::Pending,
+                                mail: None,
+                                attachments: 0,
+                                bytes: raw.len() as u64,
+                                ms: 0,
+                                note: "room.protected; the same import again later".into(),
+                                held: Some(Held { retry_at: Some(now() + PROTECTED_WAIT), ..Held::default() }),
+                            },
                             Import::Again(e) => Entry { status: Status::Failed, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: format!("mail:import: {}", redact(&e.to_string()).chars().take(380).collect::<String>()), held: None },
                         }
                     }
@@ -1921,6 +1945,37 @@ mod tests {
             prev = Some(held_of(&r));
         }
         assert_eq!(uploads(&m), 3);
+    }
+
+    #[test]
+    fn a_protected_room_keeps_the_message_pending_without_new_uploads() {
+        let (m, c, tmp) = setup("protected");
+        m.queue(IMPORT, 400, r#"{"error_id":"room.protected","description":"the room is protected"}"#);
+        // 403 from kernel 0.13.0-beta.7: never a refusal of rights
+        m.queue(IMPORT, 403, r#"{"error_id":"room.protected","description":"the room is protected"}"#);
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let flags = ["\\Seen".to_string()];
+        let mut done = BTreeMap::new();
+        let t = 1_000_000;
+        // refused twice: pending, not failed, its ticket kept, waiting
+        for round in 0..2 {
+            let at = t + round * PROTECTED_WAIT;
+            assert_eq!(pending(&[1], &done, at, 0), vec![1], "round {round}");
+            let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), done.get(&1), at, &mut |_| {});
+            let Import::Done(e) = r else { panic!("done") };
+            assert_eq!(e.status, Status::Pending, "round {round}");
+            let h = e.held.clone().unwrap();
+            assert!(h.ticket.is_some() && h.retry_at == Some(at + PROTECTED_WAIT), "round {round}");
+            assert!(pending(&[1], &BTreeMap::from([(1, e.clone())]), at + 1, 0).is_empty(), "it waits");
+            done.insert(1, e);
+        }
+        // the room open again: the same body, the same ticket, imported
+        let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), done.get(&1), t + 2 * PROTECTED_WAIT, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        assert_eq!(uploads(&m), 1, "uploaded once: no upload counted for the refusals");
+        let b = bodies(&m);
+        assert_eq!(b.len(), 3);
+        assert!(b[0] == b[1] && b[1] == b[2], "the same body each time");
     }
 
     #[test]

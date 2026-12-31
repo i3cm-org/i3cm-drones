@@ -968,6 +968,7 @@ impl CoreSource {
                     }
                     g
                 }
+                Err(e) if crate::job::lock_protected(&e, &skip, "core", &lane.filter) => Vec::new(),
                 Err(e) if self.filters.refused("core", &lane.filter, "lock", &e) => {
                     self.stop.store(true, Ordering::Relaxed);
                     return Err(e);
@@ -1712,7 +1713,7 @@ impl Sink for CoreSink {
         }
         // Refusals with a way of their own, before the general ones. Nothing
         // is written in any of them, and the images' tickets stay unused.
-        if let Err(e @ Error::Refused { .. }) = &res {
+        if let Err(e @ (Error::Refused { .. } | Error::Auth { .. })) = &res {
             let id = e.error_id().to_string();
             // dms 0.7.0-alpha.10: the document (or the record) is gone; done
             if crate::job::gone_404(e, &[document.as_str(), record]) {
@@ -1764,6 +1765,15 @@ impl Sink for CoreSink {
                     drop_uploads(&id, &mut uploaded);
                     free(&id);
                     self.ladder.content_changed(record, &document, &skip);
+                    return Ok(());
+                }
+                // A protected room (kernel 0.13.0-beta.6): nothing written,
+                // nothing counted; the record rests, longer each time.
+                crate::job::PROTECTED => {
+                    drop_uploads(&id, &mut uploaded);
+                    free(&id);
+                    self.ladder.settled(record);
+                    crate::job::rest_protected(&skip, record, &format!("render of {document}"));
                     return Ok(());
                 }
                 // Someone else holds the document: the record rests.

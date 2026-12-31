@@ -90,7 +90,7 @@ that is new, changed (size or modification time) or failed before (within the up
 | `duplicate` | `dms.duplicate`; `document` names the existing one |
 | `skipped` | empty file, larger than 16 GiB, unknown media type, or a final refusal (`upload.too_large`, `dms.bad_params`, `dms.unsupported_media_type`, `content.bad_media_type`) |
 | `failed` | any other refusal; tried again in the next round, at most `--max-uploads` uploads in 24 hours, then it waits for `retry_at` |
-| `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at` |
+| `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at`; also after `room.protected` (`400` from kernel 0.13.0-beta.6, `403` from beta.7, never taken as a refusal of rights: the target room is protected for now): the ticket stays, the same import goes again after 15 minutes, no new upload, never `failed` |
 
 **Channel.** A scanner is a dms channel (of kind `scanner`); since dms 0.7.0-alpha.3 a scan
 source of an earlier version is a channel with the same id. `--channel ID` names it; `--source ID`,
@@ -244,7 +244,7 @@ to 25 MiB; larger messages are `deferred`.
 | `skipped` | `mail.too_many_parts` (final), or a dry run |
 | `deferred` | larger than the target takes, or `mail.too_large` from a mail without the cutting path (again after a day) |
 | `failed` | any other refusal; tried again on every run, at most `--max-uploads` uploads in 24 hours, then it waits for `retry_at`; `held` keeps the count and the body's parts, no tickets |
-| `pending` | holds tickets, or waits for its `retry_at` (conflict, upload limit) |
+| `pending` | holds tickets, or waits for its `retry_at` (conflict, upload limit, or `room.protected`, `400` or `403`, never taken as a refusal of rights: the target room is protected for now; the tickets stay and the same import goes again after 15 minutes, no new upload, never `failed`) |
 
 The account's staging limits (`upload.staging_full`, `ticket.too_many`) are infrastructure:
 the run ends and continues later. Each run prints one JSON line with counts, bytes and messages

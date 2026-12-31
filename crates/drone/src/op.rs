@@ -187,6 +187,12 @@ fn report(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted, step: Step, 
         let (m, name) = job::split_op(&cfg.fail_op);
         match client.module_op_held(m, name, &body, &job::job_key(job, &cfg.fail_op), Some((&job.lock, false))) {
             Ok(r) => job::log_warnings(&job.object, &cfg.fail_op, &r.body),
+            // a protected room (400 or 403): no report, nothing counted
+            Err(e) if e.error_id() == job::PROTECTED => {
+                let _ = client.release_lock_held(&job.lock);
+                job::rest_protected(&cfg.skip, &job.object, &cfg.fail_op);
+                return Outcome::Infra(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)));
+            }
             Err(e) if job::is_stop(&e) => {
                 let _ = client.release_lock_held(&job.lock);
                 return Outcome::Stop(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)));
@@ -358,7 +364,9 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
             let r = client.module_op_held(m, name, &body, &key, Some((&job.lock, false)));
             let again = match &r {
                 Err(Error::Infra(_)) => true,
-                Err(e) => passing(e.error_id()),
+                // a protected room stays so for minutes or hours: no resend
+                // within the run, the object rests (below)
+                Err(e) => passing(e.error_id()) && e.error_id() != job::PROTECTED,
                 Ok(_) => false,
             };
             tries += 1;
@@ -488,7 +496,11 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                     return report(client, cfg, op, job, Step::Fail(f), tx.as_deref());
                 }
                 release(client, job);
-                cfg.skip.add(&job.object, if e.error_id() == "lock.held" { Reason::LockHeld } else { Reason::Unavailable });
+                if e.error_id() == job::PROTECTED {
+                    job::rest_protected(&cfg.skip, &job.object, &what);
+                } else {
+                    cfg.skip.add(&job.object, if e.error_id() == "lock.held" { Reason::LockHeld } else { Reason::Unavailable });
+                }
                 return Outcome::Infra(msg);
             }
             Err(e) => {
@@ -866,8 +878,24 @@ mod tests {
     }
 
     #[test]
+    fn a_protected_room_rests_the_object_without_resends_or_a_report() {
+        let m = mock();
+        m.answer(STEP, 400, r#"{"error_id": "room.protected", "description": "the room is protected"}"#, false);
+        let c = cfg();
+        let o = run_one(&client(&m), &c, &op(), &job());
+        assert!(matches!(&o, Outcome::Infra(s) if s.contains("room.protected")), "{o:?}");
+        assert_eq!(keys(&m).len(), 1, "no resend within the run");
+        assert!(fails(&m).is_empty() && released(&m) == 1, "nothing reported, the lock goes back");
+        assert_eq!(c.skip.reason(ID), Some(Reason::Protected));
+        // the next time: the same portion under the same key, then done
+        m.answer(STEP, 200, "{}", false);
+        assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done);
+        assert!(fails(&m).is_empty());
+    }
+
+    #[test]
     fn passing_errors_send_the_same_portion_again_under_the_same_key() {
-        for id in job::PASSING.iter().filter(|i| passing(i)) {
+        for id in job::PASSING.iter().filter(|i| passing(i) && **i != job::PROTECTED) {
             let m = mock();
             m.queue(STEP, 200, r#"{"more": true}"#);
             m.queue(STEP, 409, &format!(r#"{{"error_id": "{id}"}}"#));

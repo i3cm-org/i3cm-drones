@@ -186,7 +186,62 @@ pub enum Step {
 /// `idempotency.conflict` and `ticket.invalid` belong here too: a conflict is
 /// no proof that the op ran, and an invalid ticket is fixed by a new attempt
 /// with new uploads (under a new lock, so a new key).
-pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress", "idempotency.conflict", "ticket.invalid"];
+/// `room.protected` (kernel 0.13.0-beta.6): a write or report into a room
+/// that is protected for now; nothing was written, the same report goes
+/// again after a rest ([`rest_protected`]).
+pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress", "idempotency.conflict", "ticket.invalid", PROTECTED];
+
+/// The kernel's refusal of a write into a protected room (400, kernel
+/// 0.13.0-beta.6): temporary; nothing is counted, the job rests and its
+/// report goes again later.
+pub const PROTECTED: &str = "room.protected";
+
+/// Objects refused with [`PROTECTED`] in a row, per object: their rest grows.
+static PROTECTED_IN_A_ROW: std::sync::LazyLock<crate::record::Streak> = std::sync::LazyLock::new(Default::default);
+
+/// The rest of an object after its `n`-th `room.protected` in a row: 5
+/// minutes, doubled each time, at most an hour. A protection of hours
+/// costs one try an hour, and never stops the drone.
+pub(crate) fn protected_rest(n: u32) -> u64 {
+    (crate::skip::PROTECTED_REST << n.saturating_sub(1).min(4)).min(3600)
+}
+
+/// Whether an infrastructure outcome (or a refusal) is a [`PROTECTED`] one.
+pub(crate) fn is_protected(m: &str) -> bool {
+    m.contains(PROTECTED)
+}
+
+/// After a `room.protected`: `id` rests, longer each time in a row, with
+/// one line in the log.
+pub(crate) fn rest_protected(skip: &SkipList, id: &str, what: &str) {
+    let rest = protected_rest(PROTECTED_IN_A_ROW.bump(id));
+    skip.add_for(id, Reason::Protected, rest);
+    say(format!("job: {id} {what}: the room is protected for now (room.protected); nothing counted, reported again in {} minutes", rest / 60));
+}
+
+/// A lock by filter refused with [`PROTECTED`] (new locks in a protected
+/// area): no stop, no count of refusals; the object it names, if any,
+/// rests. True when it was that refusal (the caller takes nothing this
+/// round and asks again after a pause).
+pub(crate) fn lock_protected(e: &Error, skip: &SkipList, who: &str, filter: &str) -> bool {
+    if e.error_id() != PROTECTED {
+        return false;
+    }
+    let named = match e {
+        Error::Refused { params, .. } => params["id"].as_str().or(params["object"].as_str()).filter(|id| crate::unpack::is_id(id)).map(String::from),
+        _ => None,
+    };
+    match named {
+        Some(id) => rest_protected(skip, &id, &format!("lock {filter}")),
+        None => say(format!("{who}: lock {filter}: room.protected; nothing taken this round, asked again later")),
+    }
+    true
+}
+
+/// The object's job went through: its `room.protected` streak starts again.
+pub(crate) fn protected_over(id: &str) {
+    PROTECTED_IN_A_ROW.clear(id);
+}
 
 /// Prefix of an infrastructure outcome that is a refusal of rights on one job.
 pub(crate) const DENIED: &str = "rights refused: ";
@@ -280,6 +335,9 @@ pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
         return Step::Infra(format!("{DENIED}{NO_MAILBOX}{what}: {}{mailbox}", e.error_id()));
     }
     match e {
+        // a protected room, by its id whatever the status (400 up to kernel
+        // 0.13.0-beta.6, 403 from beta.7): never a refusal of rights
+        e if e.error_id() == PROTECTED => Step::Infra(format!("{what}: {PROTECTED}: {}", e)),
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
         ref e @ Error::Auth { ref error_id, ref description, .. } if is_stop(e) => Step::Stop(format!("{what}: {error_id}: {description}")),
@@ -972,6 +1030,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
     if r.is_ok() {
         NO_MAILBOX_IN_A_ROW.clear(&job.object);
         INPUT_GONE_BEFORE.clear(&job.object);
+        protected_over(&job.object);
     }
     // An input gone a second time for this job: reported as before.
     let r = match r {
@@ -1059,6 +1118,13 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
             say(format!("job: WARNING: {}: the drone's account cannot see the job's mailbox (read missing?) or the mail has none ({}): a setup error, not the mail's; give the account read on the mailbox. Nothing reported, the mail stays queued; it rests {} minutes", job.object, &m[DENIED.len()..], rest / 60));
             Outcome::Infra(m)
         }
+        // A protected room: nothing written, nothing counted; the job
+        // rests, longer each time, and its report goes again later.
+        Err(Step::Infra(m)) if is_protected(&m) => {
+            let _ = client.release_lock_held(&job.lock);
+            rest_protected(&cfg.skip, &job.object, &m);
+            Outcome::Infra(m)
+        }
         Err(Step::Infra(m)) => {
             let _ = client.release_lock_held(&job.lock);
             Outcome::Infra(m)
@@ -1111,6 +1177,13 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                     forget();
                     let _ = client.release_lock_held(&job.lock);
                     Outcome::Done
+                }
+                // The failure into a protected room: not reported, not
+                // counted; the job rests and comes again.
+                Err(e) if e.error_id() == PROTECTED => {
+                    let _ = client.release_lock_held(&job.lock);
+                    rest_protected(&cfg.skip, &job.object, &cfg.fail_op);
+                    Outcome::Infra(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
                 }
                 Err(e) if is_stop(&e) => {
                     let _ = client.release_lock_held(&job.lock);
@@ -1433,6 +1506,11 @@ pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Exec
     };
     release();
     match e {
+        // a protected room: not counted; the object rests and comes again
+        e if e.error_id() == PROTECTED => {
+            rest_protected(&cfg.skip, &job.object, &format!("fail {}", cfg.fail_type));
+            Outcome::Infra(i3cm_tickets::redact(&format!("fail {}: {e}", cfg.fail_type)))
+        }
         e if e.error_id() == NOT_PROCESSING => Outcome::Stop(format!("fail {}: {NOT_PROCESSING}: the type is no processing type (no @retries); --fail-type must be the processing type of the filter", cfg.fail_type)),
         e if FAILURE_REST.contains(&e.error_id()) => {
             cfg.skip.add(&job.object, Reason::FailureRefused);
@@ -1601,6 +1679,10 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
                 tally.filters.ok(&cfg.filter);
             }
             g
+        }
+        Err(e) if lock_protected(&e, &cfg.skip, "job", &cfg.filter) => {
+            std::thread::sleep(Duration::from_secs(10));
+            return Vec::new();
         }
         // Any refusal of the filter itself holds for every job.
         Err(e @ Error::Auth { .. }) => {
@@ -2373,6 +2455,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_protected_room_is_passing_by_its_id_at_400_and_403() {
+        let refused = Error::Refused { status: 400, error_id: PROTECTED.into(), description: "protected".into(), params: json!({}), hint: String::new() };
+        let auth = Error::Auth { status: 403, error_id: PROTECTED.into(), description: "protected".into() };
+        for e in [refused, auth] {
+            assert!(!is_stop(&e), "{e:?}");
+            assert!(matches!(infra_or_fail(e.clone(), "x"), Step::Infra(ref m) if is_protected(m) && !m.starts_with(DENIED)), "{e:?}");
+            // a lock by filter: no stop, nothing counted, the named object rests
+            let skip = SkipList::default();
+            assert!(lock_protected(&e, &skip, "job", "@tpl:open"));
+        }
+        let skip = SkipList::default();
+        let named = Error::Refused { status: 400, error_id: PROTECTED.into(), description: String::new(), params: json!({"id": "01JABCDEFGHJKMNPQRSTVWXYZ0"}), hint: String::new() };
+        assert!(lock_protected(&named, &skip, "job", "@tpl:open"));
+        assert_eq!(skip.reason("01JABCDEFGHJKMNPQRSTVWXYZ0"), Some(Reason::Protected));
+        assert!(!lock_protected(&Error::Infra("x".into()), &skip, "job", "@tpl:open"));
+    }
+
+    #[test]
     fn a_module_that_cannot_take_the_result_stops_the_drone_without_a_report() {
         let wk = testkit();
         let name = crate::worker::Worker::name(&wk).to_string();
@@ -2834,6 +2934,9 @@ pub(crate) mod tests {
         let (_, lines) = said(|| run_one(&c, &cfg, &Smtp(&sender), &dir.join("w"), &job()));
         assert!(lines.iter().any(|l| l.contains("rests 60 minutes")), "{lines:?}");
         assert_eq!((mailbox_rest(1), mailbox_rest(2), mailbox_rest(5), mailbox_rest(9)), (1800, 3600, 8 * 3600, 8 * 3600));
+        // a protected room: 5 minutes, doubled, at most an hour
+        assert_eq!((protected_rest(1), protected_rest(2), protected_rest(4), protected_rest(5), protected_rest(20)), (300, 600, 2400, 3600, 3600));
+        assert!(PASSING.contains(&PROTECTED) && is_protected("mail:recordAttempt: room.protected: x"));
         // on the done op too (refused after the read)
         assert!(matches!(infra_or_fail(Error::Refused { status: 404, error_id: "mail.not_a_mailbox".into(), description: String::new(), params: json!({}), hint: String::new() }, "mail:sent"), Step::Infra(ref s) if s.starts_with(DENIED)));
         let _ = std::fs::remove_dir_all(&dir);

@@ -573,6 +573,13 @@ fn not_sent(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &Sm
             warn_unnoted(job, sender.note(&job.object, begun));
             let m = i3cm_tickets::redact(&format!("{} not_sent: {e}", cfg.done_op));
             match &e {
+                // a protected room (400 or 403): the journal keeps the
+                // attempt; reported again after a growing rest
+                e if e.error_id() == crate::job::PROTECTED => {
+                    release(client, job);
+                    crate::job::rest_protected(&cfg.skip, &job.object, &format!("{} not_sent", cfg.done_op));
+                    return Outcome::Infra(m);
+                }
                 e if is_stop(e) => {
                     release(client, job);
                     return Outcome::Stop(m);
@@ -619,6 +626,7 @@ fn record(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job
     match client.module_op_held(m, op, body, &key(job, &format!("record-{result}"), attempt), Some((&job.lock, release_lock))) {
         Ok(r) => {
             log_warnings(&job.object, &cfg.done_op, &r.body);
+            crate::job::protected_over(&job.object);
             if r.body["repeated"] == Value::Bool(true) {
                 say(format!("job: {} {} {result} of attempt {attempt}: repeated (recorded before)", job.object, cfg.done_op));
             }
@@ -635,6 +643,15 @@ fn record(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job
             release(client, job);
             let m = i3cm_tickets::redact(&format!("{} {result}: {e}", cfg.done_op));
             Err(Next::Over(match &e {
+                // a protected room (400 up to kernel 0.13.0-beta.6, 403
+                // from beta.7): the journal keeps the attempt, the same
+                // report goes again after a growing rest; nothing is sent
+                // again, no `fail`. The lock is released above (a released
+                // lock is not counted by the kernel).
+                e if e.error_id() == crate::job::PROTECTED => {
+                    crate::job::rest_protected(&cfg.skip, &job.object, &format!("{} {result} of attempt {attempt}", cfg.done_op));
+                    Outcome::Infra(m)
+                }
                 e if is_stop(e) => Outcome::Stop(m),
                 Error::Auth { .. } => Outcome::Infra(format!("{DENIED}{m}")),
                 Error::Refused { error_id, .. } if !PASSING.contains(&error_id.as_str()) => {
@@ -1053,6 +1070,49 @@ mod tests {
         assert!(e.m.bodies(BEGIN).is_empty());
         assert_eq!(bodies(&e.m, RECORD)[0]["serverAnswer"], "451 later");
         assert_eq!(s.mails.lock().unwrap().len(), 1, "not sent again");
+    }
+
+    #[test]
+    fn a_protected_room_counts_no_attempt_and_sends_nothing_again() {
+        let protected = r#"{"error_id": "room.protected", "description": "the room is protected"}"#;
+        // the begin refused: nothing sent, nothing counted; the next round begins the same attempt
+        let e = env("protected-begin");
+        let s = catcher(None);
+        e.m.answer(JOB, 200, &send_job_answer(1, s.port).to_string(), false);
+        e.m.queue(BEGIN, 400, protected);
+        e.m.answer(BEGIN, 200, "{}", false);
+        e.m.answer(RECORD, 200, r#"{"state": "sent"}"#, false);
+        let o = go(&e);
+        assert!(matches!(&o, Outcome::Infra(m) if m.contains("room.protected")), "{o:?}");
+        assert!(s.mails.lock().unwrap().is_empty(), "not sent");
+        assert!(e.m.bodies(KFAIL).is_empty() && e.m.bodies(RECORD).is_empty(), "no attempt counted, nothing recorded");
+        assert!(released(&e.m));
+        assert_eq!(e.cfg.skip.reason("o1"), Some(Reason::Protected), "it rests");
+        assert_eq!(go(&e), Outcome::Done);
+        assert_eq!(s.mails.lock().unwrap().len(), 1);
+        assert_eq!(bodies(&e.m, BEGIN).iter().map(|b| b["attempt"].as_i64().unwrap()).collect::<Vec<_>>(), [1, 1], "the same attempt");
+        // the record refused: the journal keeps the attempt, the next round reports it, no new dialogue
+        let e = env("protected-record");
+        let s = catcher(None);
+        e.m.answer(JOB, 200, &send_job_answer(1, s.port).to_string(), false);
+        e.m.answer(BEGIN, 200, "{}", false);
+        // from kernel 0.13.0-beta.7 it comes as 403: never a refusal of rights
+        e.m.queue(RECORD, 403, protected);
+        e.m.answer(RECORD, 200, r#"{"state": "sent"}"#, false);
+        let o = go(&e);
+        assert!(matches!(&o, Outcome::Infra(m) if m.contains("room.protected")), "{o:?}");
+        assert_eq!(e.sender.noted("o1").map(|n| n.state), Some("accepted".into()), "the journal keeps it");
+        assert!(e.m.bodies(KFAIL).is_empty() && released(&e.m));
+        assert_eq!(e.cfg.skip.reason("o1"), Some(Reason::Protected));
+        let mut j = send_job_answer(1, s.port);
+        j["started"] = json!({"attempt": 1, "at": "2026-12-31T10:00:00Z"});
+        e.m.answer(JOB, 200, &j.to_string(), false);
+        assert_eq!(go(&e), Outcome::Done);
+        assert_eq!(s.mails.lock().unwrap().len(), 1, "never sent again");
+        assert_eq!(e.m.bodies(BEGIN).len(), 1, "not begun again");
+        let r = bodies(&e.m, RECORD);
+        assert_eq!((r.len(), r[0].clone(), r[1]["result"].as_str()), (2, r[1].clone(), Some("sent")), "the same report again");
+        assert!(e.sender.noted("o1").is_none());
     }
 
     #[test]

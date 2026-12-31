@@ -409,6 +409,8 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         // kernel's 10 s; every repeat fails the same way
         LAST_TIMEOUT => package("archive.too_large", format!("{op}: module.timeout on the last call: more parts than dms takes in one archive"), &[], &[]),
         CONTENT_CHANGED => End::ContentChanged(format!("{CONTENT_CHANGED}: {op}")),
+        // a protected room, by its id whatever the status (400 or 403)
+        crate::job::PROTECTED => End::Step(Step::Infra(format!("{op}: {eid}: {}", redact(&e.to_string())))),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
         "dms.not_an_archive" => End::Settled(Outcome::Skipped(eid.clone()), format!("{op}: {eid}"), Some(Reason::Unreadable)),
         "dms.too_deep" => package(&eid, "the archive lies deeper than the kernel nests parts", &[], &[]),
@@ -819,7 +821,7 @@ fn send_group(client: &Client, cfg: &PartConfig, job: &mut Job, r: &Report, out:
                     }
                     return Err(e);
                 }
-                Err(End::Step(Step::Infra(m))) if job.tx.is_some() && pass == 0 => {
+                Err(End::Step(Step::Infra(m))) if job.tx.is_some() && pass == 0 && !crate::job::is_protected(&m) => {
                     lost_answer(job, &id, n, &m, &mut asking, &mut ups);
                     break;
                 }
@@ -1803,6 +1805,7 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             let b = &reply.body;
             eprintln!("unpack: {id}: unpacked{}, {} parts, {} bytes{}", if b["closed"].as_bool() == Some(true) { " (closed before)" } else { "" }, b["parts"], b["bytes"], b["partsDeleted"].as_u64().filter(|n| *n > 0).map(|n| format!(", {n} parts of earlier content deleted")).unwrap_or_default());
             TICKETS.ok(id);
+            crate::job::protected_over(id);
             Outcome::Done
         }
         Err(End::Settled(o, why, rest)) => {
@@ -1905,6 +1908,13 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             release();
             Outcome::Infra(m)
         }
+        // A protected room (kernel 0.13.0-beta.6): nothing counted, sent
+        // or not; the archive rests, longer each time, and comes again.
+        Err(End::Step(Step::Infra(m))) if crate::job::is_protected(&m) => {
+            release();
+            crate::job::rest_protected(&cfg.skip, id, &m);
+            Outcome::Infra(m)
+        }
         // Passing trouble after a call to dms: the kernel counts the
         // attempt and offers the archive again after its waiting time.
         Err(End::Step(Step::Infra(m))) if sent => passing(Fail { hint: Some(redact(&m)), ..fail("unpack.interrupted", "the work was interrupted after parts were sent") }),
@@ -1953,6 +1963,10 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
                     Some(j) => Some(j),
                     None => continue,
                 }
+            }
+            Err(e) if crate::job::lock_protected(&e, &cfg.skip, "unpack", &cfg.filter) => {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                continue;
             }
             Err(e @ Error::Auth { .. }) => {
                 eprintln!("unpack: lock {}: {e}; stopping", cfg.filter, e = redact(&e.to_string()));

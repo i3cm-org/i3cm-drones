@@ -1375,6 +1375,10 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                     None => continue,
                 }
             }
+            Err(e) if crate::job::lock_protected(&e, &cfg.skip, "unpack", &cfg.filter) => {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                continue;
+            }
             Err(e @ Error::Auth { .. }) => {
                 eprintln!("unpack: lock {}: {e}; stopping", cfg.filter, e = redact(&e.to_string()));
                 stop.store(true, Ordering::Relaxed);

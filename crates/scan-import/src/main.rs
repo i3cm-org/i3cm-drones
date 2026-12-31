@@ -94,6 +94,13 @@ fn name_refused(res: &Result<i3cm_core_client::Reply, Error>, sent: &str) -> boo
     matches!(res, Err(Error::Refused { error_id, params, .. }) if error_id == "dms.bad_params" && params["param"].as_str() == Some(sent))
 }
 
+/// The kernel's refusal of a write into a protected room (kernel
+/// 0.13.0-beta.6): temporary. The file is neither failed nor uploaded
+/// again: its ticket stays and it goes again after [`PROTECTED_WAIT`].
+const PROTECTED: &str = "room.protected";
+/// How long a file refused with [`PROTECTED`] waits.
+const PROTECTED_WAIT: i64 = 15 * 60;
+
 /// Five failures in a row with the same error: the cause is not the file.
 const SAME_FAILURE_STOP: u32 = 5;
 /// Refusals that will not change on a retry: booked as skipped.
@@ -562,6 +569,14 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
                 done.document = r.body.get("id").and_then(|x| x.as_str()).map(String::from);
                 done.duplicate_of = r.body.get("duplicateOf").and_then(|x| x.as_str()).map(String::from);
                 Outcome::Done(done)
+            }
+            // A protected room (400 up to kernel 0.13.0-beta.6, 403 from
+            // beta.7; never a refusal of rights): nothing booked, nothing counted; the ticket
+            // stays, the same body goes again after a wait.
+            Err(err) if err.error_id() == PROTECTED => {
+                e.retry_at = Some(now + PROTECTED_WAIT);
+                e.note = "room.protected; the same import again later".into();
+                Outcome::Done(e)
             }
             // Maybe running, maybe done: the same body comes again. So after
             // idempotency.in_progress, which the client gives back once its
@@ -1131,6 +1146,39 @@ mod tests {
         let r = round(Some(&c), &a, &mut State::default());
         assert_eq!(r.counts.get("skipped"), Some(&1));
         assert_eq!(import_bodies(&m).len(), 1);
+    }
+
+    #[test]
+    fn a_protected_room_keeps_the_file_pending_without_new_uploads() {
+        let (m, dir, st, c) = one_file("protected");
+        let a = args(&dir, &st, &m.base());
+        // 403 from kernel 0.13.0-beta.7: never a refusal of rights
+        m.queue("POST /v1/modules/dms/ops/import", 403, r#"{"error_id":"room.protected","description":"the room is protected"}"#);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let mut state = State::default();
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!(r.counts.get("pending"), Some(&1), "{:?}", r.counts);
+        assert!(r.stopped.is_none() && r.infra.is_none());
+        let e = &State::load(&st).files["a.pdf"];
+        assert_eq!(e.status, Status::Pending);
+        assert!(e.ticket.is_some(), "the ticket stays");
+        assert_eq!(e.uploads.len(), 1);
+        let wait = e.retry_at.unwrap();
+        // it waits: the next round leaves it alone
+        let mut state = State::load(&st);
+        let r = round(Some(&c), &a, &mut state);
+        assert!(r.counts.is_empty(), "{:?}", r.counts);
+        assert_eq!(import_bodies(&m).len(), 1);
+        // after the wait: the same body under the same key, no new upload
+        let mut state = State::load(&st);
+        state.files.get_mut("a.pdf").unwrap().retry_at = Some(wait - PROTECTED_WAIT - 1);
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!(r.counts.get("imported"), Some(&1), "{:?}", r.counts);
+        assert_eq!(uploads(&m), 1, "uploaded once");
+        let b = import_bodies(&m);
+        assert_eq!(b[0], b[1]);
+        let k = keys(&m);
+        assert_eq!(k[0], k[1]);
     }
 
     #[test]

@@ -685,6 +685,10 @@ pub fn run(client: &Client, cfg: &EConfig, deadline: Instant, stop: &AtomicBool)
                 }
                 g
             }
+            Err(e) if crate::job::lock_protected(&e, &cfg.skip, "einvoice", &cfg.filter) => {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                continue;
+            }
             Err(e @ Error::Auth { .. }) => {
                 eprintln!("einvoice: lock {}: {e}; stopping", cfg.filter, e = redact(&e.to_string()));
                 stop.store(true, Ordering::Relaxed);
