@@ -120,13 +120,15 @@ for amd64 and arm64. It holds:
 | `/i3cm/i3cm-drone` | the entrypoint |
 | `/i3cm/i3cm-runner` | for `install` into a volume |
 | `/i3cm/i3cm-egress` | for a relay or egress container (`--entrypoint /i3cm/i3cm-egress`) |
+| `/i3cm/i3cm-scan`, `/i3cm/i3cm-imap` | the importers, from 0.7.7 (`--entrypoint /i3cm/i3cm-scan` or `/i3cm/i3cm-imap`); see [importers.md](importers.md) |
 | `/i3cm/LICENSE` | Apache-2.0 |
 | `/target` | empty, owned by 10001, mode 0755: a new volume mounted here takes this owner |
 | `/data` | empty, owned by 10001, mode 0700: the drone's own volume |
 | `/tmp` | mode 1777, for small temporary files; a starter usually mounts a `tmpfs` |
 
 All binaries are static; the image has no shell and no CA bundle (the drone carries its TLS
-roots; the runner speaks no TLS). It runs as user 10001. The workflow refuses a dynamically linked
+roots; the runner speaks no TLS; `i3cm-imap` takes its roots from `SSL_CERT_FILE` or `SSL_CERT_DIR`,
+so mount a CA bundle and set one of them). It runs as user 10001. The workflow refuses a dynamically linked
 binary.
 
 The first image is built with the first version tag after 0.1.5; the tag `v0.1.5` predates the

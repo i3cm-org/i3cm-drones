@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-31
+
 ### Changed
 
 - **`room.protected` is a pending report, never a failure.** Kernel 0.13.0-beta.6 refuses
@@ -18,16 +20,30 @@ All notable changes to this project are documented here. The format follows
     e-invoice reader's finish and data writes, the mail cutter's and re-check's reports) the
     lock goes back, nothing is reported or counted, and the object rests 5 minutes, doubled
     each time in a row up to an hour (in memory); a report that goes through ends the streak.
-  - The SMTP drone keeps its journal: a mail that went out is reported again, never sent
-    again; a refused begin counts no attempt. The mail cutter keeps its report and its
-    uploads: the next run reads the mail again but sends the same report, nothing uploaded
-    again.
-  - A lock by filter refused so takes nothing, without a stop or a count; the next lock
-    waits 10 seconds, doubled each time in a row up to an hour, logged once per streak.
+  - The same report goes again after the rest from the SMTP drone (its journal: a mail that
+    went out is reported again, never sent again; a refused begin counts no attempt), the
+    mail cutter (its kept report and uploads: the mail is read again, nothing uploaded
+    again), the operations executor (the same portion under the same key) and the
+    importers (below).
+  - A lock by filter refused so takes nothing, without a stop or a count; the next lock of
+    that filter (in the core: of that lane) waits 10 seconds, doubled each time in a row up
+    to an hour, logged once per streak; any lock of the filter that goes through, an empty
+    one too, ends the streak.
   - `i3cm-scan` and `i3cm-imap` keep the item `pending` with its tickets and import the same
     body under the same key again after 15, 30, then 60 minutes: no new upload, nothing
     booked as `failed`. A pickup ticket that expires during a long protection is answered
     `ticket.invalid`; then the same body is uploaded once more, under the same key.
+- **The image carries the importers.** `ghcr.io/i3cm-org/i3cm-drone` now holds
+  `/i3cm/i3cm-scan` and `/i3cm/i3cm-imap`, run with `--entrypoint`. `i3cm-imap` takes its TLS
+  roots from `SSL_CERT_FILE` or `SSL_CERT_DIR`: the image has no CA bundle, so mount one.
+
+### Known limits
+
+- After a `room.protected` rest the component job drones, the renderer, the e-invoice reader
+  and the unpackers do the work again: the tool or reader runs anew and the files it makes
+  are uploaded to the staging area anew (the earlier tickets expire unused); nothing is
+  stored twice. Only the drones
+  named above send the very same report again.
 
 ## [0.7.6] - 2026-12-30
 
