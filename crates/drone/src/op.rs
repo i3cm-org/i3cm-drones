@@ -243,6 +243,11 @@ fn relock(client: &Client, cfg: &JobConfig, object: &str, portions: u64) -> Resu
                 Err(Outcome::Skipped(format!("{after}: not granted; resting {} s", crate::skip::HELD_REST)))
             }
         },
+        // a protected room (400 or 403): it rests, the step goes on later
+        Err(e) if e.error_id() == job::PROTECTED => {
+            job::rest_protected(&cfg.skip, object, &after);
+            Err(Outcome::Infra(job::protected_line(&after, &e)))
+        }
         Err(e) if e.error_id() == "lock.held" => {
             cfg.skip.add(object, Reason::HeldBetween);
             Err(Outcome::Skipped(format!("{after}: locked by someone else; resting {} s", crate::skip::HELD_REST)))
@@ -461,6 +466,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
                 drop(keeper);
                 release(client, job);
                 op.gave_up.lock().unwrap().remove(&job.object);
+                job::protected_over(&job.object);
                 if done_again(op, &job.object) {
                     cfg.skip.add(&job.object, Reason::DoneTwice);
                     eprintln!("job: {}: step done twice within {} s; resting {} s", job.object, DONE_AGAIN.as_secs(), crate::skip::HELD_REST);
@@ -474,7 +480,7 @@ pub fn run_one(client: &Client, cfg: &JobConfig, op: &Op, job: &Granted) -> Outc
             }
             Err(e) if matches!(e, Error::Infra(_)) || passing(e.error_id()) => {
                 drop(keeper);
-                let msg = i3cm_tickets::redact(&format!("{what}: {e}"));
+                let msg = if e.error_id() == job::PROTECTED { job::protected_line(&what, &e) } else { i3cm_tickets::redact(&format!("{what}: {e}")) };
                 // A busy core or tenant says nothing about the step: rest
                 // without counting towards giving up.
                 // The client turns these into Infra; their id is in the text.
@@ -880,17 +886,23 @@ mod tests {
     #[test]
     fn a_protected_room_rests_the_object_without_resends_or_a_report() {
         let m = mock();
-        m.answer(STEP, 400, r#"{"error_id": "room.protected", "description": "the room is protected"}"#, false);
-        let c = cfg();
-        let o = run_one(&client(&m), &c, &op(), &job());
-        assert!(matches!(&o, Outcome::Infra(s) if s.contains("room.protected")), "{o:?}");
-        assert_eq!(keys(&m).len(), 1, "no resend within the run");
-        assert!(fails(&m).is_empty() && released(&m) == 1, "nothing reported, the lock goes back");
-        assert_eq!(c.skip.reason(ID), Some(Reason::Protected));
-        // the next time: the same portion under the same key, then done
+        // 400 up to kernel 0.13.0-beta.6, 403 from beta.7: the same
+        m.queue(STEP, 403, r#"{"error_id": "room.protected", "description": "the room is protected"}"#);
+        m.queue(STEP, 400, r#"{"error_id": "room.protected", "description": "the room is protected"}"#);
         m.answer(STEP, 200, "{}", false);
-        assert_eq!(run_one(&client(&m), &cfg(), &op(), &job()), Outcome::Done);
+        let c = cfg();
+        for round in 1..=2 {
+            let o = run_one(&client(&m), &c, &op(), &job());
+            assert!(matches!(&o, Outcome::Infra(s) if job::is_protected(s) && !s.starts_with(job::DENIED)), "{o:?}");
+            assert_eq!(keys(&m).len(), round, "no resend within the run");
+            assert!(fails(&m).is_empty() && released(&m) == round, "nothing reported, the lock goes back");
+            assert_eq!(c.skip.reason(ID), Some(Reason::Protected));
+        }
+        // the next time: the same portion under the same key, then done
+        assert_eq!(run_one(&client(&m), &c, &op(), &job()), Outcome::Done);
         assert!(fails(&m).is_empty());
+        let k = keys(&m);
+        assert_eq!(k, [portion_key(ID, "L1", 1), portion_key(ID, "L1", 1), portion_key(ID, "L1", 1)]);
     }
 
     #[test]

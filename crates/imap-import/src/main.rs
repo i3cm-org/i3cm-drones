@@ -89,10 +89,19 @@ const DAY: i64 = 24 * 3600;
 const CONFLICT_WAIT: i64 = 15 * 60;
 /// The kernel's refusal of a write into a protected room (kernel
 /// 0.13.0-beta.6): temporary. The message is neither failed nor uploaded
-/// again: its tickets stay and it goes again after [`PROTECTED_WAIT`].
+/// again: its tickets stay and it goes again after [`protected_wait`]. A
+/// ticket that expires during a long protection is answered
+/// `ticket.invalid`: then the same message is uploaded once more and goes
+/// under the same key.
 const PROTECTED: &str = "room.protected";
-/// How long a message refused with [`PROTECTED`] waits.
+/// The first wait of a message refused with [`PROTECTED`].
 const PROTECTED_WAIT: i64 = 15 * 60;
+
+/// The wait after the `n`-th [`PROTECTED`] in a row: 15, 30, then 60
+/// minutes.
+fn protected_wait(n: u32) -> i64 {
+    (PROTECTED_WAIT << n.saturating_sub(1).min(2)).min(3600)
+}
 /// Messages an earlier version booked as skipped for their size or parts,
 /// tried again in one run at most.
 const REQUEUE_PER_RUN: usize = 20;
@@ -220,6 +229,9 @@ struct Held {
     /// The next call goes under the second key (after `idempotency.conflict`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     second_key: bool,
+    /// [`PROTECTED`] refusals in a row: the wait grows.
+    #[serde(default, skip_serializing_if = "no_protected")]
+    protected: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -228,6 +240,10 @@ struct HeldPart {
     ticket: Ticket,
     size: u64,
     sha256: String,
+}
+
+fn no_protected(n: &u32) -> bool {
+    *n == 0
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -907,6 +923,7 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
     // ones first sent, so the body stays the same.
     let mut h = prev.and_then(|e| e.held.clone()).unwrap_or_else(|| Held { folder: msg.folder.to_string(), flags: msg.flags.to_vec(), received_at: msg.received.clone(), ..Held::default() });
     h.retry_at = None;
+    let protected = std::mem::take(&mut h.protected);
     h.uploads.retain(|t| now - t < DAY);
     h.drop_cut();
     let pend = |h: &Held, note: &str| Entry { status: Status::Pending, mail: None, attachments: 0, bytes, ms: 0, note: note.into(), held: Some(h.clone()) };
@@ -991,7 +1008,8 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
             // A protected room: nothing booked, nothing counted; the tickets
             // stay, the same body goes again after a wait.
             Import::Again(e) if e.error_id() == PROTECTED => {
-                h.retry_at = Some(now + PROTECTED_WAIT);
+                h.protected = protected + 1;
+                h.retry_at = Some(now + protected_wait(h.protected));
                 Import::Done(pend(&h, "room.protected; the same import again later"))
             }
             // Another body under the key, finished or still running: nothing
@@ -1239,15 +1257,18 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                                 t.stopped = true;
                                 return;
                             }
-                            Import::Again(e) if e.error_id() == PROTECTED => Entry {
-                                status: Status::Pending,
-                                mail: None,
-                                attachments: 0,
-                                bytes: raw.len() as u64,
-                                ms: 0,
-                                note: "room.protected; the same import again later".into(),
-                                held: Some(Held { retry_at: Some(now() + PROTECTED_WAIT), ..Held::default() }),
-                            },
+                            Import::Again(e) if e.error_id() == PROTECTED => {
+                                let n = state.folders.get(folder).and_then(|f| f.done.get(&uid)).and_then(|e| e.held.as_ref()).map_or(0, |h| h.protected) + 1;
+                                Entry {
+                                    status: Status::Pending,
+                                    mail: None,
+                                    attachments: 0,
+                                    bytes: raw.len() as u64,
+                                    ms: 0,
+                                    note: "room.protected; the same import again later".into(),
+                                    held: Some(Held { retry_at: Some(now() + protected_wait(n)), protected: n, ..Held::default() }),
+                                }
+                            }
                             Import::Again(e) => Entry { status: Status::Failed, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: format!("mail:import: {}", redact(&e.to_string()).chars().take(380).collect::<String>()), held: None },
                         }
                     }
@@ -1958,20 +1979,23 @@ mod tests {
         let mut done = BTreeMap::new();
         let t = 1_000_000;
         // refused twice: pending, not failed, its ticket kept, waiting
+        let mut at = t;
         for round in 0..2 {
-            let at = t + round * PROTECTED_WAIT;
             assert_eq!(pending(&[1], &done, at, 0), vec![1], "round {round}");
             let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), done.get(&1), at, &mut |_| {});
             let Import::Done(e) = r else { panic!("done") };
             assert_eq!(e.status, Status::Pending, "round {round}");
             let h = e.held.clone().unwrap();
-            assert!(h.ticket.is_some() && h.retry_at == Some(at + PROTECTED_WAIT), "round {round}");
+            let wait = protected_wait(round as u32 + 1);
+            assert!(h.ticket.is_some() && h.protected == round as u32 + 1 && h.retry_at == Some(at + wait), "round {round}: the wait grows");
             assert!(pending(&[1], &BTreeMap::from([(1, e.clone())]), at + 1, 0).is_empty(), "it waits");
             done.insert(1, e);
+            at += wait;
         }
+        assert_eq!((protected_wait(1), protected_wait(2), protected_wait(3), protected_wait(9)), (900, 1800, 3600, 3600));
         // the room open again: the same body, the same ticket, imported
-        let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), done.get(&1), t + 2 * PROTECTED_WAIT, &mut |_| {});
-        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        let r = import_message(&c, &tmp, 3, &small(&flags, "2026-01-01T00:00:00+00:00"), done.get(&1), at, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, held: None, .. })));
         assert_eq!(uploads(&m), 1, "uploaded once: no upload counted for the refusals");
         let b = bodies(&m);
         assert_eq!(b.len(), 3);

@@ -578,7 +578,7 @@ fn not_sent(client: &Client, cfg: &crate::job::JobConfig, ops: &Ops, sender: &Sm
                 e if e.error_id() == crate::job::PROTECTED => {
                     release(client, job);
                     crate::job::rest_protected(&cfg.skip, &job.object, &format!("{} not_sent", cfg.done_op));
-                    return Outcome::Infra(m);
+                    return Outcome::Infra(crate::job::protected_line(&format!("{} not_sent", cfg.done_op), e));
                 }
                 e if is_stop(e) => {
                     release(client, job);
@@ -649,8 +649,9 @@ fn record(client: &Client, cfg: &crate::job::JobConfig, sender: &SmtpSender, job
                 // again, no `fail`. The lock is released above (a released
                 // lock is not counted by the kernel).
                 e if e.error_id() == crate::job::PROTECTED => {
-                    crate::job::rest_protected(&cfg.skip, &job.object, &format!("{} {result} of attempt {attempt}", cfg.done_op));
-                    Outcome::Infra(m)
+                    let what = format!("{} {result} of attempt {attempt}", cfg.done_op);
+                    crate::job::rest_protected(&cfg.skip, &job.object, &what);
+                    Outcome::Infra(crate::job::protected_line(&what, e))
                 }
                 e if is_stop(e) => Outcome::Stop(m),
                 Error::Auth { .. } => Outcome::Infra(format!("{DENIED}{m}")),

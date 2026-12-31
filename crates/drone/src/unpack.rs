@@ -987,6 +987,13 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
             release();
             return (content_changed(cfg, record, m), false);
         }
+        // A protected room (400 or 403): nothing counted; the record
+        // rests, longer each time (after parts the redo marker stays).
+        Err(End::Step(Step::Infra(m))) if crate::job::is_protected(&m) => {
+            release();
+            crate::job::rest_protected(&cfg.skip, record, &m);
+            return (Outcome::Infra(m), false);
+        }
         // Interrupted after parts: nothing is sent (no close may delete
         // parts of earlier content); the redo marker stays, the record is
         // unpacked again in full.
@@ -1082,10 +1089,19 @@ fn run_record(client: &Client, cfg: &UnpackConfig, work: &Path, grant: &Granted)
     let outcome = body["outcome"].as_str().unwrap_or("").to_string();
     let o = match res {
         Ok(_) if outcome == "failed" || body["note"].as_str().is_some_and(|n| n.starts_with("drone.")) => Outcome::Failed(body["note"].as_str().unwrap_or("").split([';', ':']).next().unwrap_or("").to_string()),
-        Ok(_) => Outcome::Done,
+        Ok(_) => {
+            crate::job::protected_over(record);
+            Outcome::Done
+        }
         Err(Error::Refused { status: 409, ref error_id, .. }) if !PASSING.contains(&error_id.as_str()) => {
             release();
             Outcome::Done
+        }
+        // a protected room (400 or 403): not counted; it rests
+        Err(e) if e.error_id() == crate::job::PROTECTED => {
+            release();
+            crate::job::rest_protected(&cfg.skip, record, &cfg.done_op);
+            Outcome::Infra(crate::job::protected_line(&cfg.done_op, &e))
         }
         Err(e) if is_stop(&e) => {
             release();
@@ -1369,6 +1385,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
             // an empty grant leaves the count of `filter.unknown` as it is
             Ok(g) if g.is_empty() => None,
             Ok(g) => {
+                crate::job::lock_not_protected();
                 filters.ok(&cfg.filter);
                 match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
                     Some(j) => Some(j),
@@ -1376,7 +1393,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 }
             }
             Err(e) if crate::job::lock_protected(&e, &cfg.skip, "unpack", &cfg.filter) => {
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                crate::job::pause_lock_protected(stop);
                 continue;
             }
             Err(e @ Error::Auth { .. }) => {
@@ -1417,7 +1434,12 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
             continue;
         };
         let t = Instant::now();
-        match run_one(client, cfg, work, &job) {
+        let o = run_one(client, cfg, work, &job);
+        crate::job::rest_if_protected(&cfg.skip, &job.object, &o);
+        if o == Outcome::Done {
+            crate::job::protected_over(&job.object);
+        }
+        match o {
             Outcome::Done => {
                 done += 1;
                 denials.ok();
@@ -1442,7 +1464,7 @@ pub fn run(client: &Client, cfg: &UnpackConfig, work: &Path, deadline: Instant, 
                 eprintln!("unpack: {} released: {m}; it comes again with the new content", job.object, m = redact(&m));
             }
             // Resting: no pause, the filter hands out the next record.
-            Outcome::Infra(m) if m.starts_with(RESTING) => {
+            Outcome::Infra(m) if m.starts_with(RESTING) || crate::job::is_protected(&m) => {
                 infra += 1;
                 eprintln!("unpack: {} {m}", job.object, m = redact(&m));
             }

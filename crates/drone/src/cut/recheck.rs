@@ -255,6 +255,11 @@ fn recheck(client: &Client, cfg: &JobConfig, rc: &Rechecker, dir: &Path, job: &G
         }
         Err(e) => {
             let eid = e.error_id().to_string();
+            // A protected room (400 or 403): nothing taken; it rests and
+            // the same report goes again later.
+            if eid == job::PROTECTED {
+                return Err(End::Infra(job::protected_line(&what, &e)));
+            }
             // Maybe taken, maybe not: the same report goes again later
             // under the same key.
             if matches!(e, Error::Infra(_)) || eid == "idempotency.in_progress" || REPEAT_IDS.contains(&eid.as_str()) || eid == "tenant.busy" {

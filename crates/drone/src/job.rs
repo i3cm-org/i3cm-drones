@@ -191,10 +191,14 @@ pub enum Step {
 /// again after a rest ([`rest_protected`]).
 pub const PASSING: &[&str] = &["lock.held", "order.retry", "version.changed", "tenant.busy", "idempotency.in_progress", "idempotency.conflict", "ticket.invalid", PROTECTED];
 
-/// The kernel's refusal of a write into a protected room (400, kernel
-/// 0.13.0-beta.6): temporary; nothing is counted, the job rests and its
-/// report goes again later.
+/// The kernel's refusal of a write into a protected room (400 from kernel
+/// 0.13.0-beta.6, 403 from beta.7): temporary; nothing is counted, the job
+/// rests and its report goes again later. Recognised by its id before any
+/// status: a 403 of it is never a refusal of rights.
 pub const PROTECTED: &str = "room.protected";
+
+/// Prefix of an infrastructure outcome that is a [`PROTECTED`] refusal.
+pub(crate) const PROTECTED_MARK: &str = "room protected: ";
 
 /// Objects refused with [`PROTECTED`] in a row, per object: their rest grows.
 static PROTECTED_IN_A_ROW: std::sync::LazyLock<crate::record::Streak> = std::sync::LazyLock::new(Default::default);
@@ -206,9 +210,25 @@ pub(crate) fn protected_rest(n: u32) -> u64 {
     (crate::skip::PROTECTED_REST << n.saturating_sub(1).min(4)).min(3600)
 }
 
-/// Whether an infrastructure outcome (or a refusal) is a [`PROTECTED`] one.
+/// Whether an infrastructure outcome is a [`PROTECTED`] one (marked with
+/// [`PROTECTED_MARK`]).
 pub(crate) fn is_protected(m: &str) -> bool {
-    m.contains(PROTECTED)
+    m.starts_with(PROTECTED_MARK)
+}
+
+/// The infrastructure message of a [`PROTECTED`] refusal of `what`.
+pub(crate) fn protected_line(what: &str, e: &Error) -> String {
+    i3cm_tickets::redact(&format!("{PROTECTED_MARK}{what}: {e}"))
+}
+
+/// Where outcomes are tallied: a protected outcome for an object that does
+/// not rest yet (a path that did not rest it) rests it now.
+pub(crate) fn rest_if_protected(skip: &SkipList, id: &str, o: &Outcome) {
+    if let Outcome::Infra(m) = o {
+        if is_protected(m) && skip.reason(id) != Some(Reason::Protected) {
+            rest_protected(skip, id, m);
+        }
+    }
 }
 
 /// After a `room.protected`: `id` rests, longer each time in a row, with
@@ -231,11 +251,45 @@ pub(crate) fn lock_protected(e: &Error, skip: &SkipList, who: &str, filter: &str
         Error::Refused { params, .. } => params["id"].as_str().or(params["object"].as_str()).filter(|id| crate::unpack::is_id(id)).map(String::from),
         _ => None,
     };
+    let n = LOCK_PROTECTED_IN_A_ROW.fetch_add(1, Ordering::Relaxed) + 1;
     match named {
         Some(id) => rest_protected(skip, &id, &format!("lock {filter}")),
-        None => say(format!("{who}: lock {filter}: room.protected; nothing taken this round, asked again later")),
+        // once per streak
+        None if n == 1 => say(format!("{who}: lock {filter}: room.protected; nothing taken, asked again after a pause that grows up to an hour")),
+        None => {}
     }
     true
+}
+
+/// Locks by filter refused with [`PROTECTED`] in a row (the process).
+static LOCK_PROTECTED_IN_A_ROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The pause after the `n`-th lock by filter refused with [`PROTECTED`] in
+/// a row: 10 s, doubled each time, at most an hour.
+pub(crate) fn lock_protected_pause(n: u32) -> Duration {
+    Duration::from_secs((10u64 << n.saturating_sub(1).min(9)).min(3600))
+}
+
+/// The pause due now after locks by filter refused with [`PROTECTED`].
+pub(crate) fn lock_protected_wait() -> Duration {
+    lock_protected_pause(LOCK_PROTECTED_IN_A_ROW.load(Ordering::Relaxed))
+}
+
+/// Sleeps the pause after a lock by filter refused with [`PROTECTED`],
+/// until `stop` or the end of the run.
+pub(crate) fn pause_lock_protected(stop: &AtomicBool) {
+    let end = Instant::now() + lock_protected_wait().min(crate::run_until().saturating_duration_since(Instant::now()));
+    while !cfg!(test) && !stop.load(Ordering::Relaxed) && Instant::now() < end {
+        std::thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));
+    }
+}
+
+/// A lock by filter went through: the pause after `room.protected` starts
+/// small again.
+pub(crate) fn lock_not_protected() {
+    if LOCK_PROTECTED_IN_A_ROW.swap(0, Ordering::Relaxed) > 0 {
+        say("lock: room.protected is over; locks are taken again".to_string());
+    }
 }
 
 /// The object's job went through: its `room.protected` streak starts again.
@@ -337,7 +391,7 @@ pub(crate) fn infra_or_fail(e: Error, what: &str) -> Step {
     match e {
         // a protected room, by its id whatever the status (400 up to kernel
         // 0.13.0-beta.6, 403 from beta.7): never a refusal of rights
-        e if e.error_id() == PROTECTED => Step::Infra(format!("{what}: {PROTECTED}: {}", e)),
+        e if e.error_id() == PROTECTED => Step::Infra(protected_line(what, &e)),
         Error::Refused { error_id, description, .. } if PASSING.contains(&error_id.as_str()) => Step::Infra(format!("{what}: {error_id}: {description}")),
         Error::Infra(m) => Step::Infra(format!("{what}: {m}")),
         ref e @ Error::Auth { ref error_id, ref description, .. } if is_stop(e) => Step::Stop(format!("{what}: {error_id}: {description}")),
@@ -1030,7 +1084,6 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
     if r.is_ok() {
         NO_MAILBOX_IN_A_ROW.clear(&job.object);
         INPUT_GONE_BEFORE.clear(&job.object);
-        protected_over(&job.object);
     }
     // An input gone a second time for this job: reported as before.
     let r = match r {
@@ -1058,6 +1111,8 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                     // does not say which, so nothing is logged for them.
                     forget();
                     TICKETS.ok(&job.object);
+                    // only now: a done op refused with room.protected keeps the streak
+                    protected_over(&job.object);
                     return Outcome::Done;
                 }
                 // Closed already (another drone, or a report before a lost answer).
@@ -1165,7 +1220,11 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
             if let Some(h) = f.hint {
                 body["hint"] = json!(h);
             }
-            match report(&cfg.fail_op, &body) {
+            let res = report(&cfg.fail_op, &body);
+            if res.is_ok() {
+                protected_over(&job.object);
+            }
+            match res {
                 Ok(()) if f.retry => Outcome::Retry(f.error_id),
                 Ok(()) => {
                     forget();
@@ -1183,7 +1242,7 @@ fn finish(client: &Client, cfg: &JobConfig, exec: &dyn Executor, job: &Granted, 
                 Err(e) if e.error_id() == PROTECTED => {
                     let _ = client.release_lock_held(&job.lock);
                     rest_protected(&cfg.skip, &job.object, &cfg.fail_op);
-                    Outcome::Infra(i3cm_tickets::redact(&format!("{}: {e}", cfg.fail_op)))
+                    Outcome::Infra(protected_line(&cfg.fail_op, &e))
                 }
                 Err(e) if is_stop(&e) => {
                     let _ = client.release_lock_held(&job.lock);
@@ -1472,6 +1531,7 @@ pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Exec
     let e = match r {
         Sent::Answer(b) => {
             release();
+            protected_over(&job.object);
             say(format!(
                 "job: {} fail {} {}: attempt {} of {}, failed {}, counted {}{}",
                 job.object,
@@ -1509,7 +1569,7 @@ pub(crate) fn report_to_kernel(client: &Client, cfg: &JobConfig, exec: &dyn Exec
         // a protected room: not counted; the object rests and comes again
         e if e.error_id() == PROTECTED => {
             rest_protected(&cfg.skip, &job.object, &format!("fail {}", cfg.fail_type));
-            Outcome::Infra(i3cm_tickets::redact(&format!("fail {}: {e}", cfg.fail_type)))
+            Outcome::Infra(protected_line(&format!("fail {}", cfg.fail_type), &e))
         }
         e if e.error_id() == NOT_PROCESSING => Outcome::Stop(format!("fail {}: {NOT_PROCESSING}: the type is no processing type (no @retries); --fail-type must be the processing type of the filter", cfg.fail_type)),
         e if FAILURE_REST.contains(&e.error_id()) => {
@@ -1600,6 +1660,10 @@ impl Tally {
             Outcome::Infra(m) => {
                 self.infra.fetch_add(1, Ordering::Relaxed);
                 eprintln!("job: {} infra: {m}", job.object, m = i3cm_tickets::redact(&m));
+                // the object rests; the others go on at once
+                if is_protected(&m) {
+                    return;
+                }
                 if m.starts_with(DENIED) && self.denials.denied(&job.object) {
                     eprintln!("job: rights refused on {} jobs since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
                     stop.store(true, Ordering::Relaxed);
@@ -1674,6 +1738,7 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
     }
     let grants = match client.lock_by_filter_held(&cfg.filter, limit, cfg.ttl) {
         Ok(g) => {
+            lock_not_protected();
             // an empty grant leaves the count of `filter.unknown` as it is
             if !g.is_empty() {
                 tally.filters.ok(&cfg.filter);
@@ -1681,7 +1746,7 @@ fn take(client: &Client, cfg: &JobConfig, limit: u32, cursor: &mut Option<String
             g
         }
         Err(e) if lock_protected(&e, &cfg.skip, "job", &cfg.filter) => {
-            std::thread::sleep(Duration::from_secs(10));
+            pause_lock_protected(stop);
             return Vec::new();
         }
         // Any refusal of the filter itself holds for every job.
@@ -1742,6 +1807,7 @@ pub fn run(client: &Client, cfg: &JobConfig, exec: &dyn Executor, work: &Path, d
         let Some(job) = pass_listed("job", client, &cfg.skip, grants, stop, deadline) else { continue };
         let t = Instant::now();
         let o = run_one(client, cfg, exec, work, &job);
+        rest_if_protected(&cfg.skip, &job.object, &o);
         tally.note(&job, o, t, deadline, stop);
     }
     tally.get()
@@ -1912,6 +1978,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                     Ok(i) => i,
                     Err(o) => {
                         leases.remove(&job.lock);
+                        rest_if_protected(&cfg.skip, &job.object, &o);
                         tally.note(&job, o, t, deadline, stop);
                         continue;
                     }
@@ -1954,6 +2021,7 @@ pub fn run_lanes(client: &Client, cfg: &JobConfig, sender: &crate::smtp::SmtpSen
                             };
                             held.fetch_sub(1, Ordering::Relaxed);
                             if let Some(o) = o {
+                                rest_if_protected(&cfg.skip, &q.job.object, &o);
                                 tally.note(&q.job, o, t, deadline, stop);
                             }
                             }));
@@ -2470,6 +2538,69 @@ pub(crate) mod tests {
         assert!(lock_protected(&named, &skip, "job", "@tpl:open"));
         assert_eq!(skip.reason("01JABCDEFGHJKMNPQRSTVWXYZ0"), Some(Reason::Protected));
         assert!(!lock_protected(&Error::Infra("x".into()), &skip, "job", "@tpl:open"));
+        // the pause after a refused lock: 10 s, doubled, at most an hour
+        let secs = |n| lock_protected_pause(n).as_secs();
+        assert_eq!((secs(1), secs(2), secs(6), secs(9), secs(30)), (10, 20, 320, 2560, 3600));
+        // a successful lock by filter ends it
+        lock_not_protected();
+    }
+
+    const PROTECTED_ANSWER: &str = r#"{"error_id": "room.protected", "description": "the room is protected"}"#;
+
+    #[test]
+    fn a_protected_done_or_fail_op_rests_the_job_longer_each_time() {
+        let wk = testkit();
+        let name = crate::worker::Worker::name(&wk).to_string();
+        let m = crate::job::test_mock();
+        let client = Client::new(&m.base(), "t");
+        let work = std::env::temp_dir().join(format!("job-test-prot-{}", std::process::id()));
+        let jp = Granted { object: "jprot1".into(), lock: "L1".into(), expires_at: String::new() };
+        let ids = ["jprot1".to_string()];
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 200, &json!({"worker": name, "task": "blobs:1", "inputs": []}).to_string(), false);
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        // the done op refused with 403: released, rested, no fail, longer each time
+        m.answer("POST /v1/modules/tpl/ops/store", 403, PROTECTED_ANSWER, false);
+        let c = cfg(&name);
+        let mut rests = Vec::new();
+        for _ in 0..3 {
+            let o = run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &jp);
+            assert!(matches!(&o, Outcome::Infra(m) if is_protected(m) && !m.starts_with(DENIED)), "{o:?}");
+            assert_eq!(c.skip.reason("jprot1"), Some(Reason::Protected));
+            rests.push(c.skip.rest_left(&ids).unwrap());
+        }
+        assert!(rests[0] <= 300 && rests[1] > 300 && rests[2] > 600, "the rest grows: {rests:?}");
+        assert!(m.bodies("POST /v1/modules/tpl/ops/fail").is_empty(), "nothing reported");
+        assert_eq!(m.log().iter().filter(|l| l.starts_with("DELETE /v1/locks/L1")).count(), 3);
+        // through at last: the streak starts again
+        m.answer("POST /v1/modules/tpl/ops/store", 200, "{}", false);
+        assert_eq!(run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &jp), Outcome::Done);
+        m.answer("POST /v1/modules/tpl/ops/store", 400, PROTECTED_ANSWER, false);
+        assert!(matches!(run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &jp), Outcome::Infra(_)));
+        assert!(c.skip.rest_left(&ids).unwrap() <= 300, "5 minutes again");
+        // the fail op refused with 400 or 403: not reported, nothing counted
+        let jf = Granted { object: "jprot2".into(), lock: "L1".into(), expires_at: String::new() };
+        m.answer("POST /v1/modules/tpl/ops/jobInput", 409, r#"{"error_id": "tpl.template_changed"}"#, false);
+        for st in [400, 403] {
+            m.answer("POST /v1/modules/tpl/ops/fail", st, PROTECTED_ANSWER, false);
+            let o = run_one(&client, &c, &Wasm(&wk, Arc::new(NoTools)), &work, &jf);
+            assert!(matches!(&o, Outcome::Infra(m) if is_protected(m) && !m.starts_with(DENIED)), "{st}: {o:?}");
+            assert_eq!(c.skip.reason("jprot2"), Some(Reason::Protected), "{st}");
+        }
+    }
+
+    #[test]
+    fn a_protected_kernel_fail_rests_the_object_and_counts_nothing() {
+        let m = crate::job::test_mock();
+        m.answer("DELETE /v1/locks/L1", 200, "{}", false);
+        let client = Client::new(&m.base(), "t");
+        let cfg = kernel_cfg("tnef", &m);
+        let ex = Tnef(crate::container::Extractor::InProcess);
+        for st in [400, 403] {
+            m.answer(KFAIL, st, PROTECTED_ANSWER, false);
+            let o = report_to_kernel(&client, &cfg, &ex, &job(), &fail("tnef.bad", "broken"), false);
+            assert!(matches!(&o, Outcome::Infra(m) if is_protected(m) && !m.starts_with(DENIED)), "{st}: {o:?}");
+            assert_eq!(cfg.skip.reason("j1"), Some(Reason::Protected), "{st}");
+        }
     }
 
     #[test]
@@ -2936,7 +3067,7 @@ pub(crate) mod tests {
         assert_eq!((mailbox_rest(1), mailbox_rest(2), mailbox_rest(5), mailbox_rest(9)), (1800, 3600, 8 * 3600, 8 * 3600));
         // a protected room: 5 minutes, doubled, at most an hour
         assert_eq!((protected_rest(1), protected_rest(2), protected_rest(4), protected_rest(5), protected_rest(20)), (300, 600, 2400, 3600, 3600));
-        assert!(PASSING.contains(&PROTECTED) && is_protected("mail:recordAttempt: room.protected: x"));
+        assert!(PASSING.contains(&PROTECTED) && is_protected("room protected: mail:recordAttempt: x") && !is_protected("mail:recordAttempt: room.protected: x"));
         // on the done op too (refused after the read)
         assert!(matches!(infra_or_fail(Error::Refused { status: 404, error_id: "mail.not_a_mailbox".into(), description: String::new(), params: json!({}), hint: String::new() }, "mail:sent"), Step::Infra(ref s) if s.starts_with(DENIED)));
         let _ = std::fs::remove_dir_all(&dir);

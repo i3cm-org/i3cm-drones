@@ -258,6 +258,8 @@ fn finish_refused(id: &str, res: Result<Reply, Error>) -> Result<Reply, End> {
         "rights.denied" => End::Step(Step::Stop(format!("{FINISH} refused (rights.denied): the account lacks write on {PENDING} (profile {PROFILE})"))),
         "dms.bad_params" => End::Step(Step::Stop(format!("{FINISH}: dms.bad_params, the drone's own error: {}", redact(&e.to_string())))),
         "lock.held" => held(&e, FINISH),
+        // a protected room (400 or 403): never a refusal of rights
+        crate::job::PROTECTED => End::Step(infra_or_fail(e, FINISH)),
         l if LOCK_LOST.contains(&l) => End::Lost(format!("{FINISH}: {eid}")),
         _ if is_stop(&e) => End::Step(Step::Stop(format!("{FINISH}: {}", redact(&e.to_string())))),
         _ if i3cm_core_client::is_denied(&e) => End::Step(Step::Stop(format!("{FINISH} refused ({eid}): the account lacks write on {PENDING} (profile {PROFILE})"))),
@@ -387,6 +389,8 @@ fn write_data(client: &Client, cfg: &EConfig, job: &Job, ty: &str, mut attached:
             "type.not_attached" if attached && round == 0 => attached = false,
             "object.not_found" => return Err(gone(&what, &e, id)),
             "lock.held" => return Err(held(&e, &what)),
+            // a protected room (400 or 403): not counted, not reported
+            crate::job::PROTECTED => return Err(End::Step(infra_or_fail(e, &what))),
             l if LOCK_LOST.contains(&l) => return Err(End::Lost(format!("{what}: {eid}"))),
             "type.unknown" => return Err(End::Step(Step::Stop(format!("{what}: type.unknown: set einvoiceDataType to a type of an active module")))),
             _ if is_stop(&e) => return Err(End::Step(Step::Stop(format!("{what}: {}", redact(&e.to_string()))))),
@@ -598,6 +602,12 @@ pub fn run_one(client: &Client, cfg: &EConfig, grant: &Granted, stop: &AtomicBoo
             release(false);
             Outcome::Stop(m)
         }
+        // a protected room: nothing counted; it rests, longer each time
+        Err(End::Step(Step::Infra(m))) if crate::job::is_protected(&m) => {
+            release(false);
+            crate::job::rest_protected(&cfg.skip, id, &m);
+            Outcome::Infra(m)
+        }
         Err(End::Step(Step::Infra(m))) => {
             release(false);
             Outcome::Infra(m)
@@ -675,6 +685,7 @@ pub fn run(client: &Client, cfg: &EConfig, deadline: Instant, stop: &AtomicBool)
             // an empty grant leaves the count of `filter.unknown` as it is
             Ok(g) if g.is_empty() => vec![],
             Ok(g) => {
+                crate::job::lock_not_protected();
                 filters.ok(&cfg.filter);
                 let g = take_unlisted(client, &cfg.skip, g, stop);
                 if g.is_empty() {
@@ -686,7 +697,7 @@ pub fn run(client: &Client, cfg: &EConfig, deadline: Instant, stop: &AtomicBool)
                 g
             }
             Err(e) if crate::job::lock_protected(&e, &cfg.skip, "einvoice", &cfg.filter) => {
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                crate::job::pause_lock_protected(stop);
                 continue;
             }
             Err(e @ Error::Auth { .. }) => {
@@ -730,7 +741,12 @@ pub fn run(client: &Client, cfg: &EConfig, deadline: Instant, stop: &AtomicBool)
         let mut wait = None;
         for job in rest.by_ref() {
             let t = Instant::now();
-            match run_one(client, cfg, &job, stop) {
+            let o = run_one(client, cfg, &job, stop);
+            crate::job::rest_if_protected(&cfg.skip, &job.object, &o);
+            if o == Outcome::Done {
+                crate::job::protected_over(&job.object);
+            }
+            match o {
                 Outcome::Done => {
                     done += 1;
                     denials.ok();
@@ -751,7 +767,7 @@ pub fn run(client: &Client, cfg: &EConfig, deadline: Instant, stop: &AtomicBool)
                 Outcome::Infra(m) if m.starts_with(CONTENT_CHANGED) => {
                     eprintln!("einvoice: {} released: {m}; it comes again with the new content", job.object, m = redact(&m));
                 }
-                Outcome::Infra(m) if m.starts_with(RESTING) => {
+                Outcome::Infra(m) if m.starts_with(RESTING) || crate::job::is_protected(&m) => {
                     infra += 1;
                     eprintln!("einvoice: {} {m}", job.object, m = redact(&m));
                 }

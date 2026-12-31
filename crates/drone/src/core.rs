@@ -751,6 +751,7 @@ impl CoreSource {
                 Ok(rep) => {
                     self.ladder.success(record);
                     self.ladder.settled(record);
+                    crate::job::protected_over(record);
                     if rep.body.get("done").is_some() {
                         let _ = self.client.release_lock_held(lock);
                     } else {
@@ -760,6 +761,13 @@ impl CoreSource {
                 }
                 Err(e) => {
                     let _ = self.client.release_lock_held(lock);
+                    // a protected room (400 or 403): not counted, not a
+                    // refusal of rights; the record rests, longer each time
+                    if e.error_id() == crate::job::PROTECTED {
+                        self.ladder.settled(record);
+                        crate::job::rest_protected(&skip, record, &format!("skipped (too large) of {document}"));
+                        return Ok(None);
+                    }
                     if i3cm_core_client::stops_all(&e) {
                         return Err(e);
                     }
@@ -961,6 +969,7 @@ impl CoreSource {
             };
             let granted = match self.client.lock_by_filter_held(&lane.filter, skip.limit(want, resting_here), self.ttl) {
                 Ok(g) => {
+                    crate::job::lock_not_protected();
                     lane.st.lock().unwrap().errors = 0;
                     // an empty grant leaves the count of `filter.unknown` as it is
                     if !g.is_empty() {
@@ -968,7 +977,11 @@ impl CoreSource {
                     }
                     g
                 }
-                Err(e) if crate::job::lock_protected(&e, &skip, "core", &lane.filter) => Vec::new(),
+                // a protected area: this lane pauses, growing up to an hour
+                Err(e) if crate::job::lock_protected(&e, &skip, "core", &lane.filter) => {
+                    lane.st.lock().unwrap().blocked_until = Some(Instant::now() + crate::job::lock_protected_wait());
+                    Vec::new()
+                }
                 Err(e) if self.filters.refused("core", &lane.filter, "lock", &e) => {
                     self.stop.store(true, Ordering::Relaxed);
                     return Err(e);
@@ -1838,6 +1851,7 @@ impl Sink for CoreSink {
             Ok(rep) => {
                 self.ladder.success(record);
                 self.ladder.settled(record);
+                crate::job::protected_over(record);
                 if r.outcome == RenditionOutcome::Failed {
                     self.ladder.rest(record);
                 }
@@ -1848,6 +1862,14 @@ impl Sink for CoreSink {
                 let tries = rep.body.get("tries").and_then(|t| t.as_u64()).unwrap_or(0);
                 eprintln!("core: {record}: {document} rendered {} (try {tries}){}", outcome_str(r.outcome), if rep.replay { " [replay]" } else { "" });
                 Ok(())
+            }
+            // the render without text into a protected room: as the first
+            Err(e) if e.error_id() == crate::job::PROTECTED => {
+                drop_uploads(crate::job::PROTECTED, &mut uploaded);
+                free(crate::job::PROTECTED);
+                self.ladder.settled(record);
+                crate::job::rest_protected(&skip, record, &format!("render of {document}"));
+                return Ok(());
             }
             Err(e) if i3cm_core_client::stops_all(&e) => {
                 self.stop.store(true, Ordering::Relaxed);
@@ -3485,6 +3507,26 @@ mod tests {
             src.take_more().unwrap();
         }
         assert!(!src.stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_protected_room_rests_the_record_without_a_refusal_or_a_stop() {
+        for status in [400, 403] {
+            let m = crate::job::test_mock();
+            nothing(&m);
+            m.answer(RENDER, status, r#"{"error_id":"room.protected","description":"the room is protected"}"#, false);
+            pdf_job(&m, "r1", "d1");
+            grant(&m, "r1");
+            let src = source(&m, &[FIRST], "docling", 1);
+            let item = src.next().unwrap();
+            let ((_, _), said) = capture(|| i3cm_tickets::capture(|| sink_for(&m, &src).write(&rec_of(&item, "docling"), &with_image()).unwrap()));
+            assert_eq!(m.bodies(RENDER).len(), 1, "{status}");
+            assert_eq!(src.ladder().skip(0).reason("r1"), Some(Reason::Protected), "{status}");
+            assert_eq!(freed(&m, "lck_r1"), 1, "{status}");
+            assert_eq!(src.ladder().lanes[0].st.lock().unwrap().failed, 0, "{status}: no refusal counted");
+            assert!(!src.stop.load(Ordering::Relaxed), "{status}");
+            no_secrets(&said);
+        }
     }
 
     #[test]

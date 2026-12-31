@@ -410,7 +410,7 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         LAST_TIMEOUT => package("archive.too_large", format!("{op}: module.timeout on the last call: more parts than dms takes in one archive"), &[], &[]),
         CONTENT_CHANGED => End::ContentChanged(format!("{CONTENT_CHANGED}: {op}")),
         // a protected room, by its id whatever the status (400 or 403)
-        crate::job::PROTECTED => End::Step(Step::Infra(format!("{op}: {eid}: {}", redact(&e.to_string())))),
+        crate::job::PROTECTED => End::Step(Step::Infra(crate::job::protected_line(op, &e))),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
         "dms.not_an_archive" => End::Settled(Outcome::Skipped(eid.clone()), format!("{op}: {eid}"), Some(Reason::Unreadable)),
         "dms.too_deep" => package(&eid, "the archive lies deeper than the kernel nests parts", &[], &[]),
@@ -1287,6 +1287,8 @@ fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Inst
     let (t, took) = match unpack_tx::begin(client, txc.route.as_deref(), txc.ttl, &expect, &register) {
         Ok(unpack_tx::Begun::Open(t, took)) => (t, took),
         Ok(unpack_tx::Begun::Stopping) => return Err(End::Interrupted),
+        // a protected room (400 or 403): never a refusal of rights
+        Err(e) if e.error_id() == crate::job::PROTECTED => return Err(End::Step(Step::Infra(crate::job::protected_line("begin of a transaction", &e)))),
         Err(e) if e.error_id() == "tx.too_many" => return Err(End::Rest(Reason::Unavailable, TX_BUSY_REST, format!("begin: tx.too_many: the account has {} transactions open", e_param(&e, "max")))),
         Err(e) if i3cm_core_client::is_denied(&e) && !matches!(e, Error::Infra(_)) => return Err(End::Step(Step::Stop(format!("begin of a transaction refused: {}", redact(&e.to_string()))))),
         Err(e) => return Err(End::Step(Step::Infra(format!("begin of a transaction: {}", redact(&e.to_string()))))),
@@ -1958,6 +1960,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             // an empty grant leaves the count of `filter.unknown` as it is
             Ok(g) if g.is_empty() => None,
             Ok(g) => {
+                crate::job::lock_not_protected();
                 filters.ok(&cfg.filter);
                 match crate::job::pass_listed("unpack", client, &cfg.skip, g, stop, deadline) {
                     Some(j) => Some(j),
@@ -1965,7 +1968,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
                 }
             }
             Err(e) if crate::job::lock_protected(&e, &cfg.skip, "unpack", &cfg.filter) => {
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                crate::job::pause_lock_protected(stop);
                 continue;
             }
             Err(e @ Error::Auth { .. }) => {
@@ -2006,7 +2009,12 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             continue;
         };
         let t = Instant::now();
-        match run_one(client, cfg, work, &job, stop) {
+        let o = run_one(client, cfg, work, &job, stop);
+        crate::job::rest_if_protected(&cfg.skip, &job.object, &o);
+        if o == Outcome::Done {
+            crate::job::protected_over(&job.object);
+        }
+        match o {
             Outcome::Done => {
                 done += 1;
                 denials.ok();
@@ -2027,7 +2035,7 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
             Outcome::Infra(m) if m.starts_with(CONTENT_CHANGED) => {
                 eprintln!("unpack: {} released: {m}; it comes again with the new content", job.object, m = redact(&m));
             }
-            Outcome::Infra(m) if m.starts_with(RESTING) => {
+            Outcome::Infra(m) if m.starts_with(RESTING) || crate::job::is_protected(&m) => {
                 infra += 1;
                 eprintln!("unpack: {} {m}", job.object, m = redact(&m));
             }
@@ -2404,6 +2412,37 @@ mod tests {
         assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(CONTENT_CHANGED)), "{o:?}");
         assert!(!m.log().iter().any(|l| l.starts_with(CONTENT)));
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_protected_room_rests_the_archive_without_a_report() {
+        let protected = r#"{"error_id":"room.protected","description":"the room is protected"}"#;
+        // the mapping, whatever the status
+        for e in [Error::Auth { status: 403, error_id: crate::job::PROTECTED.into(), description: String::new() }, Error::Refused { status: 400, error_id: crate::job::PROTECTED.into(), description: String::new(), params: json!({}), hint: String::new() }] {
+            assert!(matches!(refusal("arc", "dms:addParts", Err(e)), Err(End::Step(Step::Infra(ref m))) if crate::job::is_protected(m)));
+        }
+        let z = zip_of(&[("a.txt", b"a")]);
+        for tx in [false, true] {
+            // the parts op refused (in a transaction: no lost answer, one call)
+            let (m, c, cfg, work) = if tx { setup_tx(&z) } else { setup(&z) };
+            m.answer(ADD, 403, protected, false);
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Infra(s) if crate::job::is_protected(s)), "tx {tx}: {o:?}");
+            assert_eq!(m.bodies(ADD).len(), 1, "tx {tx}");
+            assert!(m.bodies(KFAIL).is_empty(), "tx {tx}: nothing reported");
+            assert!(released(&m), "tx {tx}");
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::Protected), "tx {tx}");
+            let _ = std::fs::remove_dir_all(&work);
+            // the finish refused after parts were sent: not interrupted, it rests
+            let (m, c, cfg, work) = if tx { setup_tx(&z) } else { setup(&z) };
+            missing_then_stored(&m, &["a.txt"], 1);
+            m.answer(FIN, 400, protected, false);
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Infra(s) if crate::job::is_protected(s)), "tx {tx}: {o:?}");
+            assert!(m.bodies(KFAIL).is_empty(), "tx {tx}: no unpack.interrupted");
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::Protected), "tx {tx}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
     }
 
     #[test]
@@ -3488,6 +3527,18 @@ mod tests {
         assert_eq!(go(&c, &cfg, &work), Outcome::Failed("archive.too_large".into()));
         assert_eq!(json_bodies(&m, KFAIL)[0]["final"], true);
         assert!(m.bodies(BEGIN).is_empty(), "before the begin");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_protected_begin_of_a_transaction_rests_without_a_stop() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        let (m, c, cfg, work) = setup_tx(&z);
+        m.answer(BEGIN, 403, r#"{"error_id":"room.protected","description":"the room is protected"}"#, false);
+        let o = go(&c, &cfg, &work);
+        assert!(matches!(&o, Outcome::Infra(s) if crate::job::is_protected(s)), "{o:?}");
+        assert!(m.bodies(ADD).is_empty() && m.bodies(KFAIL).is_empty());
+        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Protected));
         let _ = std::fs::remove_dir_all(&work);
     }
 

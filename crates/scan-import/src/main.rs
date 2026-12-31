@@ -96,10 +96,19 @@ fn name_refused(res: &Result<i3cm_core_client::Reply, Error>, sent: &str) -> boo
 
 /// The kernel's refusal of a write into a protected room (kernel
 /// 0.13.0-beta.6): temporary. The file is neither failed nor uploaded
-/// again: its ticket stays and it goes again after [`PROTECTED_WAIT`].
+/// again: its ticket stays and it goes again after [`protected_wait`]. A
+/// ticket that expires during a long protection is answered
+/// `ticket.invalid`: then the same body is uploaded once more and goes
+/// under the same key.
 const PROTECTED: &str = "room.protected";
-/// How long a file refused with [`PROTECTED`] waits.
+/// The first wait of a file refused with [`PROTECTED`].
 const PROTECTED_WAIT: i64 = 15 * 60;
+
+/// The wait after the `n`-th [`PROTECTED`] in a row: 15, 30, then 60
+/// minutes.
+fn protected_wait(n: u32) -> i64 {
+    (PROTECTED_WAIT << n.saturating_sub(1).min(2)).min(3600)
+}
 
 /// Five failures in a row with the same error: the cause is not the file.
 const SAME_FAILURE_STOP: u32 = 5;
@@ -156,6 +165,13 @@ struct Entry {
     second_key: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     note: String,
+    /// [`PROTECTED`] refusals in a row: the wait grows.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    protected: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Entry {
@@ -173,6 +189,7 @@ impl Entry {
             retry_at: None,
             second_key: false,
             note: String::new(),
+            protected: 0,
         }
     }
 
@@ -563,6 +580,7 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
             body[other] = json!(a.channel);
             res = c.module_op("dms", "import", &body, &key(e.second_key), None);
         }
+        let protected = std::mem::take(&mut e.protected);
         return match res {
             Ok(r) => {
                 let mut done = e.settle(Status::Imported, if r.replay { "replay" } else { "" });
@@ -574,7 +592,8 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
             // beta.7; never a refusal of rights): nothing booked, nothing counted; the ticket
             // stays, the same body goes again after a wait.
             Err(err) if err.error_id() == PROTECTED => {
-                e.retry_at = Some(now + PROTECTED_WAIT);
+                e.protected = protected + 1;
+                e.retry_at = Some(now + protected_wait(e.protected));
                 e.note = "room.protected; the same import again later".into();
                 Outcome::Done(e)
             }
@@ -1163,6 +1182,8 @@ mod tests {
         assert_eq!(e.status, Status::Pending);
         assert!(e.ticket.is_some(), "the ticket stays");
         assert_eq!(e.uploads.len(), 1);
+        assert_eq!(e.protected, 1);
+        assert_eq!((protected_wait(1), protected_wait(2), protected_wait(3), protected_wait(9)), (900, 1800, 3600, 3600));
         let wait = e.retry_at.unwrap();
         // it waits: the next round leaves it alone
         let mut state = State::load(&st);

@@ -672,6 +672,13 @@ impl Ctx<'_> {
         };
         let eid = e.error_id().to_string();
         let what = format!("{} group {g}", self.cfg.done_op);
+        // A protected room (400 or 403): nothing taken, the tickets still
+        // ours; the kept report goes again under the same key after a
+        // rest, without new uploads (a ticket expired meanwhile:
+        // ticket.invalid, then new uploads).
+        if eid == job::PROTECTED {
+            return Err(End::Infra(job::protected_line(&what, &e)));
+        }
         // Maybe run, or not run but the tickets still ours: the same body
         // goes again under the same key.
         if matches!(e, Error::Infra(_)) || eid == "idempotency.in_progress" || REPEAT_IDS.contains(&eid.as_str()) || eid == "tenant.busy" {
@@ -717,7 +724,16 @@ fn settle(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work: &Pat
         let _ = client.release_lock_held(&job.lock);
     };
     match r {
-        Ok(()) => Outcome::Done,
+        Ok(()) => {
+            job::protected_over(&job.object);
+            Outcome::Done
+        }
+        // a protected room: it rests, longer each time; the report kept
+        Err(End::Infra(m)) if job::is_protected(&m) => {
+            release();
+            job::rest_protected(&cfg.skip, &job.object, &m);
+            Outcome::Infra(m)
+        }
         Err(End::Infra(m)) => {
             release();
             Outcome::Infra(m)
@@ -791,6 +807,7 @@ fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work:
     match client.module_op_held(m, op, &body, &job::job_key(job, "fail"), Some((&job.lock, true))) {
         Ok(r) => {
             job::log_warnings(&job.object, &cfg.fail_op, &r.body);
+            job::protected_over(&job.object);
             match status {
                 Status::Failed => {
                     forget();
@@ -824,6 +841,12 @@ fn report_fail(client: &Client, cfg: &JobConfig, exec: &dyn job::Executor, work:
             let _ = client.release_lock_held(&job.lock);
             forget();
             Outcome::Done
+        }
+        // a protected room (400 or 403): not reported, not counted; it rests
+        Err(e) if e.error_id() == job::PROTECTED => {
+            let _ = client.release_lock_held(&job.lock);
+            job::rest_protected(&cfg.skip, &job.object, &cfg.fail_op);
+            Outcome::Infra(job::protected_line(&cfg.fail_op, &e))
         }
         Err(e) if job::is_stop(&e) || STOP_IDS.contains(&e.error_id()) => {
             let _ = client.release_lock_held(&job.lock);
