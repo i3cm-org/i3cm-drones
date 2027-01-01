@@ -195,7 +195,7 @@ already), then dms.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--mode einvoice` | setting `mode` | reads e-invoices of `@dms:einvoice` (dms 0.7.0-alpha.15 or later, kernel 0.13.0 or later); against an older dms the drone does not start (exit code 3) |
-| `--einvoice-data-type ns:Type` | setting `einvoiceDataType`, else none | the type the invoice data is attached to the document as, before `dms:finishEInvoice` (replacing a part of an earlier reading; taken off when new content holds no invoice). It is written for `procurement:EInvoiceData` (attributes named `einvoice…`), which will be the value to set once the procurement module offers that type; until then leave it empty. The drone's account needs `create` and `delete` on the type (procurement's profile `procurement:einvoiceWriter`, assigned at the same rooms as `dms:einvoiceReader`). None: nothing is written (note `einvoice.data_not_stored`) |
+| `--einvoice-data-type ns:Type` | setting `einvoiceDataType`, else none | the type the invoice data is attached to the document as, before `dms:finishEInvoice` (replacing a part of an earlier reading; taken off when new content holds no invoice). It is written for `procurement:EInvoiceData` (attributes named `einvoice…`), which will be the value to set once the procurement module offers that type; until then leave it empty. The drone's account needs `create` and `delete` on the type (procurement's profile `procurement:einvoiceWriter`, assigned at the same rooms as the e-invoice reading profile). None: nothing is written (note `einvoice.data_not_stored`) |
 
 The bounds of a reading are fixed: content 64 MiB, XML 16 MiB, 256 MiB inflated from a PDF, 30
 seconds; the reading runs in a child process with 2 GiB of address space. Give the container
@@ -205,7 +205,7 @@ memory for the drone and one such child. See [drone-modes.md](../developer/drone
 
 | Variable | Meaning |
 |---|---|
-| `I3CM_BOUND_SECRETS_ONLY` | any value but empty or `0`: refuse passwords not bound to hosts where the core names the host (SMTP executor); see [importers.md](importers.md#secrets-files) |
+| `I3CM_BOUND_SECRETS_ONLY` | any value but empty or `0`: refuse passwords not bound to hosts where the core names the host (SMTP executor, and the IMAP importer with a target mailbox in the core); see [importers.md](importers.md#secrets-files) |
 | `I3CM_DRONE_PID` | internal: set by the drone for its extract child |
 | `I3CM_TOKEN_TICK` | seconds between two reads of the token file (default 60, at least 1; above 600 a warning, as a provisional token expires after 10 minutes); also for the importers; see [tokens.md](tokens.md) |
 | `I3CM_TOKEN_WAIT` | seconds to wait for a new token file once no token is accepted, before exit code 4 (default 120, 0 for no wait; the drone cuts it to a quarter of `--lock-ttl`); also for the importers. A value that is no whole number is ignored with a log line |
@@ -292,7 +292,7 @@ i3cm-scan --dir D --channel ID --server URL --token-file F --state S
 | `--settle SECONDS` | 30 | a file changed more recently waits for a later round |
 | `--max N` | unlimited | files handled per round |
 | `--max-uploads N` | 3 | new uploads of one file in 24 hours, at least 1 |
-| `--dry-run` | off | read and classify, write nothing to the core or the state |
+| `--dry-run` | off | read and classify, write nothing to the core or the state; a missing `--receipt` folder is not created |
 
 | Code | Meaning |
 |---|---|
@@ -327,7 +327,7 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 | `--batch N` | 20 | messages per IMAP fetch (and at most 64 MiB) |
 | `--max-bytes BYTES` | unlimited | stop the run once this many message bytes were handled |
 | `--max-uploads N` | 3 | new uploads of one message in 24 hours, at least 1 |
-| `--dry-run` | off | connect and read, import nothing |
+| `--dry-run` | off | log in to the IMAP account and read the messages (read-only, as always), import nothing and keep the state file unchanged |
 | `--new-only` | off | leave what a folder held at the first such run, take only later messages |
 
 | Code | Meaning |

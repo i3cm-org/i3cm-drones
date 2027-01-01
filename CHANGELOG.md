@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **`i3cm-scan --receipt` never overwrites a file that appears in the receipt folder while a
+  file is moved there.** The move now links the file under its new name, which fails if that
+  name is taken, and only then removes the old name. Before, a file of the same name could
+  appear between the check and the rename and be replaced. On a file system without hard
+  links the importer still checks the name and renames.
+- **`i3cm-scan --dry-run` no longer creates a missing receipt folder**; it says that a real run
+  would create it.
+
+### Documentation
+
+- `I3CM_BOUND_SECRETS_ONLY` also applies to the IMAP importer when the core names the host.
+- `i3cm-imap --dry-run` logs in to the IMAP account and reads the messages; it imports nothing.
+- The e-invoice drone: under dms 0.8 give new accounts `dms:readsEInvoices`; the deprecated
+  `dms:einvoiceReader` keeps its rights.
+
 ## [0.7.8] - 2026-12-31
 
 Everything of 0.7.7, which has no image: its release missed a lock file.

@@ -57,7 +57,7 @@ The manifest names no digests. A starter takes digests from its own signed list.
 | `convert` | S | soffice (L) | 1024 | 300 | `dms:renderer` | filter `dms:needsMdConvert` |
 | `text` | M | none | 512 | 60 | `dms:renderer` | filter `dms:needsMdText` |
 | `unpack` | L | none | 61440 | 120 | `dms:unpacker` | filter `dms:unpack`; settings `mode: unpack`, `unpackContract: part` (dms 0.7.0-alpha.1 or later) |
-| `einvoice` | M | none | 256 | 60 | `dms:einvoiceReader` | filter `dms:einvoice`; settings `mode: einvoice` (dms 0.7.0-alpha.15 or later); `einvoiceDataType` to write the invoice data |
+| `einvoice` | M | none | 256 | 60 | `dms:einvoiceReader` (deprecated in dms 0.8, which names `dms:readsEInvoices`; see below) | filter `dms:einvoice`; settings `mode: einvoice` (dms 0.7.0-alpha.15 or later); `einvoiceDataType` to write the invoice data |
 | `tnef` | L | none | 1024 | 120 | `mail:tnefReader` | |
 | `tnef-order` | L | none | 1024 | 120 | `mail:tnefReader` | mail's order contract: filter `mail:readyToTnef`; events `mail:needsTnef`; ops `mail:tnefJob` / `mail:addTnefParts`; failures to the kernel (`mail:TnefOrder`) |
 | `smtp` | S | none | 256 | 120 | `mail:dispatcher` | secret `smtp-credentials`; dynamic egress on 465, at most 20 names |
@@ -93,8 +93,13 @@ The `einvoice` drone reads e-invoices (XRechnung, ZUGFeRD, Factur-X) in the dron
 no tool. dms gives it work only for channels with `einvoiceDetection` switched on. Set
 `einvoiceDataType` to `procurement:EInvoiceData` once the procurement module offers that type,
 and give the drone's account `create` and `delete` on it (profile
-`procurement:einvoiceWriter`, at the same rooms as `dms:einvoiceReader`); until then leave it
+`procurement:einvoiceWriter`, at the same rooms as the e-invoice reading profile); until then leave it
 empty, and the drone only records the outcome in dms.
+
+Under dms 0.8 the profile `dms:einvoiceReader` is deprecated but keeps its rights: an existing
+assignment at the channel rooms or at the root keeps working. Give newly set up accounts
+`dms:readsEInvoices` instead. The manifest still declares `dms:einvoiceReader`, so that it also
+works with dms 0.7.
 
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see

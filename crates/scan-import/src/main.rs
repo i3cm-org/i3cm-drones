@@ -642,21 +642,37 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
 }
 
 /// Moves an imported file into the receipt folder, keeping its relative path.
-/// An existing file there is never overwritten: the name gets a suffix.
+/// An existing file there is never overwritten: the name gets a suffix. The
+/// move links the file under the new name first (which fails if that name
+/// appeared in the meantime) and then removes the old name; on a file system
+/// without hard links it falls back to a rename after the name check.
 fn receipt(dir: &Path, rel: &str, to: &Path) -> std::io::Result<PathBuf> {
-    let mut dst = to.join(rel);
-    if let Some(p) = dst.parent() {
+    let src = dir.join(rel);
+    let first = to.join(rel);
+    if let Some(p) = first.parent() {
         std::fs::create_dir_all(p)?;
     }
+    let stem = Path::new(rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = Path::new(rel).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut dst = first.clone();
     let mut n = 1;
-    while dst.exists() {
-        let stem = Path::new(rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let ext = Path::new(rel).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        dst = to.join(rel).with_file_name(format!("{stem}.{n}{ext}"));
+    loop {
+        if !dst.exists() {
+            match std::fs::hard_link(&src, &dst) {
+                Ok(()) => {
+                    std::fs::remove_file(&src)?;
+                    return Ok(dst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => {
+                    std::fs::rename(&src, &dst)?;
+                    return Ok(dst);
+                }
+            }
+        }
+        dst = first.with_file_name(format!("{stem}.{n}{ext}"));
         n += 1;
     }
-    std::fs::rename(dir.join(rel), &dst)?;
-    Ok(dst)
 }
 
 /// `rename` only works within one file system; checked at start.
@@ -765,8 +781,12 @@ fn main() {
         die(&format!("{} is not a directory", a.dir.display()));
     }
     if let Some(r) = &a.receipt {
-        std::fs::create_dir_all(r).unwrap_or_else(|e| die(&format!("receipt folder: {e}")));
-        if !same_filesystem(&a.dir, r) {
+        if a.dry_run && !r.exists() {
+            eprintln!("i3cm-scan: dry run: the receipt folder {} does not exist; a real run creates it", r.display());
+        } else {
+            std::fs::create_dir_all(r).unwrap_or_else(|e| die(&format!("receipt folder: {e}")));
+        }
+        if r.exists() && !same_filesystem(&a.dir, r) {
             die("--receipt must be on the same file system as --dir (files are moved by rename)");
         }
     }
@@ -1011,6 +1031,22 @@ mod tests {
         assert_eq!(dst, done.join("a.1.pdf"));
         assert_eq!(std::fs::read(done.join("a.pdf")).unwrap(), b"old");
         assert!(same_filesystem(&dir, &done));
+    }
+
+    #[test]
+    fn receipt_counts_on_past_taken_names() {
+        let dir = tmp("coll2");
+        let done = tmp("coll2-done");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(done.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.pdf"), b"third").unwrap();
+        std::fs::write(done.join("sub/a.pdf"), b"first").unwrap();
+        std::fs::write(done.join("sub/a.1.pdf"), b"second").unwrap();
+        let dst = receipt(&dir, "sub/a.pdf", &done).unwrap();
+        assert_eq!(dst, done.join("sub/a.2.pdf"));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"third");
+        assert!(!dir.join("sub/a.pdf").exists(), "the old name is gone");
+        assert_eq!(std::fs::read(done.join("sub/a.1.pdf")).unwrap(), b"second");
     }
 
     #[test]
