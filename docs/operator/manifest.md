@@ -93,8 +93,8 @@ The `einvoice` drone reads e-invoices (XRechnung, ZUGFeRD, Factur-X) in the dron
 no tool. dms gives it work only for channels with `einvoiceDetection` switched on. Set
 `einvoiceDataType` to `procurement:EInvoiceData` once the procurement module offers that type,
 and give the drone's account `create` and `delete` on it (profile
-`procurement:einvoiceWriter`, at the same rooms as the e-invoice reading profile); until then leave it
-empty, and the drone only records the outcome in dms.
+`procurement:einvoiceWriter`, at the same rooms as the e-invoice reading profile); until then
+leave it empty, and the drone only records the outcome in dms.
 
 Under dms 0.8 the profile `dms:einvoiceReader` is deprecated but keeps its rights: an existing
 assignment at the channel rooms or at the root keeps working. Give newly set up accounts

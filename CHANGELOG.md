@@ -8,11 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- **`i3cm-scan --receipt` never overwrites a file that appears in the receipt folder while a
-  file is moved there.** The move now links the file under its new name, which fails if that
-  name is taken, and only then removes the old name. Before, a file of the same name could
-  appear between the check and the rename and be replaced. On a file system without hard
-  links the importer still checks the name and renames.
+- **`i3cm-scan --receipt` no longer overwrites a file that appears in the receipt folder
+  while a file is moved there.** On Linux the move is one atomic rename that refuses a taken
+  name (`renameat2` with `RENAME_NOREPLACE`), whoever owns the scanned file. Where that is not
+  offered, the file is linked under its new name first; where links are refused too, it is
+  renamed after a name check as before, and a log line says so once.
 - **`i3cm-scan --dry-run` no longer creates a missing receipt folder**; it says that a real run
   would create it.
 

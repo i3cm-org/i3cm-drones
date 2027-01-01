@@ -205,7 +205,7 @@ memory for the drone and one such child. See [drone-modes.md](../developer/drone
 
 | Variable | Meaning |
 |---|---|
-| `I3CM_BOUND_SECRETS_ONLY` | any value but empty or `0`: refuse passwords not bound to hosts where the core names the host (SMTP executor, and the IMAP importer with a target mailbox in the core); see [importers.md](importers.md#secrets-files) |
+| `I3CM_BOUND_SECRETS_ONLY` | any value but empty or `0`: refuse passwords not bound to hosts where the core names the host (SMTP executor, and the IMAP importer when it reads the mailbox from the core, without a `--mailboxes` file); see [importers.md](importers.md#secrets-files) |
 | `I3CM_DRONE_PID` | internal: set by the drone for its extract child |
 | `I3CM_TOKEN_TICK` | seconds between two reads of the token file (default 60, at least 1; above 600 a warning, as a provisional token expires after 10 minutes); also for the importers; see [tokens.md](tokens.md) |
 | `I3CM_TOKEN_WAIT` | seconds to wait for a new token file once no token is accepted, before exit code 4 (default 120, 0 for no wait; the drone cuts it to a quarter of `--lock-ttl`); also for the importers. A value that is no whole number is ignored with a log line |

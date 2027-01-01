@@ -642,10 +642,8 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
 }
 
 /// Moves an imported file into the receipt folder, keeping its relative path.
-/// An existing file there is never overwritten: the name gets a suffix. The
-/// move links the file under the new name first (which fails if that name
-/// appeared in the meantime) and then removes the old name; on a file system
-/// without hard links it falls back to a rename after the name check.
+/// An existing file there is never overwritten: the name gets a suffix. See
+/// [`move_noreplace`] for how a name that appears during the move is kept.
 fn receipt(dir: &Path, rel: &str, to: &Path) -> std::io::Result<PathBuf> {
     let src = dir.join(rel);
     let first = to.join(rel);
@@ -657,21 +655,71 @@ fn receipt(dir: &Path, rel: &str, to: &Path) -> std::io::Result<PathBuf> {
     let mut dst = first.clone();
     let mut n = 1;
     loop {
-        if !dst.exists() {
-            match std::fs::hard_link(&src, &dst) {
-                Ok(()) => {
-                    std::fs::remove_file(&src)?;
-                    return Ok(dst);
-                }
+        // `symlink_metadata`, not `exists`: a dangling link is a taken name too.
+        if dst.symlink_metadata().is_err() {
+            match move_noreplace(&src, &dst) {
+                Ok(()) => return Ok(dst),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => {
-                    std::fs::rename(&src, &dst)?;
-                    return Ok(dst);
-                }
+                Err(e) => return Err(e),
             }
         }
         dst = first.with_file_name(format!("{stem}.{n}{ext}"));
         n += 1;
+    }
+}
+
+/// Renames `src` to `dst` unless `dst` exists (error `AlreadyExists`).
+///
+/// On Linux this is one atomic `renameat2` with `RENAME_NOREPLACE`, which needs
+/// no rights on the file itself. Where the kernel or the file system does not
+/// offer it, the file is linked under the new name (which fails if the name is
+/// taken) and the old name removed. Where links are refused as well (a file
+/// system without links, or a file of another owner under
+/// `fs.protected_hardlinks`), it is renamed after the caller's name check; a
+/// file appearing in that short moment could be replaced, and a log line says
+/// so once.
+fn move_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        match renameat2_noreplace(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            if let Err(e) = std::fs::remove_file(src) {
+                // Leave no second copy behind: the move failed as a whole.
+                let _ = std::fs::remove_file(dst);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("i3cm-scan: the receipt folder takes no atomic move here; files are renamed after a name check");
+            }
+            std::fs::rename(src, dst)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn renameat2_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (s, d) = (c(src)?, c(dst)?);
+    // SAFETY: both strings are valid and NUL-terminated for the whole call.
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, s.as_ptr(), libc::AT_FDCWD, d.as_ptr(), RENAME_NOREPLACE) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -787,7 +835,7 @@ fn main() {
             std::fs::create_dir_all(r).unwrap_or_else(|e| die(&format!("receipt folder: {e}")));
         }
         if r.exists() && !same_filesystem(&a.dir, r) {
-            die("--receipt must be on the same file system as --dir (files are moved by rename)");
+            die("--receipt must be on the same file system as --dir (files are moved, not copied)");
         }
     }
     let client = if a.dry_run {
@@ -1031,6 +1079,32 @@ mod tests {
         assert_eq!(dst, done.join("a.1.pdf"));
         assert_eq!(std::fs::read(done.join("a.pdf")).unwrap(), b"old");
         assert!(same_filesystem(&dir, &done));
+    }
+
+    #[test]
+    fn receipt_keeps_a_dangling_link_of_the_same_name() {
+        let dir = tmp("coll3");
+        let done = tmp("coll3-done");
+        std::fs::write(dir.join("a.pdf"), b"new").unwrap();
+        std::os::unix::fs::symlink(done.join("nowhere"), done.join("a.pdf")).unwrap();
+        let dst = receipt(&dir, "a.pdf", &done).unwrap();
+        assert_eq!(dst, done.join("a.1.pdf"));
+        assert!(done.join("a.pdf").symlink_metadata().unwrap().file_type().is_symlink(), "the link stays");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+    }
+
+    #[test]
+    fn move_noreplace_refuses_a_taken_name() {
+        let dir = tmp("nr");
+        std::fs::write(dir.join("a"), b"a").unwrap();
+        std::fs::write(dir.join("b"), b"b").unwrap();
+        let e = move_noreplace(&dir.join("a"), &dir.join("b")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"b");
+        assert!(dir.join("a").exists());
+        move_noreplace(&dir.join("a"), &dir.join("c")).unwrap();
+        assert!(!dir.join("a").exists());
+        assert_eq!(std::fs::read(dir.join("c")).unwrap(), b"a");
     }
 
     #[test]
