@@ -684,7 +684,7 @@ fn move_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
         match renameat2_noreplace(src, dst) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP)) => {}
             Err(e) => return Err(e),
         }
     }
