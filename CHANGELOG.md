@@ -20,8 +20,10 @@ All notable changes to this project are documented here. The format follows
 
 - `I3CM_BOUND_SECRETS_ONLY` also applies to the IMAP importer when the core names the host.
 - `i3cm-imap --dry-run` logs in to the IMAP account and reads the messages; it imports nothing.
-- The e-invoice drone: under dms 0.8 give new accounts `dms:readsEInvoices`; the deprecated
-  `dms:einvoiceReader` keeps its rights.
+- The e-invoice drone gets its rights only with a room: create its account without a dms
+  profile, then give it the e-invoice seat at each channel room, or `dms:readsEInvoices`
+  (dms 0.8) or `dms:einvoiceReader` (dms 0.7) at the module room `dms` or a channel room. Given
+  with the account or at the root, these profiles grant nothing.
 
 ## [0.7.8] - 2026-12-31
 

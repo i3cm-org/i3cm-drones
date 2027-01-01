@@ -39,6 +39,7 @@ From `deploy/drones.json` ([../operator/manifest.md](../operator/manifest.md)):
 |---|---|
 | `ocrmypdf`, `textlayer`, `docling`, `convert`, `text` | `dms:renderer` |
 | `unpack` | `dms:unpacker` |
+| `einvoice` | none with the account; the e-invoice seat or `dms:readsEInvoices` with a room (see [manifest.md](../operator/manifest.md)) |
 | `tnef` | `mail:tnefReader` |
 | `mail-cut` | `mail:cutter`, no room assigned |
 | `mail-recheck` | `mail:cutter`, no room assigned |

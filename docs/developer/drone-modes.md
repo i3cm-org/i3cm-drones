@@ -1512,8 +1512,8 @@ in general.
 
 ## E-invoice mode
 
-`--mode einvoice` (setting `mode: einvoice`, profile `dms:einvoiceReader`; from dms 0.8
-`dms:readsEInvoices`, the old profile is deprecated there but keeps its rights) reads e-invoices
+`--mode einvoice` (setting `mode: einvoice`, rights by the e-invoice seat or a profile with a room,
+see [manifest.md](../operator/manifest.md)) reads e-invoices
 for dms 0.7.0-alpha.15 and later, after section 10 of dms's drone contract, which dms calls a first
 form: its calls may still change before dms 0.7.0. The drone needs kernel 0.13.0 or later (the
 kernel's `fail`). It reads the version of dms at start: a dms known to be older (or one that
