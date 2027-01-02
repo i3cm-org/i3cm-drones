@@ -36,9 +36,10 @@ Both share these rules:
   twice): i3cm-imap sends the same body under the same key once more after 15 minutes and books
   the message as `duplicate` after the second conflict (an entry an earlier version left on its
   second key, `second_key`, goes under the first key again). i3cm-scan: after the first conflict it sends the same body under the same key once more after
-  15 minutes, after the second it books the file as a duplicate (see below). `idempotency.in_progress` (the call under the key still runs once the client's own
+  15 minutes, after the second it books the file as a duplicate (see below). In i3cm-scan `idempotency.in_progress` (the call under the key still runs once the client's own
   repeats are used up) ends the round like a network break: the tickets stay and the stored body
-  goes again later. An item is uploaded anew at most `--max-uploads` times (default 3) in 24 hours
+  goes again later; i3cm-imap treats it as a passing answer of one message (see its answers
+  below). An item is uploaded anew at most `--max-uploads` times (default 3) in 24 hours
   (`uploads` keeps the start times); beyond that it waits. The limit holds for a `failed` item as
   well: it keeps its count, and once the count is used up it waits (`retry_at`) until the oldest
   upload is a day old; only `imported`, `duplicate` and `skipped` clear the count. Every new upload counts, also one whose
@@ -240,7 +241,7 @@ container image needs a CA bundle, or one of these variables, or no certificate 
 ### Target mailbox
 
 `mail:import {mailbox, ticket, receivedAt, folder, flags, messageId, origin: "imap"}`: every
-original goes as a pickup ticket, alone, whatever its size (mail 0.24 records the origin; an
+original goes as a pickup ticket, alone, whatever its size (mail reads the origin since 0.16; an
 older mail ignores it).
 
 * **Rights.** The importer's drone account gets mail's profile `mail:fetcher`, assigned without
@@ -253,19 +254,29 @@ older mail ignores it).
 * **Duplicates.** After `mail.duplicate` (or `integrity.not_unique` naming the mail) the importer
   records where it found the message as well: `mail:addSource {mail, origin: "imap", account,
   path}` with the mailbox's IMAP account and the folder as sent to mail (special folders under
-  their fixed names), under a key of its own per message. `created: false` is fine. A passing
-  answer (`lock.held`, `version.changed`, `idempotency.in_progress`, `order.retry`,
-  `tenant.busy`, `order.aborted`, `mail.ambiguous_mailbox`, `room.protected`) keeps the message
-  `pending` with the mail named, and only `addSource` goes again later. Any other refusal (an
-  older mail without the operation, `mail.not_importer`, which mail answers before 0.25.1 also
-  in a protected room) books the duplicate without the source and logs a `WARNING`; only the
-  note of the further origin is lost.
+  their fixed names), under a key of its own per message. With a `--mailboxes` file the account
+  comes from that file: spelt otherwise than at the mailbox object, it only adds a superfluous
+  source record, never a second mail. `created: false` is fine. A passing answer (`room.protected`,
+  `400` or `403`, `lock.held`, `version.changed`, `idempotency.in_progress`, `order.aborted`,
+  `mail.ambiguous_mailbox`) keeps the message `pending` with the mail named, and only `addSource`
+  goes again, after 2, 4, 8, … minutes, at most an hour; `order.retry` and `tenant.busy` end the
+  run as infrastructure, a refused token or missing rights stop it, and the next run calls only
+  `addSource`. `dms.channel_paused` and `module.upgrade_pending` end the run as for `import`
+  (below). `mail.not_importer`, which mail also answers in a protected room until a later mail
+  answers `room.protected` there, is passing for 8 tries on the same ladder; after them, and at
+  once for an older mail without the operation (`module.unknown_operation`) or any other refusal,
+  the duplicate is booked without the source and a `WARNING` logged: only the note of the
+  further origin is lost.
 * **Answers of `import`** (mail's delivery contract):
   * stop (exit code 1, the message keeps its ticket): `mail.not_importer`, `mail.not_a_mailbox`,
     `dms.channel_retired`, `mail.no_room`, a refused token or missing rights;
   * wait for the whole mailbox: `dms.channel_paused` and `module.upgrade_pending` end the run
-    without a failure (the JSON line names it as `paused`, exit code 0); the message keeps its
-    ticket and the same body goes again under the same key after 10 minutes;
+    without a failure (the JSON line names it as `paused`, exit code 0; no further folder); the
+    message keeps its ticket. The pause is kept in the state file (`paused_until`): for 10
+    minutes every run ends at once with exit code 0 and `paused` in its JSON line, before the
+    IMAP login and without an upload. After them a run sends only messages that hold a ticket
+    (the same body under the same key) until one goes in, which ends the pause; messages without
+    a ticket wait for a later run. Without any message that holds a ticket the pause simply ends;
   * passing, never final: `order.aborted`, `version.changed`, `lock.held`,
     `idempotency.in_progress`: the ticket stays, the same body goes again under the same key
     after 2, 4, 8, … minutes, at most an hour; `order.retry` and `tenant.busy` (which the client

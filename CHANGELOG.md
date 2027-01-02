@@ -19,8 +19,9 @@ All notable changes to this project are documented here. The format follows
 - **`i3cm-imap` follows mail's delivery contract in its answers.** `mail.not_importer`,
   `mail.not_a_mailbox`, `dms.channel_retired` and `mail.no_room` stop the run at once (the
   message keeps its ticket). `dms.channel_paused` and `module.upgrade_pending` end the run
-  without a failure (`paused` in the JSON line); the same body goes again under the same key
-  after 10 minutes. `order.aborted`, `version.changed`, `lock.held` and
+  without a failure (`paused` in the JSON line); the pause is kept in the state file, so runs
+  end before the IMAP login for 10 minutes, and after them only messages that hold a ticket go
+  until one goes in. `order.aborted`, `version.changed`, `lock.held` and
   `idempotency.in_progress` are never final: the ticket stays and the same body goes again under
   the same key after a growing wait (2 minutes up to an hour); `idempotency.in_progress` no
   longer ends the run. `upload.not_found` and `upload.consumed` bring a new upload under the same
@@ -29,8 +30,9 @@ All notable changes to this project are documented here. The format follows
 - **`i3cm-imap` records the further origin of a duplicate.** After `mail.duplicate` (or
   `integrity.not_unique` naming the mail) it calls `mail:addSource {mail, origin: "imap",
   account, path}` with the mailbox's account and the folder as sent; a passing answer keeps only
-  that call for later, a refusal books the duplicate without the source and logs a warning.
-  `mail:import` now names `origin: "imap"` (mail 0.24 records it; an older mail ignores it).
+  that call for later (`mail.not_importer` for 8 tries, as mail answers it in a protected room
+  too), a refusal books the duplicate without the source and logs a warning.
+  `mail:import` now names `origin: "imap"` (mail reads it since 0.16; an older mail ignores it).
 
 - **The unpacker reports two refusals to the kernel instead of resting a day in silence.**
   `422 dms.not_an_archive` and an unexpected answer to the finish of an archive without
