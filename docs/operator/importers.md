@@ -94,6 +94,7 @@ that is new, changed (size or modification time) or failed before (within the up
 | `duplicate` | `dms.duplicate`; `document` names the existing one |
 | `skipped` | empty file, larger than 16 GiB, unknown media type, or a final refusal (`upload.too_large`, `dms.bad_params`, `dms.unsupported_media_type`, `content.bad_media_type`) |
 | `failed` | any other refusal; the ticket stays (a refused call leaves it valid), so the next round sends it again without a new upload; a ticket that expired meanwhile (`ticket.invalid`) is dropped and the file uploaded once more. At most `--max-uploads` uploads, and as many refused imports under a kept ticket (`refused`), in 24 hours, then it waits for `retry_at` |
+| `baseline` | on the first run with `--baseline-before`, a file whose modification time lies before the baseline: booked with size, modification time and SHA-256, not uploaded, not imported, not moved to `--receipt`; afterwards taken again only when its size or modification time changes: touched with the same content it stays `baseline`, with new content it is imported as a new file |
 | `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at`; also after `room.protected` (`400` from kernel 0.13.0-beta.6, `403` from beta.7, never taken as a refusal of rights: the target room is protected for now): the ticket stays, the same import goes again after 15, 30, then 60 minutes, no new upload, never `failed`; a ticket that expires meanwhile (`ticket.invalid`) brings one new upload of the same body under the same key. Also after `409 dms.channel_paused` (an administrator paused the channel): no attempt counts, the round ends at once (so the pause costs no further uploads), and the same body goes again under the same key after 10 minutes; the pause is kept in the state file (`paused_until`, `paused_why`), so single runs from a timer keep it too. Until the wait is over no round sends any file: a single run ends at once with exit code 0, without a request to the core, and a JSON line with `paused`; `--watch` keeps waiting. After the wait the first file sent is one that holds a ticket, the probe, picked before `--max` counts; any answer to it other than a new pause ends the pause, and the other files follow. When no waiting file holds a ticket, or no round reaches one (the file left the folder or changed), the pause ends, so it never holds forever. A dry run ignores the pause. The round's JSON line names it as `paused` |
 
 **Channel.** A scanner is a dms channel (of kind `scanner`); since dms 0.7.0-alpha.3 a scan
@@ -109,6 +110,47 @@ the file is handled as for any refusal. So the importer and dms can be updated i
 file do not depend on the name sent: a state file of an earlier version goes on without new
 uploads. The JSON line of each round names the channel as `channel` and, in 0.7.5 only, also
 as `source`.
+
+**Taking over a folder imported elsewhere (`--baseline-before DATE`).** On a first run without a
+state file i3cm-scan uploads every file in the folder. When the old files are in dms already (from
+another importer), dms 0.8 stores the repeated content as a document of its own with
+`duplicateOf`. To avoid that, start the new state file with `--baseline-before DATE`
+(`YYYY-MM-DD`, meaning 00:00 UTC, or an RFC 3339 time). The first round then books every file of
+the folder whose modification time lies before DATE (and that has settled) as `baseline`: with its
+size, modification time and SHA-256, so each such file is read once (a line on stderr every 1,000
+files), but without upload or import call; `--max` does not count them. A file that cannot be read
+goes the normal way. Files at or after
+DATE go the normal way. That round says on stderr how many it booked (`i3cm-scan: first run:
+11077 files modified before 2026-12-08T00:00:00Z booked as baseline, not uploaded`) and counts
+them as `baseline` in its JSON line. The state file keeps the value (`baseline_before`), that the
+pass ran (`baseline_done`) and its count (`baseline_count`):
+
+* The baseline pass runs once per state file, in its first round. A file that turns up later goes
+  the normal way, also when its modification time lies before DATE (a copy that kept its old
+  time): it is new in the folder, so it is imported.
+* Later runs may give the same value or leave the flag out, so a timer can keep one command line.
+  Another value, or the flag on a state file started without it, ends the run with exit code 2
+  and a message, before anything is sent.
+* A dry run shows the count (`counts.baseline` in the JSON line) and writes nothing, as always.
+* A `baseline` file that changes later (size or modification time) is imported as a new file.
+* Pauses, tickets and the probe are not affected.
+* i3cm-scan 0.7.9 and earlier refuse a state file with `baseline` entries (exit code 2, the state
+  file is not usable: an unknown status) rather than starting over; they ignore the two new fields.
+
+**Touched, not changed.** A file whose size or modification time changed is read again. When its
+entry is `imported`, `duplicate` or `baseline` and the SHA-256 is the one stored, only size and
+modification time are updated: no upload, no call, status and document stay, and the round counts
+it as `touched`. Sending it again would store a second document once the key's answer is gone
+after 24 hours. New content goes the normal way; `skipped` and `failed` files are taken again as
+before.
+
+**Logs without file names (`--no-names`).** Each line on stderr that names a file then gives
+`f:` and the first 12 hex digits of the SHA-256 of its path relative to `--dir` (stable for the
+same path) instead of the path. The JSON line names no files anyway; the state file (mode 600)
+keeps the paths.
+
+**Another run on the state file.** When another run holds the state file's lock, i3cm-scan and
+i3cm-imap end at once with exit code 75 (try later), not 2 (a state file that is not usable).
 
 **A channel that takes nothing.** `404 dms.bad_channel` (the channel does not exist, is not
 visible, or has no room), `409 dms.channel_retired` (the channel is out of use) and

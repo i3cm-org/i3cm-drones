@@ -11,13 +11,15 @@ i3cm-drone --core URL --token-file F --out DIR [--filter @ns:name] [--worker W] 
 i3cm-drone --queue Q.jsonl --out DIR [--worker W] [--runner A,B]...
 i3cm-drone --core URL --token-file F --out DIR --mode job|unpack ...
 i3cm-drone --help
+i3cm-drone --version
 ```
 
 `--out` is always required, and one of `--queue` and `--core`. What the flags leave open comes
 from `base:DroneConfig`: `filters` and `worker`, and the job settings (`mode`, operations, done
 status, attempts) from the account's free settings (see
 [../developer/drone-modes.md](../developer/drone-modes.md#configuration-from-the-core)). `--core` and `--packages` need
-`--token-file`. `i3cm-drone --help` prints the usage from the source.
+`--token-file`. `i3cm-drone --help` prints the usage from the source; `i3cm-drone --version` (the first argument)
+prints `i3cm-drone` and its version and ends with exit code 0, without any request.
 
 ### Common flags
 
@@ -277,7 +279,7 @@ Details: [egress.md](egress.md).
 i3cm-scan --version
 i3cm-scan --dir D --channel ID --server URL --token-file F --state S
           [--receipt DIR] [--watch SECONDS] [--settle SECONDS] [--max N]
-          [--max-uploads 3] [--dry-run]
+          [--max-uploads 3] [--baseline-before DATE] [--no-names] [--dry-run]
 ```
 
 `--version` (the first argument) prints `i3cm-scan` and its version and ends with exit code
@@ -296,14 +298,17 @@ i3cm-scan --dir D --channel ID --server URL --token-file F --state S
 | `--settle SECONDS` | 30 | a file changed more recently waits for a later round |
 | `--max N` | unlimited | files handled per round |
 | `--max-uploads N` | 3 | new uploads of one file in 24 hours, at least 1 |
+| `--baseline-before DATE` | — | only for a new state file: on its first round, files older than DATE (`YYYY-MM-DD` at 00:00 UTC, or RFC 3339) are booked `baseline` without upload; kept in the state file, later runs give the same value or none (another value: exit code 2); see [importers.md](importers.md#i3cm-scan) |
+| `--no-names` | off | stderr names a file by a token, `f:` and the first 12 hex digits of the SHA-256 of its path relative to `--dir`, instead of the path (for logs without file names); the state file keeps the paths |
 | `--dry-run` | off | read and classify, write nothing to the core or the state; a missing `--receipt` folder is not created |
 
 | Code | Meaning |
 |---|---|
 | 0 | `--version`; the run ended normally (also after network trouble, which ends a round, and in a pause of the channel) |
 | 1 | stopped on a refusal that holds for every file (token, rights), or after five equal failures in a row |
-| 2 | bad arguments, a folder, token file or state not usable, the state file in use or belonging to another source |
+| 2 | bad arguments, a folder, token file or state not usable, the state file belonging to another source, a `--baseline-before` other than the one the state file was started with |
 | 4 | no token is accepted any more (after waiting for a new token file); the state is saved |
+| 75 | another run holds the state file's lock: nothing done, try later (as `EX_TEMPFAIL`) |
 
 ## i3cm-imap
 
@@ -342,7 +347,8 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 |---|---|
 | 0 | `--version`; the run ended normally (also after network trouble, which ends the run, in a pause of the target, and when the mailbox's `fetch` is `false`) |
 | 1 | stopped on a refusal that holds for every message (token, rights), after five equal failures in a row, or at `--max-bytes` |
-| 2 | bad arguments; secrets, mailbox definition, connection, login or state not usable; the state file in use or belonging to another mailbox or target |
+| 2 | bad arguments; secrets, mailbox definition, connection, login or state not usable; the state file belonging to another mailbox or target |
 | 4 | no token is accepted any more (after waiting for a new token file); the state is saved |
+| 75 | another run holds the state file's lock: nothing done, try later (as `EX_TEMPFAIL`) |
 
 Details on both importers: [importers.md](importers.md).

@@ -154,6 +154,10 @@ enum Status {
     /// Neither imported nor failed: a ticket waits for its call, or the file
     /// waits until `retry_at` (after a conflict or at the upload limit).
     Pending,
+    /// Older than `--baseline-before` on the first run: booked as already
+    /// known elsewhere with its SHA-256, not sent; taken again only when
+    /// size or mtime change (and then only with new content).
+    Baseline,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +283,17 @@ struct State {
     /// Why, for the JSON line.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     paused_why: String,
+    /// `--baseline-before` of the run that created the state (seconds since
+    /// 1970): later runs must give the same value or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_before: Option<i64>,
+    /// The baseline pass ran (the first round): later files go the normal
+    /// way, whatever their mtime.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    baseline_done: bool,
+    /// Files the baseline pass booked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_count: Option<u64>,
 }
 
 impl State {
@@ -330,6 +345,130 @@ struct Args {
     dms: Option<Watch>,
     /// The parameter name last logged.
     said: std::cell::Cell<&'static str>,
+    /// `--baseline-before` (seconds since 1970).
+    baseline_before: Option<i64>,
+    /// `--no-names`: stderr names a file by a token, not by its path.
+    no_names: bool,
+}
+
+impl Args {
+    /// How stderr names the file at `rel` (relative to `--dir`): its path,
+    /// or with `--no-names` `f:` and the first 12 hex digits of the SHA-256
+    /// of the path (stable, and the same for the same path).
+    fn label(&self, rel: &str) -> String {
+        if self.no_names {
+            format!("f:{}", &idempotency_key(&[rel])[..12])
+        } else {
+            rel.to_string()
+        }
+    }
+}
+
+/// The log line of a handled file.
+fn file_line(a: &Args, rel: &str, e: &Entry) -> String {
+    format!("{}: {:?} {} bytes {}", a.label(rel), e.status, e.size, e.note)
+}
+
+/// Exit code of a lock held by another run on the state file: try later
+/// (as `EX_TEMPFAIL`), unlike a state file that is not usable (2).
+const EXIT_LOCKED: i32 = 75;
+
+/// The exit code of a failed [`StateLock::take`].
+fn lock_exit(msg: &str) -> i32 {
+    if msg.starts_with("another importer works on") {
+        EXIT_LOCKED
+    } else {
+        2
+    }
+}
+
+/// Days since 1970-01-01 of a date of the proleptic Gregorian calendar.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `YYYY-MM-DD` (00:00 UTC) or RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`)
+/// as seconds since 1970.
+fn parse_date(v: &str) -> Option<i64> {
+    let b = v.trim().as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { b.get(r).filter(|d| d.iter().all(u8::is_ascii_digit))?.iter().try_fold(0i64, |n, d| Some(n * 10 + i64::from(d - b'0'))) };
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let days_in = [31, if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&m) || d < 1 || d > days_in[(m - 1) as usize] {
+        return None;
+    }
+    let day = days_from_civil(y, m, d) * 86_400;
+    if b.len() == 10 {
+        return Some(day);
+    }
+    if !matches!(b[10], b'T' | b't' | b' ') || b.len() < 20 || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (hh, mi, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if hh > 23 || mi > 59 || ss > 60 {
+        return None;
+    }
+    let mut i = 19;
+    if b[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    }
+    let offset = match b.get(i..)? {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let (oh, om) = (num(i + 1..i + 3)?, num(i + 4..i + 6)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            (oh * 3600 + om * 60) * if *sign == b'+' { 1 } else { -1 }
+        }
+        _ => return None,
+    };
+    Some(day + hh * 3600 + mi * 60 + ss - offset)
+}
+
+/// Seconds since 1970 as `YYYY-MM-DDTHH:MM:SSZ`.
+fn fmt_utc(t: i64) -> String {
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+/// The baseline of a run: `--baseline-before` counts only for a new state
+/// file and is kept there; with an existing state file the flag must name
+/// the same time or be left out (a timer keeps one command line).
+fn baseline_of(state_exists: bool, stored: Option<i64>, flag: Option<i64>) -> Result<Option<i64>, String> {
+    if !state_exists {
+        return Ok(flag);
+    }
+    match (stored, flag) {
+        (_, None) => Ok(stored),
+        (Some(s), Some(f)) if s == f => Ok(stored),
+        (Some(s), Some(f)) => Err(format!("--baseline-before {} differs from {} the state file was started with; give the same value or none", fmt_utc(f), fmt_utc(s))),
+        (None, Some(_)) => Err("--baseline-before counts only for a new state file, and this one was started without it; leave the flag out or use a new state file".into()),
+    }
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -379,6 +518,8 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         dry_run: false,
         dms: None,
         said: std::cell::Cell::new(""),
+        baseline_before: None,
+        no_names: false,
     };
     let mut i = 0;
     while i < v.len() {
@@ -412,6 +553,11 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
                 a.dry_run = true;
                 step = 1;
             }
+            "--no-names" => {
+                a.no_names = true;
+                step = 1;
+            }
+            "--baseline-before" => a.baseline_before = Some(parse_date(&val).ok_or_else(|| format!("--baseline-before needs YYYY-MM-DD or an RFC 3339 time, not {val:?}"))?),
             o => return Err(format!("unknown argument {o}")),
         }
         i += step;
@@ -519,6 +665,13 @@ fn walk(dir: &Path) -> Vec<String> {
 
 /// Whether a file needs work now: new, changed, or failed before. A file
 /// whose last change is younger than `settle` seconds waits.
+/// A due file whose entry settled with content (imported, duplicate,
+/// baseline) and whose size or mtime changed: when its SHA-256 is the one
+/// stored, it was only touched.
+fn touched_candidate(p: &Entry, size: u64, mtime: i64) -> bool {
+    (p.size != size || p.mtime != mtime) && matches!(p.status, Status::Imported | Status::Duplicate | Status::Baseline) && !p.sha256.is_empty()
+}
+
 fn due(prev: Option<&Entry>, size: u64, mtime: i64, now: i64, settle: u64) -> bool {
     if now - mtime < settle as i64 {
         return false;
@@ -669,7 +822,8 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
         if name_refused(&res, sent) {
             let other = other_name(sent);
             let line = a.dms.as_ref().map_or_else(|| "dms version not watched".to_string(), |w| w.reread(c).line());
-            eprintln!("i3cm-scan: {name}: dms refused the channel as `{sent}` (dms.bad_params, {line}); once more as `{other}`");
+            let shown = path.strip_prefix(&a.dir).map_or_else(|_| a.label(&name), |r| a.label(&r.to_string_lossy()));
+            eprintln!("i3cm-scan: {shown}: dms refused the channel as `{sent}` (dms.bad_params, {line}); once more as `{other}`");
             if let Some(o) = body.as_object_mut() {
                 o.remove(sent);
             }
@@ -851,6 +1005,43 @@ struct RoundResult {
     paused: Option<String>,
 }
 
+/// The first round of a state started with `--baseline-before`: every file
+/// not in the state yet whose mtime lies before the baseline (and that is
+/// settled) is booked `baseline` with its size, mtime and SHA-256 (read
+/// once, so a later touch without new content is known), nothing sent. A
+/// file that cannot be read is left to the normal way. Once per state:
+/// files that come later go the normal way, also with an older mtime (a
+/// copy that kept it). A dry run books in memory only. The count, when the
+/// pass ran.
+fn baseline_pass(a: &Args, state: &mut State, files: &[String], t: i64) -> Option<u64> {
+    let before = state.baseline_before.filter(|_| !state.baseline_done)?;
+    let mut n = 0u64;
+    for rel in files {
+        if state.files.contains_key(rel) {
+            continue;
+        }
+        let Ok(m) = std::fs::metadata(a.dir.join(rel)) else { continue };
+        let (size, mtime) = (m.len(), mtime_of(&m));
+        if mtime < before && due(None, size, mtime, t, a.settle) {
+            let Ok(sha) = sha256_file(&a.dir.join(rel)) else { continue };
+            state.files.insert(rel.clone(), Entry { sha256: sha, note: format!("before {}", fmt_utc(before)), ..Entry::new(size, mtime, Status::Baseline) });
+            n += 1;
+            if n.is_multiple_of(1000) {
+                eprintln!("i3cm-scan: first run: {n} files booked as baseline so far");
+            }
+        }
+    }
+    state.baseline_done = true;
+    state.baseline_count = Some(n);
+    eprintln!("i3cm-scan: first run: {n} files modified before {} booked as baseline, not uploaded{}", fmt_utc(before), if a.dry_run { " (dry run: nothing written)" } else { "" });
+    if !a.dry_run {
+        if let Err(e) = state.save(&a.state) {
+            die(&format!("cannot save state: {e}"));
+        }
+    }
+    Some(n)
+}
+
 fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
     let mut res = RoundResult { counts: BTreeMap::new(), stopped: None, infra: None, paused: None };
     let (mut last_failure, mut streak): (Option<String>, u32) = (None, 0);
@@ -864,6 +1055,9 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
     // any answer to it other than a new pause ends the pause. Without such a
     // file the pause is over. A dry run ignores it.
     let files = walk(&a.dir);
+    if let Some(n) = baseline_pass(a, state, &files, t) {
+        res.counts.insert("baseline".into(), n);
+    }
     let mut paused = !a.dry_run && state.paused_until.is_some();
     if paused && state.pause_holds(t) {
         let left = state.paused_until.unwrap_or(t) - t;
@@ -898,6 +1092,22 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
         if !due(prev.as_ref(), size, mtime, t, a.settle) {
             continue;
         }
+        // Touched, content unchanged (a new mtime, say): only size and mtime
+        // change; sending it again would, after the key's 24 hours, store a
+        // second document. No call, so also while paused.
+        if let Some(p) = prev.as_ref().filter(|p| touched_candidate(p, size, mtime)) {
+            if sha256_file(&path).is_ok_and(|sha| sha == p.sha256) {
+                eprintln!("{}: touched, the content is unchanged; not sent again", a.label(&rel));
+                state.files.insert(rel.clone(), Entry { size, mtime, ..p.clone() });
+                if !a.dry_run {
+                    if let Err(e) = state.save(&a.state) {
+                        die(&format!("cannot save state: {e}"));
+                    }
+                }
+                *res.counts.entry("touched".into()).or_default() += 1;
+                continue;
+            }
+        }
         // while paused, files without a ticket are passed over before they
         // count against --max: the limit cannot crowd the probe out
         if paused && !prev.as_ref().is_some_and(|p| p.ticket.is_some() && p.size == size && p.mtime == mtime) {
@@ -929,19 +1139,19 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
         let entry = match out {
             Outcome::Done(e) => e,
             Outcome::Infra(m, e) => {
-                eprintln!("i3cm-scan: {rel}: server unreachable or the account's staging space full ({m}); round ends, state is saved");
+                eprintln!("i3cm-scan: {}: server unreachable or the account's staging space full ({m}); round ends, state is saved", a.label(&rel));
                 save(state, e);
                 res.infra = Some(m);
                 break;
             }
             Outcome::Stop(m, e) => {
-                eprintln!("i3cm-scan: {rel}: refused ({m}); stopping, state is saved");
+                eprintln!("i3cm-scan: {}: refused ({m}); stopping, state is saved", a.label(&rel));
                 save(state, e);
                 res.stopped = Some(m);
                 break;
             }
             Outcome::Wait(m, e) => {
-                eprintln!("i3cm-scan: {rel}: the channel is paused ({m}); round ends, the file goes again in {} minutes with the same ticket", PAUSED_WAIT / 60);
+                eprintln!("i3cm-scan: {}: the channel is paused ({m}); round ends, the file goes again in {} minutes with the same ticket", a.label(&rel), PAUSED_WAIT / 60);
                 *res.counts.entry("pending".into()).or_default() += 1;
                 state.paused_until = Some(t + PAUSED_WAIT);
                 state.paused_why = pause_id(&m);
@@ -951,7 +1161,7 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
             }
         };
         done += 1;
-        eprintln!("{rel}: {:?} {} bytes {}", entry.status, entry.size, entry.note);
+        eprintln!("{}", file_line(a, &rel, &entry));
         *res.counts.entry(format!("{:?}", entry.status).to_lowercase()).or_default() += 1;
         let failed = (entry.status == Status::Failed).then(|| entry.note.split(':').take(2).collect::<Vec<_>>().join(":"));
         streak = if failed.is_some() && failed == last_failure { streak + 1 } else if failed.is_some() { 1 } else { 0 };
@@ -968,7 +1178,7 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
         if finished {
             if let Some(r) = &a.receipt {
                 if let Err(e) = receipt(&a.dir, &rel, r) {
-                    eprintln!("i3cm-scan: {rel}: imported, but cannot move to the receipt folder: {e}");
+                    eprintln!("i3cm-scan: {}: imported, but cannot move to the receipt folder: {e}", a.label(&rel));
                 }
             }
         }
@@ -1017,10 +1227,18 @@ fn main() {
             die("--receipt must be on the same file system as --dir (files are moved, not copied)");
         }
     }
-    let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
+    let _lock = StateLock::take(&a.state).unwrap_or_else(|e| {
+        eprintln!("i3cm-scan: {e}");
+        std::process::exit(lock_exit(&e))
+    });
+    let exists = a.state.exists();
     let mut state = State::read(&a.state).unwrap_or_else(|e| die(&e));
     if !state.source.is_empty() && state.source != a.channel {
         die("state file belongs to another channel; use a new state file");
+    }
+    match baseline_of(exists, state.baseline_before, a.baseline_before) {
+        Ok(b) => state.baseline_before = b,
+        Err(e) => die(&e),
     }
     if !a.dry_run && a.watch.is_none() && state.pause_holds(now()) {
         // a single run while the channel takes nothing: no request, no upload
@@ -1361,6 +1579,159 @@ mod tests {
 
     fn keys(m: &Mock) -> Vec<String> {
         m.log().iter().filter(|l| l.contains("/ops/import")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect()
+    }
+
+    fn set_mtime(p: &Path, t: i64) {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(t as u64)).unwrap();
+    }
+
+    #[test]
+    fn baseline_dates_parse_and_print() {
+        assert_eq!(parse_date("2026-01-01"), Some(1_767_225_600));
+        assert_eq!(parse_date("2026-01-01T00:00:00Z"), Some(1_767_225_600));
+        assert_eq!(parse_date("2026-01-01T01:30:00+01:30"), Some(1_767_225_600));
+        assert_eq!(parse_date("2025-12-31T23:00:00.5-01:00"), Some(1_767_225_600));
+        assert_eq!(parse_date("2024-02-29"), Some(1_709_164_800));
+        for bad in ["2026-02-29", "2026-13-01", "2026-1-01", "yesterday", "2026-01-01T00:00:00", "2026-01-01T25:00:00Z", ""] {
+            assert_eq!(parse_date(bad), None, "{bad}");
+        }
+        assert_eq!(fmt_utc(1_767_225_600), "2026-01-01T00:00:00Z");
+        assert_eq!(fmt_utc(1_709_164_800 + 3661), "2024-02-29T01:01:01Z");
+        assert_eq!(fmt_utc(0), "1970-01-01T00:00:00Z");
+        let e = parse_args(&["--dir".into(), "/in".into(), "--channel".into(), "c".into(), "--state".into(), "/s".into(), "--dry-run".into(), "--baseline-before".into(), "soon".into()]).err().unwrap();
+        assert!(e.contains("--baseline-before"), "{e}");
+    }
+
+    #[test]
+    fn the_baseline_counts_only_for_a_new_state_file() {
+        // a new state file takes the flag
+        assert_eq!(baseline_of(false, None, Some(5)), Ok(Some(5)));
+        assert_eq!(baseline_of(false, None, None), Ok(None));
+        // later: the same value, or none, keeps it
+        assert_eq!(baseline_of(true, Some(5), Some(5)), Ok(Some(5)));
+        assert_eq!(baseline_of(true, Some(5), None), Ok(Some(5)));
+        assert_eq!(baseline_of(true, None, None), Ok(None));
+        // another value, or one for a state started without: refused (exit code 2)
+        let e = baseline_of(true, Some(0), Some(86_400)).unwrap_err();
+        assert!(e.contains("1970-01-02T00:00:00Z") && e.contains("1970-01-01T00:00:00Z"), "{e}");
+        assert!(baseline_of(true, None, Some(5)).is_err());
+        // a state file of an earlier version loads, without a baseline
+        let old: State = serde_json::from_str(r#"{"source":"c","files":{"a.pdf":{"size":1,"mtime":2,"sha256":"","status":"skipped"}}}"#).unwrap();
+        assert_eq!((old.baseline_before, old.baseline_done, old.baseline_count), (None, false, None));
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("baseline"), "{text}");
+        let e = serde_json::to_string(&Entry::new(1, 2, Status::Baseline)).unwrap();
+        assert!(e.contains(r#""status":"baseline""#), "{e}");
+    }
+
+    #[test]
+    fn a_first_run_books_old_files_as_baseline_without_reading_them() {
+        let (m, dir, st, c) = one_file("baseline");
+        let before = now() - 1000;
+        set_mtime(&dir.join("a.pdf"), before - 5000);
+        std::fs::write(dir.join("b.pdf"), b"%PDF-1.4 b").unwrap();
+        set_mtime(&dir.join("b.pdf"), before + 10);
+        let mut a = args(&dir, &st, &m.base());
+        a.baseline_before = Some(before);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let mut state = State { baseline_before: baseline_of(false, None, a.baseline_before).unwrap(), ..State::default() };
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!((r.counts.get("baseline"), r.counts.get("imported")), (Some(&1), Some(&1)), "{:?}", r.counts);
+        assert_eq!(uploads(&m), 1, "b.pdf only");
+        let saved = State::load(&st);
+        let e = &saved.files["a.pdf"];
+        assert_eq!((e.status, e.size, e.mtime), (Status::Baseline, 10, before - 5000));
+        assert_eq!(e.sha256, sha256_file(&dir.join("a.pdf")).unwrap(), "read once for its SHA-256");
+        assert!(saved.baseline_done && saved.baseline_before == Some(before));
+        assert_eq!(saved.baseline_count, Some(1), "the count is kept");
+        // the next round: nothing to do, no second baseline pass
+        let mut state = State::load(&st);
+        assert!(round(Some(&c), &a, &mut state).counts.is_empty());
+        // a copy that kept an old mtime, after the first run: imported
+        std::fs::write(dir.join("c.pdf"), b"%PDF-1.4 c").unwrap();
+        set_mtime(&dir.join("c.pdf"), before - 9000);
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!((r.counts.get("imported"), r.counts.get("baseline")), (Some(&1), None), "{:?}", r.counts);
+        // a baseline file touched, its content unchanged: nothing sent
+        set_mtime(&dir.join("a.pdf"), before - 100);
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!((r.counts.get("touched"), r.counts.len()), (Some(&1), 1), "{:?}", r.counts);
+        let e = &State::load(&st).files["a.pdf"];
+        assert_eq!((e.status, e.mtime), (Status::Baseline, before - 100), "only the mtime changes");
+        assert_eq!(uploads(&m), 2);
+        // a baseline file whose content changes is a new file
+        std::fs::write(dir.join("a.pdf"), b"%PDF-1.4 a, changed").unwrap();
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!(r.counts.get("imported"), Some(&1), "{:?}", r.counts);
+        assert_eq!(State::load(&st).files["a.pdf"].status, Status::Imported);
+        assert_eq!(uploads(&m), 3);
+    }
+
+    #[test]
+    fn a_touched_file_with_the_same_content_is_not_sent_again() {
+        let (m, dir, st, c) = one_file("touched");
+        let a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let mut state = State::default();
+        assert_eq!(round(Some(&c), &a, &mut state).counts.get("imported"), Some(&1));
+        // a new mtime, the same bytes: no upload, no call, size and mtime updated
+        let touched_at = now() - 7200;
+        set_mtime(&dir.join("a.pdf"), touched_at);
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!((r.counts.get("touched"), r.counts.len()), (Some(&1), 1), "{:?}", r.counts);
+        assert_eq!((uploads(&m), import_bodies(&m).len()), (1, 1));
+        let e = &State::load(&st).files["a.pdf"];
+        assert_eq!((e.status, e.mtime, e.document.as_deref()), (Status::Imported, touched_at, Some("doc1")));
+        // a duplicate too
+        let mut dup = state.files["a.pdf"].clone();
+        dup.status = Status::Duplicate;
+        state.files.insert("a.pdf".into(), dup);
+        set_mtime(&dir.join("a.pdf"), now() - 3600);
+        assert_eq!(round(Some(&c), &a, &mut state).counts.get("touched"), Some(&1));
+        // skipped and failed keep their way: taken again
+        let mut skipped = state.files["a.pdf"].clone();
+        skipped.status = Status::Skipped;
+        assert!(!touched_candidate(&skipped, 1, 1) && !touched_candidate(&Entry { status: Status::Failed, ..skipped.clone() }, 1, 1));
+        // new content: imported as usual
+        std::fs::write(dir.join("a.pdf"), b"%PDF-1.4 new").unwrap();
+        assert_eq!(round(Some(&c), &a, &mut state).counts.get("imported"), Some(&1));
+        assert_eq!(uploads(&m), 2);
+    }
+
+    #[test]
+    fn no_names_logs_a_token_instead_of_the_path() {
+        let mut a = parse_args(&["--dir".into(), "/in".into(), "--channel".into(), "c".into(), "--state".into(), "/s".into(), "--dry-run".into()]).unwrap();
+        let e = Entry { note: "x".into(), ..Entry::new(3, 0, Status::Imported) };
+        assert_eq!(file_line(&a, "sub/b.pdf", &e), "sub/b.pdf: Imported 3 bytes x");
+        a = parse_args(&["--dir".into(), "/in".into(), "--channel".into(), "c".into(), "--state".into(), "/s".into(), "--dry-run".into(), "--no-names".into()]).unwrap();
+        assert_eq!(file_line(&a, "sub/b.pdf", &e), "f:46d5d904ddd0: Imported 3 bytes x");
+        assert_eq!(a.label("a.pdf"), "f:a7949e623819", "the first 12 hex digits of the path's SHA-256");
+    }
+
+    #[test]
+    fn a_held_lock_ends_with_exit_code_75() {
+        let st = tmp("lock").join("state.json");
+        let _held = StateLock::take(&st).unwrap();
+        let e = StateLock::take(&st).err().unwrap();
+        assert_eq!(lock_exit(&e), EXIT_LOCKED, "{e}");
+        assert_eq!(lock_exit("lock /x/state.lock: Permission denied"), 2);
+    }
+
+    #[test]
+    fn a_dry_run_counts_the_baseline_and_writes_nothing() {
+        let (m, dir, st, _c) = one_file("baseline-dry");
+        let before = now() - 1000;
+        set_mtime(&dir.join("a.pdf"), before - 1);
+        std::fs::write(dir.join("b.pdf"), b"%PDF-1.4 b").unwrap();
+        let mut a = args(&dir, &st, &m.base());
+        a.dry_run = true;
+        a.baseline_before = Some(before);
+        let mut state = State { baseline_before: a.baseline_before, ..State::default() };
+        let r = round(None, &a, &mut state);
+        assert_eq!((r.counts.get("baseline"), r.counts.get("skipped")), (Some(&1), Some(&1)), "{:?}", r.counts);
+        assert!(!st.exists(), "nothing written");
+        assert_eq!(uploads(&m), 0);
     }
 
     #[test]

@@ -7,6 +7,9 @@
 //! * files: a queue of files in, `md`, `mdplain` and records into a directory;
 //! * core:  objects of a dms filter by lock, results through `dms:render`.
 //!
+//! `--version` as the first argument prints `i3cm-drone <version>` and ends
+//! with exit code 0.
+//!
 //! usage: i3cm-drone --queue Q.jsonl --out DIR --worker ocrmypdf|docling|convert|text|textlayer
 //!                   --runner HOST:HTTPPORT,HOST:RAWPORT [--runner ...]
 //!                   [--max-minutes N] [--langs deu+eng] [--jobs 2]
@@ -1486,6 +1489,11 @@ fn take_stop_signals() {
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
+    if raw.get(1).map(String::as_str) == Some("--version") {
+        // as the first argument: the version only, no request
+        println!("i3cm-drone {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if raw.get(1).map(String::as_str) == Some(container::EXTRACT_ARG) {
         // The child holds no lock: the default action, whatever mask it got.
         // SAFETY: unblocking signals of the only thread.

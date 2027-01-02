@@ -8,12 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **`i3cm-scan --baseline-before DATE`** (`YYYY-MM-DD` or RFC 3339), for taking over a folder
+  whose old files are in dms already: on the first run of a new state file, files older than
+  DATE are booked with the new status `baseline` with size, modification time and SHA-256 (each
+  read once, a progress line every 1,000 files), without upload or import call; later files go the normal way, also copies with an old
+  modification time. The value is kept in the state file; later runs give the same value or
+  none, another value ends with exit code 2. The round's JSON line counts them as `baseline`. A
+  `baseline` file that changes is imported as a new file.
+- **`i3cm-scan --no-names`**: stderr names a file by `f:` and the first 12 hex digits of the
+  SHA-256 of its relative path instead of the path; the state file keeps the paths.
+- **`--version` for `i3cm-drone`**, as for the importers: as the first argument it prints
+  `i3cm-drone <version>` and ends with exit code 0, without any request.
 - **`--version` for `i3cm-scan` and `i3cm-imap`.** As the first argument it prints the
   program's name and version and ends with exit code 0; every other run starts with that line
   on stderr.
 
 ### Changed
 
+- **A held state-file lock ends `i3cm-scan` and `i3cm-imap` with exit code 75** (try later, as
+  `EX_TEMPFAIL`) instead of 2, which stays for a state file that is not usable.
 - **`i3cm-scan` keeps a channel's pause in its state file** (`paused_until`, `paused_why`),
   as `i3cm-imap` does. Single runs from a timer no longer upload one new file per run during a
   pause: until the wait is over no file goes, a single run ends at once with exit code 0 and
@@ -24,6 +37,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **`i3cm-scan` sends a touched file with unchanged content no more.** A file whose size or
+  modification time changed and whose entry is `imported`, `duplicate` or `baseline` is read
+  again; with the same SHA-256 only size and modification time are updated (counted as
+  `touched`). Before, the same body went again under the same key, and once the key's answer was
+  gone after 24 hours dms stored a second document with `duplicateOf`.
 - **`paused` in the JSON lines of `i3cm-scan` and `i3cm-imap` is the bare error id**
   (`dms.channel_paused`, `module.upgrade_pending`) in every case; the round or run that met
   the pause printed the whole message, and `i3cm-imap` kept `HTTP 409 …` in its state file
