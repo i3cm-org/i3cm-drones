@@ -101,8 +101,9 @@ leave it empty, and the drone only records the outcome in dms.
 such an assignment in the rooms the profile itself names, and the dms profiles for e-invoices name
 none. Create the account without a dms profile, then either:
 
-- give it the e-invoice seat at the room of each channel it reads (`einvoice`; from dms
-  0.8.0-alpha.5 `einvoiceProcessor`, the old name still works for one version), or
+- give it the e-invoice seat at the room of each channel it reads: `einvoiceProcessor` from dms
+  0.8.0-alpha.5 on (up to 0.8.0-alpha.4 named `einvoice`; the update of dms moves the holders of
+  the old seat over), or
 - assign `dms:readsEInvoices` (dms 0.8) or `dms:einvoiceReader` (dms 0.7) with an explicit room:
   the module room `dms` (every channel dms created, not the ones taken over) or a channel room.
 
@@ -113,8 +114,11 @@ documents refused so in a row since the last success; so a room without the righ
 more pending documents still stops the drone, and with fewer the missing right shows only in the
 log.
 
-Under dms 0.8 `dms:einvoiceReader` is deprecated; dms retires it after 0.8.0-alpha.4 and moves
-existing assignments over. The manifest therefore names no profile for `einvoice`.
+Under dms 0.8 `dms:einvoiceReader` is deprecated, do not assign it. dms 0.8.0-alpha.5 and later
+still declare it, and existing assignments keep their rights until converted: the update of dms
+converts each assignment a person made (one room) into the seat `einvoiceProcessor` at a channel's
+room, or into `dms:readsEInvoices` at the same room elsewhere. The manifest therefore names no
+profile for `einvoice`.
 
 `archive-pdf` runs the worker component `workers/archive-pdf` (`worker:archive-pdf` in job mode);
 the other kinds use built-in workers or executors (see

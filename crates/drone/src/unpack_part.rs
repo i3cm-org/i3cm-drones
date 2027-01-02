@@ -246,6 +246,47 @@ impl Executor for Unpacker {
     fn tool(&self) -> (String, String) {
         (TOOL.into(), TOOL_VERSION.into())
     }
+    /// dms's contract: the `message` is one of its fixed codes only; the
+    /// description (and the id of a refusal) goes to `log`.
+    fn kernel_message(&self, f: &Fail) -> Option<String> {
+        Some(kernel_code(&f.error_id).to_string())
+    }
+}
+
+/// The fixed codes of dms's contract for the `message` of the kernel's
+/// failure report of an unpacking (section 9.2; `unpack.not_an_archive` and
+/// `unpack.unexpected_answer` from dms 0.8.0-alpha.8).
+const KERNEL_CODES: &[&str] = &[
+    "archive.too_large",
+    "archive.encrypted",
+    "archive.unknown_method",
+    "archive.damaged",
+    "archive.unsupported",
+    "archive.hash_mismatch",
+    "unpack.crashed",
+    "unpack.killed",
+    "unpack.timeout",
+    "unpack.read_refused",
+    "unpack.bad_work",
+    "unpack.interrupted",
+    "unpack.not_an_archive",
+    "unpack.unexpected_answer",
+    "upload.staging_full",
+    "dms.too_deep",
+    "dms.container_chain",
+    "dms.nesting_limit",
+];
+
+/// The code a failure goes to the kernel with: a fixed code as it is; a
+/// file larger than the kernel takes is `archive.too_large`; any other id
+/// (a refusal after parts were sent, or before a stop) is
+/// `unpack.interrupted`, its id in the log.
+fn kernel_code(id: &str) -> &str {
+    match id {
+        i if KERNEL_CODES.contains(&i) => i,
+        "upload.too_large" => "archive.too_large",
+        _ => "unpack.interrupted",
+    }
 }
 
 /// How the work on an archive ended before (or instead of) a success.
@@ -417,9 +458,8 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         // a protected room, by its id whatever the status (400 or 403)
         crate::job::PROTECTED => End::Step(Step::Infra(crate::job::protected_line(op, &e))),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
-        // to the kernel without final, so it counts the attempts and ends
-        // the work after its retries instead of a silent day's rest
-        "dms.not_an_archive" => End::Passing(Fail { hint: Some(format!("{op}: {eid}")), ..fail(&eid, "dms refuses the content as no archive") }),
+        // final: only new content changes it, and new content resets the work
+        "dms.not_an_archive" => package("unpack.not_an_archive", "dms refuses the content as no archive", &[], &[format!("{op}: {eid}")]),
         "dms.too_deep" => package(&eid, "the archive lies deeper than the kernel nests parts", &[], &[]),
         "dms.container_chain" => package(&eid, "the chain of archives above runs in a circle", &[], &[]),
         "dms.nesting_limit" => package(&eid, "32 or more archives lie above, or parts to replace lie deeper than 32 levels (a technical limit of dms)", &[], &[]),
@@ -2251,7 +2291,7 @@ mod tests {
         let k = json_bodies(&m, KFAIL);
         assert_eq!(k.len(), 1);
         assert_eq!((k[0]["type"].as_str(), k[0]["final"].as_bool(), k[0]["tool"].as_str()), (Some(PENDING), Some(true), Some(TOOL)));
-        assert!(k[0]["message"].as_str().unwrap().starts_with(&format!("{code}: ")), "{}", k[0]);
+        assert_eq!(k[0]["message"].as_str(), Some(kernel_code(code)), "{}", k[0]);
         no_names(&k[0]);
         let log = m.log();
         let at = |p: &str| log.iter().position(|l| l.starts_with(p)).unwrap_or_else(|| panic!("{p}: {log:?}"));
@@ -2278,15 +2318,15 @@ mod tests {
         fails_final(b"Rar!\x1a\x07\x01\0", "archive.unsupported", |_| {});
         // more files than the operator allows
         let k = fails_final(&two(), "archive.too_large", |c| c.limits.files = 1);
-        let msg = k["message"].as_str().unwrap();
-        assert_eq!(msg, "archive.too_large: too large for this unpacker: more than 1 file");
+        assert_eq!(k["message"], "archive.too_large");
+        assert!(k["log"].as_str().unwrap().contains("archive.too_large: too large for this unpacker: more than 1 file"), "{k}");
     }
 
     #[test]
     fn the_operators_disk_limit_counts_the_bytes_downloaded_not_the_size_named() {
         let z = zip_of(&[("a.txt", b"a")]);
         let k = fails_final(&z, "archive.too_large", |c| c.limits.disk = 10);
-        assert!(k["message"].as_str().unwrap().contains("too large for this unpacker"));
+        assert!(k["log"].as_str().unwrap().contains("too large for this unpacker"));
         // the size the object names is smaller than what comes: the download stops at the limit
         let (m, c, mut cfg, work) = setup(&z);
         cfg.limits.disk = 10;
@@ -2305,7 +2345,8 @@ mod tests {
         fails_final(&big, "archive.too_large", |c| c.limits.disk = big.len() as u64 + 100);
         // one file larger than the operator allows
         let k = fails_final(&big, "archive.too_large", |c| c.limits.max_entry = 1000);
-        assert_eq!(k["message"], "archive.too_large: too large for this unpacker: a file is larger than 1000 bytes (one file at most)");
+        assert_eq!(k["message"], "archive.too_large");
+        assert!(k["log"].as_str().unwrap().contains("archive.too_large: too large for this unpacker: a file is larger than 1000 bytes (one file at most)"), "{k}");
     }
 
     #[test]
@@ -2353,22 +2394,26 @@ mod tests {
     }
 
     #[test]
-    fn not_an_archive_goes_to_the_kernel_without_final_and_rests_nowhere() {
+    fn not_an_archive_goes_to_the_kernel_final_and_rests_nowhere() {
         let z = zip_of(&[("a.txt", b"a")]);
-        for failed in [false, true] {
-            let (m, c, cfg, work) = setup(&z);
-            m.answer(KFAIL, 200, &kernel_answer(failed), false);
-            m.answer(ADD, 422, r#"{"error_id":"dms.not_an_archive"}"#, false);
-            let want = if failed { Outcome::Failed("dms.not_an_archive".into()) } else { Outcome::Retry("dms.not_an_archive".into()) };
-            assert_eq!(go(&c, &cfg, &work), want);
-            let k = json_bodies(&m, KFAIL);
-            assert_eq!(k.len(), 1);
-            assert_eq!(k[0]["final"], false);
-            assert!(k[0]["message"].as_str().is_some_and(|s| s.starts_with("dms.not_an_archive")), "{}", k[0]);
-            assert!(m.bodies(FIN).is_empty());
-            assert!(released(&m));
-            assert_eq!(cfg.skip.reason("arc"), None);
-            let _ = std::fs::remove_dir_all(&work);
+        let (m, c, cfg, work) = setup(&z);
+        m.answer(ADD, 422, r#"{"error_id":"dms.not_an_archive"}"#, false);
+        assert_eq!(go(&c, &cfg, &work), Outcome::Failed("unpack.not_an_archive".into()));
+        let k = json_bodies(&m, KFAIL);
+        assert_eq!(k.len(), 1);
+        assert_eq!(k[0]["final"], true);
+        assert_eq!(k[0]["message"], "unpack.not_an_archive");
+        assert!(k[0]["log"].as_str().is_some_and(|l| l.contains("dms refuses the content as no archive") && l.contains("dms.not_an_archive")), "{}", k[0]);
+        assert!(m.bodies(FIN).is_empty());
+        assert!(released(&m));
+        assert_eq!(cfg.skip.reason("arc"), None);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn the_kernels_message_is_a_fixed_code_only() {
+        for (id, code) in [("archive.damaged", "archive.damaged"), ("unpack.unexpected_answer", "unpack.unexpected_answer"), ("upload.too_large", "archive.too_large"), ("dms.bad_params", "unpack.interrupted"), ("dms.duplicate_part", "unpack.interrupted")] {
+            assert_eq!(Unpacker.kernel_message(&fail(id, "x")).as_deref(), Some(code), "{id}");
         }
     }
 
@@ -3310,7 +3355,8 @@ mod tests {
         let f = json_bodies(&m, KFAIL);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0]["final"], false);
-        assert!(f[0]["message"].as_str().is_some_and(|s| s.starts_with("unpack.unexpected_answer") && s.contains("no_content")), "{}", f[0]);
+        assert_eq!(f[0]["message"], "unpack.unexpected_answer");
+        assert!(f[0]["log"].as_str().is_some_and(|l| l.contains("no_content")), "{}", f[0]);
         assert!(released(&m));
         assert_eq!(cfg.skip.reason("arc"), None);
         let _ = std::fs::remove_dir_all(&work);
@@ -3390,7 +3436,8 @@ mod tests {
         assert!(matches!(go(&c, &cfg, &work), Outcome::Stop(_)));
         let k = json_bodies(&m, KFAIL);
         assert_eq!((k.len(), k[0]["final"].as_bool()), (1, Some(false)));
-        assert!(k[0]["message"].as_str().unwrap().starts_with("dms.bad_params: "));
+        assert_eq!(k[0]["message"], "unpack.interrupted");
+        assert!(k[0]["log"].as_str().unwrap().contains("dms.bad_params"), "{}", k[0]);
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -3724,7 +3771,7 @@ mod tests {
             let k = json_bodies(&m, KFAIL);
             assert_eq!(k.len(), 1);
             assert_eq!(k[0]["final"], fin, "{body}");
-            assert!(k[0]["message"].as_str().unwrap().starts_with(&format!("{code}: ")), "{}", k[0]);
+            assert_eq!(k[0]["message"].as_str(), Some(kernel_code(code)), "{}", k[0]);
             let log = m.log();
             assert!(at(&log, TBACK) < at(&log, KFAIL));
             // the attached ticket is valid again after the abort: released

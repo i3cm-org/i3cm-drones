@@ -76,18 +76,20 @@
 //!                   With --fail-with kernel (mail's order contract) tnef, mail-cut and
 //!                   mail-recheck report failed attempts to the kernel; mail-cut keeps --fail-op
 //!                   for its restarts; --failed-ids ID,ID: refusals reported with final.
-//!        --mode unpack (with --core): unpacking records of --filter (default @dms:needsUnpack):
-//!                   the files of each record's archive become parts through --parts-op
-//!                   (dms:addParts, --batch N parts per call, at most 50), closed by --done-op
-//!                   (dms:finishUnpack); the record is locked, the ops name the archive.
-//!                   --unpack-contract part (setting unpackContract; dms 0.7.0 and later, kernel
+//!        --mode unpack (with --core): --unpack-contract part (the default; setting
+//!                   unpackContract; dms 0.7.0 and later, kernel
 //!                   0.13.0 and later): archives of --filter (default @dms:unpack) carry the work
 //!                   type dms:UnpackPending and are locked themselves; the whole package is read
 //!                   and checked before anything is stored, a package that cannot be unpacked goes
 //!                   to the kernel's POST /v1/objects/{id}/fail (type dms:UnpackPending, final);
 //!                   limits per package: --unpack-disk-gib 50, --unpack-files 100000,
 //!                   --unpack-memory-mib 4096, --unpack-cpu-minutes 60, one file at most
-//!                   --unpack-max-entry-gib 8, uploads per group at most --unpack-group-mib 2048
+//!                   --unpack-max-entry-gib 8, uploads per group at most --unpack-group-mib 2048.
+//!                   --unpack-contract record (dms 0.5 and 0.6; to be removed): unpacking
+//!                   records of --filter (default @dms:needsUnpack): the files of each record's
+//!                   archive become parts through --parts-op (dms:addParts, --batch N parts per
+//!                   call, at most 50), closed by --done-op (dms:finishUnpack); the record is
+//!                   locked, the ops name the archive.
 //!                   (settings unpackDiskGiB, unpackFiles, unpackMemoryMiB, unpackCpuMinutes,
 //!                   unpackMaxEntryGiB, unpackGroupMiB). --unpack-transaction off|on|auto
 //!                   (setting unpackTransaction, default off; part only): each archive in one
@@ -275,7 +277,8 @@ const MAX_UNPACK_GROUP_MIB: u64 = 8 << 10;
 const MAX_UNPACK_TX_MINUTES: u64 = 24 * 60;
 
 /// The unpacking contract named: `part` (dms 0.7.0 and later, the work
-/// type at the archive) or `record` (dms 0.5 and 0.6, unpacking records).
+/// type at the archive; the default) or `record` (dms 0.5 and 0.6,
+/// unpacking records; still selectable, to be removed).
 fn unpack_contract(s: &str) -> Option<&'static str> {
     match s {
         "part" => Some("part"),
@@ -284,9 +287,14 @@ fn unpack_contract(s: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether the record contract was chosen; none named is `part`.
+fn is_record(contract: &str) -> bool {
+    contract == "record"
+}
+
 /// The default filter of the unpack mode for a contract.
 fn unpack_filter(contract: &str) -> &'static str {
-    if contract == "part" {
+    if !is_record(contract) {
         unpack_part::FILTER
     } else {
         "@dms:needsUnpack"
@@ -648,7 +656,7 @@ fn open_skip_records(client: &i3cm_token::Client, work: &std::path::Path, filter
 
 /// The start line for `--work-on-frozen` in a mode where it does nothing.
 fn frozen_switch_note(mode: &str, contract: &str, work_on_frozen: bool) -> Option<String> {
-    let how = if contract == "part" { "whether a frozen archive gets parts is dms's to decide (its filter and its answers)" } else { "a frozen archive is unpacked like any other" };
+    let how = if !is_record(contract) { "whether a frozen archive gets parts is dms's to decide (its filter and its answers)" } else { "a frozen archive is unpacked like any other" };
     (work_on_frozen && mode == "unpack").then(|| format!("i3cm-drone: --work-on-frozen (workOnFrozen) has no effect in the {mode} mode: {how}"))
 }
 
@@ -1341,7 +1349,7 @@ fn einvoice_mode(a: &Args) -> ! {
 /// The unpack mode: archives become parts; runs until the deadline.
 fn unpack_mode(a: &Args) -> ! {
     let url = a.core.as_deref().unwrap_or_else(|| die("--mode unpack needs --core"));
-    if a.unpack_contract == "part" {
+    if !is_record(&a.unpack_contract) {
         unpack_part_mode(url, a);
     }
     if a.unpack_disk_gib.is_some() || a.unpack_files.is_some() || a.unpack_memory_mib.is_some() || a.unpack_cpu_minutes.is_some() || a.unpack_max_entry_gib.is_some() || a.unpack_group_mib.is_some() {
@@ -1853,10 +1861,14 @@ mod tests {
         assert_eq!(tx_line(None), "no transactions");
         big.unpack_max_parts = Some(10_000);
         assert_eq!(parts_line(&big, &dms_version::Reading::Version("0.7.0-alpha.14".into())), "at most 10000 files per archive (set)");
-        // without one: the record contract, its filter, the default limits
+        // without one: the part contract, its filter, the default limits
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"config": {"settings": {"mode": "unpack"}}}));
-        assert_eq!((a.unpack_contract.as_str(), a.filter.as_str()), ("", "@dms:needsUnpack"));
+        assert_eq!((a.unpack_contract.as_str(), a.filter.as_str()), ("", "@dms:unpack"));
+        // the record contract is still selectable
+        let mut r = defaults();
+        apply_drone_config(&mut r, &json!({"config": {"settings": {"mode": "unpack", "unpackContract": "record"}}}));
+        assert_eq!((r.unpack_contract.as_str(), r.filter.as_str()), ("record", "@dms:needsUnpack"));
         assert_eq!(package_limits(&a), unpack_part::PackageLimits::default());
         // flags win over settings
         let v: Vec<String> = ["--queue", "q", "--out", "o", "--mode", "unpack", "--unpack-contract", "part", "--unpack-disk-gib", "7"].map(String::from).to_vec();
@@ -1864,7 +1876,7 @@ mod tests {
         apply_drone_config(&mut a, &me);
         assert_eq!((a.unpack_contract.as_str(), a.unpack_disk_gib, a.unpack_files), ("part", Some(7), Some(500)));
         assert_eq!(unpack_contract("parts"), None);
-        assert_eq!((unpack_filter("part"), unpack_filter("record"), unpack_filter("")), ("@dms:unpack", "@dms:needsUnpack", "@dms:needsUnpack"));
+        assert_eq!((unpack_filter("part"), unpack_filter("record"), unpack_filter("")), ("@dms:unpack", "@dms:needsUnpack", "@dms:unpack"));
     }
 
     #[test]
@@ -2196,7 +2208,8 @@ mod tests {
 
     #[test]
     fn the_frozen_switch_has_no_effect_in_the_unpack_mode() {
-        assert!(frozen_switch_note("unpack", "", true).is_some_and(|n| n.contains("no effect") && n.contains("like any other")));
+        assert!(frozen_switch_note("unpack", "record", true).is_some_and(|n| n.contains("no effect") && n.contains("like any other")));
+        assert!(frozen_switch_note("unpack", "", true).is_some_and(|n| n.contains("dms's to decide")));
         assert!(frozen_switch_note("unpack", "part", true).is_some_and(|n| n.contains("dms's to decide")));
         assert_eq!(frozen_switch_note("unpack", "part", false), None);
         assert_eq!(frozen_switch_note("job", "", true), None, "TNEF still follows it");

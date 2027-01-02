@@ -173,6 +173,11 @@ impl Executor for Reader {
     fn tool(&self) -> (String, String) {
         (TOOL.into(), TOOL_VERSION.into())
     }
+    /// dms's contract: the `message` is the fixed code only (all of the
+    /// reader's are `einvoice.*`); the description goes to `log`.
+    fn kernel_message(&self, f: &Fail) -> Option<String> {
+        Some(f.error_id.clone())
+    }
 }
 
 /// Whether the version of dms carries the work: refused with a line when

@@ -32,8 +32,10 @@ Both share these rules:
 * **Answers that need another try.** `ticket.invalid`: the tickets are forgotten, the item is
   uploaded anew and sent under the same key, once per round; a second `ticket.invalid` leaves it
   `pending` for the next round. `idempotency.conflict` books nothing: the entry keeps its
-  tickets, waits 15 minutes and is then sent under a second key (`second_key`); another conflict
-  waits a day. `idempotency.in_progress` (the call under the key still runs once the client's own
+  tickets. i3cm-imap waits 15 minutes and then sends under a second key (`second_key`); another
+  conflict waits a day. i3cm-scan never takes a second key for the same content (dms would store
+  it twice): it sends the same body under the same key again after a growing wait, or books the
+  file as the duplicate of another file of the same content (see below). `idempotency.in_progress` (the call under the key still runs once the client's own
   repeats are used up) ends the round like a network break: the tickets stay and the stored body
   goes again later. An item is uploaded anew at most `--max-uploads` times (default 3) in 24 hours
   (`uploads` keeps the start times); beyond that it waits. The limit holds for a `failed` item as
@@ -89,8 +91,8 @@ that is new, changed (size or modification time) or failed before (within the up
 | `imported` | `dms:import` answered; `document` names the document, `duplicateOf` if dms linked a duplicate |
 | `duplicate` | `dms.duplicate`; `document` names the existing one |
 | `skipped` | empty file, larger than 16 GiB, unknown media type, or a final refusal (`upload.too_large`, `dms.bad_params`, `dms.unsupported_media_type`, `content.bad_media_type`) |
-| `failed` | any other refusal; tried again in the next round, at most `--max-uploads` uploads in 24 hours, then it waits for `retry_at` |
-| `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at`; also after `room.protected` (`400` from kernel 0.13.0-beta.6, `403` from beta.7, never taken as a refusal of rights: the target room is protected for now): the ticket stays, the same import goes again after 15, 30, then 60 minutes, no new upload, never `failed`; a ticket that expires meanwhile (`ticket.invalid`) brings one new upload of the same body under the same key |
+| `failed` | any other refusal; the ticket stays (a refused call leaves it valid), so the next round sends it again without a new upload; a ticket that expired meanwhile (`ticket.invalid`) is dropped and the file uploaded once more. At most `--max-uploads` uploads, and as many refused imports under a kept ticket (`refused`), in 24 hours, then it waits for `retry_at` |
+| `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at`; also after `room.protected` (`400` from kernel 0.13.0-beta.6, `403` from beta.7, never taken as a refusal of rights: the target room is protected for now): the ticket stays, the same import goes again after 15, 30, then 60 minutes, no new upload, never `failed`; a ticket that expires meanwhile (`ticket.invalid`) brings one new upload of the same body under the same key. Also after `409 dms.channel_paused` (an administrator paused the channel): no attempt counts, the round ends at once (so the pause costs no further uploads), and the same body goes again under the same key after 10 minutes; the round's JSON line names it as `paused` |
 
 **Channel.** A scanner is a dms channel (of kind `scanner`); since dms 0.7.0-alpha.3 a scan
 source of an earlier version is a channel with the same id. `--channel ID` names it; `--source ID`,
@@ -106,6 +108,11 @@ file do not depend on the name sent: a state file of an earlier version goes on 
 uploads. The JSON line of each round names the channel as `channel` and, in 0.7.5 only, also
 as `source`.
 
+**A channel that takes nothing.** `404 dms.bad_channel` (the channel does not exist, is not
+visible, or has no room), `409 dms.channel_retired` (the channel is out of use) and
+`dms.reserved_room` stop the importer at once (exit code 1), as a refused token or missing rights
+do: the configuration is wrong, not the file. The file keeps its ticket; nothing else is sent.
+
 **Files an earlier version skipped.** i3cm-scan 0.7.4 and earlier sent `source` to every dms;
 dms 0.7.0-alpha.3 and later refused it, so those files are booked `skipped`, which is final. A
 skipped file is taken again only when its size or modification time changes. To import them,
@@ -120,9 +127,14 @@ overwriting (a taken name gets a number before its extension: `a.pdf`, `a.1.pdf`
 the same file system. Each round prints one JSON line with the counts.
 
 The key follows the content, not the name: the same content under two names in one channel is one
-document. The second file sends another body (its own ticket and name) under the same key, so it
-gets `idempotency.conflict`, waits 15 minutes, goes under its second key and ends as `duplicate`
-(or `imported` with `duplicateOf`, as dms decides); its ticket is forgotten with a log line.
+document, and a new key comes only with new content. A second file with the same content sends
+another body (its own ticket and name) under the same key, so it gets `idempotency.conflict`: when
+the state file holds the content as a document of another file, the second file is booked as its
+`duplicate` (`document` names it) and its ticket is forgotten with a log line. Otherwise (the call
+under the key may still run, or the state does not know it) nothing is booked and the same body
+goes again under the same key after 15, 30, 60 minutes, up to 4 hours. i3cm-scan 0.8 and earlier
+sent such a file under a second key, which dms 0.7.0-alpha.1 and later stores as a second
+document (`duplicateOf`); an entry an earlier version left on its second key keeps it.
 
 ## i3cm-imap
 

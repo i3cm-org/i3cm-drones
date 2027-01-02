@@ -19,10 +19,24 @@ All notable changes to this project are documented here. The format follows
 - **The unpacker reports two refusals to the kernel instead of resting a day in silence.**
   `422 dms.not_an_archive` and an unexpected answer to the finish of an archive without
   content (no `done: "no_content"`) used to leave the archive on the skip list for 24 hours
-  without a report, so it came back every day. Both now go to the kernel as a failure without
-  `final` (`dms.not_an_archive`, `unpack.unexpected_answer`) with the lock freed; the kernel
-  counts the attempts and ends the work after its retries. The kernel's answer is handled as
-  for every other failure (a protected room, an open failure, an unknown outcome).
+  without a report, so it came back every day. Both now go to the kernel with the lock freed:
+  `unpack.not_an_archive` as a final failure (only new content changes it, and new content
+  resets the work), `unpack.unexpected_answer` without `final`, so the kernel counts the
+  attempts and ends the work after its retries. The kernel's answer is handled as for every
+  other failure (a protected room, an open failure, an unknown outcome).
+- **The kernel's failure `message` of the unpacker and the e-invoice reader is a fixed code
+  only**, as dms's drone contract requires (for example `archive.damaged`,
+  `unpack.interrupted`, `einvoice.timeout`); the description moves to `log`. A refusal of dms
+  that is no fixed code of the unpacking goes as `unpack.interrupted` (a file larger than the
+  kernel takes as `archive.too_large`), its id in `log`.
+- **The unpacker's default contract is `part`** (dms 0.7.0 and later). The contract `record`
+  of dms 0.5 and 0.6, the former default, gets no work from dms 0.7.0 on; it stays selectable
+  with `unpackContract: record` (or `--unpack-contract record`) and will be removed.
+- **`i3cm-scan` waits while its channel is paused and stops on a channel that takes nothing.**
+  `409 dms.channel_paused` no longer counts as a failure: the file keeps its ticket, no
+  attempt counts, the round ends and the same body goes again under the same key after 10
+  minutes. `dms.bad_channel`, `dms.channel_retired` and `dms.reserved_room` stop the importer
+  at once instead of failing five files first.
 - **A write refused for rights on one document no longer stops the e-invoice reader or the
   unpacker.** A document can lie in a room the drone may not write besides one of its own;
   dms then answers `404 rights.denied` (or 403) for that document only. `finishEInvoice`,
@@ -37,6 +51,17 @@ All notable changes to this project are documented here. The format follows
   `dms:readsEInvoices` (dms 0.7: `dms:einvoiceReader`) with a room.
 
 ### Fixed
+
+- **`i3cm-scan` could store a file twice.** After `idempotency.conflict` it sent the same
+  content under a second key, which dms 0.7.0-alpha.1 and later stores as a second document
+  (with `duplicateOf`). A new key now comes only with new content: the same body goes again
+  under the same key after a growing wait (15 minutes up to 4 hours), and a file whose content
+  another file of the state already brought in is booked as its `duplicate`.
+- **`i3cm-scan` keeps the ticket of a refused import**, as dms's client contract allows (a
+  ticket of a failed call stays valid): the next try sends it again instead of uploading the
+  file once more. `ticket.invalid` still drops it.
+- **`i3cm-scan` let the wait after `room.protected` stay at 15 minutes**; it now grows to 30
+  and 60 minutes as documented.
 
 - **`i3cm-scan --receipt` no longer overwrites a file that appears in the receipt folder
   while a file is moved there.** On Linux the move is one atomic rename that refuses a taken

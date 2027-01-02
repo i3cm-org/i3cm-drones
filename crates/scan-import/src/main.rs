@@ -12,8 +12,11 @@
 //! Files go as pickup tickets. A ticket is kept in the file's entry of the
 //! state file (mode 600) from the moment the upload gave it, so a repeat after
 //! a break sends the same body under the same key, and a ticket the kernel
-//! still holds is not uploaded again. `idempotency.conflict` books nothing:
-//! the file waits 15 minutes and then goes under a second key; a file is
+//! still holds is not uploaded again. The key follows the content: a new
+//! key comes only with new content. `idempotency.conflict` books nothing:
+//! the file waits (15 minutes, growing) and goes again with the same body
+//! under the same key, or, when another file of the state holds the same
+//! content as a document, it is booked as that one's duplicate; a file is
 //! uploaded at most `--max-uploads` times (default 3) in 24 hours, a failed
 //! file as well.
 //!
@@ -110,6 +113,17 @@ fn protected_wait(n: u32) -> i64 {
     (PROTECTED_WAIT << n.saturating_sub(1).min(2)).min(3600)
 }
 
+/// An administrator paused the channel (`409 dms.channel_paused`, class
+/// `wait`): nothing is booked and no attempt counts. The file keeps its
+/// ticket and goes again with the same body under the same key after this
+/// wait; the round ends, so the pause costs no further uploads.
+const PAUSED: &str = "dms.channel_paused";
+const PAUSED_WAIT: i64 = 10 * 60;
+
+/// Refusals of the configured channel (class `stop`): no file can go in,
+/// the importer stops at once; the file keeps what it holds.
+const CHANNEL_STOP: &[&str] = &["dms.bad_channel", "dms.channel_retired", "dms.reserved_room"];
+
 /// Five failures in a row with the same error: the cause is not the file.
 const SAME_FAILURE_STOP: u32 = 5;
 /// Refusals that will not change on a retry: booked as skipped.
@@ -120,9 +134,17 @@ const MAX_FILE: u64 = 16 << 30;
 const MAX_UPLOADS: usize = 3;
 const DAY: i64 = 24 * 3600;
 /// After `idempotency.conflict` the call under the key may still run; the
-/// file waits this long (the longest a call runs in the core) before it goes
-/// under its second key.
+/// file waits this long (the longest a call runs in the core) before the
+/// same body goes again under the same key. A new key for the same content
+/// would have dms (0.7.0-alpha.1 and later) store the file a second time,
+/// as a document with `duplicateOf`.
 const CONFLICT_WAIT: i64 = 15 * 60;
+
+/// The wait after the `n`-th `idempotency.conflict` in a row: 15, 30, 60
+/// minutes, then up to 4 hours.
+fn conflict_wait(n: u32) -> i64 {
+    (CONFLICT_WAIT << n.saturating_sub(1).min(4)).min(4 * 3600)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -160,7 +182,9 @@ struct Entry {
     /// Not before this time (seconds since 1970).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_at: Option<i64>,
-    /// The next call goes under the second key (after `idempotency.conflict`).
+    /// The next call goes under the second key: set by i3cm-scan 0.8 and
+    /// earlier after `idempotency.conflict`; kept for such an entry, never
+    /// set any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     second_key: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -168,6 +192,14 @@ struct Entry {
     /// [`PROTECTED`] refusals in a row: the wait grows.
     #[serde(default, skip_serializing_if = "is_zero")]
     protected: u32,
+    /// `idempotency.conflict` refusals in a row: the wait grows.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    conflicts: u32,
+    /// When imports under a kept ticket were refused in the last 24 hours
+    /// (seconds since 1970): at `--max-uploads` of them the file waits
+    /// until the oldest is a day old, as for the uploads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refused: Vec<i64>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -190,6 +222,8 @@ impl Entry {
             second_key: false,
             note: String::new(),
             protected: 0,
+            conflicts: 0,
+            refused: Vec::new(),
         }
     }
 
@@ -202,17 +236,26 @@ impl Entry {
         self.upload = None;
         self.retry_at = None;
         self.second_key = false;
+        self.conflicts = 0;
         self.uploads.clear();
+        self.refused.clear();
         self
     }
 
-    /// Failed: the ticket and the session go, the uploads of the last 24
-    /// hours stay. A file that used up its uploads waits until the oldest is
-    /// a day old, so a refusal that lasts cannot upload it every round.
+    /// Failed: the session goes; the ticket and the uploads of the last 24
+    /// hours stay. A refused call leaves its ticket valid, so the next try
+    /// sends it again without a new upload (a ticket that expired meanwhile
+    /// is answered `ticket.invalid` and uploaded once more). A file that used
+    /// up its uploads waits until the oldest is a day old, so a refusal that
+    /// lasts cannot upload it every round.
     fn fail(self, note: impl Into<String>, max_uploads: usize) -> Entry {
         let uploads = self.uploads.clone();
+        let ticket = self.ticket.clone();
+        let refused = self.refused.clone();
         let mut e = self.settle(Status::Failed, note);
         e.uploads = uploads;
+        e.ticket = ticket;
+        e.refused = refused;
         if e.uploads.len() >= max_uploads {
             e.retry_at = e.uploads.first().map(|t| t + DAY);
         }
@@ -460,12 +503,15 @@ enum Outcome {
     Infra(String, Entry),
     /// Token or rights: stop the drone; the entry keeps what it holds.
     Stop(String, Entry),
+    /// The channel is paused: this round ends, the entry waits with its
+    /// ticket.
+    Wait(String, Entry),
 }
 
 /// Imports one file. `keep` saves an entry before the call that may not
 /// come back: a ticket is in the state file as soon as the upload gave it.
 #[allow(clippy::too_many_arguments)]
-fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Option<&Entry>, now: i64, keep: &mut dyn FnMut(&Entry)) -> Outcome {
+fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Option<&Entry>, now: i64, twins: &BTreeMap<String, String>, keep: &mut dyn FnMut(&Entry)) -> Outcome {
     let mut head = [0u8; 16];
     let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
     let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -494,11 +540,17 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
             e.upload = p.upload.clone();
             e.uploads = p.uploads.clone();
             e.second_key = p.second_key;
+            e.protected = p.protected;
+            e.conflicts = p.conflicts;
+            e.refused = p.refused.clone();
         }
         Some(p) if p.ticket.is_some() => i3cm_tickets::forgotten("i3cm-scan", "the file changed", p.size),
         _ => {}
     }
     e.uploads.retain(|t| now - t < DAY);
+    e.refused.retain(|t| now - t < DAY);
+    // a document of the same content from another file of this state
+    let twin = twins.get(&sha).map(String::as_str);
     let key = |second: bool| {
         if second {
             idempotency_key(&["i3cm-scan", "v1", &a.channel, &sha, "conflict"])
@@ -560,9 +612,19 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
         let sent = param(c, a);
         body[sent] = json!(a.channel);
         let refused = |e: Entry, status, err: &Error| {
-            i3cm_tickets::forgotten("i3cm-scan", &format!("dms:import refused ({})", err.error_id()), size);
             let note = redact(&err.to_string()).chars().take(400).collect::<String>();
-            Outcome::Done(if status == Status::Failed { e.fail(note, a.max_uploads) } else { e.settle(status, note) })
+            if status != Status::Failed {
+                i3cm_tickets::forgotten("i3cm-scan", &format!("dms:import refused ({})", err.error_id()), size);
+                return Outcome::Done(e.settle(status, note));
+            }
+            // a failed file keeps its ticket for the next try; a lasting
+            // refusal is tried `--max-uploads` times a day, as an upload
+            let mut f = e.fail(note, a.max_uploads);
+            f.refused.push(now);
+            if f.refused.len() >= a.max_uploads {
+                f.retry_at = Some(f.retry_at.unwrap_or(0).max(f.refused[0] + DAY));
+            }
+            Outcome::Done(f)
         };
         let mut res = c.module_op("dms", "import", &body, &key(e.second_key), None);
         // dms refused the name of the channel's parameter (a version not
@@ -597,6 +659,16 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
                 e.note = "room.protected; the same import again later".into();
                 Outcome::Done(e)
             }
+            // A paused channel (class `wait`): no attempt, the same body
+            // under the same key after a wait; the round ends.
+            Err(err) if err.error_id() == PAUSED => {
+                e.protected = protected;
+                e.retry_at = Some(now + PAUSED_WAIT);
+                e.note = format!("{PAUSED}; the same import again later");
+                Outcome::Wait(redact(&err.to_string()), e)
+            }
+            // The configured channel cannot take anything (class `stop`).
+            Err(err) if CHANNEL_STOP.contains(&err.error_id()) => Outcome::Stop(redact(&err.to_string()), e),
             // Maybe running, maybe done: the same body comes again. So after
             // idempotency.in_progress, which the client gives back once its
             // own repeats are used up.
@@ -621,18 +693,21 @@ fn import_one(c: &Client, a: &Args, path: &Path, size: u64, mtime: i64, prev: Op
                 renewed = true;
                 continue;
             }
-            // Another body under the key, finished or still running: nothing
-            // is booked. After a while the second key; a second conflict
-            // waits a day.
+            // Another body under the key (the same content sent with another
+            // ticket or name), finished or still running: nothing is booked.
+            // The key stays, so dms never stores the content twice. Another
+            // file of the state holds it as a document: this one is its
+            // duplicate. Else the same body again after a growing wait.
             Err(err) if err.error_id() == "idempotency.conflict" => {
-                if e.second_key {
-                    e.retry_at = Some(now + DAY);
-                    e.note = "idempotency.conflict under the second key; deferred for a day".into();
-                } else {
-                    e.second_key = true;
-                    e.retry_at = Some(now + CONFLICT_WAIT);
-                    e.note = "idempotency.conflict; second key after a wait".into();
+                if let Some(d) = twin {
+                    i3cm_tickets::forgotten("i3cm-scan", "idempotency.conflict, the content is a document already", size);
+                    let mut done = e.settle(Status::Duplicate, "idempotency.conflict: the same content as another file");
+                    done.document = Some(d.to_string());
+                    return Outcome::Done(done);
                 }
+                e.conflicts += 1;
+                e.retry_at = Some(now + conflict_wait(e.conflicts));
+                e.note = "idempotency.conflict; the same import again later".into();
                 Outcome::Done(e)
             }
             Err(err) if FINAL_IDS.contains(&err.error_id()) => refused(e, Status::Skipped, &err),
@@ -736,13 +811,18 @@ struct RoundResult {
     counts: BTreeMap<String, u64>,
     stopped: Option<String>,
     infra: Option<String>,
+    /// The channel is paused (`dms.channel_paused`).
+    paused: Option<String>,
 }
 
 fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
-    let mut res = RoundResult { counts: BTreeMap::new(), stopped: None, infra: None };
+    let mut res = RoundResult { counts: BTreeMap::new(), stopped: None, infra: None, paused: None };
     let (mut last_failure, mut streak): (Option<String>, u32) = (None, 0);
     let t = now();
     let mut done = 0usize;
+    // content → document, of the files imported before (a conflict under
+    // the content's key from another file ends as its duplicate)
+    let mut twins: BTreeMap<String, String> = state.files.values().filter(|e| matches!(e.status, Status::Imported | Status::Duplicate) && !e.sha256.is_empty()).filter_map(|e| e.document.clone().map(|d| (e.sha256.clone(), d))).collect();
     for rel in walk(&a.dir) {
         if done >= a.max {
             break;
@@ -774,7 +854,7 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
                     save(state, e.clone());
                 }
             };
-            import_one(client, a, &path, size, mtime, prev.as_ref(), t, &mut keep)
+            import_one(client, a, &path, size, mtime, prev.as_ref(), t, &twins, &mut keep)
         };
         let entry = match out {
             Outcome::Done(e) => e,
@@ -788,6 +868,13 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
                 eprintln!("i3cm-scan: {rel}: refused ({m}); stopping, state is saved");
                 save(state, e);
                 res.stopped = Some(m);
+                break;
+            }
+            Outcome::Wait(m, e) => {
+                eprintln!("i3cm-scan: {rel}: the channel is paused ({m}); round ends, the file goes again in {} minutes with the same ticket", PAUSED_WAIT / 60);
+                *res.counts.entry("pending".into()).or_default() += 1;
+                save(state, e);
+                res.paused = Some(m);
                 break;
             }
         };
@@ -807,6 +894,9 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
                     eprintln!("i3cm-scan: {rel}: imported, but cannot move to the receipt folder: {e}");
                 }
             }
+        }
+        if let (true, Some(d)) = (finished && !entry.sha256.is_empty(), &entry.document) {
+            twins.entry(entry.sha256.clone()).or_insert_with(|| d.clone());
         }
         state.files.insert(rel, entry);
         if let Err(e) = state.save(&a.state) {
@@ -874,7 +964,7 @@ fn main() {
         println!(
             "{}",
             json!({"dir": a.dir, "channel": a.channel, "source": a.channel, "counts": r.counts, "files_known": state.files.len(),
-                   "stopped": r.stopped.is_some(), "infra": r.infra})
+                   "stopped": r.stopped.is_some(), "infra": r.infra, "paused": r.paused})
         );
         if r.stopped.is_some() {
             // the state is saved; 4 when no token is accepted any more
@@ -1313,6 +1403,72 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_channel_waits_with_the_same_ticket_and_ends_the_round() {
+        // conformance case import-channel-paused: wait, the same key, no attempt; then done
+        let (m, dir, st, c) = one_file("paused");
+        std::fs::write(dir.join("b.pdf"), b"%PDF-1.4 b").unwrap();
+        let a = args(&dir, &st, &m.base());
+        m.queue("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"dms.channel_paused","description":"the channel is paused"}"#);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        let mut state = State::default();
+        let r = round(Some(&c), &a, &mut state);
+        assert!(r.paused.is_some() && r.stopped.is_none() && r.infra.is_none());
+        assert_eq!(r.counts.get("pending"), Some(&1), "{:?}", r.counts);
+        assert_eq!(uploads(&m), 1, "the round ended: b.pdf not uploaded");
+        let e = &State::load(&st).files["a.pdf"];
+        assert_eq!(e.status, Status::Pending);
+        assert!(e.ticket.is_some(), "the ticket stays");
+        assert_eq!(e.uploads.len(), 1);
+        assert!(e.retry_at.unwrap() >= now() + PAUSED_WAIT - 5);
+        assert!(!State::load(&st).files.contains_key("b.pdf"));
+        // after the wait: the same body under the same key, no new upload of a.pdf
+        let mut state = State::load(&st);
+        state.files.get_mut("a.pdf").unwrap().retry_at = Some(now() - 1);
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!(r.counts.get("imported"), Some(&2), "{:?}", r.counts);
+        assert_eq!(uploads(&m), 2, "a.pdf once, b.pdf once");
+        let b = import_bodies(&m);
+        assert_eq!(b[0], b[1]);
+        let k = keys(&m);
+        assert_eq!(k[0], k[1]);
+    }
+
+    #[test]
+    fn a_refused_channel_stops_at_once() {
+        for (status, id) in [(404, "dms.bad_channel"), (409, "dms.channel_retired"), (400, "dms.reserved_room")] {
+            let (m, dir, st, c) = one_file(&format!("stop-{id}"));
+            std::fs::write(dir.join("b.pdf"), b"%PDF-1.4 b").unwrap();
+            let a = args(&dir, &st, &m.base());
+            m.answer("POST /v1/modules/dms/ops/import", status, &format!(r#"{{"error_id":"{id}"}}"#), false);
+            let r = round(Some(&c), &a, &mut State::default());
+            assert!(r.stopped.as_deref().is_some_and(|s| s.contains(id)), "{id}: {:?}", r.stopped);
+            assert_eq!(import_bodies(&m).len(), 1, "{id}: no second file");
+            let e = &State::load(&st).files["a.pdf"];
+            assert_eq!(e.status, Status::Pending, "{id}");
+            assert!(e.ticket.is_some(), "{id}: the ticket stays");
+        }
+    }
+
+    #[test]
+    fn a_refused_import_keeps_its_ticket_for_the_next_try() {
+        let (m, dir, st, c) = one_file("keep-ticket");
+        let a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/modules/dms/ops/import", 422, r#"{"error_id":"dms.something_else"}"#, false);
+        let mut state = State::default();
+        let (_, said) = i3cm_tickets::capture(|| round(Some(&c), &a, &mut state));
+        assert!(said.is_empty(), "no ticket forgotten: {said:?}");
+        let e = &state.files["a.pdf"];
+        assert_eq!(e.status, Status::Failed);
+        assert!(e.ticket.is_some(), "the ticket stays");
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        round(Some(&c), &a, &mut state);
+        assert_eq!(state.files["a.pdf"].status, Status::Imported);
+        assert_eq!(uploads(&m), 1, "no new upload");
+        let b = import_bodies(&m);
+        assert_eq!(b[0], b[1]);
+    }
+
+    #[test]
     fn a_lost_answer_resends_the_same_body_without_a_new_upload() {
         let (m, dir, st, c) = one_file("lost");
         let a = args(&dir, &st, &m.base());
@@ -1363,39 +1519,63 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_books_nothing_and_waits_for_the_second_key() {
-        for (answer, want) in [(r#"{"id":"doc1"}"#, Status::Imported), (r#"{"error_id":"dms.duplicate","params":{"existing":"d0"}}"#, Status::Duplicate), (r#"{"error_id":"idempotency.conflict"}"#, Status::Pending)] {
-            let (m, dir, st, c) = one_file("conflict");
-            let a = args(&dir, &st, &m.base());
-            m.answer("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"idempotency.conflict"}"#, false);
-            let mut state = State::default();
-            round(Some(&c), &a, &mut state);
-            let e = state.files["a.pdf"].clone();
-            assert_eq!(e.status, Status::Pending);
-            assert!(e.second_key && e.retry_at.unwrap() >= now() + CONFLICT_WAIT - 5);
-            // before the wait is over: nothing for this file
-            let before = m.log().len();
-            round(Some(&c), &a, &mut state);
-            assert_eq!(m.log().len(), before);
-            // after it: the kept ticket under the second key, no new upload
-            state.files.get_mut("a.pdf").unwrap().retry_at = Some(now() - 1);
-            let st_ans = if want == Status::Imported { 200 } else { 409 };
-            m.answer("POST /v1/modules/dms/ops/import", st_ans, answer, false);
-            round(Some(&c), &a, &mut state);
-            assert_eq!(uploads(&m), 1);
-            let k = keys(&m);
-            assert_ne!(k[0], k[1], "second key");
-            let b = import_bodies(&m);
-            assert_eq!(b[0], b[1]);
-            let e = &state.files["a.pdf"];
-            assert_eq!(e.status, want, "{answer}");
-            if want == Status::Duplicate {
-                assert_eq!(e.document.as_deref(), Some("d0"));
-            }
-            if want == Status::Pending {
-                assert!(e.retry_at.unwrap() >= now() + DAY - 5, "a day");
-            }
-        }
+    fn a_conflict_keeps_key_and_body_and_waits() {
+        let (m, dir, st, c) = one_file("conflict");
+        let a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"idempotency.conflict"}"#, false);
+        let mut state = State::default();
+        round(Some(&c), &a, &mut state);
+        let e = state.files["a.pdf"].clone();
+        assert_eq!(e.status, Status::Pending);
+        assert!(!e.second_key, "never a second key");
+        assert_eq!(e.conflicts, 1);
+        assert!(e.retry_at.unwrap() >= now() + CONFLICT_WAIT - 5);
+        assert_eq!((conflict_wait(1), conflict_wait(2), conflict_wait(3), conflict_wait(9)), (900, 1800, 3600, 4 * 3600));
+        // before the wait is over: nothing for this file
+        let before = m.log().len();
+        round(Some(&c), &a, &mut state);
+        assert_eq!(m.log().len(), before);
+        // after it: conflict again, the wait grows, still the same key
+        state.files.get_mut("a.pdf").unwrap().retry_at = Some(now() - 1);
+        round(Some(&c), &a, &mut state);
+        let e = state.files["a.pdf"].clone();
+        assert_eq!((e.status, e.conflicts, e.second_key), (Status::Pending, 2, false));
+        assert!(e.retry_at.unwrap() >= now() + 2 * CONFLICT_WAIT - 5);
+        // then answered: imported; one upload, one key, one body
+        state.files.get_mut("a.pdf").unwrap().retry_at = Some(now() - 1);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        round(Some(&c), &a, &mut state);
+        assert_eq!(state.files["a.pdf"].status, Status::Imported);
+        assert_eq!(state.files["a.pdf"].conflicts, 0);
+        assert_eq!(uploads(&m), 1);
+        let k = keys(&m);
+        assert_eq!(k.len(), 3);
+        assert!(k.iter().all(|x| *x == k[0]), "the same key: {k:?}");
+        let b = import_bodies(&m);
+        assert!(b.iter().all(|x| *x == b[0]), "the same body");
+        // new content: a new key
+        std::fs::write(dir.join("a.pdf"), b"%PDF-1.4 other").unwrap();
+        round(Some(&c), &a, &mut state);
+        assert_eq!(state.files["a.pdf"].status, Status::Imported);
+        let k = keys(&m);
+        assert_eq!(k.len(), 4);
+        assert_ne!(k[3], k[0], "new content, new key");
+    }
+
+    #[test]
+    fn a_conflict_for_content_another_file_imported_is_its_duplicate() {
+        let (m, dir, st, c) = one_file("twin");
+        std::fs::write(dir.join("b.pdf"), b"%PDF-1.4 a").unwrap();
+        let a = args(&dir, &st, &m.base());
+        m.queue("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#);
+        m.answer("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"idempotency.conflict"}"#, false);
+        let mut state = State::default();
+        round(Some(&c), &a, &mut state);
+        assert_eq!(state.files["a.pdf"].status, Status::Imported);
+        let e = &state.files["b.pdf"];
+        assert_eq!((e.status, e.document.as_deref(), e.ticket.is_none()), (Status::Duplicate, Some("doc1"), true));
+        let k = keys(&m);
+        assert_eq!((k.len(), k[0] == k[1]), (2, true), "one key for the content");
     }
 
     #[test]
@@ -1423,9 +1603,11 @@ mod tests {
         for _ in 0..6 {
             round(Some(&c), &a, &mut state);
         }
-        assert_eq!(uploads(&m), 3, "the limit holds for a failed file");
+        // the ticket stays: one upload, three refused imports, then a day's wait
+        assert_eq!(uploads(&m), 1, "the ticket is kept");
+        assert_eq!(import_bodies(&m).len(), 3, "the limit holds for a refused import");
         let e = &state.files["a.pdf"];
-        assert_eq!((e.status, e.uploads.len()), (Status::Failed, 3));
+        assert_eq!((e.status, e.uploads.len(), e.refused.len()), (Status::Failed, 1, 3));
         assert!(e.retry_at.is_some_and(|t| t > now()), "waits for a day: {e:?}");
         assert!(!due(Some(e), e.size, e.mtime, now(), 0));
         // a day later it goes again
@@ -1539,7 +1721,7 @@ mod tests {
         let r = {
             let p = dir.join("a.pdf");
             let meta = std::fs::metadata(&p).unwrap();
-            import_one(&c, &a, &p, meta.len(), mtime_of(&meta), None, now(), &mut |e| seen.push((e.uploads.len(), e.ticket.is_some())))
+            import_one(&c, &a, &p, meta.len(), mtime_of(&meta), None, now(), &BTreeMap::new(), &mut |e| seen.push((e.uploads.len(), e.ticket.is_some())))
         };
         assert_eq!(seen.first(), Some(&(1, false)), "counted and saved before the upload");
         let Outcome::Infra(_, e) = r else { panic!("infra") };

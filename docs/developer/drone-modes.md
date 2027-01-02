@@ -10,13 +10,14 @@ here are described in [core-client.md](core-client.md).
 | [core](#core-mode) | `--core` (default mode with a core) | dms: a renderer filter and `dms:render` |
 | [files](#files-mode) | `--queue` | none: local files in, files out |
 | [job](#job-mode) | `--mode job` | any module: input, done and fail operation |
-| [unpack](#unpack-mode) | `--mode unpack` | dms: `needsUnpack`, `dms:addParts`, `dms:finishUnpack` |
+| [unpack](#unpack-mode) | `--mode unpack` | dms: `@dms:unpack` (the work type `dms:UnpackPending`), `dms:addParts`, `dms:finishUnpack`; the kernel's `fail` |
 | [einvoice](#e-invoice-mode) | `--mode einvoice` | dms 0.7.0-alpha.15: `@dms:einvoice`, `dms:finishEInvoice`; optionally the module that keeps invoice data |
 | [extract child](#extract-child) | `--extract` | the parent drone only |
 
 The dms side of the core and unpack modes follows the drone contract of dms
-([`docs/drones/contract.md`](https://github.com/i3cm-org/i3cm-dms/blob/v0.6.0-alpha.5/docs/drones/contract.md)),
-checked against tag `v0.6.0-alpha.5`; dms 0.5 is still served where this page says so.
+([`docs/drones/contract.md`](https://github.com/i3cm-org/i3cm-dms/blob/v0.8.0-alpha.7/docs/drones/contract.md)),
+checked against tag `v0.8.0-alpha.7`; dms 0.5 and 0.6 are still served where this page says so
+(the unpacking contract `record`, to be removed).
 
 ## Configuration from the core
 
@@ -421,7 +422,11 @@ POST /v1/objects/{id}/fail
   the server's text may quote the mail and goes to the log; a refusal of the module keeps its
   description. `log`
   names the drone, the executor, a hint and, when the message does not carry it, the whole
-  description (at most 15 KiB). Tickets are redacted in both.
+  description (at most 15 KiB). Tickets are redacted in both. The unpacker (contract `part`)
+  and the e-invoice reader send only a fixed code of dms's contract as `message` (such as
+  `archive.damaged`, `unpack.interrupted`, `einvoice.timeout`), never a description: it goes to
+  `log`. A refusal of dms that is no fixed code goes as `unpack.interrupted` (a file larger than
+  the kernel takes as `archive.too_large`), its id in `log`.
 * `tool` and `toolVersion` (each at most 200 characters): the worker component's name and version
   from its manifest; for `tnef` `i3cm-unpack` and its version; for `smtp` `smtp` and the drone's
   version; otherwise `i3cm-drone` and its version.
@@ -1021,7 +1026,8 @@ kernel counts ([order contract](#mails-order-contract)).
 
 ## Unpack mode
 
-`--mode unpack` turns archives of `@dms:needsUnpack` (default filter) into parts of the archive:
+`--mode unpack` turns archives of `@dms:unpack` (default filter; `@dms:needsUnpack` with the
+contract `record`) into parts of the archive:
 ZIP (with ZIP64 and deflate64), 7z (LZMA, LZMA2, copy, and the BCJ, BCJ2 and delta filters), tar,
 tar.gz, and gzip as one packed file. The drone goes by the content's signature, not by the media
 type: a record typed `application/x-7z-compressed` whose content does not start with
@@ -1041,13 +1047,15 @@ listed only, as in a ZIP; a Windows reparse point is taken out like a file. A de
 unpacked as the next level.
 
 **Two contracts.** `--unpack-contract` (setting `unpackContract`) chooses how the drone talks to
-dms: `record` (the default, dms 0.5 and 0.6: unpacking records, see
-[Contract `record`](#contract-record-dms-05-and-06)) or `part` (dms 0.7.0 and later with kernel 0.13.0 and later: the work type
+dms: `part` (the default, dms 0.7.0 and later with kernel 0.13.0 and later: the work type
 at the archive, failures to the kernel, all or nothing; see
-[Contract `part`](#contract-part-dms-070-and-later) below). The two do not mix: a drone of one
+[Contract `part`](#contract-part-dms-070-and-later) below) or `record` (dms 0.5 and 0.6: unpacking
+records, see [Contract `record`](#contract-record-dms-05-and-06); still selectable, to be
+removed; from dms 0.7.0 on it gets no work). The two do not mix: a drone of one
 contract does not work against a dms of the other (its filter is unknown there). Switch the drone
 together with the module, and pause the unpacker (`paused` in its drone configuration) while
-`dms:upgradeStock` brings the stock over; the `record` contract stays for one release.
+`dms:upgradeStock` brings the stock over. Up to i3cm-drone 0.8 the default was `record`: a drone
+for dms 0.5 or 0.6 now needs `unpackContract: record`.
 
 ### Contract `record` (dms 0.5 and 0.6)
 
@@ -1232,8 +1240,8 @@ so the drone checks the whole package before it stores anything. Per archive, un
    dms answers `done: "no_content"`, detaching the work type itself. While a failure is open dms
    keeps the work type and answers otherwise (`dms.failure_open`): the archive rests; any other
    answer is logged as unexpected and goes to the kernel as a failure without `final`
-   (`unpack.unexpected_answer`, naming the operation and the missing `done: "no_content"`), so
-   the kernel counts it and ends the work after its retries. Content whose
+   (`unpack.unexpected_answer`; the log names the operation and the missing
+   `done: "no_content"`), so the kernel counts it and ends the work after its retries. Content whose
    `sha256` is malformed is a failure without `final` (`unpack.bad_work`). A work type on other content
    than the archive has: new content, handled as `dms.content_changed` below. A read refused
    (other than 404) is a failure without `final` (`unpack.read_refused`).
@@ -1368,7 +1376,7 @@ Answers on either operation:
 | `409 lock.held` (another holder write-locks a whole above, an outer archive being written) | not counted: the lock is freed without a report, the archive rests until that lock expires (`params.expires`, 1 to 60 minutes) |
 | `lock.expired`, `lock.unknown`, a refresh refused | nothing is reported (the kernel counts an expired lock) |
 | `409 upload.staging_full`, `ticket.too_many` on an upload | not counted: tickets of the group given back, the lock freed, the archive rests 30 minutes; the third time in a row for the same archive it is reported without `final` (`upload.staging_full`) |
-| `422 dms.not_an_archive` | a failure without `final` to the kernel (`dms.not_an_archive`), the lock is freed; nothing on the skip list, the kernel counts the attempt and ends the work after its retries |
+| `422 dms.not_an_archive` | a final failure to the kernel (`unpack.not_an_archive`: only new content changes it, and new content resets the work), the lock is freed; nothing on the skip list |
 | `422 dms.too_deep`, `422 dms.container_chain` (the chain of archives above runs in a circle), `422 dms.nesting_limit` (32 or more archives above, or parts deeper than 32 levels to replace; dms 0.7.0-alpha.7), `413 upload.too_large` | a final failure to the kernel |
 | `404 rights.denied`, 403 | for this archive only (it may lie in a room the drone may not write besides one it may): nothing is reported, the lock is freed, the archive rests 10 minutes (in memory); after 20 different archives refused so with no success or reported failure between, the drone stops (exit code 3): the account lacks the profile (`dms:unpacker`). Known limit: each refused archive is logged with the missing rights every time it comes again; a room the drone may not write that holds 20 or more pending archives still stops it, while a missing right on fewer pending archives shows only in the log. The unpacker takes the next archive at once, without a pause |
 | `400 dms.bad_params`, `422 dms.unpack_outcome`, `422 dms.unpack_payload` (after the second finish), `dms.md_inline_image` | after parts were sent a failure without `final` for this archive (so it ends after three), then the drone stops |
@@ -1517,8 +1525,7 @@ in general.
 
 `--mode einvoice` (setting `mode: einvoice`, rights by the e-invoice seat or a profile with a room,
 see [manifest.md](../operator/manifest.md)) reads e-invoices
-for dms 0.7.0-alpha.15 and later, after section 10 of dms's drone contract, which dms calls a first
-form: its calls may still change before dms 0.7.0. The drone needs kernel 0.13.0 or later (the
+for dms 0.7.0-alpha.15 and later, after section 10 of dms's drone contract. The drone needs kernel 0.13.0 or later (the
 kernel's `fail`). It reads the version of dms at start: a dms known to be older (or one that
 names no version) is refused with a line, and the drone ends with exit code 3. A version not read
 at start is asked for again every 30 seconds; no work is taken until it is read. It is read again
