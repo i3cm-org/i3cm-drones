@@ -298,8 +298,8 @@ i3cm-scan --dir D --channel ID --server URL --token-file F --state S
 | `--settle SECONDS` | 30 | a file changed more recently waits for a later round |
 | `--max N` | unlimited | files handled per round |
 | `--max-uploads N` | 3 | new uploads of one file in 24 hours, at least 1 |
-| `--baseline-before DATE` | — | only for a new state file: on its first round, files older than DATE (`YYYY-MM-DD` at 00:00 UTC, or RFC 3339) are booked `baseline` without upload; kept in the state file, later runs give the same value or none (another value: exit code 2); see [importers.md](importers.md#i3cm-scan) |
-| `--no-names` | off | stderr names a file by a token, `f:` and the first 12 hex digits of the SHA-256 of its path relative to `--dir`, instead of the path (for logs without file names); the state file keeps the paths |
+| `--baseline-before DATE` | — | only for a new state file: its baseline pass (first round, resumed by later runs until every old file was read) books files older than DATE (`YYYY-MM-DD` at 00:00 UTC, or RFC 3339) as `baseline` without upload; kept in the state file, later runs give the same value or none (another value: exit code 2); see [importers.md](importers.md#i3cm-scan) |
+| `--no-names` | off | the importer's own stderr lines name a file by a token, `f:` and the first 12 hex digits of the SHA-256 of its path relative to `--dir`, instead of the path (for logs without file names); in texts from dms or the system the path and file name are replaced too; the state file keeps the paths |
 | `--dry-run` | off | read and classify, write nothing to the core or the state; a missing `--receipt` folder is not created |
 
 | Code | Meaning |

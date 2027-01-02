@@ -115,27 +115,40 @@ as `source`.
 state file i3cm-scan uploads every file in the folder. When the old files are in dms already (from
 another importer), dms 0.8 stores the repeated content as a document of its own with
 `duplicateOf`. To avoid that, start the new state file with `--baseline-before DATE`
-(`YYYY-MM-DD`, meaning 00:00 UTC, or an RFC 3339 time). The first round then books every file of
-the folder whose modification time lies before DATE (and that has settled) as `baseline`: with its
-size, modification time and SHA-256, so each such file is read once (a line on stderr every 1,000
-files), but without upload or import call; `--max` does not count them. A file that cannot be read
-goes the normal way. Files at or after
-DATE go the normal way. That round says on stderr how many it booked (`i3cm-scan: first run:
-11077 files modified before 2026-12-08T00:00:00Z booked as baseline, not uploaded`) and counts
-them as `baseline` in its JSON line. The state file keeps the value (`baseline_before`), that the
-pass ran (`baseline_done`) and its count (`baseline_count`):
+(`YYYY-MM-DD`, meaning 00:00 UTC, or an RFC 3339 time). The first round then runs the baseline
+pass: every file of the folder whose modification time lies before DATE is booked as `baseline`,
+with its size, modification time and SHA-256, so each such file is read once (a line on stderr
+every 1,000 files), but without upload or import call; `--max` does not count them. Files at or
+after DATE go the normal way, in the same round, after the pass. The pass says on stderr how many
+it booked (`i3cm-scan: first run: 1234 files modified before 2026-01-01T00:00:00Z booked as
+baseline, not uploaded`) and counts them as `baseline` in the round's JSON line (which may be 0).
+The state file keeps the value (`baseline_before`), whether the pass is done (`baseline_done`) and
+the count so far (`baseline_count`):
 
-* The baseline pass runs once per state file, in its first round. A file that turns up later goes
-  the normal way, also when its modification time lies before DATE (a copy that kept its old
-  time): it is new in the folder, so it is imported.
-* Later runs may give the same value or leave the flag out, so a timer can keep one command line.
-  Another value, or the flag on a state file started without it, ends the run with exit code 2
-  and a message, before anything is sent.
-* A dry run shows the count (`counts.baseline` in the JSON line) and writes nothing, as always.
-* A `baseline` file that changes later (size or modification time) is imported as a new file.
+* **Resumable.** The pass saves the state every 1,000 files. A run that is stopped or killed
+  leaves the pass open; the next run goes on with the files not in the state yet and never reads
+  a booked file again, then imports as usual.
+* **Old files it cannot take yet.** An old file that cannot be read (its metadata or its content)
+  is counted, with one line `WARNING: N old files could not be read; the baseline pass stays open
+  and tries them again next run`; an old file that has not settled yet (changed within
+  `--settle`) likewise keeps the pass open and is taken by a later run. While the pass is open, no
+  file with a modification time before DATE is imported, so no duplicate slips in; the next run
+  tries only those files, as the others are in the state.
+* **Once done, done.** When a pass took every old file, it is closed for good. A file that turns
+  up later goes the normal way, also when its modification time lies before DATE (a copy that
+  kept its old time): it is new in the folder, so it is imported.
+* Later runs may give the same value or leave the flag out, so a timer can keep one command line;
+  a run without the flag goes on with an open pass under the stored value. Another value, or the
+  flag on a state file started without it, ends the run with exit code 2 and a message, before
+  anything is sent.
+* A dry run shows the count and writes nothing, as always.
+* A `baseline` file that changes later (size or modification time) is read again: with the same
+  content it stays `baseline` (counted as `touched`), with new content it is imported as a new
+  file.
 * Pauses, tickets and the probe are not affected.
 * i3cm-scan 0.7.9 and earlier refuse a state file with `baseline` entries (exit code 2, the state
-  file is not usable: an unknown status) rather than starting over; they ignore the two new fields.
+  file is not usable: an unknown status) rather than starting over; they ignore the three new
+  fields.
 
 **Touched, not changed.** A file whose size or modification time changed is read again. When its
 entry is `imported`, `duplicate` or `baseline` and the SHA-256 is the one stored, only size and
@@ -144,9 +157,12 @@ it as `touched`. Sending it again would store a second document once the key's a
 after 24 hours. New content goes the normal way; `skipped` and `failed` files are taken again as
 before.
 
-**Logs without file names (`--no-names`).** Each line on stderr that names a file then gives
-`f:` and the first 12 hex digits of the SHA-256 of its path relative to `--dir` (stable for the
-same path) instead of the path. The JSON line names no files anyway; the state file (mode 600)
+**Logs without file names (`--no-names`).** The importer's own lines on stderr then name a file
+by `f:` and the first 12 hex digits of the SHA-256 of its path relative to `--dir` (stable for the
+same path) instead of the path. Texts that come from the core, dms or the system (an error's
+description, a failed entry's note) are printed as received, but the file's relative path and its
+file name (four characters or more) are replaced in them by the same token; a text may still
+name a file in another form. The JSON line names no files anyway; the state file (mode 600)
 keeps the paths.
 
 **Another run on the state file.** When another run holds the state file's lock, i3cm-scan and
