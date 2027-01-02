@@ -269,6 +269,16 @@ struct State {
     source: String,
     /// Relative path → what happened to it.
     files: BTreeMap<String, Entry>,
+    /// The channel took nothing for now (`dms.channel_paused`): no round
+    /// sends a file before this time (seconds since 1970); after it, a
+    /// round sends first only a file that holds a ticket, until the channel
+    /// answers otherwise. Kept in the state, so single runs from a timer
+    /// keep the pause too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paused_until: Option<i64>,
+    /// Why, for the JSON line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    paused_why: String,
 }
 
 impl State {
@@ -281,6 +291,16 @@ impl State {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
             Err(e) => Err(format!("state file {}: {e}", p.display())),
         }
+    }
+
+    /// Whether the pause still holds at `now`.
+    fn pause_holds(&self, now: i64) -> bool {
+        self.paused_until.is_some_and(|t| now < t)
+    }
+
+    fn end_pause(&mut self) {
+        self.paused_until = None;
+        self.paused_why.clear();
     }
 
     #[cfg(test)]
@@ -310,10 +330,15 @@ struct Args {
     dms: Option<Watch>,
     /// The parameter name last logged.
     said: std::cell::Cell<&'static str>,
-    /// `dms.channel_paused` came in this run: until a file goes in again
-    /// (0), the first file sent in a round is one that holds a ticket, and
-    /// none before this time (seconds since 1970).
-    paused_until: std::cell::Cell<i64>,
+}
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// After a round that began with a probe due: whether the pause is over
+/// because no probe could go (the file left the folder or changed in the
+/// meantime, or `--max 0`), so that a pause never holds forever.
+fn pause_over_after_round(probe_at_start: bool, attempted: bool, ended_early: bool) -> bool {
+    probe_at_start && !attempted && !ended_early
 }
 
 fn die(msg: &str) -> ! {
@@ -348,7 +373,6 @@ fn parse_args(v: &[String]) -> Result<Args, String> {
         dry_run: false,
         dms: None,
         said: std::cell::Cell::new(""),
-        paused_until: std::cell::Cell::new(0),
     };
     let mut i = 0;
     while i < v.len() {
@@ -829,21 +853,34 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
     // content → document, of the files imported before (a conflict under
     // the content's key from another file ends as its duplicate)
     let mut twins: BTreeMap<String, String> = state.files.values().filter(|e| matches!(e.status, Status::Imported | Status::Duplicate) && !e.sha256.is_empty()).filter_map(|e| e.document.clone().map(|d| (twin_key(if state.source.is_empty() { &a.channel } else { &state.source }, &e.sha256), d))).collect();
-    // A pause seen in this run holds until a file goes in: each round sends
-    // one file that holds a ticket as the probe, and no new upload, also
-    // after the wait (which only makes the probe due). Only when no due
-    // file holds a ticket may the first other one probe, after the wait.
+    // A pause (kept in the state) holds until its wait is over: no file at
+    // all. After it, only a file that holds a ticket goes first (the probe);
+    // any answer to it other than a new pause ends the pause. Without such a
+    // file the pause is over. A dry run ignores it.
     let files = walk(&a.dir);
-    let mut paused = a.paused_until.get() != 0;
+    let mut paused = !a.dry_run && state.paused_until.is_some();
+    if paused && state.pause_holds(t) {
+        let left = state.paused_until.unwrap_or(t) - t;
+        eprintln!("i3cm-scan: the channel takes nothing for now ({}); no file goes before {left} s have passed", state.paused_why);
+        res.paused = Some(state.paused_why.clone());
+        return res;
+    }
     let holds = |rel: &str| -> Option<bool> {
         let m = std::fs::metadata(a.dir.join(rel)).ok()?;
         let (size, mtime) = (m.len(), mtime_of(&m));
         let prev = state.files.get(rel);
         due(prev, size, mtime, t, a.settle).then(|| prev.is_some_and(|p| p.ticket.is_some() && p.size == size && p.mtime == mtime))
     };
-    let any_probe = paused && files.iter().any(|r| holds(r) == Some(true));
-    let other_may_probe = paused && !any_probe && t >= a.paused_until.get();
-    let mut probed = false;
+    let probe_at_start = paused && files.iter().any(|r| holds(r) == Some(true));
+    if paused && !probe_at_start {
+        eprintln!("i3cm-scan: the wait of the pause is over and no file holds a ticket; the pause ends");
+        state.end_pause();
+        paused = false;
+        if let Err(e) = state.save(&a.state) {
+            die(&format!("cannot save state: {e}"));
+        }
+    }
+    let mut attempted = false;
     for rel in files {
         if done >= a.max {
             break;
@@ -855,13 +892,12 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
         if !due(prev.as_ref(), size, mtime, t, a.settle) {
             continue;
         }
-        if paused {
-            let holds = prev.as_ref().is_some_and(|p| p.ticket.is_some() && p.size == size && p.mtime == mtime);
-            if probed || !(holds || other_may_probe) {
-                continue;
-            }
-            probed = true;
+        // while paused, files without a ticket are passed over before they
+        // count against --max: the limit cannot crowd the probe out
+        if paused && !prev.as_ref().is_some_and(|p| p.ticket.is_some() && p.size == size && p.mtime == mtime) {
+            continue;
         }
+        attempted |= paused;
         let client = match c {
             Some(c) => c,
             None => {
@@ -901,8 +937,10 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
             Outcome::Wait(m, e) => {
                 eprintln!("i3cm-scan: {rel}: the channel is paused ({m}); round ends, the file goes again in {} minutes with the same ticket", PAUSED_WAIT / 60);
                 *res.counts.entry("pending".into()).or_default() += 1;
+                state.paused_until = Some(t + PAUSED_WAIT);
+                // the error id (`HTTP 409 dms.channel_paused: …` → `dms.channel_paused`)
+                state.paused_why = m.split(':').next().and_then(|h| h.split_whitespace().last()).unwrap_or("").to_string();
                 save(state, e);
-                a.paused_until.set(t + PAUSED_WAIT);
                 res.paused = Some(m);
                 break;
             }
@@ -914,9 +952,9 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
         streak = if failed.is_some() && failed == last_failure { streak + 1 } else if failed.is_some() { 1 } else { 0 };
         last_failure = failed;
         let finished = matches!(entry.status, Status::Imported | Status::Duplicate);
-        if finished && paused {
-            // the probe went in: the pause is over
-            a.paused_until.set(0);
+        if paused {
+            // the channel answered for the probe (not paused): the pause is over
+            state.end_pause();
             paused = false;
         }
         if a.dry_run {
@@ -943,12 +981,24 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
             break;
         }
     }
+    if pause_over_after_round(probe_at_start, attempted, res.stopped.is_some() || res.infra.is_some() || res.paused.is_some()) && state.paused_until.is_some() {
+        eprintln!("i3cm-scan: no file that holds a ticket went in this round; the pause ends");
+        state.end_pause();
+        if let Err(e) = state.save(&a.state) {
+            die(&format!("cannot save state: {e}"));
+        }
+    }
     res
 }
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("--version") {
+        println!("i3cm-scan {VERSION}");
+        return;
+    }
     let a = parse_args(&argv).unwrap_or_else(|e| die(&e));
+    eprintln!("i3cm-scan {VERSION}");
     if !a.dir.is_dir() {
         die(&format!("{} is not a directory", a.dir.display()));
     }
@@ -962,16 +1012,27 @@ fn main() {
             die("--receipt must be on the same file system as --dir (files are moved, not copied)");
         }
     }
-    let client = if a.dry_run {
-        None
-    } else {
-        Some(start_client(&a.server, &a.token_file))
-    };
     let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
     let mut state = State::read(&a.state).unwrap_or_else(|e| die(&e));
     if !state.source.is_empty() && state.source != a.channel {
         die("state file belongs to another channel; use a new state file");
     }
+    if !a.dry_run && a.watch.is_none() && state.pause_holds(now()) {
+        // a single run while the channel takes nothing: no request, no upload
+        let left = state.paused_until.unwrap_or(0) - now();
+        eprintln!("i3cm-scan: channel {}: the channel takes nothing for now ({}); no file goes before {left} s have passed", a.channel, state.paused_why);
+        println!(
+            "{}",
+            json!({"dir": a.dir, "channel": a.channel, "source": a.channel, "counts": {}, "files_known": state.files.len(),
+                   "stopped": false, "infra": null, "paused": state.paused_why})
+        );
+        return;
+    }
+    let client = if a.dry_run {
+        None
+    } else {
+        Some(start_client(&a.server, &a.token_file))
+    };
     state.source = a.channel.clone();
     let mut a = a;
     if let Some(c) = &client {
@@ -1455,9 +1516,14 @@ mod tests {
         assert_eq!(e.uploads.len(), 1);
         assert!(e.retry_at.unwrap() >= now() + PAUSED_WAIT - 5);
         assert!(!State::load(&st).files.contains_key("b.pdf"));
+        // the pause is in the state file: a later run keeps it
+        let kept = State::load(&st);
+        assert!(kept.paused_until.unwrap() >= now() + PAUSED_WAIT - 5 && kept.pause_holds(now()));
+        assert_eq!(kept.paused_why, "dms.channel_paused");
         // after the wait: the same body under the same key, no new upload of a.pdf
         let mut state = State::load(&st);
         state.files.get_mut("a.pdf").unwrap().retry_at = Some(now() - 1);
+        state.paused_until = Some(now() - 1);
         let r = round(Some(&c), &a, &mut state);
         assert_eq!(r.counts.get("imported"), Some(&2), "{:?}", r.counts);
         assert_eq!(uploads(&m), 2, "a.pdf once, b.pdf once");
@@ -1465,6 +1531,8 @@ mod tests {
         assert_eq!(b[0], b[1]);
         let k = keys(&m);
         assert_eq!(k[0], k[1]);
+        let after = State::load(&st);
+        assert_eq!((after.paused_until, after.paused_why.as_str()), (None, ""), "the probe went in: the pause is over");
     }
 
     #[test]
@@ -1477,20 +1545,28 @@ mod tests {
         let mut state = State::default();
         round(Some(&c), &a, &mut state);
         assert_eq!(uploads(&m), 1);
-        // the next rounds: still paused, no new upload of b.pdf or c.pdf
+        // the next rounds, also of later runs: still paused, no new upload of b.pdf or c.pdf
         for _ in 0..2 {
+            let mut state = State::load(&st);
             let r = round(Some(&c), &a, &mut state);
-            assert!(r.counts.is_empty(), "{:?}", r.counts);
+            assert!(r.counts.is_empty() && r.paused.is_some(), "{:?}", r.counts);
         }
         assert_eq!((uploads(&m), import_bodies(&m).len()), (1, 1));
-        // a.pdf's wait is over while the pause holds: it goes as the one probe, nothing else
+        // a.pdf's wait is over while the pause holds: nothing at all
         state.files.get_mut("a.pdf").unwrap().retry_at = Some(now() - 1);
+        let r = round(Some(&c), &a, &mut state);
+        assert!(r.paused.is_some() && r.counts.is_empty());
+        assert_eq!((uploads(&m), import_bodies(&m).len()), (1, 1));
+        // the pause's wait over too: a.pdf goes as the one probe, nothing else
+        state.paused_until = Some(now() - 1);
         let r = round(Some(&c), &a, &mut state);
         assert!(r.paused.is_some());
         assert_eq!((uploads(&m), import_bodies(&m).len()), (1, 2), "the probe, no upload");
+        assert!(state.pause_holds(now()), "a new pause");
         // the pause over: the probe goes in, the others follow in the same round
         m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
         state.files.get_mut("a.pdf").unwrap().retry_at = Some(now() - 1);
+        state.paused_until = Some(now() - 1);
         let r = round(Some(&c), &a, &mut state);
         assert_eq!(r.counts.get("imported"), Some(&3), "{:?}", r.counts);
         assert_eq!(uploads(&m), 3);
@@ -1500,7 +1576,9 @@ mod tests {
     fn a_long_pause_costs_no_new_upload_after_each_wait() {
         let (m, dir, st, c) = one_file("paused-long");
         std::fs::rename(dir.join("a.pdf"), dir.join("b.pdf")).unwrap();
-        let a = args(&dir, &st, &m.base());
+        let mut a = args(&dir, &st, &m.base());
+        // the per-round limit counts no file passed over for the probe
+        a.max = 1;
         m.answer("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"dms.channel_paused"}"#, false);
         let mut state = State::default();
         round(Some(&c), &a, &mut state);
@@ -1510,7 +1588,7 @@ mod tests {
         for n in 2..5 {
             // the wait is over for both the file and the pause
             state.files.get_mut("b.pdf").unwrap().retry_at = Some(now() - 1);
-            a.paused_until.set(now() - 1);
+            state.paused_until = Some(now() - 1);
             let r = round(Some(&c), &a, &mut state);
             assert!(r.paused.is_some(), "{n}");
             assert_eq!((uploads(&m), import_bodies(&m).len()), (1, n), "only the probe, no new upload");
@@ -1520,21 +1598,61 @@ mod tests {
         // in the next round
         m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
         state.files.get_mut("b.pdf").unwrap().retry_at = Some(now() - 1);
+        state.paused_until = Some(now() - 1);
         let r = round(Some(&c), &a, &mut state);
         assert_eq!(r.counts.get("imported"), Some(&1), "{:?}", r.counts);
-        assert_eq!((uploads(&m), a.paused_until.get()), (1, 0));
+        assert_eq!((uploads(&m), state.paused_until), (1, None));
         let r = round(Some(&c), &a, &mut state);
         assert_eq!(r.counts.get("imported"), Some(&1), "{:?}", r.counts);
         assert_eq!(uploads(&m), 2);
-        // no file holds a ticket: after the wait the first other one may probe
+        // no file holds a ticket: after the wait the pause is over
         let (m, dir, st, c) = one_file("paused-none");
         let a = args(&dir, &st, &m.base());
-        a.paused_until.set(now() + 60);
-        assert!(round(Some(&c), &a, &mut State::default()).counts.is_empty(), "before the wait: nothing");
+        let mut state = State { paused_until: Some(now() + 60), paused_why: "dms.channel_paused".into(), ..State::default() };
+        assert!(round(Some(&c), &a, &mut state).counts.is_empty(), "before the wait: nothing");
         assert_eq!(uploads(&m), 0);
-        a.paused_until.set(now() - 1);
+        state.paused_until = Some(now() - 1);
         m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
-        assert_eq!(round(Some(&c), &a, &mut State::default()).counts.get("imported"), Some(&1));
+        assert_eq!(round(Some(&c), &a, &mut state).counts.get("imported"), Some(&1));
+        assert_eq!(State::load(&st).paused_until, None);
+    }
+
+    #[test]
+    fn the_probe_cannot_hold_a_pause_forever() {
+        assert!(pause_over_after_round(true, false, false), "nothing attempted");
+        assert!(!pause_over_after_round(true, true, false), "a probe was answered");
+        assert!(!pause_over_after_round(true, false, true), "the round ended early");
+        assert!(!pause_over_after_round(false, false, false), "no probe was due");
+        let s = State { paused_until: Some(100), ..State::default() };
+        assert!(s.pause_holds(99) && !s.pause_holds(100));
+        assert!(!State::default().pause_holds(0));
+        // --max 0: the probe cannot go, the pause is over after the round
+        let (m, dir, st, c) = one_file("paused-max0");
+        let mut a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"dms.channel_paused"}"#, false);
+        let mut state = State::default();
+        round(Some(&c), &a, &mut state);
+        assert!(state.paused_until.is_some());
+        state.files.get_mut("a.pdf").unwrap().retry_at = Some(now() - 1);
+        state.paused_until = Some(now() - 1);
+        a.max = 0;
+        round(Some(&c), &a, &mut state);
+        assert_eq!((import_bodies(&m).len(), State::load(&st).paused_until), (1, None));
+    }
+
+    #[test]
+    fn a_dry_run_ignores_the_pause_and_old_states_load() {
+        let old: State = serde_json::from_str(r#"{"source":"src1","files":{}}"#).unwrap();
+        assert_eq!((old.paused_until, old.paused_why.as_str()), (None, ""));
+        let text = String::from_utf8(serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(!text.contains("paused"), "{text}");
+        let (m, dir, st, _c) = one_file("paused-dry");
+        let mut a = args(&dir, &st, &m.base());
+        a.dry_run = true;
+        let mut state = State { paused_until: Some(now() + 600), paused_why: "dms.channel_paused".into(), ..State::default() };
+        let r = round(None, &a, &mut state);
+        assert!(r.paused.is_none() && r.counts.values().sum::<u64>() == 1, "{:?}", r.counts);
+        assert_eq!(uploads(&m), 0);
     }
 
     #[test]

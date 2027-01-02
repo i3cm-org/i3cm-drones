@@ -1558,9 +1558,16 @@ fn book(state: &mut State, folder: &str, uid: u32, entry: Entry, a: &Args, t: &m
     }
 }
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("--version") {
+        println!("i3cm-imap {VERSION}");
+        return;
+    }
     let a = parse_args(&argv).unwrap_or_else(|e| die(&e));
+    eprintln!("i3cm-imap {VERSION}");
     let core = (!a.server.is_empty() && !a.token_file.as_os_str().is_empty()).then(|| start_client(&a.server, &a.token_file));
     // The target mailbox in the core: the source of the connection without a
     // --mailboxes file, and of the switch `fetch` in either case.

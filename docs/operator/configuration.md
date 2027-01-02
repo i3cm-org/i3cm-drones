@@ -274,10 +274,14 @@ Details: [egress.md](egress.md).
 ## i3cm-scan
 
 ```
+i3cm-scan --version
 i3cm-scan --dir D --channel ID --server URL --token-file F --state S
           [--receipt DIR] [--watch SECONDS] [--settle SECONDS] [--max N]
           [--max-uploads 3] [--dry-run]
 ```
+
+`--version` (the first argument) prints `i3cm-scan` and its version and ends with exit code
+0; every other run starts with that line on stderr.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -296,7 +300,7 @@ i3cm-scan --dir D --channel ID --server URL --token-file F --state S
 
 | Code | Meaning |
 |---|---|
-| 0 | the run ended normally (also after network trouble, which ends a round) |
+| 0 | `--version`; the run ended normally (also after network trouble, which ends a round, and in a pause of the channel) |
 | 1 | stopped on a refusal that holds for every file (token, rights), or after five equal failures in a row |
 | 2 | bad arguments, a folder, token file or state not usable, the state file in use or belonging to another source |
 | 4 | no token is accepted any more (after waiting for a new token file); the state is saved |
@@ -304,12 +308,16 @@ i3cm-scan --dir D --channel ID --server URL --token-file F --state S
 ## i3cm-imap
 
 ```
+i3cm-imap --version
 i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
           (--target-mailbox ID | --room ID | --mailboxes FILE --mailbox NAME)
           [--folder F]... | [--folders all [--include-trash] [--skip-junk]]
           [--max N] [--batch 20] [--max-bytes BYTES] [--max-uploads 3]
           [--dry-run] [--new-only]
 ```
+
+`--version` (the first argument) prints `i3cm-imap` and its version and ends with exit code
+0; every other run starts with that line on stderr.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -332,7 +340,7 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 
 | Code | Meaning |
 |---|---|
-| 0 | the run ended normally (also after network trouble, which ends the run, and when the mailbox's `fetch` is `false`) |
+| 0 | `--version`; the run ended normally (also after network trouble, which ends the run, in a pause of the target, and when the mailbox's `fetch` is `false`) |
 | 1 | stopped on a refusal that holds for every message (token, rights), after five equal failures in a row, or at `--max-bytes` |
 | 2 | bad arguments; secrets, mailbox definition, connection, login or state not usable; the state file in use or belonging to another mailbox or target |
 | 4 | no token is accepted any more (after waiting for a new token file); the state is saved |

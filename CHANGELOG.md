@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`--version` for `i3cm-scan` and `i3cm-imap`.** As the first argument it prints the
+  program's name and version and ends with exit code 0; every other run starts with that line
+  on stderr.
+
+### Changed
+
+- **`i3cm-scan` keeps a channel's pause in its state file** (`paused_until`, `paused_why`),
+  as `i3cm-imap` does. Single runs from a timer no longer upload one new file per run during a
+  pause: until the wait is over no file goes, a single run ends at once with exit code 0 and
+  `paused` in its JSON line, `--watch` keeps waiting. After the wait only a file that holds a
+  ticket goes first, picked before `--max` counts; any answer other than a new pause ends the
+  pause, and so does a round that finds no such file or reaches none. A dry run ignores the
+  pause. State files of earlier versions load unchanged.
+
 ## [0.7.9] - 2027-01-02
 
 The importers follow the current client contracts of dms and mail (a paused channel waits, a
