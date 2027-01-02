@@ -53,8 +53,11 @@
 //! the message's entry of the state file (mode 600) from the moment its
 //! upload gave it, with `folder`, `flags` and `receivedAt` as first sent: a
 //! repeat after a break sends the same body under the same key and uploads
-//! only what is missing. `idempotency.conflict` books nothing: the message
-//! waits 15 minutes and then goes under a second key. A message is uploaded
+//! only what is missing. The key never changes: the first
+//! `idempotency.conflict` books nothing, the message waits 15 minutes and
+//! the same body goes again under the same key; the second books it as a
+//! duplicate. After `mail.duplicate` the importer records where it found the
+//! message as well (`mail:addSource`, origin `imap`). A message is uploaded
 //! anew at most `--max-uploads` times (default 3) in 24 hours, a failed one
 //! as well.
 //!
@@ -86,9 +89,38 @@ const SAME_FAILURE_STOP: u32 = 5;
 /// New uploads of one message in a day, by default.
 const MAX_UPLOADS: usize = 3;
 const DAY: i64 = 24 * 3600;
-/// After `idempotency.conflict` the call under the key may still run; the
-/// message waits this long before it goes under its second key.
+/// `idempotency.conflict`: a call with another body holds the message's key
+/// (the core keeps the answers of successful calls only), or still runs.
+/// The first conflict waits this long and sends the same body once more
+/// under the same key; the second books the message as a duplicate. A new
+/// key would only risk a second mail.
 const CONFLICT_WAIT: i64 = 15 * 60;
+
+/// How the importer names itself to mail (`origin` of `import` and
+/// `addSource`; mail 0.24 takes it at `import`, an older one ignores it).
+const ORIGIN: &str = "imap";
+/// Answers that hold for every message of the target (mail's delivery
+/// contract, class `stop`): the run stops, the message keeps its tickets.
+const STOP_IDS: &[&str] = &["mail.not_importer", "mail.not_a_mailbox", "dms.channel_retired", "mail.no_room"];
+/// Class `wait` for the whole target (a paused channel, a module waiting for
+/// its upgrade): the run ends without a failure, the message keeps its
+/// tickets and goes again with the same body under the same key after
+/// [`PAUSE_WAIT`].
+const PAUSE_IDS: &[&str] = &["dms.channel_paused", "module.upgrade_pending"];
+const PAUSE_WAIT: i64 = 10 * 60;
+/// Passing answers (classes `retry` and `wait` for one message): nothing
+/// stored, the key free again. Never final: the tickets stay, the same body
+/// goes again under the same key after [`later`].
+const AGAIN_IDS: &[&str] = &["order.aborted", "order.retry", "tenant.busy", "version.changed", "idempotency.in_progress", "lock.held"];
+/// Refusals of the ticket itself: a new upload, the same key (as
+/// `ticket.invalid`).
+const REUPLOAD_IDS: &[&str] = &["upload.not_found", "upload.consumed"];
+
+/// The wait after the `n`-th passing answer in a row: 2, 4, 8, … minutes,
+/// at most an hour (a lock holds up to an hour).
+fn later(n: u32) -> i64 {
+    (120 << n.saturating_sub(1).min(5)).min(3600)
+}
 /// The kernel's refusal of a write into a protected room (kernel
 /// 0.13.0-beta.6): temporary. The message is neither failed nor uploaded
 /// again: its tickets stay and it goes again after [`protected_wait`]. A
@@ -234,12 +266,24 @@ struct Held {
     /// Not before this time (seconds since 1970).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_at: Option<i64>,
-    /// The next call goes under the second key (after `idempotency.conflict`).
+    /// Set by i3cm-imap 0.8 and earlier after `idempotency.conflict` (the
+    /// next call went under a second key). Still read, so such a state file
+    /// loads; never used for a key and not written again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     second_key: bool,
     /// [`PROTECTED`] refusals in a row: the wait grows.
     #[serde(default, skip_serializing_if = "no_protected")]
     protected: u32,
+    /// `idempotency.conflict` answers so far (see [`CONFLICT_WAIT`]).
+    #[serde(default, skip_serializing_if = "no_protected")]
+    conflicts: u32,
+    /// Passing answers in a row ([`AGAIN_IDS`]): the wait grows.
+    #[serde(default, skip_serializing_if = "no_protected")]
+    again: u32,
+    /// The mail that `mail.duplicate` named, while its `addSource` is still
+    /// to be called (an earlier call got a passing answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_of: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -867,7 +911,7 @@ fn plan_named(folders: &[String], listed: &[Listed]) -> Vec<Planned> {
 /// room of mail 0.2 as base64.
 fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &str, flags: &[String]) -> serde_json::Value {
     let mut body = match target {
-        Target::Mailbox(id) => json!({"mailbox": id, "folder": folder, "flags": flags}),
+        Target::Mailbox(id) => json!({"mailbox": id, "folder": folder, "flags": flags, "origin": ORIGIN}),
         Target::Room(id) => json!({"room": id, "base64": base64::engine::general_purpose::STANDARD.encode(raw)}),
     };
     if let (Target::Mailbox(_), Some(m)) = (target, message_id(raw)) {
@@ -922,6 +966,8 @@ struct Message<'a> {
     received: Option<String>,
     folder: &'a str,
     flags: &'a [String],
+    /// The mailbox's IMAP account, the `account` of `addSource`.
+    account: &'a str,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -931,7 +977,14 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
     // ones first sent, so the body stays the same.
     let mut h = prev.and_then(|e| e.held.clone()).unwrap_or_else(|| Held { folder: msg.folder.to_string(), flags: msg.flags.to_vec(), received_at: msg.received.clone(), ..Held::default() });
     h.retry_at = None;
+    // a flag of an earlier version: the key stays the message's own
+    h.second_key = false;
     let protected = std::mem::take(&mut h.protected);
+    let again = std::mem::take(&mut h.again);
+    // mail.duplicate came before; only the source is left to record
+    if let Some(mail) = h.source_of.clone() {
+        return add_source(c, msg, mail, Entry { status: Status::Duplicate, mail: None, attachments: 0, bytes, ms: 0, note: "mail.duplicate".into(), held: None }, h, again, now);
+    }
     h.uploads.retain(|t| now - t < DAY);
     h.drop_cut();
     let pend = |h: &Held, note: &str| Entry { status: Status::Pending, mail: None, attachments: 0, bytes, ms: 0, note: note.into(), held: Some(h.clone()) };
@@ -984,8 +1037,14 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
         let mut body = import_body(msg.target, msg.raw, h.received_at.clone(), &h.folder, &h.flags);
         put_tickets(&mut body, &h);
         keep(&pend(&h, "sent"));
-        let key = if h.second_key { idempotency_key(&[msg.key, "conflict"]) } else { msg.key.to_string() };
+        let key = msg.key.to_string();
         return match import(c, &body, &key, bytes) {
+            // mail knows the message: record where it was found as well
+            Import::Done(e) if e.status == Status::Duplicate && matches!(e.note.as_str(), "mail.duplicate" | "integrity.not_unique") && e.mail.is_some() => {
+                h.forget("duplicate", bytes);
+                let mail = e.mail.clone().unwrap_or_default();
+                add_source(c, msg, mail, e, h, 0, now)
+            }
             Import::Done(mut e) => {
                 match e.status {
                     Status::Imported => {}
@@ -1002,11 +1061,15 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
             }
             Import::Infra(m, _) => Import::Infra(m, Some(pend(&h, "sent; answer lost"))),
             Import::Stop(m, _) => Import::Stop(m, Some(pend(&h, "stopped"))),
+            Import::Pause(m, _) => {
+                h.retry_at = Some(now + PAUSE_WAIT);
+                Import::Pause(m.clone(), Some(pend(&h, &format!("{}; the same import again later", m.split(':').next().unwrap_or("")))))
+            }
             // The call failed and left its key free: the tickets go (the
             // kernel does not say which one failed), a new upload, the same
             // key, once per round.
-            Import::Again(e) if i3cm_core_client::is_ticket_invalid(&e) => {
-                h.forget("ticket.invalid on the same mail", bytes);
+            Import::Again(e) if i3cm_core_client::is_ticket_invalid(&e) || REUPLOAD_IDS.contains(&e.error_id()) => {
+                h.forget(&format!("{} on the same mail", e.error_id()), bytes);
                 if renewed {
                     return Import::Done(pend(&h, "ticket.invalid twice; next round"));
                 }
@@ -1020,17 +1083,24 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
                 h.retry_at = Some(now + protected_wait(h.protected));
                 Import::Done(pend(&h, "room.protected; the same import again later"))
             }
-            // Another body under the key, finished or still running: nothing
-            // is booked; the tickets stay. After a while the second key; a
-            // second conflict waits a day.
+            // Passing: nothing stored, the key free; never final.
+            Import::Again(e) if AGAIN_IDS.contains(&e.error_id()) => {
+                h.again = again + 1;
+                h.retry_at = Some(now + later(h.again));
+                Import::Done(pend(&h, &format!("{}; the same import again later", e.error_id())))
+            }
+            // Another body under the key succeeded, or still runs: nothing
+            // is booked. The first time the same body once more after a
+            // wait; the second time the message is a duplicate (see
+            // [`CONFLICT_WAIT`]).
             Import::Again(_) => {
-                if h.second_key {
-                    h.retry_at = Some(now + DAY);
-                    Import::Done(pend(&h, "idempotency.conflict under the second key; deferred for a day"))
-                } else {
-                    h.second_key = true;
+                if h.conflicts == 0 {
+                    h.conflicts = 1;
                     h.retry_at = Some(now + CONFLICT_WAIT);
-                    Import::Done(pend(&h, "idempotency.conflict; second key after a wait"))
+                    Import::Done(pend(&h, "idempotency.conflict; once more after a wait"))
+                } else {
+                    h.forget("idempotency.conflict twice, the message is in mail under its key", bytes);
+                    Import::Done(Entry { status: Status::Duplicate, mail: None, attachments: 0, bytes, ms: 0, note: "idempotency.conflict twice: the message is in mail under its key".into(), held: None })
                 }
             }
         };
@@ -1043,7 +1113,58 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
 /// cannot upload it every round.
 fn failed_held(h: Held, max_uploads: usize) -> Option<Held> {
     let retry_at = (h.uploads.len() >= max_uploads).then(|| h.uploads.first().map(|t| t + DAY)).flatten();
-    Some(Held { ticket: None, stripped: None, stripped_size: 0, parts: Vec::new(), retry_at, second_key: false, ..h })
+    Some(Held { ticket: None, stripped: None, stripped_size: 0, parts: Vec::new(), retry_at, second_key: false, conflicts: 0, again: 0, source_of: None, ..h })
+}
+
+/// `mail:addSource {mail, origin, account, path}` after `mail.duplicate`:
+/// where the message was found as well. `dup` is the duplicate's entry,
+/// `h` what the message holds (its tickets are gone). A passing answer
+/// keeps the message pending with the mail named, so only `addSource`
+/// goes again; a refusal books the duplicate without the source, with a
+/// warning. The key is the message's own, for this operation.
+fn add_source(c: &Client, msg: &Message, mail: String, dup: Entry, mut h: Held, again: u32, now: i64) -> Import {
+    let body = json!({"mail": mail, "origin": ORIGIN, "account": msg.account, "path": h.folder});
+    let key = idempotency_key(&[msg.key, "addSource"]);
+    let booked = |note: String| Import::Done(Entry { mail: Some(mail.clone()), note, held: None, ..dup.clone() });
+    let pending = |h: &mut Held, why: &str| {
+        h.source_of = Some(mail.clone());
+        Entry { status: Status::Pending, mail: Some(mail.clone()), attachments: 0, bytes: dup.bytes, ms: dup.ms, note: format!("duplicate; addSource: {why}"), held: Some(Held { ticket: None, stripped: None, stripped_size: 0, parts: Vec::new(), ..h.clone() }) }
+    };
+    match c.module_op("mail", "addSource", &body, &key, None) {
+        Ok(r) => {
+            let created = r.body.get("result").unwrap_or(&r.body).get("created").and_then(|x| x.as_bool()).unwrap_or(false);
+            booked(format!("{}; source {}", dup.note, if created { "recorded" } else { "known" }))
+        }
+        Err(Error::Infra(m)) => {
+            let e = pending(&mut h, "answer lost");
+            Import::Infra(redact(&m), Some(e))
+        }
+        // an older mail without the operation, or a mailbox the account may
+        // not store mails into (also a protected room before mail 0.25.1):
+        // refusals of addSource only, see below
+        Err(e) if matches!(e.error_id(), "module.unknown_operation" | "mail.not_importer") => {
+            eprintln!("i3cm-imap: WARNING: addSource for mail {mail} refused ({}); the duplicate is booked without the source", redact(&e.to_string()));
+            booked(format!("{}; addSource: {}", dup.note, e.error_id()))
+        }
+        Err(e @ Error::Auth { .. }) => {
+            let p = pending(&mut h, "stopped");
+            Import::Stop(redact(&e.to_string()), Some(p))
+        }
+        // passing (a lock, a concurrent write, the call still running, a
+        // protected room): only addSource goes again later
+        Err(e) if AGAIN_IDS.contains(&e.error_id()) || matches!(e.error_id(), "mail.ambiguous_mailbox" | PROTECTED) => {
+            h.again = again + 1;
+            h.retry_at = Some(now + later(h.again));
+            Import::Done(pending(&mut h, &format!("{}; again later", e.error_id())))
+        }
+        // refused (an older mail without it, a mailbox the account may not
+        // write mails into, a protected room before mail 0.25.1): the
+        // duplicate stands, only the note of the further origin is lost
+        Err(e) => {
+            eprintln!("i3cm-imap: WARNING: addSource for mail {mail} refused ({}); the duplicate is booked without the source", redact(&e.to_string()));
+            booked(format!("{}; addSource: {}", dup.note, e.error_id()))
+        }
+    }
 }
 
 /// Groups UIDs (ascending) so that one fetch holds at most [`FETCH_BYTES`]
@@ -1073,8 +1194,13 @@ enum Import {
     Infra(String, Option<Entry>),
     /// Refused for reasons that hold for every message (token, rights).
     Stop(String, Option<Entry>),
-    /// `ticket.invalid` or `idempotency.conflict`: the caller decides.
+    /// `ticket.invalid`, `idempotency.conflict` or a passing answer: the
+    /// caller decides.
     Again(Error),
+    /// The target takes nothing for now (a paused channel, a module waiting
+    /// for its upgrade): the run ends without a failure; the entry keeps
+    /// what it holds.
+    Pause(String, Option<Entry>),
 }
 
 /// The note of a message mail does not take yet for its size.
@@ -1103,11 +1229,13 @@ fn import(c: &Client, body: &serde_json::Value, key: &str, bytes: u64) -> Import
         // a protected room (400 up to kernel 0.13.0-beta.6, 403 from beta.7):
         // never a refusal of rights
         Err(e) if e.error_id() == PROTECTED => Import::Again(e),
+        // the target takes nothing: stop, or wait as a whole
+        Err(e) if STOP_IDS.contains(&e.error_id()) => Import::Stop(redact(&e.to_string()), None),
+        Err(e) if PAUSE_IDS.contains(&e.error_id()) => Import::Pause(redact(&e.to_string()), None),
         Err(e @ Error::Auth { .. }) => Import::Stop(redact(&e.to_string()), None),
-        // The call under the key still runs after the client's own repeats:
-        // maybe done, maybe not; the same body goes again later.
-        Err(e) if e.error_id() == "idempotency.in_progress" => Import::Infra(redact(&e.to_string()), None),
-        Err(e) if i3cm_core_client::is_ticket_invalid(&e) || e.error_id() == "idempotency.conflict" => Import::Again(e),
+        // Passing (the call under the key still running after the client's
+        // own repeats, a lock, a busy kernel): the same body again later.
+        Err(e) if i3cm_core_client::is_ticket_invalid(&e) || e.error_id() == "idempotency.conflict" || AGAIN_IDS.contains(&e.error_id()) || REUPLOAD_IDS.contains(&e.error_id()) => Import::Again(e),
         // Two imports of the same mail at once: the core's uniqueness check
         // answers the later one (mail 0.4.1); the mail is stored once.
         Err(Error::Refused { error_id, params, .. })
@@ -1134,6 +1262,9 @@ struct Totals {
     counts: BTreeMap<String, u64>,
     stopped: bool,
     infra: bool,
+    /// The target takes nothing for now (`dms.channel_paused`,
+    /// `module.upgrade_pending`).
+    paused: Option<String>,
     last_failure: Option<String>,
     streak: u32,
     /// Entries of an earlier version still to try again in this run.
@@ -1240,7 +1371,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                         let done = match target {
                             Target::Mailbox(_) => {
                                 let prev = state.folders.get(folder).and_then(|f| f.done.get(&uid)).cloned();
-                                let msg = Message { target: &target, key: &mkey, raw: &raw, received, folder: mail_folder, flags: &flags };
+                                let msg = Message { target: &target, key: &mkey, raw: &raw, received, folder: mail_folder, flags: &flags, account: &def.account };
                                 let mut keep = |e: &Entry| {
                                     state.folders.entry(folder.to_string()).or_default().done.insert(uid, e.clone());
                                     if let Err(err) = state.save(&a.state) {
@@ -1265,6 +1396,12 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                                 t.stopped = true;
                                 return;
                             }
+                            Import::Pause(m, held) => {
+                                eprintln!("i3cm-imap: {folder} uid {uid}: the target takes nothing for now ({m}); the run ends, state is saved");
+                                keep_held(state, folder, uid, held, a);
+                                t.paused = Some(m);
+                                return;
+                            }
                             Import::Again(e) if e.error_id() == PROTECTED => {
                                 let n = state.folders.get(folder).and_then(|f| f.done.get(&uid)).and_then(|e| e.held.as_ref()).map_or(0, |h| h.protected) + 1;
                                 Entry {
@@ -1277,6 +1414,16 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                                     held: Some(Held { retry_at: Some(now() + protected_wait(n)), protected: n, ..Held::default() }),
                                 }
                             }
+                            // passing, with the older room contract (no tickets): again later
+                            Import::Again(e) if AGAIN_IDS.contains(&e.error_id()) => Entry {
+                                status: Status::Pending,
+                                mail: None,
+                                attachments: 0,
+                                bytes: raw.len() as u64,
+                                ms: 0,
+                                note: format!("{}; the same import again later", e.error_id()),
+                                held: Some(Held { retry_at: Some(now() + later(1)), ..Held::default() }),
+                            },
                             Import::Again(e) => Entry { status: Status::Failed, mail: None, attachments: 0, bytes: raw.len() as u64, ms: 0, note: format!("mail:import: {}", redact(&e.to_string()).chars().take(380).collect::<String>()), held: None },
                         }
                     }
@@ -1410,7 +1557,7 @@ fn main() {
     let mut t = Totals { requeue: REQUEUE_PER_RUN, ..Totals::default() };
     let run = Run { client: client.as_ref(), args: &a, def: &def };
     for f in &folders {
-        if t.stopped || t.infra || t.n as usize >= a.max {
+        if t.stopped || t.infra || t.paused.is_some() || t.n as usize >= a.max {
             break;
         }
         run_folder(&mut session, &run, &f.raw, &f.name, &f.mail, &mut state, &mut t);
@@ -1423,7 +1570,7 @@ fn main() {
             "mailbox": def.name, "folders": folders.iter().map(|f| &f.name).collect::<Vec<_>>(), "handled_now": t.n,
             "bytes": t.bytes, "seconds": (secs * 10.0).round() / 10.0,
             "per_minute": ((t.n as f64 / secs * 60.0) * 10.0).round() / 10.0,
-            "counts": t.counts, "stopped": t.stopped, "infra": t.infra,
+            "counts": t.counts, "stopped": t.stopped, "infra": t.infra, "paused": t.paused,
         })
     );
     if t.stopped {
@@ -1715,7 +1862,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("imap-junk-state-{}.json", std::process::id()));
         let mut state = State { version: 2, mailbox: "n".into(), target: "mailbox:mb".into(), ..Default::default() };
         let key = message_key("mailbox:mb", "n", &p.name, 7, 1);
-        let msg = Message { target: &Target::Mailbox("mb".into()), key: &key, raw: RAW, received: None, folder: &p.mail, flags: &[] };
+        let msg = Message { target: &Target::Mailbox("mb".into()), key: &key, raw: RAW, received: None, folder: &p.mail, flags: &[], account: "info@example.org" };
         let Import::Done(e) = import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {}) else { panic!("imported") };
         let fs = state.folders.entry(p.name.clone()).or_default();
         fs.uid_validity = 7;
@@ -1736,11 +1883,12 @@ mod tests {
         assert_eq!(b["mailbox"], "m1");
         assert_eq!(b["folder"], "INBOX/Rechnungen");
         assert_eq!(b["flags"][0], "\\Seen");
+        assert_eq!(b["origin"], "imap");
         assert!(b.get("base64").is_none(), "mail 0.3c: the original goes as a ticket");
         let b = import_body(&Target::Room("r1".into()), b"x", None, "INBOX", &[]);
         assert_eq!(b["room"], "r1");
         assert_eq!(b["base64"], "eA==");
-        assert!(b.get("folder").is_none() && b.get("flags").is_none(), "mail 0.2 shape");
+        assert!(b.get("folder").is_none() && b.get("flags").is_none() && b.get("origin").is_none(), "mail 0.2 shape");
     }
 
     #[test]
@@ -1873,7 +2021,7 @@ mod tests {
         let raw = format!("Subject: big\r\nMessage-ID:\r\n <big.1@example.org>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
         assert!(raw.len() > 16 << 20);
         let target = Target::Mailbox("mb".into());
-        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[] };
+        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[], account: "info@example.org" };
         // a mail with the cutting path: the original alone, the cut pending
         m.answer("POST /v1/modules/mail/ops/import", 200, r#"{"result": {"mail": "m1", "cut": "pending"}}"#, false);
         let r = import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {});
@@ -1936,12 +2084,12 @@ mod tests {
 
     fn small<'a>(flags: &'a [String], received: &str) -> Message<'a> {
         static T: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
-        Message { target: T.get_or_init(|| Target::Mailbox("mb".into())), key: "key-1", raw: RAW, received: Some(received.into()), folder: "INBOX", flags }
+        Message { target: T.get_or_init(|| Target::Mailbox("mb".into())), key: "key-1", raw: RAW, received: Some(received.into()), folder: "INBOX", flags, account: "info@example.org" }
     }
 
     fn held_of(r: &Import) -> Entry {
         match r {
-            Import::Done(e) | Import::Infra(_, Some(e)) | Import::Stop(_, Some(e)) => e.clone(),
+            Import::Done(e) | Import::Infra(_, Some(e)) | Import::Stop(_, Some(e)) | Import::Pause(_, Some(e)) => e.clone(),
             _ => panic!("no entry"),
         }
     }
@@ -2132,34 +2280,133 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_books_nothing_and_waits_for_the_second_key() {
-        let outcomes = [
-            (200, r#"{"mail":"m1","attachments":[]}"#, Status::Imported),
-            (400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, Status::Duplicate),
-            (409, r#"{"error_id":"idempotency.conflict"}"#, Status::Pending),
-        ];
-        for (code, answer, want) in outcomes {
-            let (m, c, tmp) = setup("conflict");
-            m.answer(IMPORT, 409, r#"{"error_id":"idempotency.conflict"}"#, false);
-            let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 1000, &mut |_| {}));
-            let h = e.held.clone().unwrap();
-            assert_eq!(e.status, Status::Pending);
-            assert!(h.second_key && h.retry_at == Some(1000 + CONFLICT_WAIT) && h.ticket.is_some());
-            m.answer(IMPORT, code, answer, false);
-            let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 1000 + CONFLICT_WAIT, &mut |_| {}));
-            assert_eq!(uploads(&m), 1, "the kept ticket");
-            let k = keys(&m);
-            assert_eq!(k[1], idempotency_key(&[&k[0], "conflict"]), "second key");
-            let b = bodies(&m);
-            assert_eq!(b[0], b[1]);
-            assert_eq!(e.status, want, "{answer}");
-            if want == Status::Duplicate {
-                assert_eq!(e.mail.as_deref(), Some("m0"));
-            }
-            if want == Status::Pending {
-                assert_eq!(e.held.unwrap().retry_at, Some(1000 + CONFLICT_WAIT + DAY), "a day");
-            }
+    fn a_conflict_waits_once_under_the_same_key_then_books_a_duplicate() {
+        let (m, c, tmp) = setup("conflict");
+        m.answer(IMPORT, 409, r#"{"error_id":"idempotency.conflict"}"#, false);
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 1000, &mut |_| {}));
+        let h = e.held.clone().unwrap();
+        assert_eq!((e.status, h.conflicts, h.retry_at, h.ticket.is_some(), h.second_key), (Status::Pending, 1, Some(1000 + CONFLICT_WAIT), true, false));
+        // a success the second time: imported
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let r = import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 1000 + CONFLICT_WAIT, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        // a second conflict: a duplicate, the ticket goes; one key, one body, one upload
+        m.answer(IMPORT, 409, r#"{"error_id":"idempotency.conflict"}"#, false);
+        let (r, said) = i3cm_tickets::capture(|| import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 1000 + CONFLICT_WAIT, &mut |_| {}));
+        let d = held_of(&r);
+        assert_eq!((d.status, d.held.is_none()), (Status::Duplicate, true));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(uploads(&m), 1, "the kept ticket");
+        let k = keys(&m);
+        assert!(k.iter().all(|x| *x == k[0]), "never a second key: {k:?}");
+        let b = bodies(&m);
+        assert!(b.iter().all(|x| *x == b[0]));
+        // an entry of an earlier version on its second key goes under the first
+        let (m, c, tmp) = setup("conflict-old");
+        let old = Entry { held: Some(Held { second_key: true, conflicts: 0, ..e.held.clone().unwrap() }), ..e.clone() };
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let r = import_message(&c, &tmp, 3, &small(&[], "x"), Some(&old), 1000 + CONFLICT_WAIT, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        assert_eq!(keys(&m), ["key-1"]);
+    }
+
+    #[test]
+    fn a_duplicate_records_its_source_once() {
+        const SRC: &str = "POST /v1/modules/mail/ops/addSource";
+        let (m, c, tmp) = setup("source");
+        m.answer(IMPORT, 400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, false);
+        m.answer(SRC, 200, r#"{"mail":"m0","source":"s1","created":true}"#, false);
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
+        assert_eq!((e.status, e.mail.as_deref(), e.held.is_none()), (Status::Duplicate, Some("m0"), true));
+        assert!(e.note.contains("source recorded"), "{}", e.note);
+        let b: Vec<serde_json::Value> = m.bodies(SRC).iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
+        assert_eq!(b, [json!({"mail": "m0", "origin": "imap", "account": "info@example.org", "path": "INBOX"})]);
+        let key_of = |m: &Mock| m.log().iter().filter(|l| l.contains("/ops/addSource")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(key_of(&m), [idempotency_key(&["key-1", "addSource"])]);
+        // known already: fine
+        let (m, c, tmp) = setup("source-known");
+        m.answer(IMPORT, 400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, false);
+        m.answer(SRC, 200, r#"{"mail":"m0","source":null,"created":false}"#, false);
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
+        assert!(e.status == Status::Duplicate && e.note.contains("source known"), "{}", e.note);
+        // a passing answer: pending with the mail named; next time only addSource, under its key
+        let (m, c, tmp) = setup("source-later");
+        m.answer(IMPORT, 409, r#"{"error_id":"integrity.not_unique","params":{"type":"mail:Mail","attribute":"contentHash","existing":"m9"}}"#, false);
+        m.answer(SRC, 409, r#"{"error_id":"lock.held"}"#, false);
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
+        let h = e.held.clone().unwrap();
+        assert_eq!((e.status, h.source_of.as_deref(), h.ticket.is_none(), h.retry_at), (Status::Pending, Some("m9"), true, Some(later(1))));
+        m.answer(SRC, 200, r#"{"mail":"m9","source":"s2","created":true}"#, false);
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), later(1), &mut |_| {}));
+        assert_eq!((e.status, e.mail.as_deref(), e.held.is_none()), (Status::Duplicate, Some("m9"), true));
+        assert_eq!(bodies(&m).len(), 1, "no second import");
+        let k = key_of(&m);
+        assert_eq!((k.len(), k[0] == k[1]), (2, true));
+        // refused (a mail without addSource): the duplicate stands
+        let (m, c, tmp) = setup("source-refused");
+        m.answer(IMPORT, 400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, false);
+        m.answer(SRC, 404, r#"{"error_id":"module.unknown_operation"}"#, false);
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
+        assert!(e.status == Status::Duplicate && e.note.contains("addSource: module.unknown_operation") && e.held.is_none(), "{e:?}");
+    }
+
+    #[test]
+    fn answers_follow_the_delivery_contract() {
+        // stop: the run stops, the message keeps its ticket
+        for id in ["mail.not_importer", "mail.not_a_mailbox", "dms.channel_retired", "mail.no_room"] {
+            let (m, c, tmp) = setup("stop");
+            m.answer(IMPORT, 404, &format!(r#"{{"error_id":"{id}"}}"#), false);
+            let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {});
+            let Import::Stop(msg, Some(e)) = r else { panic!("{id}: stop") };
+            assert!(msg.contains(id), "{msg}");
+            assert!(e.status == Status::Pending && e.held.unwrap().ticket.is_some(), "{id}");
         }
+        // wait for the whole target: the run ends, the same body later
+        for id in ["dms.channel_paused", "module.upgrade_pending"] {
+            let (m, c, tmp) = setup("pause");
+            m.answer(IMPORT, 409, &format!(r#"{{"error_id":"{id}"}}"#), false);
+            let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 100, &mut |_| {});
+            let Import::Pause(_, Some(e)) = r else { panic!("{id}: pause") };
+            let h = e.held.unwrap();
+            assert_eq!((e.status, h.ticket.is_some(), h.retry_at), (Status::Pending, true, Some(100 + PAUSE_WAIT)), "{id}");
+        }
+        // passing: never final; the same key and body after a growing wait
+        assert_eq!((later(1), later(2), later(3), later(9)), (120, 240, 480, 3600));
+        for id in ["order.aborted", "order.retry", "tenant.busy", "version.changed", "idempotency.in_progress", "lock.held"] {
+            let (m, c, tmp) = setup("again");
+            m.answer(IMPORT, 409, &format!(r#"{{"error_id":"{id}"}}"#), false);
+            let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {});
+            let e = held_of(&r);
+            let h = e.held.clone().unwrap();
+            assert_eq!((e.status, h.ticket.is_some()), (Status::Pending, true), "{id}");
+            // what the client already repeats as the kernel's trouble ends the run as
+            // infrastructure (the same body next run); the others wait per message
+            let e = if matches!(r, Import::Infra(..)) {
+                e
+            } else {
+                assert_eq!((h.again, h.retry_at), (1, Some(later(1))), "{id}");
+                let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), later(1), &mut |_| {}));
+                assert_eq!((e.status, e.held.as_ref().unwrap().again), (Status::Pending, 2), "{id}: the wait grows");
+                e
+            };
+            m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+            let r = import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 10_000, &mut |_| {});
+            assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })), "{id}");
+            assert_eq!(uploads(&m), 1, "{id}");
+            let k = keys(&m);
+            assert!(k.iter().all(|x| *x == k[0]), "{id}");
+            let b = bodies(&m);
+            assert!(b.iter().all(|x| *x == b[0]), "{id}");
+        }
+        // the ticket itself refused: a new upload, the same key
+        let (m, c, tmp) = setup("reupload");
+        m.queue(IMPORT, 404, r#"{"error_id":"upload.not_found"}"#);
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {});
+        assert!(matches!(r, Import::Done(Entry { status: Status::Imported, .. })));
+        assert_eq!(uploads(&m), 2);
+        let k = keys(&m);
+        assert_eq!(k[0], k[1]);
     }
 
     #[test]
@@ -2192,7 +2439,7 @@ mod tests {
         let (m, c, tmp) = setup("inprog");
         m.answer(IMPORT, 409, r#"{"error_id":"idempotency.in_progress"}"#, false);
         let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {});
-        let Import::Infra(_, Some(e)) = r else { panic!("infrastructure") };
+        let Import::Done(e) = r else { panic!("pending") };
         assert!(e.status == Status::Pending && e.held.as_ref().unwrap().ticket.is_some());
         m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, true);
         let r = import_message(&c, &tmp, 3, &small(&[], "x"), Some(&e), 10, &mut |_| {});

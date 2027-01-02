@@ -32,9 +32,10 @@ Both share these rules:
 * **Answers that need another try.** `ticket.invalid`: the tickets are forgotten, the item is
   uploaded anew and sent under the same key, once per round; a second `ticket.invalid` leaves it
   `pending` for the next round. `idempotency.conflict` books nothing: the entry keeps its
-  tickets. i3cm-imap waits 15 minutes and then sends under a second key (`second_key`); another
-  conflict waits a day. i3cm-scan never takes a second key for the same content (dms would store
-  it twice): after the first conflict it sends the same body under the same key once more after
+  tickets. Neither importer takes a second key for the same item (the module could store it
+  twice): i3cm-imap sends the same body under the same key once more after 15 minutes and books
+  the message as `duplicate` after the second conflict (an entry an earlier version left on its
+  second key, `second_key`, goes under the first key again). i3cm-scan: after the first conflict it sends the same body under the same key once more after
   15 minutes, after the second it books the file as a duplicate (see below). `idempotency.in_progress` (the call under the key still runs once the client's own
   repeats are used up) ends the round like a network break: the tickets stay and the stored body
   goes again later. An item is uploaded anew at most `--max-uploads` times (default 3) in 24 hours
@@ -238,8 +239,39 @@ container image needs a CA bundle, or one of these variables, or no certificate 
 
 ### Target mailbox
 
-`mail:import {mailbox, ticket, receivedAt, folder, flags, messageId}`: every original goes as a
-pickup ticket, alone, whatever its size.
+`mail:import {mailbox, ticket, receivedAt, folder, flags, messageId, origin: "imap"}`: every
+original goes as a pickup ticket, alone, whatever its size (mail 0.24 records the origin; an
+older mail ignores it).
+
+* **Rights.** The importer's drone account gets mail's profile `mail:fetcher`, assigned without
+  a room: it reads the mailboxes and may deliver mails into them, but reads no mail (mail's
+  interface documentation). An account that should also read the mails gets `importer` instead.
+  Only `--target-mailbox` follows mail's delivery contract; `--room` is the older contract.
+* **One run per mailbox.** The lock file keeps a second importer off the same state file, not off
+  the same mailbox: never let two runs with different state files fetch the same mailbox (or the
+  same folder), as mail does not serialise imports into one mailbox.
+* **Duplicates.** After `mail.duplicate` (or `integrity.not_unique` naming the mail) the importer
+  records where it found the message as well: `mail:addSource {mail, origin: "imap", account,
+  path}` with the mailbox's IMAP account and the folder as sent to mail (special folders under
+  their fixed names), under a key of its own per message. `created: false` is fine. A passing
+  answer (`lock.held`, `version.changed`, `idempotency.in_progress`, `order.retry`,
+  `tenant.busy`, `order.aborted`, `mail.ambiguous_mailbox`, `room.protected`) keeps the message
+  `pending` with the mail named, and only `addSource` goes again later. Any other refusal (an
+  older mail without the operation, `mail.not_importer`, which mail answers before 0.25.1 also
+  in a protected room) books the duplicate without the source and logs a `WARNING`; only the
+  note of the further origin is lost.
+* **Answers of `import`** (mail's delivery contract):
+  * stop (exit code 1, the message keeps its ticket): `mail.not_importer`, `mail.not_a_mailbox`,
+    `dms.channel_retired`, `mail.no_room`, a refused token or missing rights;
+  * wait for the whole mailbox: `dms.channel_paused` and `module.upgrade_pending` end the run
+    without a failure (the JSON line names it as `paused`, exit code 0); the message keeps its
+    ticket and the same body goes again under the same key after 10 minutes;
+  * passing, never final: `order.aborted`, `version.changed`, `lock.held`,
+    `idempotency.in_progress`: the ticket stays, the same body goes again under the same key
+    after 2, 4, 8, … minutes, at most an hour; `order.retry` and `tenant.busy` (which the client
+    repeats itself first) end the run as infrastructure, and the same body goes in the next run;
+  * `room.protected`: as below;
+  * `ticket.invalid`, `upload.not_found`, `upload.consumed`: a new upload, the same key.
 
 * `messageId` is the message's `Message-ID` header without angle brackets, read from the fetched
   message (folded lines joined; left out when there is none or it holds spaces). Mail uses it to
@@ -262,11 +294,11 @@ to 25 MiB; larger messages are `deferred`.
 | Status | When |
 |---|---|
 | `imported` | imported |
-| `duplicate` | `mail.duplicate`, or the core's uniqueness check on the mail's content hash |
+| `duplicate` | `mail.duplicate`, or the core's uniqueness check on the mail's content hash (then the source via `addSource`, see above), or a second `idempotency.conflict` |
 | `skipped` | `mail.too_many_parts` (final), or a dry run |
 | `deferred` | larger than the target takes, or `mail.too_large` from a mail without the cutting path (again after a day) |
 | `failed` | any other refusal; tried again on every run, at most `--max-uploads` uploads in 24 hours, then it waits for `retry_at`; `held` keeps the count and the body's parts, no tickets |
-| `pending` | holds tickets, or waits for its `retry_at` (conflict, upload limit, or `room.protected`, `400` or `403`, never taken as a refusal of rights: the target room is protected for now; the tickets stay and the same import goes again after 15, 30, then 60 minutes, no new upload, never `failed`; a ticket that expires meanwhile (`ticket.invalid`) brings one new upload of the same message under the same key) |
+| `pending` | holds tickets, or waits for its `retry_at` (the first conflict, a passing answer, a paused channel, an `addSource` still to call (`source_of`), upload limit, or `room.protected`, `400` or `403`, never taken as a refusal of rights: the target room is protected for now; the tickets stay and the same import goes again after 15, 30, then 60 minutes, no new upload, never `failed`; a ticket that expires meanwhile (`ticket.invalid`) brings one new upload of the same message under the same key) |
 
 The account's staging limits (`upload.staging_full`, `ticket.too_many`) are infrastructure:
 the run ends and continues later. Each run prints one JSON line with counts, bytes and messages
