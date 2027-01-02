@@ -13,6 +13,11 @@ All notable changes to this project are documented here. The format follows
   `\Junk`, `\Archive`, `\All`) or the folder INBOX. A folder known only by its name, `\Flagged`
   and folders below a special one get none. The value is kept with the message's held body, so a
   repeat sends it as first sent; entries of earlier versions go again without it.
+- **`i3cm-imap` gives `folder` on `mail:addSource`** as well, the same folder as `path`: mail
+  0.27 fills a missing folder of a mail that is not frozen from it (never from `path`); an older
+  mail ignores it. An `addSource` left pending by an earlier version goes with the new body under
+  its old key; should the core answer `idempotency.conflict`, that counts as a refusal of
+  `addSource`: the duplicate is booked without the source, with a warning.
 - **`--version` for `i3cm-scan` and `i3cm-imap`.** As the first argument it prints the
   program's name and version and ends with exit code 0; every other run starts with that line
   on stderr.

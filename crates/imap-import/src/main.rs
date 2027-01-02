@@ -1218,14 +1218,16 @@ fn failed_held(h: Held, max_uploads: usize) -> Option<Held> {
     Some(Held { ticket: None, stripped: None, stripped_size: 0, parts: Vec::new(), retry_at, second_key: false, conflicts: 0, again: 0, source_of: None, ..h })
 }
 
-/// `mail:addSource {mail, origin, account, path}` after `mail.duplicate`:
+/// `mail:addSource {mail, origin, account, path, folder, folderUse?}` after `mail.duplicate`:
 /// where the message was found as well. `dup` is the duplicate's entry,
 /// `h` what the message holds (its tickets are gone). A passing answer
 /// keeps the message pending with the mail named, so only `addSource`
 /// goes again; a refusal books the duplicate without the source, with a
 /// warning. The key is the message's own, for this operation.
 fn add_source(c: &Client, msg: &Message, mail: String, dup: Entry, mut h: Held, again: u32, now: i64) -> Import {
-    let mut body = json!({"mail": mail, "origin": ORIGIN, "account": msg.account, "path": h.folder});
+    // `folder` as well (mail 0.27 fills a missing folder from it, never from `path`; an
+    // older mail ignores it).
+    let mut body = json!({"mail": mail, "origin": ORIGIN, "account": msg.account, "path": h.folder, "folder": h.folder});
     if let Some(u) = &h.folder_use {
         body["folderUse"] = json!(u);
     }
@@ -2579,7 +2581,7 @@ mod tests {
         assert_eq!((e.status, e.mail.as_deref(), e.held.is_none()), (Status::Duplicate, Some("m0"), true));
         assert!(e.note.contains("source recorded"), "{}", e.note);
         let b: Vec<serde_json::Value> = m.bodies(SRC).iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
-        assert_eq!(b, [json!({"mail": "m0", "origin": "imap", "account": "info@example.org", "path": "INBOX", "folderUse": "inbox"})]);
+        assert_eq!(b, [json!({"mail": "m0", "origin": "imap", "account": "info@example.org", "path": "INBOX", "folder": "INBOX", "folderUse": "inbox"})]);
         let key_of = |m: &Mock| m.log().iter().filter(|l| l.contains("/ops/addSource")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(key_of(&m), [idempotency_key(&["key-1", "addSource"])]);
         // known already: fine

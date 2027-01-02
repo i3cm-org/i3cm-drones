@@ -263,8 +263,9 @@ an older mail ignores it).
   same folder), as mail does not serialise imports into one mailbox.
 * **Duplicates.** After `mail.duplicate` (or `integrity.not_unique` naming the mail) the importer
   records where it found the message as well: `mail:addSource {mail, origin: "imap", account,
-  path, folderUse?}` with the mailbox's IMAP account and the folder as sent to mail (special folders under
-  their fixed names), under a key of its own per message. With a `--mailboxes` file the account
+  path, folder, folderUse?}` with the mailbox's IMAP account and the folder as sent to mail (special folders under
+  their fixed names) as both `path` and `folder` (mail 0.27 fills a missing folder of a mail that
+  is not frozen from `folder`, never from `path`; an older mail ignores it), under a key of its own per message. With a `--mailboxes` file the account
   comes from that file: spelt otherwise than at the mailbox object, it only adds a superfluous
   source record, never a second mail. `created: false` is fine. A passing answer (`room.protected`,
   `400` or `403`, `lock.held`, `version.changed`, `idempotency.in_progress`, `order.aborted`,
