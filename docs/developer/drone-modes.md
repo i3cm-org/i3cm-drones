@@ -1368,7 +1368,7 @@ Answers on either operation:
 | `409 upload.staging_full`, `ticket.too_many` on an upload | not counted: tickets of the group given back, the lock freed, the archive rests 30 minutes; the third time in a row for the same archive it is reported without `final` (`upload.staging_full`) |
 | `422 dms.not_an_archive` | left alone; listed for 24 hours |
 | `422 dms.too_deep`, `422 dms.container_chain` (the chain of archives above runs in a circle), `422 dms.nesting_limit` (32 or more archives above, or parts deeper than 32 levels to replace; dms 0.7.0-alpha.7), `413 upload.too_large` | a final failure to the kernel |
-| `403 rights.denied` | the drone stops (exit code 3): the account lacks the profile |
+| `404 rights.denied`, 403 | for this archive only (it may lie in a room the drone may not write besides one it may): nothing is reported, the lock is freed, the archive rests 10 minutes (in memory); after 20 different archives refused so with no success or reported failure between, the drone stops (exit code 3): the account lacks the profile (`dms:unpacker`) |
 | `400 dms.bad_params`, `422 dms.unpack_outcome`, `422 dms.unpack_payload` (after the second finish), `dms.md_inline_image` | after parts were sent a failure without `final` for this archive (so it ends after three), then the drone stops |
 | `ticket.invalid` | passing; on 20 archives in a row the drone stops |
 | anything else | passing: a failure without `final` to the kernel |
@@ -1435,6 +1435,7 @@ What a transaction changes in the outcomes of the table above:
 | the transaction ended under the drone otherwise (`tx.not_open`, `tx.not_found`: an administrator aborted it) | a failure without `final`, `unpack.interrupted` |
 | `tx.unsupported` (dms writes something a transaction cannot hold) | a failure without `final` for this archive, then the drone stops: set `unpackTransaction` off |
 | `tx.too_many` at the begin (16 open transactions per account) | not counted: the lock goes back, the archive rests 5 minutes |
+| the begin refused for lack of rights (`404 rights.denied`, 403) | as `rights.denied` on a call to dms above: this archive rests 10 minutes, 20 different ones in a row stop the drone |
 | the begin refused or not answered in a later round | not counted: the earlier rounds were rolled back and nothing of this one is stored; the lock goes back |
 | the answer of the begin lost | the drone reads `GET /v1/transactions?state=open` and rolls back the one open transaction no part of it holds that was created within 2 minutes of the begin, with the deadline asked for, and not by module code; two or more such (another drone on the same account) are left to their deadlines. Not counted: the lock goes back |
 | the outcome unknown (the end still `ending` or not answered within its 2 minutes, the rollback not answered) | nothing is reported (the attempt may become valid), the lock goes back, the archive rests for the transaction's deadline and a minute; the note in `<out>/work/tx-open/` stays, with the tickets the transaction may hold beside it (`<id>.tickets`). The next pick of the archive and the next start settle it first: rolled back or aborted, its tickets are released; committed, the note and the archive's kept paths go; still undecided, the archive rests again. Otherwise the kernel's deadline ends it |
@@ -1657,7 +1658,7 @@ most 100.
 | `dms.einvoice_closed` (409) | done: lock released, nothing reported |
 | `dms.content_changed` (409) | lock released, nothing reported; the document comes again with the new hash |
 | `dms.failure_open` (409) | lock released, nothing reported; the document rests |
-| `rights.denied` (404) | the drone stops (exit code 3): the account lacks `write` on `dms:EInvoicePending` (the e-invoice seat at the channel room, or `dms:readsEInvoices`, under dms 0.7 `dms:einvoiceReader`, with a room) |
+| `rights.denied` (404), 403 | for this document only (it may lie in a room the drone may not write besides one it may): lock released, nothing reported, the document rests 10 minutes (in memory); the log line names what is missing, `write` on `dms:EInvoicePending` (the e-invoice seat at the channel room, or `dms:readsEInvoices`, under dms 0.7 `dms:einvoiceReader`, with a room). After 20 different documents refused so with no success or reported failure between, the drone stops (exit code 3) |
 | `dms.bad_params` (400) | the drone stops: its own error |
 | `lock.held` (409) | lock released, nothing reported; the document rests until `params.expires` (a minute to an hour) |
 

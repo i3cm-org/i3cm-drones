@@ -259,6 +259,11 @@ enum End {
     /// `lock.held` from a call to dms: as [`End::Rest`] for
     /// [`Reason::LockHeld`], with the holder the kernel names.
     Held(String, u64, String),
+    /// A write refused for lack of rights on this archive only (it may lie
+    /// in a room the drone may not write): nothing reported, the lock goes
+    /// back, it rests a short while in memory; many archives in a row stop
+    /// the drone.
+    Denied(String),
     /// The account's staging space is full: as [`End::Rest`], but the
     /// third time in a row it is reported (without `final`).
     StagingFull(String),
@@ -434,7 +439,7 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         // What dms writes cannot be written in a transaction: so for every archive.
         "tx.unsupported" => End::Halt("unpack.interrupted".into(), format!("{op}: tx.unsupported ({}): the unpacking cannot run in a transaction of this kernel; set unpackTransaction off", redact(&e.to_string()))),
         "dms.bad_params" | "dms.unpack_outcome" | "dms.unpack_payload" | "dms.md_inline_image" => End::Halt(eid.clone(), format!("{op}: {eid}: {}", redact(&e.to_string()))),
-        _ if i3cm_core_client::is_denied(&e) && !matches!(e, Error::Infra(_)) => End::Step(Step::Stop(format!("{op} refused ({eid}): the account lacks write on {PENDING} or derive on the archive (profile dms:unpacker)"))),
+        _ if i3cm_core_client::is_denied(&e) && !matches!(e, Error::Infra(_)) => End::Denied(format!("{op} refused ({eid}): the account lacks write on {PENDING} or derive on this archive (profile dms:unpacker)")),
         _ if is_stop(&e) => End::Step(Step::Stop(format!("{op}: {}", redact(&e.to_string())))),
         _ if i3cm_core_client::is_ticket_invalid(&e) => {
             let t = TICKETS.invalid(id);
@@ -1290,7 +1295,7 @@ fn open_tx(client: &Client, txc: &TxConfig, a: &Archive) -> Result<(String, Inst
         // a protected room (400 or 403): never a refusal of rights
         Err(e) if e.error_id() == crate::job::PROTECTED => return Err(End::Step(Step::Infra(crate::job::protected_line("begin of a transaction", &e)))),
         Err(e) if e.error_id() == "tx.too_many" => return Err(End::Rest(Reason::Unavailable, TX_BUSY_REST, format!("begin: tx.too_many: the account has {} transactions open", e_param(&e, "max")))),
-        Err(e) if i3cm_core_client::is_denied(&e) && !matches!(e, Error::Infra(_)) => return Err(End::Step(Step::Stop(format!("begin of a transaction refused: {}", redact(&e.to_string()))))),
+        Err(e) if i3cm_core_client::is_denied(&e) && !matches!(e, Error::Infra(_)) => return Err(End::Denied(format!("begin of a transaction refused ({}): the account may not write this archive (profile dms:unpacker)", e.error_id()))),
         Err(e) => return Err(End::Step(Step::Infra(format!("begin of a transaction: {}", redact(&e.to_string()))))),
     };
     let tx = t["id"].as_str().unwrap_or_default().to_string();
@@ -1537,7 +1542,7 @@ fn release_spare(client: &Client, job: &mut Job) {
 /// A short line for what ended a round, for a log.
 fn end_line(e: &End) -> String {
     match e {
-        End::Settled(_, w, _) | End::Rest(_, _, w) | End::Held(_, _, w) | End::StagingFull(w) | End::Machine(w) | End::Halt(_, w) | End::Lost(w) | End::ContentChanged(w) | End::Redo(w) | End::Undecided(w, _) | End::Fallback(_, w) => w.clone(),
+        End::Settled(_, w, _) | End::Rest(_, _, w) | End::Held(_, _, w) | End::Denied(w) | End::StagingFull(w) | End::Machine(w) | End::Halt(_, w) | End::Lost(w) | End::ContentChanged(w) | End::Redo(w) | End::Undecided(w, _) | End::Fallback(_, w) => w.clone(),
         End::Package(f) | End::Passing(f) | End::Step(Step::Fail(f)) => f.error_id.clone(),
         End::Step(Step::Infra(m)) | End::Step(Step::Stop(m)) => m.clone(),
         End::Interrupted => "a stop".into(),
@@ -1834,6 +1839,12 @@ pub fn run_one(client: &Client, cfg: &PartConfig, work: &Path, grant: &Granted, 
             eprintln!("unpack: {id}: {why}; not counted, it rests {secs} s");
             Outcome::Infra(format!("{RESTING}{why}"))
         }
+        Err(End::Denied(why)) => {
+            release();
+            cfg.skip.add(id, Reason::WriteDenied);
+            eprintln!("unpack: {id}: {why}; nothing reported, it rests {} s", crate::skip::REST);
+            Outcome::Infra(format!("{}{why}", crate::job::DENIED))
+        }
         Err(End::Held(holder, secs, why)) => {
             release();
             cfg.skip.add_exactly(id, Reason::LockHeld, secs);
@@ -2045,6 +2056,10 @@ pub fn run(client: &Client, cfg: &PartConfig, work: &Path, deadline: Instant, st
                     eprintln!("unpack: rights refused on {} archives since the last success; stopping", i3cm_core_client::MAX_DENIED_IN_A_ROW);
                     stop.store(true, Ordering::Relaxed);
                     break;
+                }
+                // one archive refused: it rests; the next one at once
+                if m.starts_with(crate::job::DENIED) {
+                    continue;
                 }
                 let lasting = i3cm_core_client::is_lasting(&Error::Infra(m));
                 std::thread::sleep(Duration::from_secs(if lasting { 60 } else { 10 }).min(deadline.saturating_duration_since(Instant::now())));
@@ -2900,13 +2915,69 @@ mod tests {
     }
 
     #[test]
-    fn rights_refused_on_the_parts_op_stop_the_drone() {
+    fn rights_refused_on_one_archive_rest_it_without_a_stop() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        for (status, body) in [(403, r#"{"error_id":"rights.denied"}"#), (404, r#"{"error_id":"rights.denied"}"#)] {
+            // the parts op
+            let (m, c, cfg, work) = setup(&z);
+            m.answer(ADD, status, body, false);
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(crate::job::DENIED) && s.contains("dms:unpacker")), "{status}: {o:?}");
+            assert!(m.bodies(KFAIL).is_empty(), "{status}: nothing reported");
+            assert!(released(&m), "{status}");
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::WriteDenied), "{status}: it rests");
+            let _ = std::fs::remove_dir_all(&work);
+            // the finish after the parts
+            let (m, c, cfg, work) = setup(&z);
+            missing_then_stored(&m, &["a.txt"], 1);
+            m.answer(FIN, status, body, false);
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(crate::job::DENIED)), "{status}: {o:?}");
+            assert!(m.bodies(KFAIL).is_empty() && released(&m), "{status}");
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::WriteDenied), "{status}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+
+    #[test]
+    fn denied_archives_stop_the_loop_only_many_in_a_row_since_a_success() {
         let z = zip_of(&[("a.txt", b"a")]);
         let (m, c, cfg, work) = setup(&z);
-        m.answer(ADD, 403, r#"{"error_id":"rights.denied"}"#, false);
-        assert!(matches!(go(&c, &cfg, &work), Outcome::Stop(_)));
+        m.answer(ADD, 404, r#"{"error_id":"rights.denied"}"#, false);
+        let n = i3cm_core_client::MAX_DENIED_IN_A_ROW as usize;
+        // a resting archive the filter offers between the new ones: each
+        // request for locks takes one new archive at most (the limit grows
+        // with the resting ones)
+        cfg.skip.add("rest0", Reason::WriteDenied);
+        let seq = std::cell::Cell::new(0);
+        let lock = |id: &str| {
+            seq.set(seq.get() + 1);
+            m.queue("POST /v1/locks", 200, &json!({"lock": format!("lk{}", seq.get()), "mode": "write", "objects": [id], "expires": "2099-01-01T00:00:00Z"}).to_string());
+        };
+        let archive = |id: &str, body: String| {
+            m.answer(&format!("GET /v1/objects/{id}"), 200, &body, false);
+            m.answer_bytes(&format!("GET /v1/objects/{id}/content"), 200, &z);
+            lock(id);
+            lock("rest0");
+            lock("rest0");
+        };
+        let denied = |id: &str| archive(id, archive_body(&z, "application/zip").replacen(r#""id":"arc""#, &format!(r#""id":"{id}""#), 1));
+        // n - 1 denied, one without work (done), n denied: the n-th
+        // different one since the success stops the drone
+        for i in 0..n - 1 {
+            denied(&format!("x{i}"));
+        }
+        archive("ok1", format!(r#"{{"id":"ok1","content":{{"size":1,"sha256":"{}"}},"parts":[]}}"#, sha_hex(&z)));
+        for i in 0..n {
+            denied(&format!("y{i}"));
+        }
+        let stop = AtomicBool::new(false);
+        let (done, failed, _) = run(&c, &cfg, &work, Instant::now() + Duration::from_secs(60), &stop);
+        assert!(stop.load(Ordering::Relaxed), "the n-th different archive since the success stops the drone");
+        assert_eq!((done, failed), (1, 0));
+        assert_eq!(m.bodies(ADD).len(), 2 * n - 1, "each archive once");
         assert!(m.bodies(KFAIL).is_empty());
-        assert!(released(&m));
+        assert_eq!(cfg.skip.reason("x0"), Some(Reason::WriteDenied));
         let _ = std::fs::remove_dir_all(&work);
     }
 

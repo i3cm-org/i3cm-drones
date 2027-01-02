@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A write refused for rights on one document no longer stops the e-invoice reader or the
+  unpacker.** A document can lie in a room the drone may not write besides one of its own;
+  dms then answers `404 rights.denied` (or 403) for that document only. `finishEInvoice`,
+  `addParts`, `finishUnpack` and the begin of an unpacking transaction refused so free the
+  lock, report nothing and let the document rest 10 minutes (in memory); the log line still
+  names the missing rights. Only 20 different documents refused so without a success
+  between stop the drone, as the renderer does. The e-invoice data write keeps its own
+  count (three in a row).
 - **The manifest kind `einvoice` names no profile any more.** Its rights work only with a
   room (see Documentation below), and dms 0.8.0-alpha.5 retired `dms:einvoiceReader`. The
   drone's stop on a refused finish names the seat or `dms:readsEInvoices`

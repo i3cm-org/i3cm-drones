@@ -376,7 +376,7 @@ fn the_answers_of_finish_e_invoice() {
         (409, r#"{"error_id":"dms.einvoice_closed"}"#, |o| *o == Outcome::Done, false),
         (409, r#"{"error_id":"dms.content_changed"}"#, |o| matches!(o, Outcome::Infra(m) if m.starts_with(CONTENT_CHANGED)), false),
         (409, r#"{"error_id":"dms.failure_open"}"#, |o| matches!(o, Outcome::Skipped(_)), false),
-        (404, r#"{"error_id":"rights.denied"}"#, |o| matches!(o, Outcome::Stop(m) if m.contains(RIGHTS)), true),
+        (404, r#"{"error_id":"rights.denied"}"#, |o| matches!(o, Outcome::Infra(m) if m.starts_with(crate::job::DENIED) && m.contains(RIGHTS)), false),
         (400, r#"{"error_id":"dms.bad_params","description":"outcome"}"#, |o| matches!(o, Outcome::Stop(m) if m.contains("dms.bad_params")), true),
         (409, r#"{"error_id":"lock.held","params":{"holder":"acc_x","expires":"2099-01-01T00:00:00Z"}}"#, |o| matches!(o, Outcome::Infra(m) if m.starts_with(RESTING)), false),
     ];
@@ -496,13 +496,69 @@ fn the_loop_stops_against_an_older_dms_without_taking_work() {
 }
 
 #[test]
+fn rights_refused_on_one_document_rest_it_without_a_stop() {
+    for status in [403, 404] {
+        let (m, c, cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
+        m.answer(FIN, status, r#"{"error_id":"rights.denied"}"#, false);
+        let o = go(&c, &cfg);
+        assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(crate::job::DENIED) && s.contains(RIGHTS)), "{status}: {o:?}");
+        assert!(m.bodies(KFAIL).is_empty() && released(&m), "{status}");
+        assert_eq!(cfg.skip.reason("doc"), Some(Reason::WriteDenied), "{status}: it rests");
+    }
+}
+
+#[test]
+fn denied_documents_stop_the_loop_only_many_in_a_row_since_a_success() {
+    let ubl = read::tests::UBL.as_bytes();
+    let (m, c, mut cfg) = setup(ubl, "application/xml");
+    m.answer("GET /v1/modules", 200, r#"[{"name":"dms","version":"0.7.0-alpha.15"}]"#, false);
+    cfg.dms = Some(Arc::new(Watch::new(Reading::Unanswered("not yet".into()))));
+    let n = i3cm_core_client::MAX_DENIED_IN_A_ROW as usize;
+    // a resting document the filter offers between the new ones: each
+    // request for locks takes one new document at most (the limit grows
+    // with the resting ones)
+    cfg.skip.add("rest0", Reason::WriteDenied);
+    let seq = std::cell::Cell::new(0);
+    let lock = |id: &str| {
+        seq.set(seq.get() + 1);
+        m.queue("POST /v1/locks", 200, &json!({"lock": format!("lk{}", seq.get()), "mode": "write", "objects": [id], "expires": "2099-01-01T00:00:00Z"}).to_string());
+    };
+    let doc = |id: &str| {
+        m.answer(&format!("GET /v1/objects/{id}"), 200, &doc_body(ubl, "application/xml", &[]).replacen(r#""id":"doc""#, &format!(r#""id":"{id}""#), 1), false);
+        m.answer_bytes(&format!("GET /v1/objects/{id}/content"), 200, ubl);
+        lock(id);
+        lock("rest0");
+        lock("rest0");
+    };
+    // n - 1 denied, one found, n denied: the n-th different one since the success stops
+    for i in 0..n - 1 {
+        doc(&format!("x{i}"));
+        m.queue(FIN, 404, r#"{"error_id":"rights.denied"}"#);
+    }
+    doc("ok1");
+    m.queue(FIN, 200, r#"{"id":"ok1","outcome":"found"}"#);
+    for i in 0..n {
+        doc(&format!("y{i}"));
+        m.queue(FIN, 404, r#"{"error_id":"rights.denied"}"#);
+    }
+    let stop = AtomicBool::new(false);
+    let (done, failed, _) = run(&c, &cfg, Instant::now() + Duration::from_secs(60), &stop);
+    assert!(stop.load(Ordering::Relaxed));
+    assert_eq!((done, failed), (1, 0));
+    assert_eq!(finished(&m).len(), 2 * n, "each document once");
+    assert!(m.bodies(KFAIL).is_empty());
+    assert_eq!(cfg.skip.reason("x0"), Some(Reason::WriteDenied));
+}
+
+#[test]
 fn the_loop_reads_locked_documents_and_stops_on_a_refusal_for_all() {
     let (m, c, mut cfg) = setup(read::tests::UBL.as_bytes(), "application/xml");
     m.answer("GET /v1/modules", 200, r#"[{"name":"dms","version":"0.7.0-alpha.15"}]"#, false);
     cfg.dms = Some(Arc::new(Watch::new(Reading::Unanswered("not yet".into()))));
     m.answer("POST /v1/locks", 200, r#"{"lock":"lk","mode":"write","objects":["doc"],"expires":"2099-01-01T00:00:00Z"}"#, false);
     m.queue(FIN, 200, r#"{"id":"doc","outcome":"found"}"#);
-    m.answer(FIN, 404, r#"{"error_id":"rights.denied"}"#, false);
+    // a refusal for every document: the token
+    m.answer(FIN, 401, r#"{"error_id":"auth.invalid_token"}"#, false);
     let stop = AtomicBool::new(false);
     let (done, failed, _) = run(&c, &cfg, Instant::now() + Duration::from_secs(20), &stop);
     assert!(stop.load(Ordering::Relaxed));

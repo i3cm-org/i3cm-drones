@@ -160,6 +160,11 @@ pub enum Reason {
     /// (`room.protected`): nothing counted, the journal kept; resting, in
     /// memory only, for a time that grows.
     Protected,
+    /// A write of the drone refused for lack of rights on this one object
+    /// (404 `rights.denied`, 403), as for a document that lies in a room
+    /// the drone may not write besides one it may: a short rest, in memory
+    /// only; refusals on many objects in a row stop the drone.
+    WriteDenied,
 }
 
 impl Reason {
@@ -167,7 +172,7 @@ impl Reason {
         match self {
             Reason::Frozen | Reason::NoDerive | Reason::Unreadable | Reason::NoRecord | Reason::BindingTwice | Reason::TooManyImages | Reason::Refused => DAY,
             Reason::TicketInvalid | Reason::KeyTaken | Reason::ContentChanging | Reason::HashDiffers => PASSING,
-            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable | Reason::FailureRefused | Reason::LanePaused | Reason::HashNotMoved => REST,
+            Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::Unavailable | Reason::FailureRefused | Reason::LanePaused | Reason::HashNotMoved | Reason::WriteDenied => REST,
             Reason::NoMailbox => MAILBOX_REST,
             Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice => HELD_REST,
             Reason::Later => LATER_MAX,
@@ -177,12 +182,12 @@ impl Reason {
 
     /// Kept in memory only, never in the file.
     pub fn in_memory(self) -> bool {
-        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused | Reason::HashNotMoved | Reason::Protected)
+        matches!(self, Reason::NoDerive | Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused | Reason::HashNotMoved | Reason::Protected | Reason::WriteDenied)
     }
 
     /// A short rest, not a listing: it does not count for the halt.
     pub fn rests(self) -> bool {
-        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused | Reason::HashNotMoved | Reason::Protected)
+        matches!(self, Reason::Stale | Reason::LockHeld | Reason::Gone | Reason::Closed | Reason::NoMailbox | Reason::Unavailable | Reason::HeldBetween | Reason::NotRelocked | Reason::DoneTwice | Reason::FailureRefused | Reason::Later | Reason::LanePaused | Reason::HashNotMoved | Reason::Protected | Reason::WriteDenied)
     }
 
     /// For the log line of a halt.
@@ -213,6 +218,7 @@ impl Reason {
             Reason::LanePaused => "mailbox paused for a fault of its setup (resting)",
             Reason::HashNotMoved => "content hash not yet moved; reading again in 60 s (resting)",
             Reason::Protected => "room protected by the kernel; reported again later (resting)",
+            Reason::WriteDenied => "write refused for lack of rights on this object (resting)",
         }
     }
 }

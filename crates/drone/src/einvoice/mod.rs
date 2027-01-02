@@ -199,6 +199,10 @@ enum End {
     Rest(u64, String),
     /// Someone else holds the document: rests until that lock expires.
     Held(String, u64, String),
+    /// A write refused for lack of rights on this document only (it may
+    /// lie in a room the drone may not write): released, it rests a short
+    /// while in memory; many documents in a row stop the drone.
+    Denied(String),
     /// The drone's lock is gone.
     Lost(String),
     /// To the kernel: the failure, and whether it is final.
@@ -255,14 +259,14 @@ fn finish_refused(id: &str, res: Result<Reply, Error>) -> Result<Reply, End> {
         "dms.einvoice_closed" => End::Settled(Outcome::Done, format!("{FINISH}: {eid}"), Some(Reason::Closed)),
         "dms.failure_open" => End::Settled(Outcome::Skipped(format!("{FINISH}: {eid}")), format!("{FINISH}: {eid}: the kernel's failure stands"), Some(Reason::Closed)),
         "dms.content_changed" => End::ContentChanged(format!("{CONTENT_CHANGED}: {FINISH}")),
-        "rights.denied" => End::Step(Step::Stop(format!("{FINISH} refused (rights.denied): the account lacks write on {PENDING} ({RIGHTS})"))),
+        "rights.denied" => End::Denied(format!("{FINISH} refused (rights.denied): the account lacks write on {PENDING} of this document ({RIGHTS})")),
         "dms.bad_params" => End::Step(Step::Stop(format!("{FINISH}: dms.bad_params, the drone's own error: {}", redact(&e.to_string())))),
         "lock.held" => held(&e, FINISH),
         // a protected room (400 or 403): never a refusal of rights
         crate::job::PROTECTED => End::Step(infra_or_fail(e, FINISH)),
         l if LOCK_LOST.contains(&l) => End::Lost(format!("{FINISH}: {eid}")),
         _ if is_stop(&e) => End::Step(Step::Stop(format!("{FINISH}: {}", redact(&e.to_string())))),
-        _ if i3cm_core_client::is_denied(&e) => End::Step(Step::Stop(format!("{FINISH} refused ({eid}): the account lacks write on {PENDING} ({RIGHTS})"))),
+        _ if i3cm_core_client::is_denied(&e) => End::Denied(format!("{FINISH} refused ({eid}): the account lacks write on {PENDING} of this document ({RIGHTS})")),
         _ => match infra_or_fail(e, FINISH) {
             Step::Fail(f) => End::Kernel(Fail { hint: Some(format!("{}: {}", f.error_id, f.description)), refusal_final: Some(false), ..fail("einvoice.finish_refused", format!("{FINISH} was refused")) }, false),
             s => End::Step(s),
@@ -582,6 +586,12 @@ pub fn run_one(client: &Client, cfg: &EConfig, grant: &Granted, stop: &AtomicBoo
             cfg.skip.add_exactly(id, Reason::Unavailable, secs);
             eprintln!("einvoice: {id}: {}; nothing reported, it rests {secs} s", redact(&why));
             Outcome::Infra(format!("{RESTING}{why}"))
+        }
+        Err(End::Denied(why)) => {
+            release(false);
+            cfg.skip.add(id, Reason::WriteDenied);
+            eprintln!("einvoice: {id}: {}; nothing reported, it rests {} s", redact(&why), crate::skip::REST);
+            Outcome::Infra(format!("{}{why}", crate::job::DENIED))
         }
         Err(End::Held(holder, secs, why)) => {
             release(false);
