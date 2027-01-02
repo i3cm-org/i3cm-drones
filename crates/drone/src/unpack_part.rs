@@ -3613,6 +3613,45 @@ mod tests {
     }
 
     #[test]
+    fn a_begin_of_a_transaction_refused_for_rights_rests_without_a_stop() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        for status in [403, 404] {
+            let (m, c, cfg, work) = setup_tx(&z);
+            m.answer(BEGIN, status, r#"{"error_id":"rights.denied"}"#, false);
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(crate::job::DENIED) && s.contains("dms:unpacker")), "{status}: {o:?}");
+            assert!(m.bodies(ADD).is_empty() && m.bodies(KFAIL).is_empty(), "{status}: nothing to the kernel");
+            assert!(released(&m), "{status}");
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::WriteDenied), "{status}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_rights_inside_a_transaction_rolls_it_back_and_rests() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        for fin in [false, true] {
+            let (m, c, cfg, work) = setup_tx(&z);
+            if fin {
+                missing_then_stored(&m, &["a.txt"], 1);
+                m.answer(FIN, 404, r#"{"error_id":"rights.denied"}"#, false);
+            } else {
+                m.queue(ADD, 200, r#"{"parts":[{"path":"a.txt","needsUpload":true}]}"#);
+                m.answer(ADD, 404, r#"{"error_id":"rights.denied"}"#, false);
+            }
+            let o = go(&c, &cfg, &work);
+            assert!(matches!(&o, Outcome::Infra(s) if s.starts_with(crate::job::DENIED)), "finish {fin}: {o:?}");
+            let log = m.log();
+            assert!(at(&log, TBACK) < at(&log, "DELETE /v1/locks/lk "), "finish {fin}: rolled back before the release: {log:?}");
+            assert!(m.bodies(TEND).is_empty() && m.bodies(KFAIL).is_empty(), "finish {fin}: no end, nothing to the kernel");
+            assert!(m.log().iter().any(|l| l.starts_with("POST /v1/tickets/release")), "finish {fin}: the tickets go back");
+            assert_eq!(cfg.skip.reason("arc"), Some(Reason::WriteDenied), "finish {fin}");
+            assert!(memo_empty(&work), "finish {fin}");
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+
+    #[test]
     fn a_lost_answer_of_a_ticket_call_is_asked_again_as_a_query_never_with_the_ticket() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b")]);
         let (m, c, cfg, work) = setup_tx(&z);

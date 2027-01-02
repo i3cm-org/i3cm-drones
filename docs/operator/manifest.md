@@ -106,6 +106,13 @@ none. Create the account without a dms profile, then either:
 - assign `dms:readsEInvoices` (dms 0.8) or `dms:einvoiceReader` (dms 0.7) with an explicit room:
   the module room `dms` (every channel dms created, not the ones taken over) or a channel room.
 
+A document the account may not write (it lies in a room without the seat or profile besides one
+with it) is refused for that document only: it rests 10 minutes and the log names the missing
+rights each time it comes again. The `einvoice` and `unpack` drones stop only after 20 different
+documents refused so in a row since the last success; so a room without the rights that holds 20 or
+more pending documents still stops the drone, and with fewer the missing right shows only in the
+log.
+
 Under dms 0.8 `dms:einvoiceReader` is deprecated; dms retires it after 0.8.0-alpha.4 and moves
 existing assignments over. The manifest therefore names no profile for `einvoice`.
 
