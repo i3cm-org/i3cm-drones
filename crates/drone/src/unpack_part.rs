@@ -417,7 +417,9 @@ fn refusal(id: &str, op: &str, res: Result<Reply, Error>) -> Result<Reply, End> 
         // a protected room, by its id whatever the status (400 or 403)
         crate::job::PROTECTED => End::Step(Step::Infra(crate::job::protected_line(op, &e))),
         "dms.unpack_closed" | "dms.failure_open" => End::Settled(Outcome::Done, format!("{op}: {eid}"), Some(Reason::Closed)),
-        "dms.not_an_archive" => End::Settled(Outcome::Skipped(eid.clone()), format!("{op}: {eid}"), Some(Reason::Unreadable)),
+        // to the kernel without final, so it counts the attempts and ends
+        // the work after its retries instead of a silent day's rest
+        "dms.not_an_archive" => End::Passing(Fail { hint: Some(format!("{op}: {eid}")), ..fail(&eid, "dms refuses the content as no archive") }),
         "dms.too_deep" => package(&eid, "the archive lies deeper than the kernel nests parts", &[], &[]),
         "dms.container_chain" => package(&eid, "the chain of archives above runs in a circle", &[], &[]),
         "dms.nesting_limit" => package(&eid, "32 or more archives lie above, or parts to replace lie deeper than 32 levels (a technical limit of dms)", &[], &[]),
@@ -996,8 +998,8 @@ fn attempt(client: &Client, cfg: &PartConfig, job: &mut Job, dir: &Path) -> Resu
             }
             Ok(r) => {
                 let keys: Vec<&String> = r.body.as_object().map(|o| o.keys().collect()).unwrap_or_default();
-                eprintln!("unpack: WARNING: {id}: {} on an archive without content answered without done \"no_content\" (keys {keys:?}); unexpected, left alone for a while", cfg.done_op);
-                Err(End::Settled(Outcome::Skipped("no content: unexpected answer".into()), String::new(), Some(Reason::Unreadable)))
+                eprintln!("unpack: WARNING: {id}: {} on an archive without content answered without done \"no_content\" (keys {keys:?}); reported without final", cfg.done_op);
+                Err(End::Passing(Fail { hint: Some(format!("keys {keys:?}")), ..fail("unpack.unexpected_answer", format!("{} on an archive without content answered without done \"no_content\"", cfg.done_op)) }))
             }
             Err(e) => Err(e),
         };
@@ -2351,6 +2353,26 @@ mod tests {
     }
 
     #[test]
+    fn not_an_archive_goes_to_the_kernel_without_final_and_rests_nowhere() {
+        let z = zip_of(&[("a.txt", b"a")]);
+        for failed in [false, true] {
+            let (m, c, cfg, work) = setup(&z);
+            m.answer(KFAIL, 200, &kernel_answer(failed), false);
+            m.answer(ADD, 422, r#"{"error_id":"dms.not_an_archive"}"#, false);
+            let want = if failed { Outcome::Failed("dms.not_an_archive".into()) } else { Outcome::Retry("dms.not_an_archive".into()) };
+            assert_eq!(go(&c, &cfg, &work), want);
+            let k = json_bodies(&m, KFAIL);
+            assert_eq!(k.len(), 1);
+            assert_eq!(k[0]["final"], false);
+            assert!(k[0]["message"].as_str().is_some_and(|s| s.starts_with("dms.not_an_archive")), "{}", k[0]);
+            assert!(m.bodies(FIN).is_empty());
+            assert!(released(&m));
+            assert_eq!(cfg.skip.reason("arc"), None);
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+
+    #[test]
     fn a_passing_error_after_the_first_parts_op_fails_without_final() {
         let z = zip_of(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
         let (m, c, cfg, work) = setup(&z);
@@ -3282,9 +3304,15 @@ mod tests {
         // an answer without done: not taken as closed
         let (m, c, cfg, work) = setup(b"x");
         m.answer("GET /v1/objects/arc", 200, &format!(r#"{{"id":"arc","parts":[{{"type":"{PENDING}","attributes":{{"sha256":"{}"}}}}]}}"#, "a".repeat(64)), false);
+        m.answer(KFAIL, 200, &kernel_answer(false), false);
         m.answer(FIN, 200, r#"{"id":"arc","parts":0}"#, false);
-        assert!(matches!(go(&c, &cfg, &work), Outcome::Skipped(_)));
-        assert_eq!(cfg.skip.reason("arc"), Some(Reason::Unreadable));
+        assert_eq!(go(&c, &cfg, &work), Outcome::Retry("unpack.unexpected_answer".into()));
+        let f = json_bodies(&m, KFAIL);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0]["final"], false);
+        assert!(f[0]["message"].as_str().is_some_and(|s| s.starts_with("unpack.unexpected_answer") && s.contains("no_content")), "{}", f[0]);
+        assert!(released(&m));
+        assert_eq!(cfg.skip.reason("arc"), None);
         let _ = std::fs::remove_dir_all(&work);
         // content there but its hash malformed: no finish, a failure without final
         let (m, c, cfg, work) = setup(b"x");

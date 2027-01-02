@@ -1231,7 +1231,9 @@ so the drone checks the whole package before it stores anything. Per archive, un
    10 minutes. A work type without content: one `finishUnpack` (`outcome: "empty"`, no `md`), which
    dms answers `done: "no_content"`, detaching the work type itself. While a failure is open dms
    keeps the work type and answers otherwise (`dms.failure_open`): the archive rests; any other
-   answer is logged as unexpected and the archive is left alone for 24 hours. Content whose
+   answer is logged as unexpected and goes to the kernel as a failure without `final`
+   (`unpack.unexpected_answer`, naming the operation and the missing `done: "no_content"`), so
+   the kernel counts it and ends the work after its retries. Content whose
    `sha256` is malformed is a failure without `final` (`unpack.bad_work`). A work type on other content
    than the archive has: new content, handled as `dms.content_changed` below. A read refused
    (other than 404) is a failure without `final` (`unpack.read_refused`).
@@ -1366,7 +1368,7 @@ Answers on either operation:
 | `409 lock.held` (another holder write-locks a whole above, an outer archive being written) | not counted: the lock is freed without a report, the archive rests until that lock expires (`params.expires`, 1 to 60 minutes) |
 | `lock.expired`, `lock.unknown`, a refresh refused | nothing is reported (the kernel counts an expired lock) |
 | `409 upload.staging_full`, `ticket.too_many` on an upload | not counted: tickets of the group given back, the lock freed, the archive rests 30 minutes; the third time in a row for the same archive it is reported without `final` (`upload.staging_full`) |
-| `422 dms.not_an_archive` | left alone; listed for 24 hours |
+| `422 dms.not_an_archive` | a failure without `final` to the kernel (`dms.not_an_archive`), the lock is freed; nothing on the skip list, the kernel counts the attempt and ends the work after its retries |
 | `422 dms.too_deep`, `422 dms.container_chain` (the chain of archives above runs in a circle), `422 dms.nesting_limit` (32 or more archives above, or parts deeper than 32 levels to replace; dms 0.7.0-alpha.7), `413 upload.too_large` | a final failure to the kernel |
 | `404 rights.denied`, 403 | for this archive only (it may lie in a room the drone may not write besides one it may): nothing is reported, the lock is freed, the archive rests 10 minutes (in memory); after 20 different archives refused so with no success or reported failure between, the drone stops (exit code 3): the account lacks the profile (`dms:unpacker`). Known limit: each refused archive is logged with the missing rights every time it comes again; a room the drone may not write that holds 20 or more pending archives still stops it, while a missing right on fewer pending archives shows only in the log. The unpacker takes the next archive at once, without a pause |
 | `400 dms.bad_params`, `422 dms.unpack_outcome`, `422 dms.unpack_payload` (after the second finish), `dms.md_inline_image` | after parts were sent a failure without `final` for this archive (so it ends after three), then the drone stops |
