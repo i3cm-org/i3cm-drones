@@ -15,7 +15,6 @@ All notable changes to this project are documented here. The format follows
   `final` (`dms.not_an_archive`, `unpack.unexpected_answer`) with the lock freed; the kernel
   counts the attempts and ends the work after its retries. The kernel's answer is handled as
   for every other failure (a protected room, an open failure, an unknown outcome).
-
 - **A write refused for rights on one document no longer stops the e-invoice reader or the
   unpacker.** A document can lie in a room the drone may not write besides one of its own;
   dms then answers `404 rights.denied` (or 403) for that document only. `finishEInvoice`,
