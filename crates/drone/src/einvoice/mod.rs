@@ -45,8 +45,8 @@ pub const FILTER: &str = "@dms:einvoice";
 pub const PENDING: &str = "dms:EInvoicePending";
 /// The operation that closes the work.
 pub const FINISH: &str = "dms:finishEInvoice";
-/// The profile the drone's account needs.
-pub const PROFILE: &str = "dms:einvoiceReader";
+/// Where the drone's rights come from: none with the account, they work only with a room.
+pub const RIGHTS: &str = "the e-invoice seat at the channel room, or dms:readsEInvoices with a room";
 /// The tool named in the log of dms.
 pub const TOOL: &str = "i3cm-einvoice";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -255,14 +255,14 @@ fn finish_refused(id: &str, res: Result<Reply, Error>) -> Result<Reply, End> {
         "dms.einvoice_closed" => End::Settled(Outcome::Done, format!("{FINISH}: {eid}"), Some(Reason::Closed)),
         "dms.failure_open" => End::Settled(Outcome::Skipped(format!("{FINISH}: {eid}")), format!("{FINISH}: {eid}: the kernel's failure stands"), Some(Reason::Closed)),
         "dms.content_changed" => End::ContentChanged(format!("{CONTENT_CHANGED}: {FINISH}")),
-        "rights.denied" => End::Step(Step::Stop(format!("{FINISH} refused (rights.denied): the account lacks write on {PENDING} (profile {PROFILE})"))),
+        "rights.denied" => End::Step(Step::Stop(format!("{FINISH} refused (rights.denied): the account lacks write on {PENDING} ({RIGHTS})"))),
         "dms.bad_params" => End::Step(Step::Stop(format!("{FINISH}: dms.bad_params, the drone's own error: {}", redact(&e.to_string())))),
         "lock.held" => held(&e, FINISH),
         // a protected room (400 or 403): never a refusal of rights
         crate::job::PROTECTED => End::Step(infra_or_fail(e, FINISH)),
         l if LOCK_LOST.contains(&l) => End::Lost(format!("{FINISH}: {eid}")),
         _ if is_stop(&e) => End::Step(Step::Stop(format!("{FINISH}: {}", redact(&e.to_string())))),
-        _ if i3cm_core_client::is_denied(&e) => End::Step(Step::Stop(format!("{FINISH} refused ({eid}): the account lacks write on {PENDING} (profile {PROFILE})"))),
+        _ if i3cm_core_client::is_denied(&e) => End::Step(Step::Stop(format!("{FINISH} refused ({eid}): the account lacks write on {PENDING} ({RIGHTS})"))),
         _ => match infra_or_fail(e, FINISH) {
             Step::Fail(f) => End::Kernel(Fail { hint: Some(format!("{}: {}", f.error_id, f.description)), refusal_final: Some(false), ..fail("einvoice.finish_refused", format!("{FINISH} was refused")) }, false),
             s => End::Step(s),

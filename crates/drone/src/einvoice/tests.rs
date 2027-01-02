@@ -376,7 +376,7 @@ fn the_answers_of_finish_e_invoice() {
         (409, r#"{"error_id":"dms.einvoice_closed"}"#, |o| *o == Outcome::Done, false),
         (409, r#"{"error_id":"dms.content_changed"}"#, |o| matches!(o, Outcome::Infra(m) if m.starts_with(CONTENT_CHANGED)), false),
         (409, r#"{"error_id":"dms.failure_open"}"#, |o| matches!(o, Outcome::Skipped(_)), false),
-        (404, r#"{"error_id":"rights.denied"}"#, |o| matches!(o, Outcome::Stop(m) if m.contains(PROFILE)), true),
+        (404, r#"{"error_id":"rights.denied"}"#, |o| matches!(o, Outcome::Stop(m) if m.contains(RIGHTS)), true),
         (400, r#"{"error_id":"dms.bad_params","description":"outcome"}"#, |o| matches!(o, Outcome::Stop(m) if m.contains("dms.bad_params")), true),
         (409, r#"{"error_id":"lock.held","params":{"holder":"acc_x","expires":"2099-01-01T00:00:00Z"}}"#, |o| matches!(o, Outcome::Infra(m) if m.starts_with(RESTING)), false),
     ];

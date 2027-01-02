@@ -1995,7 +1995,8 @@ mod tests {
     fn the_manifest_sets_up_the_e_invoice_reader() {
         let m: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/drones.json")).unwrap();
         let d = &m["drones"]["einvoice"];
-        assert_eq!(d["profiles"], json!([einvoice::PROFILE]));
+        // its rights work only with a room, so the account gets no profile
+        assert_eq!(d["profiles"], json!([]));
         let mut a = defaults();
         apply_drone_config(&mut a, &json!({"name": "einvoice-1", "config": d["droneConfig"]}));
         assert_eq!((a.mode.as_str(), a.filter.as_str(), a.worker.as_str(), a.einvoice_data_type.as_str()), ("einvoice", einvoice::FILTER, "einvoice", ""));
@@ -2070,9 +2071,9 @@ mod tests {
         a.closed_ids = vec!["x.closed".into()];
         apply_drone_config(&mut a, &json!({"config": d["droneConfig"]}));
         assert_eq!(job_config(&a).closed_ids, ["x.closed"]);
-        // every kind names its profiles; only known fields
+        // every kind names its profiles, but einvoice none; only known fields
         for (kind, d) in m["drones"].as_object().unwrap() {
-            assert!(d["profiles"].as_array().is_some_and(|p| !p.is_empty()), "{kind}");
+            assert!(d["profiles"].as_array().is_some_and(|p| p.is_empty() == (kind == "einvoice")), "{kind}");
             for k in d.as_object().unwrap().keys() {
                 assert!(["image", "size", "tools", "data", "dataMb", "secrets", "stopGrace", "profiles", "egressDynamic", "droneConfig"].contains(&k.as_str()), "{kind}: {k}");
             }

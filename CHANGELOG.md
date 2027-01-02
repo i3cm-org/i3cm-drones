@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The manifest kind `einvoice` names no profile any more.** Its rights work only with a
+  room (see Documentation below), and dms 0.8.0-alpha.5 retired `dms:einvoiceReader`. The
+  drone's stop on a refused finish names the seat or `dms:readsEInvoices` with a room.
+
 ### Fixed
 
 - **`i3cm-scan --receipt` no longer overwrites a file that appears in the receipt folder
