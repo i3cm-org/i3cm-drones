@@ -1263,6 +1263,11 @@ fn add_source(c: &Client, msg: &Message, mail: String, dup: Entry, mut h: Held, 
             let p = pending(&mut h, &format!("{}; again later", e.error_id()));
             Import::Pause(redact(&e.to_string()), Some(p))
         }
+        // The core keeps only successes under a key: a conflict on this
+        // key means an earlier addSource for this message (another body,
+        // an earlier version) went through and its answer was lost. The
+        // source is there; booked without a warning.
+        Err(e) if e.error_id() == "idempotency.conflict" => booked(format!("{}; source recorded by an earlier call", dup.note)),
         // an older mail without the operation: booked at once, see below
         Err(e) if e.error_id() == "module.unknown_operation" => {
             eprintln!("i3cm-imap: WARNING: addSource for mail {mail} refused ({}); the duplicate is booked without the source", redact(&e.to_string()));
@@ -2609,6 +2614,13 @@ mod tests {
         m.answer(SRC, 404, r#"{"error_id":"module.unknown_operation"}"#, false);
         let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
         assert!(e.status == Status::Duplicate && e.note.contains("addSource: module.unknown_operation") && e.held.is_none(), "{e:?}");
+        // a conflict on the addSource key: an earlier call went through, the source is there
+        let (m, c, tmp) = setup("source-conflict");
+        m.answer(IMPORT, 400, r#"{"error_id":"mail.duplicate","params":{"existing":"m0"}}"#, false);
+        m.answer(SRC, 409, r#"{"error_id":"idempotency.conflict"}"#, false);
+        let e = held_of(&import_message(&c, &tmp, 3, &small(&[], "x"), None, 0, &mut |_| {}));
+        assert!(e.status == Status::Duplicate && e.note.contains("source recorded by an earlier call") && e.held.is_none(), "{e:?}");
+        assert_eq!(m.bodies(SRC).len(), 1, "no second addSource");
     }
 
     #[test]
