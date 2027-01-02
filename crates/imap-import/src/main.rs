@@ -1624,6 +1624,19 @@ fn book(state: &mut State, folder: &str, uid: u32, entry: Entry, a: &Args, t: &m
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Exit code of a lock held by another run on the state file: try later
+/// (as `EX_TEMPFAIL`), unlike a state file that is not usable (2).
+const EXIT_LOCKED: i32 = 75;
+
+/// The exit code of a failed [`StateLock::take`].
+fn lock_exit(msg: &str) -> i32 {
+    if msg.starts_with("another importer works on") {
+        EXIT_LOCKED
+    } else {
+        2
+    }
+}
+
 /// The error id of a pause message (`HTTP 409 dms.channel_paused: …` →
 /// `dms.channel_paused`), for the state and the JSON line.
 fn pause_id(m: &str) -> String {
@@ -1685,7 +1698,10 @@ fn main() {
     // The import goes on with a client only outside a dry run.
     let client = if a.dry_run { None } else { core };
 
-    let _lock = StateLock::take(&a.state).unwrap_or_else(|e| die(&e));
+    let _lock = StateLock::take(&a.state).unwrap_or_else(|e| {
+        eprintln!("i3cm-imap: {e}");
+        std::process::exit(lock_exit(&e))
+    });
     let mut state = State::load(&a.state).unwrap_or_else(|e| die(&e));
     let tkey = a.target.as_ref().map(|t| t.key_part()).unwrap_or_default();
     if !state.mailbox.is_empty() && (state.mailbox != def.name || (!a.dry_run && state.target != tkey)) {
@@ -2136,6 +2152,17 @@ mod tests {
         m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
         import_message(&c, &tmp, 3, &small(&[], "2026-01-01T00:00:00+00:00"), Some(&old), 10, &mut |_| {});
         assert!(bodies(&m)[0].get("folderUse").is_none(), "{:?}", bodies(&m)[0]);
+    }
+
+    #[test]
+    fn a_held_lock_ends_with_exit_code_75() {
+        let dir = std::env::temp_dir().join(format!("imap-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = dir.join("state.json");
+        let _held = StateLock::take(&st).unwrap();
+        let e = StateLock::take(&st).err().unwrap();
+        assert_eq!(lock_exit(&e), EXIT_LOCKED, "{e}");
+        assert_eq!(lock_exit("lock /x/state.lock: Permission denied"), 2);
     }
 
     #[test]

@@ -18,12 +18,34 @@ All notable changes to this project are documented here. The format follows
   mail ignores it. An `addSource` left pending by an earlier version goes with the new body under
   its old key; should the core answer `idempotency.conflict`, an earlier call under that key went
   through (the core keeps only successes): the duplicate is booked with its source, no warning.
+- **`i3cm-scan --baseline-before DATE`** (`YYYY-MM-DD` or RFC 3339), for taking over a folder
+  whose old files are in dms already: the baseline pass of a new state file books files older
+  than DATE with the new status `baseline`, with size, modification time and SHA-256 (each read
+  once, a progress line every 1,000 files), without upload or import call; files at or after
+  DATE are imported in the same round. The pass saves every 1,000 files and goes on after a stop;
+  old files it cannot read (named in a warning, at most ten) or that have not settled keep it
+  open, and no old file is imported while it is open: old files that arrive meanwhile are booked
+  as `baseline` too. The JSON line then has `baseline_open` and `unreadable`. A DATE later than
+  now is refused with exit code 2. Once done, later files go the normal way, also
+  copies with an old modification time. The value is kept in the state file; later runs give
+  the same value or none, another value ends with exit code 2. The round's JSON line counts them
+  as `baseline` (may be 0). A `baseline` file that changes later with new content is imported;
+  with unchanged content it stays `baseline` (`touched`).
+- **`i3cm-scan --no-names`**: the importer's own stderr lines name a file by `f:` and the first 12
+  hex digits of the SHA-256 of its relative path instead of the path; in texts from dms or the
+  system (also `infra` in the JSON line) the relative path and the file name are replaced as
+  well. The state file keeps the
+  paths.
+- **`--version` for `i3cm-drone`**, as for the importers: as the first argument it prints
+  `i3cm-drone <version>` and ends with exit code 0, without any request.
 - **`--version` for `i3cm-scan` and `i3cm-imap`.** As the first argument it prints the
   program's name and version and ends with exit code 0; every other run starts with that line
   on stderr.
 
 ### Changed
 
+- **A held state-file lock ends `i3cm-scan` and `i3cm-imap` with exit code 75** (try later, as
+  `EX_TEMPFAIL`) instead of 2, which stays for a state file that is not usable.
 - **`i3cm-scan` keeps a channel's pause in its state file** (`paused_until`, `paused_why`),
   as `i3cm-imap` does. Single runs from a timer no longer upload one new file per run during a
   pause: until the wait is over no file goes, a single run ends at once with exit code 0 and
@@ -34,6 +56,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **`i3cm-scan` sends a touched file with unchanged content no more.** A file whose size or
+  modification time changed and whose entry is `imported`, `duplicate` or `baseline` is read
+  again; with the same SHA-256 only size and modification time are updated (counted as
+  `touched`). Before, the same body went again under the same key, and once the key's answer was
+  gone after 24 hours dms stored a second document with `duplicateOf`.
 - **`paused` in the JSON lines of `i3cm-scan` and `i3cm-imap` is the bare error id**
   (`dms.channel_paused`, `module.upgrade_pending`) in every case; the round or run that met
   the pause printed the whole message, and `i3cm-imap` kept `HTTP 409 …` in its state file
