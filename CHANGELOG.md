@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **`i3cm-imap` sends `folderUse`** on `mail:import` and `mail:addSource` (mail 0.27) when the
+  IMAP server names the folder's role: its own attribute (`\Sent`, `\Drafts`, `\Trash`,
+  `\Junk`, `\Archive`, `\All`) or the folder INBOX. A folder known only by its name, `\Flagged`
+  and folders below a special one get none. The value is kept with the message's held body, so a
+  repeat sends it as first sent; entries of earlier versions go again without it.
 - **`--version` for `i3cm-scan` and `i3cm-imap`.** As the first argument it prints the
   program's name and version and ends with exit code 0; every other run starts with that line
   on stderr.

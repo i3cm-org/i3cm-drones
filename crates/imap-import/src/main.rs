@@ -7,7 +7,7 @@
 //! well) skips what is done. One importer per state file (lock file).
 //!
 //! Target: `--target-mailbox ID` (mail 0.3c: `{mailbox, ticket, receivedAt,
-//! folder, flags, messageId}`) or `--room ID` (mail 0.2: `{room, base64,
+//! folder, flags, messageId}`; `folderUse` from mail 0.27) or `--room ID` (mail 0.2: `{room, base64,
 //! receivedAt}`). Messages above the limit of the target wait as `deferred`
 //! and are tried again on every run.
 //!
@@ -45,13 +45,20 @@
 //! stays at the server's names. `--folders all` leaves trash out (unless
 //! `--include-trash`) and takes junk and drafts (junk not with `--skip-junk`).
 //!
+//! `folderUse` (mail 0.27) goes with `import` and `addSource` only when the
+//! server names the folder's role: its own attribute (`\Sent`, `\Drafts`,
+//! `\Trash`, `\Junk`, `\Archive`, `\All`) or the folder INBOX; never from a
+//! name alone, never for `\Flagged`. `direction` is never sent: a folder
+//! proves no direction.
+//!
 //! `--new-only` leaves alone what a folder held when the first such run saw
 //! it and takes only messages that arrived later (for a standing run next to
 //! a mailbox that was imported only in part).
 //!
 //! Into a mailbox, every file goes as a pickup ticket. Each ticket is kept in
 //! the message's entry of the state file (mode 600) from the moment its
-//! upload gave it, with `folder`, `flags` and `receivedAt` as first sent: a
+//! upload gave it, with `folder`, `flags`, `receivedAt` and `folderUse` as
+//! first sent: a
 //! repeat after a break sends the same body under the same key and uploads
 //! only what is missing. The key never changes: the first
 //! `idempotency.conflict` books nothing, the message waits 15 minutes and
@@ -265,6 +272,10 @@ struct Held {
     flags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     received_at: Option<String>,
+    /// `folderUse` as first sent (mail 0.27); none in entries of earlier
+    /// versions, which go again without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_use: Option<String>,
     /// When the uploads of the last 24 hours started (seconds since 1970).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     uploads: Vec<i64>,
@@ -883,12 +894,35 @@ impl Special {
     }
 }
 
+/// `folderUse` of mail 0.27: the role the server names for the folder
+/// itself, a fact rather than a guess. Only the folder's own attribute
+/// (RFC 6154) counts, or the folder INBOX (fixed by the IMAP protocol, case
+/// ignored); never a name from the list of common names, never `\Flagged`,
+/// never the attribute of a folder above.
+fn folder_use(name: &str, attrs: &[imap_proto::NameAttribute]) -> Option<&'static str> {
+    use imap_proto::NameAttribute as A;
+    attrs
+        .iter()
+        .find_map(|a| match a {
+            A::Sent => Some("sent"),
+            A::Drafts => Some("drafts"),
+            A::Trash => Some("trash"),
+            A::Junk => Some("junk"),
+            A::Archive => Some("archives"),
+            A::All => Some("all"),
+            _ => None,
+        })
+        .or_else(|| name.eq_ignore_ascii_case("INBOX").then_some("inbox"))
+}
+
 /// A folder as LIST shows it: the raw name (for EXAMINE), the decoded one.
 struct Listed {
     raw: String,
     name: String,
     noselect: bool,
     special: Option<Special>,
+    /// [`folder_use`] from its own attributes.
+    folder_use: Option<&'static str>,
 }
 
 /// The name a folder goes to mail under: a special folder and everything
@@ -920,6 +954,8 @@ struct Planned {
     raw: String,
     name: String,
     mail: String,
+    /// `folderUse` for mail, when the server names the folder's role.
+    folder_use: Option<&'static str>,
 }
 
 /// The folders of `--folders all`: the selectable ones, INBOX first, then by
@@ -936,7 +972,7 @@ fn plan_all(listed: &[Listed], include_trash: bool, skip_junk: bool) -> Vec<Plan
                 Some(Special::Junk) => skip_junk,
                 _ => false,
             };
-            (!skip).then(|| Planned { raw: l.raw.clone(), name: l.name.clone(), mail })
+            (!skip).then(|| Planned { raw: l.raw.clone(), name: l.name.clone(), mail, folder_use: l.folder_use })
         })
         .collect();
     v.sort_by_key(|p| (p.name != "INBOX", p.name.clone()));
@@ -949,20 +985,28 @@ fn plan_named(folders: &[String], listed: &[Listed]) -> Vec<Planned> {
     folders
         .iter()
         .map(|f| {
-            let decoded = listed.iter().find(|l| &l.raw == f || &l.name == f).map_or(f.as_str(), |l| l.name.as_str());
-            Planned { raw: f.clone(), name: f.clone(), mail: mail_folder(decoded, listed).0 }
+            let found = listed.iter().find(|l| &l.raw == f || &l.name == f);
+            let decoded = found.map_or(f.as_str(), |l| l.name.as_str());
+            // the attribute from LIST; INBOX also when LIST did not answer
+            let role = found.map_or_else(|| folder_use(decoded, &[]), |l| l.folder_use);
+            Planned { raw: f.clone(), name: f.clone(), mail: mail_folder(decoded, listed).0, folder_use: role }
         })
         .collect()
 }
 
 /// The body of `mail:import`. For a mailbox the original goes as pickup
 /// ticket `ticket` (filled by [`upload_message`]) with its `messageId`; for a
-/// room of mail 0.2 as base64.
-fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &str, flags: &[String]) -> serde_json::Value {
+/// room of mail 0.2 as base64. `folderUse` (mail 0.27) only into a mailbox
+/// and only when known; `direction` is never sent (a folder proves no
+/// direction: mails can be moved there).
+fn import_body(target: &Target, raw: &[u8], received: Option<String>, folder: &str, flags: &[String], folder_use: Option<&str>) -> serde_json::Value {
     let mut body = match target {
         Target::Mailbox(id) => json!({"mailbox": id, "folder": folder, "flags": flags, "origin": ORIGIN}),
         Target::Room(id) => json!({"room": id, "base64": base64::engine::general_purpose::STANDARD.encode(raw)}),
     };
+    if let (Target::Mailbox(_), Some(u)) = (target, folder_use) {
+        body["folderUse"] = json!(u);
+    }
     if let (Target::Mailbox(_), Some(m)) = (target, message_id(raw)) {
         body["messageId"] = json!(m);
     }
@@ -1015,6 +1059,8 @@ struct Message<'a> {
     received: Option<String>,
     folder: &'a str,
     flags: &'a [String],
+    /// `folderUse` for mail, when the server names the folder's role.
+    folder_use: Option<&'a str>,
     /// The mailbox's IMAP account, the `account` of `addSource`.
     account: &'a str,
 }
@@ -1024,7 +1070,7 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
     let bytes = msg.raw.len() as u64;
     // A first try takes the body's changing parts from now; later tries the
     // ones first sent, so the body stays the same.
-    let mut h = prev.and_then(|e| e.held.clone()).unwrap_or_else(|| Held { folder: msg.folder.to_string(), flags: msg.flags.to_vec(), received_at: msg.received.clone(), ..Held::default() });
+    let mut h = prev.and_then(|e| e.held.clone()).unwrap_or_else(|| Held { folder: msg.folder.to_string(), flags: msg.flags.to_vec(), received_at: msg.received.clone(), folder_use: msg.folder_use.map(String::from), ..Held::default() });
     h.retry_at = None;
     // a flag of an earlier version: the key stays the message's own
     h.second_key = false;
@@ -1083,7 +1129,7 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
                 return Import::Done(Entry { status: Status::Failed, mail: None, attachments: 0, bytes, ms: 0, note, held: failed_held(h, max_uploads) });
             }
         }
-        let mut body = import_body(msg.target, msg.raw, h.received_at.clone(), &h.folder, &h.flags);
+        let mut body = import_body(msg.target, msg.raw, h.received_at.clone(), &h.folder, &h.flags, h.folder_use.as_deref());
         put_tickets(&mut body, &h);
         keep(&pend(&h, "sent"));
         let key = msg.key.to_string();
@@ -1172,7 +1218,10 @@ fn failed_held(h: Held, max_uploads: usize) -> Option<Held> {
 /// goes again; a refusal books the duplicate without the source, with a
 /// warning. The key is the message's own, for this operation.
 fn add_source(c: &Client, msg: &Message, mail: String, dup: Entry, mut h: Held, again: u32, now: i64) -> Import {
-    let body = json!({"mail": mail, "origin": ORIGIN, "account": msg.account, "path": h.folder});
+    let mut body = json!({"mail": mail, "origin": ORIGIN, "account": msg.account, "path": h.folder});
+    if let Some(u) = &h.folder_use {
+        body["folderUse"] = json!(u);
+    }
     let key = idempotency_key(&[msg.key, "addSource"]);
     let booked = |note: String| Import::Done(Entry { mail: Some(mail.clone()), note, held: None, ..dup.clone() });
     let pending = |h: &mut Held, why: &str| {
@@ -1344,9 +1393,10 @@ struct Run<'a> {
     def: &'a MailboxDef,
 }
 
-/// One folder: `folder` (the server's name) keys the state and the messages,
-/// `mail_folder` goes to mail.
-fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &str, mail_folder: &str, state: &mut State, t: &mut Totals) {
+/// One folder: its server's name keys the state and the messages, its mail
+/// name and `folderUse` go to mail.
+fn run_folder(session: &mut ImapSession, run: &Run, plan: &Planned, state: &mut State, t: &mut Totals) {
+    let (folder_raw, folder, mail_folder, role) = (plan.raw.as_str(), plan.name.as_str(), plan.mail.as_str(), plan.folder_use);
     let (c, a, def) = (run.client, run.args, run.def);
     let mb = match session.examine(folder_raw) {
         Ok(m) => m,
@@ -1434,7 +1484,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                         let done = match target {
                             Target::Mailbox(_) => {
                                 let prev = state.folders.get(folder).and_then(|f| f.done.get(&uid)).cloned();
-                                let msg = Message { target: &target, key: &mkey, raw: &raw, received, folder: mail_folder, flags: &flags, account: &def.account };
+                                let msg = Message { target: &target, key: &mkey, raw: &raw, received, folder: mail_folder, flags: &flags, folder_use: role, account: &def.account };
                                 let mut keep = |e: &Entry| {
                                     state.folders.entry(folder.to_string()).or_default().done.insert(uid, e.clone());
                                     if let Err(err) = state.save(&a.state) {
@@ -1443,7 +1493,7 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
                                 };
                                 import_message(c, &a.state.with_extension("upload.tmp"), a.max_uploads, &msg, prev.as_ref(), now(), &mut keep)
                             }
-                            Target::Room(_) => import(c, &import_body(&target, &raw, received, mail_folder, &flags), &mkey, raw.len() as u64),
+                            Target::Room(_) => import(c, &import_body(&target, &raw, received, mail_folder, &flags, None), &mkey, raw.len() as u64),
                         };
                         match outcome(done, state, folder, uid, raw.len() as u64, a, t, now()) {
                             Some(e) => e,
@@ -1654,6 +1704,7 @@ fn main() {
                 name: folder_name(n.name(), n.delimiter()),
                 noselect: n.attributes().iter().any(|a| matches!(a, imap_proto::NameAttribute::NoSelect)),
                 special: Special::of_attrs(n.attributes()),
+                folder_use: folder_use(&folder_name(n.name(), n.delimiter()), n.attributes()),
             })
             .collect(),
         Err(e) if !a.all_folders => {
@@ -1677,7 +1728,7 @@ fn main() {
         if t.stopped || t.infra || t.paused.is_some() || t.n as usize >= a.max {
             break;
         }
-        run_folder(&mut session, &run, &f.raw, &f.name, &f.mail, &mut state, &mut t);
+        run_folder(&mut session, &run, f, &mut state, &mut t);
     }
     if pause_over_after_run(probe_at_start, t.attempted, t.stopped || t.infra || t.paused.is_some()) && state.paused_until.is_some() {
         eprintln!("i3cm-imap: no message that holds a ticket came in this run; the pause ends");
@@ -1902,7 +1953,7 @@ mod tests {
     }
 
     fn l(name: &str, special: Option<Special>) -> Listed {
-        Listed { raw: name.into(), name: name.into(), noselect: false, special }
+        Listed { raw: name.into(), name: name.into(), noselect: false, special, folder_use: folder_use(name, &[]) }
     }
 
     fn mails(p: &[Planned]) -> Vec<(&str, &str)> {
@@ -1953,7 +2004,7 @@ mod tests {
             assert_eq!(mail_folder(n, &[]), (n.to_string(), None), "{n}");
         }
         // folders named with --folder are taken as asked, mail gets the fixed name
-        let listed = [l("INBOX", None), Listed { raw: "Entw&APw-rfe".into(), name: "Entwürfe".into(), noselect: false, special: None }];
+        let listed = [l("INBOX", None), Listed { raw: "Entw&APw-rfe".into(), name: "Entwürfe".into(), noselect: false, special: None, folder_use: None }];
         let p = plan_named(&["Entw&APw-rfe".into(), "Papierkorb".into(), "INBOX".into()], &listed);
         assert_eq!(mails(&p), [("Entw&APw-rfe", "Drafts"), ("Papierkorb", "Trash"), ("INBOX", "INBOX")]);
         assert_eq!(p[0].raw, "Entw&APw-rfe");
@@ -1987,7 +2038,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("imap-junk-state-{}.json", std::process::id()));
         let mut state = State { version: 2, mailbox: "n".into(), target: "mailbox:mb".into(), ..Default::default() };
         let key = message_key("mailbox:mb", "n", &p.name, 7, 1);
-        let msg = Message { target: &Target::Mailbox("mb".into()), key: &key, raw: RAW, received: None, folder: &p.mail, flags: &[], account: "info@example.org" };
+        let msg = Message { target: &Target::Mailbox("mb".into()), key: &key, raw: RAW, received: None, folder: &p.mail, flags: &[], folder_use: p.folder_use, account: "info@example.org" };
         let Import::Done(e) = import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {}) else { panic!("imported") };
         let fs = state.folders.entry(p.name.clone()).or_default();
         fs.uid_validity = 7;
@@ -2003,14 +2054,83 @@ mod tests {
     }
 
     #[test]
+    fn folder_use_comes_only_from_the_servers_attribute_or_inbox() {
+        use imap_proto::NameAttribute as A;
+        for (attr, want) in [(A::Sent, "sent"), (A::Drafts, "drafts"), (A::Trash, "trash"), (A::Junk, "junk"), (A::Archive, "archives"), (A::All, "all")] {
+            assert_eq!(folder_use("Whatever", &[A::NoInferiors, attr]), Some(want), "{want}");
+        }
+        assert_eq!(folder_use("INBOX", &[]), Some("inbox"));
+        assert_eq!(folder_use("inbox", &[A::Marked]), Some("inbox"), "INBOX in any case");
+        assert_eq!(folder_use("INBOX/Rechnungen", &[]), None, "below INBOX: none");
+        assert_eq!(folder_use("Starred", &[A::Flagged]), None, "\\Flagged: none");
+        for n in ["Papierkorb", "Trash", "Spam", "Entwürfe", "Sent", "Archive"] {
+            assert_eq!(folder_use(n, &[]), None, "{n}: a name alone is no fact");
+        }
+        // a special folder below another: only its own attribute counts
+        let listed = [
+            l("INBOX", None),
+            Listed { folder_use: Some("sent"), ..l("Gesendet", None) },
+            l("Gesendet/2024", None),
+            Listed { folder_use: Some("junk"), ..l("Spam-Ordner", Some(Special::Junk)) },
+            l("Papierkorb", None),
+        ];
+        let uses: Vec<(String, Option<&str>)> = plan_all(&listed, true, false).into_iter().map(|p| (p.name, p.folder_use)).collect();
+        assert_eq!(
+            uses,
+            [("INBOX".into(), Some("inbox")), ("Gesendet".into(), Some("sent")), ("Gesendet/2024".into(), None), ("Papierkorb".into(), None), ("Spam-Ordner".into(), Some("junk"))]
+        );
+        // --folder F: the attribute from LIST; INBOX also without LIST
+        let named = plan_named(&["Gesendet".into(), "Papierkorb".into(), "INBOX".into()], &listed);
+        assert_eq!(named.iter().map(|p| p.folder_use).collect::<Vec<_>>(), [Some("sent"), None, Some("inbox")]);
+        let named = plan_named(&["INBOX".into(), "Sent".into()], &[]);
+        assert_eq!(named.iter().map(|p| p.folder_use).collect::<Vec<_>>(), [Some("inbox"), None]);
+    }
+
+    #[test]
+    fn folder_use_stays_as_first_sent_and_old_entries_go_without() {
+        let (m, c, tmp) = setup("fuse");
+        for _ in 0..3 {
+            m.queue(IMPORT, 503, r#"{"error_id":"server.busy"}"#);
+        }
+        let Import::Infra(_, Some(e)) = import_message(&c, &tmp, 3, &small(&[], "2026-01-01T00:00:00+00:00"), None, 0, &mut |_| {}) else { panic!("infra") };
+        assert_eq!(e.held.as_ref().unwrap().folder_use.as_deref(), Some("inbox"));
+        // the state round trip keeps it
+        let text = serde_json::to_string(&e).unwrap();
+        assert!(text.contains(r#""folder_use":"inbox""#), "{text}");
+        let back: Entry = serde_json::from_str(&text).unwrap();
+        // the folder lost its role meanwhile: the repeat sends what went first
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, true);
+        let msg = Message { folder_use: None, ..small(&[], "2026-01-01T00:00:00+00:00") };
+        assert!(matches!(import_message(&c, &tmp, 3, &msg, Some(&back), 10, &mut |_| {}), Import::Done(Entry { status: Status::Imported, .. })));
+        let b = bodies(&m);
+        assert_eq!(b.first(), b.last(), "the same body");
+        assert_eq!(b.last().unwrap()["folderUse"], "inbox");
+        // an entry of an earlier version, without the field: again without it
+        let mut old = back.clone();
+        old.held.as_mut().unwrap().folder_use = None;
+        let old_text = serde_json::to_string(&old).unwrap();
+        assert!(!old_text.contains("folder_use"), "not written when none");
+        let old: Entry = serde_json::from_str(&old_text).unwrap();
+        let (m, c, tmp) = setup("fuse-old");
+        m.answer(IMPORT, 200, r#"{"mail":"m1","attachments":[]}"#, false);
+        import_message(&c, &tmp, 3, &small(&[], "2026-01-01T00:00:00+00:00"), Some(&old), 10, &mut |_| {});
+        assert!(bodies(&m)[0].get("folderUse").is_none(), "{:?}", bodies(&m)[0]);
+    }
+
+    #[test]
     fn body_follows_target() {
-        let b = import_body(&Target::Mailbox("m1".into()), b"x", Some("2026-01-01T00:00:00+00:00".into()), "INBOX/Rechnungen", &["\\Seen".into()]);
+        let b = import_body(&Target::Mailbox("m1".into()), b"x", Some("2026-01-01T00:00:00+00:00".into()), "INBOX/Rechnungen", &["\\Seen".into()], None);
+        assert!(b.get("folderUse").is_none() && b.get("direction").is_none(), "none when the server names no role");
         assert_eq!(b["mailbox"], "m1");
         assert_eq!(b["folder"], "INBOX/Rechnungen");
         assert_eq!(b["flags"][0], "\\Seen");
         assert_eq!(b["origin"], "imap");
         assert!(b.get("base64").is_none(), "mail 0.3c: the original goes as a ticket");
-        let b = import_body(&Target::Room("r1".into()), b"x", None, "INBOX", &[]);
+        let b = import_body(&Target::Mailbox("m1".into()), b"x", None, "Gesendet", &[], Some("sent"));
+        assert_eq!((b["folder"].as_str(), b["folderUse"].as_str()), (Some("Gesendet"), Some("sent")));
+        assert!(b.get("direction").is_none(), "a folder proves no direction");
+        let b = import_body(&Target::Room("r1".into()), b"x", None, "INBOX", &[], Some("inbox"));
+        assert!(b.get("folderUse").is_none(), "mail 0.2 shape");
         assert_eq!(b["room"], "r1");
         assert_eq!(b["base64"], "eA==");
         assert!(b.get("folder").is_none() && b.get("flags").is_none() && b.get("origin").is_none(), "mail 0.2 shape");
@@ -2123,7 +2243,7 @@ mod tests {
         let mut c = Client::new(&m.base(), "t");
         c.backoff = Duration::ZERO;
         let tmp = std::env::temp_dir().join(format!("imap-up-{}.tmp", std::process::id()));
-        let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[]);
+        let mut body = import_body(&Target::Mailbox("mb".into()), b"", None, "INBOX", &[], None);
         let mut held = Held::default();
         let mut kept = 0;
         upload_message(&c, &tmp, b"Subject: x\r\n\r\nhi", &mut held, &mut false, &mut |_| kept += 1).unwrap();
@@ -2146,7 +2266,7 @@ mod tests {
         let raw = format!("Subject: big\r\nMessage-ID:\r\n <big.1@example.org>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nsee attachment\r\n--b\r\nContent-Type: application/zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--b--\r\n");
         assert!(raw.len() > 16 << 20);
         let target = Target::Mailbox("mb".into());
-        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[], account: "info@example.org" };
+        let msg = Message { target: &target, key: "k", raw: raw.as_bytes(), received: None, folder: "INBOX", flags: &[], folder_use: None, account: "info@example.org" };
         // a mail with the cutting path: the original alone, the cut pending
         m.answer("POST /v1/modules/mail/ops/import", 200, r#"{"result": {"mail": "m1", "cut": "pending"}}"#, false);
         let r = import_message(&c, &tmp, 3, &msg, None, 0, &mut |_| {});
@@ -2181,7 +2301,7 @@ mod tests {
         assert_eq!(message_id(b"Message-ID: <>\r\n\r\n"), None);
         assert_eq!(message_id(b"Subject: x\r\n\r\n"), None);
         // a room of mail 0.2 takes no messageId
-        let b = import_body(&Target::Room("r".into()), b"Message-ID: <a@b>\r\n\r\nx", None, "INBOX", &[]);
+        let b = import_body(&Target::Room("r".into()), b"Message-ID: <a@b>\r\n\r\nx", None, "INBOX", &[], None);
         assert!(b.get("messageId").is_none());
     }
     const IMPORT: &str = "POST /v1/modules/mail/ops/import";
@@ -2209,7 +2329,7 @@ mod tests {
 
     fn small<'a>(flags: &'a [String], received: &str) -> Message<'a> {
         static T: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
-        Message { target: T.get_or_init(|| Target::Mailbox("mb".into())), key: "key-1", raw: RAW, received: Some(received.into()), folder: "INBOX", flags, account: "info@example.org" }
+        Message { target: T.get_or_init(|| Target::Mailbox("mb".into())), key: "key-1", raw: RAW, received: Some(received.into()), folder: "INBOX", flags, folder_use: Some("inbox"), account: "info@example.org" }
     }
 
     fn held_of(r: &Import) -> Entry {
@@ -2445,7 +2565,7 @@ mod tests {
         assert_eq!((e.status, e.mail.as_deref(), e.held.is_none()), (Status::Duplicate, Some("m0"), true));
         assert!(e.note.contains("source recorded"), "{}", e.note);
         let b: Vec<serde_json::Value> = m.bodies(SRC).iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
-        assert_eq!(b, [json!({"mail": "m0", "origin": "imap", "account": "info@example.org", "path": "INBOX"})]);
+        assert_eq!(b, [json!({"mail": "m0", "origin": "imap", "account": "info@example.org", "path": "INBOX", "folderUse": "inbox"})]);
         let key_of = |m: &Mock| m.log().iter().filter(|l| l.contains("/ops/addSource")).map(|l| l.split("idem=").nth(1).unwrap().split(' ').next().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(key_of(&m), [idempotency_key(&["key-1", "addSource"])]);
         // known already: fine

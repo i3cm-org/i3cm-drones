@@ -240,9 +240,18 @@ container image needs a CA bundle, or one of these variables, or no certificate 
 
 ### Target mailbox
 
-`mail:import {mailbox, ticket, receivedAt, folder, flags, messageId, origin: "imap"}`: every
-original goes as a pickup ticket, alone, whatever its size (mail reads the origin since 0.16; an
-older mail ignores it).
+`mail:import {mailbox, ticket, receivedAt, folder, flags, folderUse?, messageId, origin: "imap"}`:
+every original goes as a pickup ticket, alone, whatever its size (mail reads the origin since 0.16;
+an older mail ignores it).
+
+* **Folder role (`folderUse`, mail 0.27).** Sent only when the server names the folder's role:
+  its own attribute (RFC 6154) `\Sent` → `sent`, `\Drafts` → `drafts`, `\Trash` → `trash`,
+  `\Junk` → `junk`, `\Archive` → `archives`, `\All` → `all`, and the folder `INBOX` (any case) →
+  `inbox`. Nothing for `\Flagged`, for a folder known only by its name (the list of common names
+  that gives the fixed folder names), or for a folder below a special one without an attribute of
+  its own. The attribute comes from LIST, also for folders named with `--folder`. The fixed
+  folder names are not affected. `direction` is never sent: a folder proves no direction, as mails
+  can be moved there.
 
 * **Rights.** The importer's drone account gets mail's profile `mail:fetcher`, assigned without
   a room: it reads the mailboxes and may deliver mails into them, but reads no mail (mail's
@@ -253,7 +262,7 @@ older mail ignores it).
   same folder), as mail does not serialise imports into one mailbox.
 * **Duplicates.** After `mail.duplicate` (or `integrity.not_unique` naming the mail) the importer
   records where it found the message as well: `mail:addSource {mail, origin: "imap", account,
-  path}` with the mailbox's IMAP account and the folder as sent to mail (special folders under
+  path, folderUse?}` with the mailbox's IMAP account and the folder as sent to mail (special folders under
   their fixed names), under a key of its own per message. With a `--mailboxes` file the account
   comes from that file: spelt otherwise than at the mailbox object, it only adds a superfluous
   source record, never a second mail. `created: false` is fine. A passing answer (`room.protected`,
@@ -295,8 +304,8 @@ older mail ignores it).
   originals yet answers `mail.too_large`: the message is `deferred` and tried again after a day,
   and the run goes on. The importer never sends a stripped copy or parts.
 * A message above 512 MiB is kept as `deferred` and tried again on every run.
-* Until an answer settles it, the message's entry holds `held`: the ticket, and `folder`, `flags`
-  and `received_at` as first sent, so a repeat sends the same body even when the flags changed in
+* Until an answer settles it, the message's entry holds `held`: the ticket, and `folder`, `flags`,
+  `received_at` and `folder_use` as first sent, so a repeat sends the same body even when the flags changed in
   between. An interrupted run uploads only when no ticket is held. A stripped copy or parts held
   by an earlier version are forgotten with a log line and not sent.
 * Messages an earlier version booked as `skipped` with `mail.too_large` or `mail.too_many_parts`
