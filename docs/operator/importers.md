@@ -263,7 +263,7 @@ older mail ignores it).
   run as infrastructure, a refused token or missing rights stop it, and the next run calls only
   `addSource`. `dms.channel_paused` and `module.upgrade_pending` end the run as for `import`
   (below). `mail.not_importer`, which mail also answers in a protected room until a later mail
-  answers `room.protected` there, is passing for 8 tries on the same ladder; after them, and at
+  answers `room.protected` there, is passing for 24 tries on the same ladder (about 20 hours); after them, and at
   once for an older mail without the operation (`module.unknown_operation`) or any other refusal,
   the duplicate is booked without the source and a `WARNING` logged: only the note of the
   further origin is lost.
@@ -273,10 +273,13 @@ older mail ignores it).
   * wait for the whole mailbox: `dms.channel_paused` and `module.upgrade_pending` end the run
     without a failure (the JSON line names it as `paused`, exit code 0; no further folder); the
     message keeps its ticket. The pause is kept in the state file (`paused_until`): for 10
-    minutes every run ends at once with exit code 0 and `paused` in its JSON line, before the
-    IMAP login and without an upload. After them a run sends only messages that hold a ticket
-    (the same body under the same key) until one goes in, which ends the pause; messages without
-    a ticket wait for a later run. Without any message that holds a ticket the pause simply ends;
+    minutes every run ends at once with exit code 0, before the IMAP login and without an
+    upload, printing only `{"mailbox", "paused", "handled_now": 0}`. After them a run sends only
+    messages that hold a ticket (the same body under the same key, chosen before `--max`, also
+    below a `--new-only` baseline) until one gets an answer other than a pause, which ends the
+    pause; messages without a ticket wait for a later run. When no such message comes in a run
+    (it left its folder, its folder is not fetched) or none exists, the pause ends; at worst one
+    upload sets it again;
   * passing, never final: `order.aborted`, `version.changed`, `lock.held`,
     `idempotency.in_progress`: the ticket stays, the same body goes again under the same key
     after 2, 4, 8, … minutes, at most an hour; `order.retry` and `tenant.busy` (which the client

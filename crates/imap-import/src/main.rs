@@ -112,7 +112,7 @@ const PAUSE_WAIT: i64 = 10 * 60;
 /// `mail.not_importer` on `addSource` may be a protected room (a later mail
 /// answers `room.protected` there): tried this often on the ladder of
 /// [`later`] before the duplicate is booked without its source.
-const SOURCE_TRIES: u32 = 8;
+const SOURCE_TRIES: u32 = 24;
 /// Passing answers (classes `retry` and `wait` for one message): nothing
 /// stored, the key free again. Never final: the tickets stay, the same body
 /// goes again under the same key after [`later`].
@@ -726,9 +726,27 @@ fn message_key(target: &str, mailbox: &str, folder: &str, uid_validity: u32, uid
 
 /// `--new-only`: keeps the UIDs above the folder's baseline; the first such
 /// run sets the baseline to the highest UID it sees (`all` is ascending).
-fn keep_new(all: &mut Vec<u32>, fs: &mut FolderState) {
+fn keep_new(all: &mut Vec<u32>, fs: &mut FolderState, probe: bool) {
     let after = *fs.new_after.get_or_insert(all.last().copied().unwrap_or(0));
-    all.retain(|u| *u > after);
+    // after a pause a message that holds a ticket stays, whatever its UID:
+    // it is the probe
+    all.retain(|u| *u > after || (probe && fs.done.get(u).is_some_and(holds_ticket)));
+}
+
+/// The messages of a folder to take now, from those due (`due`,
+/// ascending): after a pause (`probe`) only the ones that hold a ticket,
+/// picked before the budget is applied, so due messages without one in
+/// front cannot crowd the probe out.
+fn select(due: Vec<u32>, done: &BTreeMap<u32, Entry>, budget: usize, probe: bool) -> Vec<u32> {
+    due.into_iter().filter(|u| !probe || done.get(u).is_some_and(holds_ticket)).take(budget).collect()
+}
+
+/// After a run that began in the probe: whether the pause is over because
+/// no probe could go (the message left its folder, its folder is not in
+/// the run). A run that ended early (infrastructure, a stop, a pause)
+/// leaves it. At worst one upload sets the pause again.
+fn pause_over_after_run(probe_at_start: bool, attempted: bool, ended_early: bool) -> bool {
+    probe_at_start && !attempted && !ended_early
 }
 
 /// An entry an earlier version skipped for its size or its parts.
@@ -1304,8 +1322,11 @@ struct Totals {
     /// The target takes nothing for now (`dms.channel_paused`,
     /// `module.upgrade_pending`).
     paused: Option<String>,
-    /// After a pause: only messages that hold a ticket go, until one goes in.
+    /// After a pause: only messages that hold a ticket go, until one is
+    /// answered.
     probe: bool,
+    /// A probe message got an answer in this run.
+    attempted: bool,
     last_failure: Option<String>,
     streak: u32,
     /// Entries of an earlier version still to try again in this run.
@@ -1351,13 +1372,10 @@ fn run_folder(session: &mut ImapSession, run: &Run, folder_raw: &str, folder: &s
     };
     all.sort_unstable();
     if a.new_only {
-        keep_new(&mut all, fs);
+        keep_new(&mut all, fs, t.probe);
     }
-    let mut todo: Vec<u32> = pending(&all, &fs.done, now(), t.requeue).into_iter().take(a.max.saturating_sub(t.n as usize)).collect();
-    // after a pause: only messages with a ticket until one goes in
-    if t.probe {
-        todo.retain(|u| fs.done.get(u).is_some_and(holds_ticket));
-    }
+    // after a pause: only messages with a ticket until one answers
+    let todo = select(pending(&all, &fs.done, now(), t.requeue), &fs.done, a.max.saturating_sub(t.n as usize), t.probe);
     // Only the entries taken now count against the budget of the run.
     t.requeue -= todo.iter().filter(|u| fs.done.get(u).is_some_and(requeued)).count().min(t.requeue);
     let as_mail = if mail_folder != folder { format!(" (to mail as {mail_folder})") } else { String::new() };
@@ -1499,8 +1517,11 @@ fn outcome(done: Import, state: &mut State, folder: &str, uid: u32, bytes: u64, 
         },
         Import::Again(e) => Entry { status: Status::Failed, mail: None, attachments: 0, bytes, ms: 0, note: format!("mail:import: {}", redact(&e.to_string()).chars().take(380).collect::<String>()), held: None },
     };
-    if matches!(e.status, Status::Imported | Status::Duplicate) && state.paused_until.is_some() {
-        // a message went in: the pause is over
+    if t.probe {
+        t.attempted = true;
+    }
+    if state.paused_until.is_some() {
+        // the target answered for this message (not paused): the pause is over
         state.paused_until = None;
         state.paused_why.clear();
         t.probe = false;
@@ -1631,7 +1652,8 @@ fn main() {
     let folders = if a.all_folders { plan_all(&listed, a.include_trash, a.skip_junk) } else { plan_named(&a.folders, &listed) };
 
     let started = Instant::now();
-    let mut t = Totals { requeue: REQUEUE_PER_RUN, probe: state.probe_only(), ..Totals::default() };
+    let mut t = Totals { requeue: REQUEUE_PER_RUN, probe: !a.dry_run && state.probe_only(), ..Totals::default() };
+    let probe_at_start = t.probe;
     if state.paused_until.is_some() && !t.probe {
         // a pause ended and no message holds a ticket to probe with
         state.paused_until = None;
@@ -1643,6 +1665,14 @@ fn main() {
             break;
         }
         run_folder(&mut session, &run, &f.raw, &f.name, &f.mail, &mut state, &mut t);
+    }
+    if pause_over_after_run(probe_at_start, t.attempted, t.stopped || t.infra || t.paused.is_some()) && state.paused_until.is_some() {
+        eprintln!("i3cm-imap: no message that holds a ticket came in this run; the pause ends");
+        state.paused_until = None;
+        state.paused_why.clear();
+        if let Err(e) = state.save(&a.state) {
+            die(&format!("cannot save state: {e}"));
+        }
     }
     let _ = session.logout();
     let secs = started.elapsed().as_secs_f64().max(0.001);
@@ -2489,6 +2519,31 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_cannot_hold_a_pause_forever() {
+        let ticketed = || Entry { status: Status::Pending, mail: None, attachments: 0, bytes: 5, ms: 0, note: String::new(), held: Some(Held { ticket: Some("tk_1".to_string().into()), ..Held::default() }) };
+        let mut done = BTreeMap::new();
+        done.insert(9, ticketed());
+        // --max smaller than the due messages in front: the probe is picked first
+        assert_eq!(select(vec![1, 2, 3, 9], &done, 1, true), [9]);
+        assert_eq!(select(vec![1, 2, 3, 9], &done, 1, false), [1]);
+        // the ticketed message left the folder (or its folder is not in the run): nothing to
+        // take, no probe attempted, the pause is over after the run
+        assert!(select(vec![1, 2, 3], &done, 10, true).is_empty());
+        assert!(pause_over_after_run(true, false, false), "nothing attempted");
+        assert!(!pause_over_after_run(true, true, false), "a probe was answered");
+        assert!(!pause_over_after_run(true, false, true), "ended early: infrastructure, a stop, a pause");
+        assert!(!pause_over_after_run(false, false, false), "no pause");
+        // --new-only keeps the probe below its baseline
+        let mut fs = FolderState { uid_validity: 1, done, new_after: Some(50) };
+        let mut all = vec![9, 60];
+        keep_new(&mut all, &mut fs, true);
+        assert_eq!(all, [9, 60]);
+        let mut all = vec![9, 60];
+        keep_new(&mut all, &mut fs, false);
+        assert_eq!(all, [60]);
+    }
+
+    #[test]
     fn a_pause_is_kept_in_the_state_and_ends_with_the_first_message_in() {
         let dir = std::env::temp_dir().join(format!("imap-pause-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2512,6 +2567,17 @@ mod tests {
         let done = Entry { status: Status::Imported, mail: Some("m1".into()), attachments: 0, bytes: 5, ms: 0, note: String::new(), held: None };
         assert!(outcome(Import::Done(done), &mut state, "INBOX", 1, 5, &a, &mut t, 2000).is_some());
         assert_eq!((state.paused_until, t.probe), (None, false));
+        // any answer for a probe message but a pause ends it too (here: a protected room)
+        let mut paused = State { paused_until: Some(1), paused_why: "dms.channel_paused".into(), ..Default::default() };
+        let mut t = Totals { probe: true, ..Totals::default() };
+        let protected = Error::Refused { status: 403, error_id: PROTECTED.into(), description: String::new(), params: json!({}), hint: String::new() };
+        let e = outcome(Import::Again(protected), &mut paused, "INBOX", 3, 5, &a, &mut t, 2000).unwrap();
+        assert_eq!((e.status, paused.paused_until, t.probe, t.attempted), (Status::Pending, None, false, true));
+        // infrastructure leaves it
+        let mut paused = State { paused_until: Some(1), ..Default::default() };
+        let mut t = Totals { probe: true, ..Totals::default() };
+        assert!(outcome(Import::Infra("down".into(), None), &mut paused, "INBOX", 3, 5, &a, &mut t, 2000).is_none());
+        assert_eq!((paused.paused_until, t.attempted), (Some(1), false));
         // no message with a ticket: nothing to probe with
         let lone = State { paused_until: Some(1), ..Default::default() };
         assert!(!lone.probe_only());
@@ -2667,15 +2733,15 @@ mod tests {
         assert_eq!(back.new_after, Some(42));
         let mut fs = FolderState::default();
         let mut all = vec![3, 5, 9];
-        keep_new(&mut all, &mut fs);
+        keep_new(&mut all, &mut fs, false);
         assert!(all.is_empty(), "first run: baseline only");
         assert_eq!(fs.new_after, Some(9));
         let mut all = vec![3, 5, 9, 10, 12];
-        keep_new(&mut all, &mut fs);
+        keep_new(&mut all, &mut fs, false);
         assert_eq!(all, vec![10, 12], "later: only what arrived");
         let mut empty = FolderState::default();
         let mut none: Vec<u32> = vec![];
-        keep_new(&mut none, &mut empty);
+        keep_new(&mut none, &mut empty, false);
         assert_eq!(empty.new_after, Some(0), "an empty folder takes everything that comes");
     }
 
