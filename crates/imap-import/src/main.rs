@@ -1112,7 +1112,7 @@ fn import_message(c: &Client, tmp: &Path, max_uploads: usize, msg: &Message, pre
             Import::Stop(m, _) => Import::Stop(m, Some(pend(&h, "stopped"))),
             Import::Pause(m, _) => {
                 h.retry_at = Some(now + PAUSE_WAIT);
-                Import::Pause(m.clone(), Some(pend(&h, &format!("{}; the same import again later", m.split(':').next().unwrap_or("")))))
+                Import::Pause(m.clone(), Some(pend(&h, &format!("{}; the same import again later", pause_id(&m)))))
             }
             // The call failed and left its key free: the tickets go (the
             // kernel does not say which one failed), a new upload, the same
@@ -1483,14 +1483,14 @@ fn outcome(done: Import, state: &mut State, folder: &str, uid: u32, bytes: u64, 
         Import::Pause(m, held) => {
             eprintln!("i3cm-imap: {folder} uid {uid}: the target takes nothing for now ({m}); the run ends, no run logs in before {} minutes have passed, state is saved", PAUSE_WAIT / 60);
             state.paused_until = Some(now + PAUSE_WAIT);
-            state.paused_why = m.split(':').next().unwrap_or("").to_string();
+            state.paused_why = pause_id(&m);
             if held.is_none() && !a.dry_run {
                 if let Err(err) = state.save(&a.state) {
                     die(&format!("cannot save state: {err}"));
                 }
             }
             keep_held(state, folder, uid, held, a);
-            t.paused = Some(m);
+            t.paused = Some(pause_id(&m));
             return None;
         }
         Import::Again(e) if e.error_id() == PROTECTED => {
@@ -1559,6 +1559,12 @@ fn book(state: &mut State, folder: &str, uid: u32, entry: Entry, a: &Args, t: &m
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The error id of a pause message (`HTTP 409 dms.channel_paused: …` →
+/// `dms.channel_paused`), for the state and the JSON line.
+fn pause_id(m: &str) -> String {
+    m.split(':').next().and_then(|h| h.split_whitespace().last()).unwrap_or("").to_string()
+}
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -2562,8 +2568,10 @@ mod tests {
         let mut t = Totals::default();
         let held = Held { ticket: Some("tk_1".to_string().into()), folder: "INBOX".into(), ..Held::default() };
         let e = Entry { status: Status::Pending, mail: None, attachments: 0, bytes: 5, ms: 0, note: String::new(), held: Some(held) };
-        assert!(outcome(Import::Pause("dms.channel_paused: paused".into(), Some(e)), &mut state, "INBOX", 1, 5, &a, &mut t, 1000).is_none());
-        assert_eq!(t.paused.as_deref(), Some("dms.channel_paused: paused"));
+        // the client error's form: status, id, description
+        assert!(outcome(Import::Pause("HTTP 409 dms.channel_paused: paused".into(), Some(e)), &mut state, "INBOX", 1, 5, &a, &mut t, 1000).is_none());
+        assert_eq!(t.paused.as_deref(), Some("dms.channel_paused"), "the bare error id");
+        assert_eq!(pause_id("HTTP 409 module.upgrade_pending: later"), "module.upgrade_pending");
         let saved = State::load(&st).unwrap();
         assert_eq!((saved.paused_until, saved.paused_why.as_str()), (Some(1000 + PAUSE_WAIT), "dms.channel_paused"));
         assert!(saved.pause_holds(1000) && !saved.pause_holds(1000 + PAUSE_WAIT));
@@ -2612,7 +2620,10 @@ mod tests {
             let (m, c, tmp) = setup("pause");
             m.answer(IMPORT, 409, &format!(r#"{{"error_id":"{id}"}}"#), false);
             let r = import_message(&c, &tmp, 3, &small(&[], "x"), None, 100, &mut |_| {});
-            let Import::Pause(_, Some(e)) = r else { panic!("{id}: pause") };
+            let Import::Pause(msg, Some(e)) = r else { panic!("{id}: pause") };
+            // the message as the client gives it; the note and the JSON line take the bare id
+            assert_eq!(pause_id(&msg), id, "{msg}");
+            assert_eq!(e.note, format!("{id}; the same import again later"));
             let h = e.held.unwrap();
             assert_eq!((e.status, h.ticket.is_some(), h.retry_at), (Status::Pending, true, Some(100 + PAUSE_WAIT)), "{id}");
         }

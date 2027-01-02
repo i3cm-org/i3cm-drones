@@ -334,6 +334,12 @@ struct Args {
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The error id of a pause message (`HTTP 409 dms.channel_paused: …` →
+/// `dms.channel_paused`), for the state and the JSON line.
+fn pause_id(m: &str) -> String {
+    m.split(':').next().and_then(|h| h.split_whitespace().last()).unwrap_or("").to_string()
+}
+
 /// After a round that began with a probe due: whether the pause is over
 /// because no probe could go (the file left the folder or changed in the
 /// meantime, or `--max 0`), so that a pause never holds forever.
@@ -938,10 +944,9 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
                 eprintln!("i3cm-scan: {rel}: the channel is paused ({m}); round ends, the file goes again in {} minutes with the same ticket", PAUSED_WAIT / 60);
                 *res.counts.entry("pending".into()).or_default() += 1;
                 state.paused_until = Some(t + PAUSED_WAIT);
-                // the error id (`HTTP 409 dms.channel_paused: …` → `dms.channel_paused`)
-                state.paused_why = m.split(':').next().and_then(|h| h.split_whitespace().last()).unwrap_or("").to_string();
+                state.paused_why = pause_id(&m);
                 save(state, e);
-                res.paused = Some(m);
+                res.paused = Some(state.paused_why.clone());
                 break;
             }
         };
@@ -1507,7 +1512,10 @@ mod tests {
         m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
         let mut state = State::default();
         let r = round(Some(&c), &a, &mut state);
-        assert!(r.paused.is_some() && r.stopped.is_none() && r.infra.is_none());
+        assert!(r.stopped.is_none() && r.infra.is_none());
+        assert_eq!(r.paused.as_deref(), Some("dms.channel_paused"), "the bare error id");
+        assert_eq!(pause_id("HTTP 409 dms.channel_paused: the channel is paused"), "dms.channel_paused");
+        assert_eq!(pause_id("dms.channel_paused: paused"), "dms.channel_paused");
         assert_eq!(r.counts.get("pending"), Some(&1), "{:?}", r.counts);
         assert_eq!(uploads(&m), 1, "the round ended: b.pdf not uploaded");
         let e = &State::load(&st).files["a.pdf"];

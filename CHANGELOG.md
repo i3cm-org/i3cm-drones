@@ -22,6 +22,13 @@ All notable changes to this project are documented here. The format follows
   pause, and so does a round that finds no such file or reaches none. A dry run ignores the
   pause. State files of earlier versions load unchanged.
 
+### Fixed
+
+- **`paused` in the JSON lines of `i3cm-scan` and `i3cm-imap` is the bare error id**
+  (`dms.channel_paused`, `module.upgrade_pending`) in every case; the round or run that met
+  the pause printed the whole message, and `i3cm-imap` kept `HTTP 409 …` in its state file
+  and in the entry's note.
+
 ## [0.7.9] - 2027-01-02
 
 The importers follow the current client contracts of dms and mail (a paused channel waits, a
