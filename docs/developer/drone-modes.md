@@ -1547,9 +1547,9 @@ for events of the filter (or of `--events-filter`).
    `procurement:EInvoiceData` of the procurement module (below), the value to set once that
    module offers it; until then the setting stays empty. The drone's account needs `create` and
    `delete` on the type (procurement's profile `procurement:einvoiceWriter`, at the same rooms as
-   the e-invoice reading rights). Without the setting nothing is written and the finish carries the note
-   `einvoice.data_not_stored`. A refused write is `einvoice.data_refused` (below); a required
-   value refused (`value.required`) is one too, not final, its log naming the attribute.
+   the e-invoice reading rights). Without the setting nothing is written and the finish carries
+   the note `einvoice.data_not_stored`. A refused write is `einvoice.data_refused` (below); a
+   required value refused (`value.required`) is one too, not final, its log naming the attribute.
 4. `dms:finishEInvoice` under the lock (`I3cm-Lock`): `{"id", "contentHash", "outcome", "tool":
    "i3cm-einvoice", "toolVersion": <the drone's version>, "notes"?}`, then the lock is released.
 
@@ -1657,7 +1657,7 @@ most 100.
 | `dms.einvoice_closed` (409) | done: lock released, nothing reported |
 | `dms.content_changed` (409) | lock released, nothing reported; the document comes again with the new hash |
 | `dms.failure_open` (409) | lock released, nothing reported; the document rests |
-| `rights.denied` (404) | the drone stops (exit code 3): the account lacks `write` on `dms:EInvoicePending` (the e-invoice seat at the channel room, or `dms:readsEInvoices` with a room) |
+| `rights.denied` (404) | the drone stops (exit code 3): the account lacks `write` on `dms:EInvoicePending` (the e-invoice seat at the channel room, or `dms:readsEInvoices`, under dms 0.7 `dms:einvoiceReader`, with a room) |
 | `dms.bad_params` (400) | the drone stops: its own error |
 | `lock.held` (409) | lock released, nothing reported; the document rests until `params.expires` (a minute to an hour) |
 

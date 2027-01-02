@@ -10,7 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 - **The manifest kind `einvoice` names no profile any more.** Its rights work only with a
   room (see Documentation below), and dms 0.8.0-alpha.5 retired `dms:einvoiceReader`. The
-  drone's stop on a refused finish names the seat or `dms:readsEInvoices` with a room.
+  drone's stop on a refused finish names the seat or `dms:readsEInvoices`
+  (dms 0.7: `dms:einvoiceReader`) with a room.
 
 ### Fixed
 

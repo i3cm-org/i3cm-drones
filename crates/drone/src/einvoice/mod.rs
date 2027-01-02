@@ -46,7 +46,7 @@ pub const PENDING: &str = "dms:EInvoicePending";
 /// The operation that closes the work.
 pub const FINISH: &str = "dms:finishEInvoice";
 /// Where the drone's rights come from: none with the account, they work only with a room.
-pub const RIGHTS: &str = "the e-invoice seat at the channel room, or dms:readsEInvoices with a room";
+pub const RIGHTS: &str = "the e-invoice seat at the channel room, or dms:readsEInvoices (dms 0.7: dms:einvoiceReader) with a room";
 /// The tool named in the log of dms.
 pub const TOOL: &str = "i3cm-einvoice";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
