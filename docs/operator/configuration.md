@@ -316,7 +316,7 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 | `--secrets FILE` | required | credential reference → password; mode 600 or stricter |
 | `--state FILE` | required | the state file (a lock file next to it) |
 | `--server URL`, `--token-file F` | required unless `--dry-run` | the core and the drone's token |
-| `--target-mailbox ID` | — | import into this `mail:Mailbox`; also the source of the IMAP connection |
+| `--target-mailbox ID` | — | import into this `mail:Mailbox`; also the source of the IMAP connection. When the mailbox's switch `fetch` is `false` (mail 0.24), the run ends at once without an IMAP login, exit code 0; a missing switch or `true` means fetch |
 | `--room ID` | — | import into a room (older mail contract: base64 up to 25 MiB) |
 | `--mailboxes FILE`, `--mailbox NAME` | — | a local connection definition, needed without `--target-mailbox` in the core |
 | `--folder F` | `INBOX` (repeatable) | folders to import |
@@ -332,7 +332,7 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 
 | Code | Meaning |
 |---|---|
-| 0 | the run ended normally (also after network trouble, which ends the run) |
+| 0 | the run ended normally (also after network trouble, which ends the run, and when the mailbox's `fetch` is `false`) |
 | 1 | stopped on a refusal that holds for every message (token, rights), after five equal failures in a row, or at `--max-bytes` |
 | 2 | bad arguments; secrets, mailbox definition, connection, login or state not usable; the state file in use or belonging to another mailbox or target |
 | 4 | no token is accepted any more (after waiting for a new token file); the state is saved |

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`i3cm-imap` honours the mailbox's switch `fetch`** (mail 0.24). When the `mail:Mailbox`
+  named by `--target-mailbox` has `fetch: false`, the run ends at once without an IMAP login
+  and with exit code 0, and the state file stays untouched. A missing switch or `true` means
+  fetch, as before.
+
 ### Changed
 
 - **The unpacker reports two refusals to the kernel instead of resting a day in silence.**
