@@ -255,7 +255,8 @@ impl Executor for Unpacker {
 
 /// The fixed codes of dms's contract for the `message` of the kernel's
 /// failure report of an unpacking (section 9.2; `unpack.not_an_archive` and
-/// `unpack.unexpected_answer` from dms 0.8.0-alpha.8).
+/// `unpack.unexpected_answer` are accepted now and listed in the contract
+/// from dms 0.8.0-alpha.8).
 const KERNEL_CODES: &[&str] = &[
     "archive.too_large",
     "archive.encrypted",

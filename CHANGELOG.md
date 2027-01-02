@@ -35,7 +35,8 @@ All notable changes to this project are documented here. The format follows
 - **`i3cm-scan` waits while its channel is paused and stops on a channel that takes nothing.**
   `409 dms.channel_paused` no longer counts as a failure: the file keeps its ticket, no
   attempt counts, the round ends and the same body goes again under the same key after 10
-  minutes. `dms.bad_channel`, `dms.channel_retired` and `dms.reserved_room` stop the importer
+  minutes. Until then no round starts a new upload; at most one file that holds a ticket goes
+  per round as the probe. `dms.bad_channel`, `dms.channel_retired` and `dms.reserved_room` stop the importer
   at once instead of failing five files first.
 - **A write refused for rights on one document no longer stops the e-invoice reader or the
   unpacker.** A document can lie in a room the drone may not write besides one of its own;
@@ -54,9 +55,11 @@ All notable changes to this project are documented here. The format follows
 
 - **`i3cm-scan` could store a file twice.** After `idempotency.conflict` it sent the same
   content under a second key, which dms 0.7.0-alpha.1 and later stores as a second document
-  (with `duplicateOf`). A new key now comes only with new content: the same body goes again
-  under the same key after a growing wait (15 minutes up to 4 hours), and a file whose content
-  another file of the state already brought in is booked as its `duplicate`.
+  (with `duplicateOf`). A new key now comes only with new content. A conflict proves that the
+  content is in dms under its key: the first one waits 15 minutes and sends the same body once
+  more, the second books the file as `duplicate` (naming the document of another file of the
+  state with the same content, when known) and lets its ticket go. Entries an earlier version
+  left on its second key go under the first key again.
 - **`i3cm-scan` keeps the ticket of a refused import**, as dms's client contract allows (a
   ticket of a failed call stays valid): the next try sends it again instead of uploading the
   file once more. `ticket.invalid` still drops it.
