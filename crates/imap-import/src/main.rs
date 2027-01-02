@@ -46,9 +46,10 @@
 //! `--include-trash`) and takes junk and drafts (junk not with `--skip-junk`).
 //!
 //! `folderUse` (mail 0.27) goes with `import` and `addSource` only when the
-//! server names the folder's role: its own attribute (`\Sent`, `\Drafts`,
-//! `\Trash`, `\Junk`, `\Archive`, `\All`) or the folder INBOX; never from a
-//! name alone, never for `\Flagged`. `direction` is never sent: a folder
+//! server names the folder's role: the folder INBOX is always `inbox`;
+//! otherwise its own attribute (`\Sent`, `\Drafts`, `\Trash`, `\Junk`,
+//! `\Archive`, `\All`, in that priority whatever the order in LIST); never
+//! from a name alone, never for `\Flagged`. `direction` is never sent: a folder
 //! proves no direction.
 //!
 //! `--new-only` leaves alone what a folder held when the first such run saw
@@ -895,15 +896,21 @@ impl Special {
 }
 
 /// `folderUse` of mail 0.27: the role the server names for the folder
-/// itself, a fact rather than a guess. Only the folder's own attribute
-/// (RFC 6154) counts, or the folder INBOX (fixed by the IMAP protocol, case
-/// ignored); never a name from the list of common names, never `\Flagged`,
-/// never the attribute of a folder above.
+/// itself, a fact rather than a guess. The folder INBOX (fixed by the IMAP
+/// protocol, case ignored) is always `inbox`, whatever attributes it has.
+/// Otherwise only the folder's own attribute (RFC 6154) counts, by a fixed
+/// priority whatever the order in LIST: sent, drafts, trash, junk,
+/// archives, all. Never a name from the list of common names, never
+/// `\Flagged`, never the attribute of a folder above.
 fn folder_use(name: &str, attrs: &[imap_proto::NameAttribute]) -> Option<&'static str> {
     use imap_proto::NameAttribute as A;
+    if name.eq_ignore_ascii_case("INBOX") {
+        return Some("inbox");
+    }
+    const ORDER: [&str; 6] = ["sent", "drafts", "trash", "junk", "archives", "all"];
     attrs
         .iter()
-        .find_map(|a| match a {
+        .filter_map(|a| match a {
             A::Sent => Some("sent"),
             A::Drafts => Some("drafts"),
             A::Trash => Some("trash"),
@@ -912,7 +919,7 @@ fn folder_use(name: &str, attrs: &[imap_proto::NameAttribute]) -> Option<&'stati
             A::All => Some("all"),
             _ => None,
         })
-        .or_else(|| name.eq_ignore_ascii_case("INBOX").then_some("inbox"))
+        .min_by_key(|u| ORDER.iter().position(|o| o == u))
 }
 
 /// A folder as LIST shows it: the raw name (for EXAMINE), the decoded one.
@@ -2061,6 +2068,13 @@ mod tests {
         }
         assert_eq!(folder_use("INBOX", &[]), Some("inbox"));
         assert_eq!(folder_use("inbox", &[A::Marked]), Some("inbox"), "INBOX in any case");
+        assert_eq!(folder_use("INBOX", &[A::All]), Some("inbox"), "INBOX beats any attribute");
+        // a fixed priority, whatever the order in LIST
+        assert_eq!(folder_use("Archiv", &[A::All, A::Archive]), Some("archives"));
+        assert_eq!(folder_use("Archiv", &[A::Archive, A::All]), Some("archives"));
+        assert_eq!(folder_use("X", &[A::Junk, A::Sent]), Some("sent"));
+        assert_eq!(folder_use("X", &[A::Trash, A::Drafts]), Some("drafts"));
+        assert_eq!(folder_use("X", &[A::Archive, A::Junk, A::Flagged]), Some("junk"));
         assert_eq!(folder_use("INBOX/Rechnungen", &[]), None, "below INBOX: none");
         assert_eq!(folder_use("Starred", &[A::Flagged]), None, "\\Flagged: none");
         for n in ["Papierkorb", "Trash", "Spam", "Entwürfe", "Sent", "Archive"] {

@@ -246,10 +246,11 @@ an older mail ignores it).
 
 * **Folder role (`folderUse`, mail 0.27).** Sent only when the server names the folder's role:
   its own attribute (RFC 6154) `\Sent` → `sent`, `\Drafts` → `drafts`, `\Trash` → `trash`,
-  `\Junk` → `junk`, `\Archive` → `archives`, `\All` → `all`, and the folder `INBOX` (any case) →
-  `inbox`. Nothing for `\Flagged`, for a folder known only by its name (the list of common names
-  that gives the fixed folder names), or for a folder below a special one without an attribute of
-  its own. The attribute comes from LIST, also for folders named with `--folder`. The fixed
+  `\Junk` → `junk`, `\Archive` → `archives`, `\All` → `all`; with more than one, the first of
+  sent, drafts, trash, junk, archives, all counts, whatever the order in LIST. The folder `INBOX`
+  (any case) is always `inbox`, whatever attributes it has. Nothing for `\Flagged`, for a folder
+  known only by its name (the list of common names that gives the fixed folder names), or for a
+  folder below a special one without an attribute of its own. The attribute comes from LIST, also for folders named with `--folder`. The fixed
   folder names are not affected. `direction` is never sent: a folder proves no direction, as mails
   can be moved there.
 
