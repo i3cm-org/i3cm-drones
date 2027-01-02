@@ -310,8 +310,9 @@ struct Args {
     dms: Option<Watch>,
     /// The parameter name last logged.
     said: std::cell::Cell<&'static str>,
-    /// `dms.channel_paused` came: no new upload before this time (seconds
-    /// since 1970), for this run.
+    /// `dms.channel_paused` came in this run: until a file goes in again
+    /// (0), the first file sent in a round is one that holds a ticket, and
+    /// none before this time (seconds since 1970).
     paused_until: std::cell::Cell<i64>,
 }
 
@@ -828,11 +829,22 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
     // content → document, of the files imported before (a conflict under
     // the content's key from another file ends as its duplicate)
     let mut twins: BTreeMap<String, String> = state.files.values().filter(|e| matches!(e.status, Status::Imported | Status::Duplicate) && !e.sha256.is_empty()).filter_map(|e| e.document.clone().map(|d| (twin_key(if state.source.is_empty() { &a.channel } else { &state.source }, &e.sha256), d))).collect();
-    // a paused channel: no new upload before the wait is over, one file
-    // with a ticket as the probe
-    let mut paused = t < a.paused_until.get();
+    // A pause seen in this run holds until a file goes in: each round sends
+    // one file that holds a ticket as the probe, and no new upload, also
+    // after the wait (which only makes the probe due). Only when no due
+    // file holds a ticket may the first other one probe, after the wait.
+    let files = walk(&a.dir);
+    let mut paused = a.paused_until.get() != 0;
+    let holds = |rel: &str| -> Option<bool> {
+        let m = std::fs::metadata(a.dir.join(rel)).ok()?;
+        let (size, mtime) = (m.len(), mtime_of(&m));
+        let prev = state.files.get(rel);
+        due(prev, size, mtime, t, a.settle).then(|| prev.is_some_and(|p| p.ticket.is_some() && p.size == size && p.mtime == mtime))
+    };
+    let any_probe = paused && files.iter().any(|r| holds(r) == Some(true));
+    let other_may_probe = paused && !any_probe && t >= a.paused_until.get();
     let mut probed = false;
-    for rel in walk(&a.dir) {
+    for rel in files {
         if done >= a.max {
             break;
         }
@@ -845,7 +857,7 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
         }
         if paused {
             let holds = prev.as_ref().is_some_and(|p| p.ticket.is_some() && p.size == size && p.mtime == mtime);
-            if !holds || probed {
+            if probed || !(holds || other_may_probe) {
                 continue;
             }
             probed = true;
@@ -1482,6 +1494,47 @@ mod tests {
         let r = round(Some(&c), &a, &mut state);
         assert_eq!(r.counts.get("imported"), Some(&3), "{:?}", r.counts);
         assert_eq!(uploads(&m), 3);
+    }
+
+    #[test]
+    fn a_long_pause_costs_no_new_upload_after_each_wait() {
+        let (m, dir, st, c) = one_file("paused-long");
+        std::fs::rename(dir.join("a.pdf"), dir.join("b.pdf")).unwrap();
+        let a = args(&dir, &st, &m.base());
+        m.answer("POST /v1/modules/dms/ops/import", 409, r#"{"error_id":"dms.channel_paused"}"#, false);
+        let mut state = State::default();
+        round(Some(&c), &a, &mut state);
+        assert_eq!(uploads(&m), 1);
+        // a file without a ticket, earlier in the walk than the paused one
+        std::fs::write(dir.join("a.pdf"), b"%PDF-1.4 new").unwrap();
+        for n in 2..5 {
+            // the wait is over for both the file and the pause
+            state.files.get_mut("b.pdf").unwrap().retry_at = Some(now() - 1);
+            a.paused_until.set(now() - 1);
+            let r = round(Some(&c), &a, &mut state);
+            assert!(r.paused.is_some(), "{n}");
+            assert_eq!((uploads(&m), import_bodies(&m).len()), (1, n), "only the probe, no new upload");
+            assert!(!state.files.contains_key("a.pdf"));
+        }
+        // the probe goes in: the pause is over; a.pdf, skipped earlier in the walk, follows
+        // in the next round
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        state.files.get_mut("b.pdf").unwrap().retry_at = Some(now() - 1);
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!(r.counts.get("imported"), Some(&1), "{:?}", r.counts);
+        assert_eq!((uploads(&m), a.paused_until.get()), (1, 0));
+        let r = round(Some(&c), &a, &mut state);
+        assert_eq!(r.counts.get("imported"), Some(&1), "{:?}", r.counts);
+        assert_eq!(uploads(&m), 2);
+        // no file holds a ticket: after the wait the first other one may probe
+        let (m, dir, st, c) = one_file("paused-none");
+        let a = args(&dir, &st, &m.base());
+        a.paused_until.set(now() + 60);
+        assert!(round(Some(&c), &a, &mut State::default()).counts.is_empty(), "before the wait: nothing");
+        assert_eq!(uploads(&m), 0);
+        a.paused_until.set(now() - 1);
+        m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
+        assert_eq!(round(Some(&c), &a, &mut State::default()).counts.get("imported"), Some(&1));
     }
 
     #[test]

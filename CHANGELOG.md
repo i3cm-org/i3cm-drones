@@ -35,8 +35,9 @@ All notable changes to this project are documented here. The format follows
 - **`i3cm-scan` waits while its channel is paused and stops on a channel that takes nothing.**
   `409 dms.channel_paused` no longer counts as a failure: the file keeps its ticket, no
   attempt counts, the round ends and the same body goes again under the same key after 10
-  minutes. Until then no round starts a new upload; at most one file that holds a ticket goes
-  per round as the probe. `dms.bad_channel`, `dms.channel_retired` and `dms.reserved_room` stop the importer
+  minutes. Until a file goes in again no round starts a new upload: one file that holds a
+  ticket goes per round as the probe, also after the wait. The pause is kept while the importer
+  runs. `dms.bad_channel`, `dms.channel_retired` and `dms.reserved_room` stop the importer
   at once instead of failing five files first.
 - **A write refused for rights on one document no longer stops the e-invoice reader or the
   unpacker.** A document can lie in a room the drone may not write besides one of its own;
