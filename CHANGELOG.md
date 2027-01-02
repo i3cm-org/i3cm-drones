@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.9] - 2027-01-02
+
+The importers follow the current client contracts of dms and mail (a paused channel waits, a
+refused channel stops, no second key and so no second document after a conflict, further
+origins of mail duplicates), the unpacker defaults to the `part` contract and reports fixed
+codes to the kernel.
+
 ### Added
 
 - **`i3cm-imap` honours the mailbox's switch `fetch`** (mail 0.24). When the `mail:Mailbox`
