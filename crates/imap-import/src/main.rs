@@ -29,7 +29,9 @@
 //! mailbox; plain text is never used. Without a target mailbox (mail
 //! 0.2 `--room`, or a dry run without `--server` and `--token-file`) a local `--mailboxes` file with `--mailbox
 //! NAME` names it instead. The password is read from the secrets file by
-//! reference and never printed.
+//! reference and never printed. A target mailbox whose switch `fetch` is
+//! `false` (mail 0.24) ends the run at once, before any IMAP login, with exit
+//! code 0; a missing switch or `true` means fetch.
 //!
 //! usage: i3cm-imap --secrets FILE [--mailboxes FILE --mailbox NAME]
 //!                  [--folder F]... | [--folders all [--include-trash] [--skip-junk]]
@@ -154,6 +156,12 @@ fn security_value(v: &serde_json::Value) -> Option<String> {
 }
 
 /// The IMAP access of a `mail:Mailbox` (attributes of its part).
+/// Whether the mailbox's switch `fetch` stops fetching: only `false` does;
+/// a missing switch or `true` means fetch.
+fn fetch_switched_off(a: &serde_json::Value) -> bool {
+    a["fetch"].as_bool() == Some(false)
+}
+
 fn mailbox_def_of(id: &str, a: &serde_json::Value) -> Result<MailboxDef, String> {
     let s = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
     match s("access").as_str() {
@@ -1321,6 +1329,11 @@ fn main() {
             let o = c.get(&format!("/v1/objects/{id}")).unwrap_or_else(|e| die(&format!("mailbox {id}: {e}")));
             let parts = o.body["parts"].as_array().cloned().unwrap_or_default();
             let attrs = parts.iter().find(|p| p["type"] == "mail:Mailbox").map(|p| p["attributes"].clone()).unwrap_or_else(|| die(&format!("{id} is no mail:Mailbox")));
+            if fetch_switched_off(&attrs) {
+                // switched off by the mailbox's administrator: no IMAP login, no state touched
+                eprintln!("i3cm-imap: mailbox {id}: fetch is switched off (fetch: false); nothing fetched");
+                std::process::exit(0);
+            }
             mailbox_def_of(id, &attrs).unwrap_or_else(|e| die(&e))
         }
         _ => {
@@ -1784,6 +1797,15 @@ mod tests {
         }
         assert!(mailbox_def_of("m1", &json!({"server": "s", "account": "a"})).is_err(), "no credentialRef");
         assert!(mailbox_def_of("m1", &json!({"server": "s:x", "account": "a", "credentialRef": "r"})).is_err());
+    }
+
+    #[test]
+    fn only_fetch_false_switches_fetching_off() {
+        assert!(fetch_switched_off(&serde_json::json!({"fetch": false, "server": "imap.example.org"})));
+        assert!(!fetch_switched_off(&serde_json::json!({"fetch": true})));
+        assert!(!fetch_switched_off(&serde_json::json!({})));
+        assert!(!fetch_switched_off(&serde_json::json!({"fetch": null})));
+        assert!(!fetch_switched_off(&serde_json::json!({"fetch": "false"})));
     }
 
     #[test]
