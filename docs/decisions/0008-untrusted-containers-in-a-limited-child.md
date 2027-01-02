@@ -1,6 +1,6 @@
 # 0008 — Untrusted containers are parsed in a limited child process
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-02
 
 ## Context

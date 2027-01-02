@@ -1,6 +1,6 @@
 # 0012 — Weak text beats no text on the last rung
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-02
 
 ## Context

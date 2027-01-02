@@ -1,6 +1,6 @@
 # 0019 — The archive PDF of a mail is made from the .eml as PDF/A-2 and stored as its own object
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-11-29
 
 ## Context
