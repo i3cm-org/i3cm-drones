@@ -13,15 +13,18 @@ All notable changes to this project are documented here. The format follows
   than DATE with the new status `baseline`, with size, modification time and SHA-256 (each read
   once, a progress line every 1,000 files), without upload or import call; files at or after
   DATE are imported in the same round. The pass saves every 1,000 files and goes on after a stop;
-  old files it cannot read or that have not settled keep it open (a warning with their number),
-  and no old file is imported while it is open. Once done, later files go the normal way, also
+  old files it cannot read (named in a warning, at most ten) or that have not settled keep it
+  open, and no old file is imported while it is open: old files that arrive meanwhile are booked
+  as `baseline` too. The JSON line then has `baseline_open` and `unreadable`. A DATE later than
+  now is refused with exit code 2. Once done, later files go the normal way, also
   copies with an old modification time. The value is kept in the state file; later runs give
   the same value or none, another value ends with exit code 2. The round's JSON line counts them
   as `baseline` (may be 0). A `baseline` file that changes later with new content is imported;
   with unchanged content it stays `baseline` (`touched`).
 - **`i3cm-scan --no-names`**: the importer's own stderr lines name a file by `f:` and the first 12
   hex digits of the SHA-256 of its relative path instead of the path; in texts from dms or the
-  system the relative path and the file name are replaced as well. The state file keeps the
+  system (also `infra` in the JSON line) the relative path and the file name are replaced as
+  well. The state file keeps the
   paths.
 - **`--version` for `i3cm-drone`**, as for the importers: as the first argument it prints
   `i3cm-drone <version>` and ends with exit code 0, without any request.

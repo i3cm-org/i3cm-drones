@@ -154,7 +154,7 @@ enum Status {
     /// Neither imported nor failed: a ticket waits for its call, or the file
     /// waits until `retry_at` (after a conflict or at the upload limit).
     Pending,
-    /// Older than `--baseline-before` on the first run: booked as already
+    /// Older than `--baseline-before` in the baseline pass: booked as already
     /// known elsewhere with its SHA-256, not sent; taken again only when
     /// size or mtime change (and then only with new content).
     Baseline,
@@ -372,7 +372,7 @@ impl Args {
             return text.to_string();
         }
         let label = self.label(rel);
-        let mut out = text.replace(rel, &label);
+        let mut out = if rel.chars().count() >= 4 { text.replace(rel, &label) } else { text.to_string() };
         if let Some(name) = Path::new(rel).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| n.chars().count() >= 4 && n != rel) {
             out = out.replace(&name, &label);
         }
@@ -475,8 +475,11 @@ fn fmt_utc(t: i64) -> String {
 /// The baseline of a run: `--baseline-before` counts only for a new state
 /// file and is kept there; with an existing state file the flag must name
 /// the same time or be left out (a timer keeps one command line).
-fn baseline_of(state_exists: bool, stored: Option<i64>, flag: Option<i64>) -> Result<Option<i64>, String> {
+fn baseline_of(state_exists: bool, stored: Option<i64>, flag: Option<i64>, now: i64) -> Result<Option<i64>, String> {
     if !state_exists {
+        if let Some(f) = flag.filter(|f| *f > now) {
+            return Err(format!("--baseline-before {} lies in the future; give a time up to now", fmt_utc(f)));
+        }
         return Ok(flag);
     }
     match (stored, flag) {
@@ -1019,6 +1022,9 @@ struct RoundResult {
     infra: Option<String>,
     /// The channel is paused (`dms.channel_paused`).
     paused: Option<String>,
+    /// The baseline pass of this round: still open, and the old files it
+    /// could not read.
+    baseline: Option<(bool, u64)>,
 }
 
 /// SHA-256 of a file for the baseline pass (tests can make a file
@@ -1042,7 +1048,7 @@ fn baseline_hash(p: &Path) -> std::io::Result<String> {
 /// and files that come later go the normal way, also with an older mtime
 /// (a copy that kept it). A dry run books in memory only. The count of
 /// this run, when the pass ran.
-fn baseline_pass(a: &Args, state: &mut State, files: &[String], t: i64) -> Option<u64> {
+fn baseline_pass(a: &Args, state: &mut State, files: &[String], t: i64) -> Option<BaselineRun> {
     let before = state.baseline_before.filter(|_| !state.baseline_done)?;
     let save = |state: &State| {
         if !a.dry_run {
@@ -1051,14 +1057,14 @@ fn baseline_pass(a: &Args, state: &mut State, files: &[String], t: i64) -> Optio
             }
         }
     };
-    let (mut n, mut unreadable, mut unsettled) = (0u64, 0u64, 0u64);
+    let (mut n, mut unreadable, mut unsettled) = (0u64, Vec::new(), 0u64);
     for rel in files {
         if state.files.contains_key(rel) {
             continue;
         }
         let path = a.dir.join(rel);
         let Ok(m) = std::fs::metadata(&path) else {
-            unreadable += 1;
+            unreadable.push(rel.as_str());
             continue;
         };
         let (size, mtime) = (m.len(), mtime_of(&m));
@@ -1070,7 +1076,7 @@ fn baseline_pass(a: &Args, state: &mut State, files: &[String], t: i64) -> Optio
             continue;
         }
         let Ok(sha) = baseline_hash(&path) else {
-            unreadable += 1;
+            unreadable.push(rel.as_str());
             continue;
         };
         state.files.insert(rel.clone(), Entry { sha256: sha, note: format!("before {}", fmt_utc(before)), ..Entry::new(size, mtime, Status::Baseline) });
@@ -1082,23 +1088,38 @@ fn baseline_pass(a: &Args, state: &mut State, files: &[String], t: i64) -> Optio
         }
     }
     let dry = if a.dry_run { " (dry run: nothing written)" } else { "" };
-    eprintln!("i3cm-scan: first run: {n} files modified before {} booked as baseline, not uploaded{dry}", fmt_utc(before));
-    if unreadable > 0 {
-        eprintln!("i3cm-scan: WARNING: {unreadable} old files could not be read; the baseline pass stays open and tries them again next run");
+    eprintln!("i3cm-scan: baseline pass: {n} files modified before {} booked as baseline, not uploaded{dry}", fmt_utc(before));
+    if !unreadable.is_empty() {
+        eprintln!("i3cm-scan: WARNING: {}; the baseline pass stays open and tries them again next run (repair or remove them to close it)", unreadable_line(a, &unreadable));
     }
     if unsettled > 0 {
         eprintln!("i3cm-scan: {unsettled} old files are still changing; the baseline pass stays open and takes them next run");
     }
-    state.baseline_done = unreadable == 0 && unsettled == 0;
+    state.baseline_done = unreadable.is_empty() && unsettled == 0;
     if state.baseline_done {
         eprintln!("i3cm-scan: the baseline pass is done: {} files in all", state.baseline_count.unwrap_or(0));
     }
     save(state);
-    Some(n)
+    Some(BaselineRun { booked: n, open: !state.baseline_done, unreadable: unreadable.len() as u64 })
+}
+
+/// What a baseline pass came to in a round.
+struct BaselineRun {
+    booked: u64,
+    open: bool,
+    unreadable: u64,
+}
+
+/// The old files the baseline pass could not read, by [`Args::label`]: at
+/// most ten, then how many more.
+fn unreadable_line(a: &Args, rels: &[&str]) -> String {
+    let shown: Vec<String> = rels.iter().take(10).map(|r| a.label(r)).collect();
+    let more = if rels.len() > 10 { format!(" and {} more", rels.len() - 10) } else { String::new() };
+    format!("{} old files could not be read: {}{more}", rels.len(), shown.join(", "))
 }
 
 fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
-    let mut res = RoundResult { counts: BTreeMap::new(), stopped: None, infra: None, paused: None };
+    let mut res = RoundResult { counts: BTreeMap::new(), stopped: None, infra: None, paused: None, baseline: None };
     let (mut last_failure, mut streak): (Option<String>, u32) = (None, 0);
     let t = now();
     let mut done = 0usize;
@@ -1110,8 +1131,9 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
     // any answer to it other than a new pause ends the pause. Without such a
     // file the pause is over. A dry run ignores it.
     let files = walk(&a.dir);
-    if let Some(n) = baseline_pass(a, state, &files, t) {
-        res.counts.insert("baseline".into(), n);
+    if let Some(b) = baseline_pass(a, state, &files, t) {
+        res.counts.insert("baseline".into(), b.booked);
+        res.baseline = Some((b.open, b.unreadable));
     }
     let mut paused = !a.dry_run && state.paused_until.is_some();
     if paused && state.pause_holds(t) {
@@ -1201,7 +1223,7 @@ fn round(c: Option<&Client>, a: &Args, state: &mut State) -> RoundResult {
             Outcome::Infra(m, e) => {
                 eprintln!("i3cm-scan: {}: server unreachable or the account's staging space full ({m}); round ends, state is saved", a.label(&rel), m = a.scrub(&rel, &m));
                 save(state, e);
-                res.infra = Some(m);
+                res.infra = Some(a.scrub(&rel, &m));
                 break;
             }
             Outcome::Stop(m, e) => {
@@ -1296,7 +1318,7 @@ fn main() {
     if !state.source.is_empty() && state.source != a.channel {
         die("state file belongs to another channel; use a new state file");
     }
-    match baseline_of(exists, state.baseline_before, a.baseline_before) {
+    match baseline_of(exists, state.baseline_before, a.baseline_before, now()) {
         Ok(b) => state.baseline_before = b,
         Err(e) => die(&e),
     }
@@ -1339,11 +1361,13 @@ fn main() {
         }
         first = false;
         let r = round(client.as_ref(), &a, &mut state);
-        println!(
-            "{}",
-            json!({"dir": a.dir, "channel": a.channel, "source": a.channel, "counts": r.counts, "files_known": state.files.len(),
-                   "stopped": r.stopped.is_some(), "infra": r.infra, "paused": r.paused})
-        );
+        let mut line = json!({"dir": a.dir, "channel": a.channel, "source": a.channel, "counts": r.counts, "files_known": state.files.len(),
+                   "stopped": r.stopped.is_some(), "infra": r.infra, "paused": r.paused});
+        if let Some((open, unreadable)) = r.baseline.filter(|(open, n)| *open || *n > 0) {
+            line["baseline_open"] = json!(open);
+            line["unreadable"] = json!(unreadable);
+        }
+        println!("{line}");
         if r.stopped.is_some() {
             // the state is saved; 4 when no token is accepted any more
             std::process::exit(if i3cm_token::no_token() { i3cm_token::EXIT_NO_TOKEN } else { 1 });
@@ -1671,16 +1695,20 @@ mod tests {
     #[test]
     fn the_baseline_counts_only_for_a_new_state_file() {
         // a new state file takes the flag
-        assert_eq!(baseline_of(false, None, Some(5)), Ok(Some(5)));
-        assert_eq!(baseline_of(false, None, None), Ok(None));
+        assert_eq!(baseline_of(false, None, Some(5), 10), Ok(Some(5)));
+        assert_eq!(baseline_of(false, None, None, 10), Ok(None));
+        // a DATE later than now, for a new state file: refused (exit code 2)
+        let e = baseline_of(false, None, Some(86_400), 10).unwrap_err();
+        assert!(e.contains("future") && e.contains("1970-01-02T00:00:00Z"), "{e}");
+        assert_eq!(baseline_of(false, None, Some(10), 10), Ok(Some(10)), "now itself is fine");
         // later: the same value, or none, keeps it
-        assert_eq!(baseline_of(true, Some(5), Some(5)), Ok(Some(5)));
-        assert_eq!(baseline_of(true, Some(5), None), Ok(Some(5)));
-        assert_eq!(baseline_of(true, None, None), Ok(None));
+        assert_eq!(baseline_of(true, Some(5), Some(5), 10), Ok(Some(5)));
+        assert_eq!(baseline_of(true, Some(5), None, 10), Ok(Some(5)));
+        assert_eq!(baseline_of(true, None, None, 10), Ok(None));
         // another value, or one for a state started without: refused (exit code 2)
-        let e = baseline_of(true, Some(0), Some(86_400)).unwrap_err();
+        let e = baseline_of(true, Some(0), Some(86_400), 10).unwrap_err();
         assert!(e.contains("1970-01-02T00:00:00Z") && e.contains("1970-01-01T00:00:00Z"), "{e}");
-        assert!(baseline_of(true, None, Some(5)).is_err());
+        assert!(baseline_of(true, None, Some(5), 10).is_err());
         // a state file of an earlier version loads, without a baseline
         let old: State = serde_json::from_str(r#"{"source":"c","files":{"a.pdf":{"size":1,"mtime":2,"sha256":"","status":"skipped"}}}"#).unwrap();
         assert_eq!((old.baseline_before, old.baseline_done, old.baseline_count), (None, false, None));
@@ -1700,7 +1728,7 @@ mod tests {
         let mut a = args(&dir, &st, &m.base());
         a.baseline_before = Some(before);
         m.answer("POST /v1/modules/dms/ops/import", 200, r#"{"id":"doc1"}"#, false);
-        let mut state = State { baseline_before: baseline_of(false, None, a.baseline_before).unwrap(), ..State::default() };
+        let mut state = State { baseline_before: baseline_of(false, None, a.baseline_before, now()).unwrap(), ..State::default() };
         let r = round(Some(&c), &a, &mut state);
         assert_eq!((r.counts.get("baseline"), r.counts.get("imported")), (Some(&1), Some(&1)), "{:?}", r.counts);
         assert_eq!(uploads(&m), 1, "b.pdf only");
@@ -1775,6 +1803,14 @@ mod tests {
         // texts from dms or the system: path and file name replaced
         assert_eq!(a.scrub("sub/b.pdf", "cannot read sub/b.pdf (b.pdf)"), "cannot read f:46d5d904ddd0 (f:46d5d904ddd0)");
         assert_eq!(a.scrub("sub/a", "a b a"), "a b a", "a short file name stays");
+        assert_eq!(a.scrub("x", "x is 1 x"), "x is 1 x", "a short path stays");
+        let rels: Vec<String> = (0..12).map(|i| format!("old/{i}.pdf")).collect();
+        let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+        let line = unreadable_line(&a, &refs);
+        assert!(line.starts_with("12 old files could not be read: f:") && line.ends_with(" and 2 more") && !line.contains("old/"), "{line}");
+        a.no_names = false;
+        assert_eq!(unreadable_line(&a, &["a.pdf", "b.pdf"]), "2 old files could not be read: a.pdf, b.pdf");
+        a.no_names = true;
         let e = Entry { note: "dms.bad_params: b.pdf".into(), ..e };
         assert_eq!(file_line(&a, "sub/b.pdf", &e), "f:46d5d904ddd0: Imported 3 bytes dms.bad_params: f:46d5d904ddd0");
     }
@@ -1802,7 +1838,7 @@ mod tests {
         state.save(&st).unwrap();
         // the next run, without the flag: the stored value goes on
         let mut state = State::load(&st);
-        state.baseline_before = baseline_of(true, state.baseline_before, None).unwrap();
+        state.baseline_before = baseline_of(true, state.baseline_before, None, now()).unwrap();
         let a = args(&dir, &st, &m.base());
         let r = round(Some(&c), &a, &mut state);
         assert_eq!((r.counts.get("baseline"), r.counts.get("imported")), (Some(&1), None), "{:?}", r.counts);
@@ -1829,6 +1865,7 @@ mod tests {
         let r = round(Some(&c), &a, &mut state);
         // a newer file goes in the same run; the unreadable old one waits
         assert_eq!((r.counts.get("baseline"), r.counts.get("imported")), (Some(&1), Some(&1)), "{:?}", r.counts);
+        assert_eq!(r.baseline, Some((true, 1)), "open, one unreadable");
         let saved = State::load(&st);
         assert!(!saved.baseline_done && !saved.files.contains_key("c.pdf"), "the pass stays open");
         assert_eq!(uploads(&m), 1, "new.pdf only");
@@ -1839,7 +1876,7 @@ mod tests {
         // readable again: booked, the pass closes
         UNREADABLE.with(|u| u.borrow_mut().clear());
         let r = round(Some(&c), &a, &mut state);
-        assert_eq!(r.counts.get("baseline"), Some(&1), "{:?}", r.counts);
+        assert_eq!((r.counts.get("baseline"), r.baseline), (Some(&1), Some((false, 0))), "{:?}", r.counts);
         let saved = State::load(&st);
         assert_eq!((saved.files["c.pdf"].status, saved.baseline_done, saved.baseline_count), (Status::Baseline, true, Some(2)));
         assert!(round(Some(&c), &a, &mut state).counts.is_empty(), "no pass once it is done");

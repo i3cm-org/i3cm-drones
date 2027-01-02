@@ -94,7 +94,7 @@ that is new, changed (size or modification time) or failed before (within the up
 | `duplicate` | `dms.duplicate`; `document` names the existing one |
 | `skipped` | empty file, larger than 16 GiB, unknown media type, or a final refusal (`upload.too_large`, `dms.bad_params`, `dms.unsupported_media_type`, `content.bad_media_type`) |
 | `failed` | any other refusal; the ticket stays (a refused call leaves it valid), so the next round sends it again without a new upload; a ticket that expired meanwhile (`ticket.invalid`) is dropped and the file uploaded once more. At most `--max-uploads` uploads, and as many refused imports under a kept ticket (`refused`), in 24 hours, then it waits for `retry_at` |
-| `baseline` | on the first run with `--baseline-before`, a file whose modification time lies before the baseline: booked with size, modification time and SHA-256, not uploaded, not imported, not moved to `--receipt`; afterwards taken again only when its size or modification time changes: touched with the same content it stays `baseline`, with new content it is imported as a new file |
+| `baseline` | in the baseline pass of `--baseline-before`, a file whose modification time lies before the baseline: booked with size, modification time and SHA-256, not uploaded, not imported, not moved to `--receipt`; afterwards taken again only when its size or modification time changes: touched with the same content it stays `baseline`, with new content it is imported as a new file |
 | `pending` | holds a `ticket` (or an `upload` session to resume), or waits for `retry_at`; also after `room.protected` (`400` from kernel 0.13.0-beta.6, `403` from beta.7, never taken as a refusal of rights: the target room is protected for now): the ticket stays, the same import goes again after 15, 30, then 60 minutes, no new upload, never `failed`; a ticket that expires meanwhile (`ticket.invalid`) brings one new upload of the same body under the same key. Also after `409 dms.channel_paused` (an administrator paused the channel): no attempt counts, the round ends at once (so the pause costs no further uploads), and the same body goes again under the same key after 10 minutes; the pause is kept in the state file (`paused_until`, `paused_why`), so single runs from a timer keep it too. Until the wait is over no round sends any file: a single run ends at once with exit code 0, without a request to the core, and a JSON line with `paused`; `--watch` keeps waiting. After the wait the first file sent is one that holds a ticket, the probe, picked before `--max` counts; any answer to it other than a new pause ends the pause, and the other files follow. When no waiting file holds a ticket, or no round reaches one (the file left the folder or changed), the pause ends, so it never holds forever. A dry run ignores the pause. The round's JSON line names it as `paused` |
 
 **Channel.** A scanner is a dms channel (of kind `scanner`); since dms 0.7.0-alpha.3 a scan
@@ -116,24 +116,30 @@ state file i3cm-scan uploads every file in the folder. When the old files are in
 another importer), dms 0.8 stores the repeated content as a document of its own with
 `duplicateOf`. To avoid that, start the new state file with `--baseline-before DATE`
 (`YYYY-MM-DD`, meaning 00:00 UTC, or an RFC 3339 time). The first round then runs the baseline
-pass: every file of the folder whose modification time lies before DATE is booked as `baseline`,
+pass (a `DATE` later than now is refused with exit code 2): every file of the folder whose modification time lies before DATE is booked as `baseline`,
 with its size, modification time and SHA-256, so each such file is read once (a line on stderr
 every 1,000 files), but without upload or import call; `--max` does not count them. Files at or
-after DATE go the normal way, in the same round, after the pass. The pass says on stderr how many
-it booked (`i3cm-scan: first run: 1234 files modified before 2026-01-01T00:00:00Z booked as
-baseline, not uploaded`) and counts them as `baseline` in the round's JSON line (which may be 0).
+after DATE go the normal way, in the same round, after the pass. Each run while the pass is open,
+and the run that closes it, says on stderr how many it booked (`i3cm-scan: baseline pass: 1234
+files modified before 2026-01-01T00:00:00Z booked as baseline, not uploaded`) and counts them as
+`baseline` in the round's JSON line (which may be 0); while the pass is open, or when old files
+could not be read, the JSON line also has `baseline_open` (true or false) and `unreadable` (their
+number).
 The state file keeps the value (`baseline_before`), whether the pass is done (`baseline_done`) and
 the count so far (`baseline_count`):
 
 * **Resumable.** The pass saves the state every 1,000 files. A run that is stopped or killed
   leaves the pass open; the next run goes on with the files not in the state yet and never reads
   a booked file again, then imports as usual.
-* **Old files it cannot take yet.** An old file that cannot be read (its metadata or its content)
-  is counted, with one line `WARNING: N old files could not be read; the baseline pass stays open
-  and tries them again next run`; an old file that has not settled yet (changed within
-  `--settle`) likewise keeps the pass open and is taken by a later run. While the pass is open, no
-  file with a modification time before DATE is imported, so no duplicate slips in; the next run
-  tries only those files, as the others are in the state.
+* **Old files it cannot take yet.** Old files that cannot be read (their metadata or their
+  content) are named in one line, `WARNING: N old files could not be read: <file>, … and M more;
+  the baseline pass stays open …` (at most ten, by the token with `--no-names`); an old file that
+  has not settled yet (changed within `--settle`) likewise keeps the pass open and is taken by a
+  later run. While the pass is open, no file with a modification time before DATE is imported,
+  so no duplicate slips in: the next run takes every old file not in the state yet, those left
+  over and also those that arrived in the meantime with an old modification time, which are
+  booked as `baseline` too, not imported. A single file that stays unreadable keeps the pass open
+  for good; repair or remove it to close the pass.
 * **Once done, done.** When a pass took every old file, it is closed for good. A file that turns
   up later goes the normal way, also when its modification time lies before DATE (a copy that
   kept its old time): it is new in the folder, so it is imported.
@@ -161,9 +167,9 @@ before.
 by `f:` and the first 12 hex digits of the SHA-256 of its path relative to `--dir` (stable for the
 same path) instead of the path. Texts that come from the core, dms or the system (an error's
 description, a failed entry's note) are printed as received, but the file's relative path and its
-file name (four characters or more) are replaced in them by the same token; a text may still
-name a file in another form. The JSON line names no files anyway; the state file (mode 600)
-keeps the paths.
+file name (each when four characters or more) are replaced in them by the same token; a text may
+still name a file in another form. The JSON line on stdout names no file of its own; its `infra`
+text is replaced in the same way. The state file (mode 600) keeps the paths.
 
 **Another run on the state file.** When another run holds the state file's lock, i3cm-scan and
 i3cm-imap end at once with exit code 75 (try later), not 2 (a state file that is not usable).
