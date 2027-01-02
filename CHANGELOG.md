@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.10] - 2027-01-02
+
+`i3cm-scan` takes over a folder whose old files are in dms already (`--baseline-before`), no
+longer uploads a file again that was only touched, and can keep file names out of its log
+(`--no-names`). `i3cm-imap` tells mail the role of a folder (`folderUse`, mail 0.27; older mail
+ignores it). A held state-file lock ends both importers with exit code 75.
+
 ### Added
 
 - **`i3cm-imap` sends `folderUse`** on `mail:import` and `mail:addSource` (mail 0.27) when the
