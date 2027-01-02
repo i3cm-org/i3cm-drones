@@ -155,13 +155,13 @@ fn security_value(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// The IMAP access of a `mail:Mailbox` (attributes of its part).
 /// Whether the mailbox's switch `fetch` stops fetching: only `false` does;
 /// a missing switch or `true` means fetch.
 fn fetch_switched_off(a: &serde_json::Value) -> bool {
     a["fetch"].as_bool() == Some(false)
 }
 
+/// The IMAP access of a `mail:Mailbox` (attributes of its part).
 fn mailbox_def_of(id: &str, a: &serde_json::Value) -> Result<MailboxDef, String> {
     let s = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
     match s("access").as_str() {
@@ -1324,18 +1324,36 @@ fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = parse_args(&argv).unwrap_or_else(|e| die(&e));
     let core = (!a.server.is_empty() && !a.token_file.as_os_str().is_empty()).then(|| start_client(&a.server, &a.token_file));
-    let def = match (&a.target, &core) {
-        (Some(Target::Mailbox(id)), Some(c)) if a.mailboxes.as_os_str().is_empty() => {
-            let o = c.get(&format!("/v1/objects/{id}")).unwrap_or_else(|e| die(&format!("mailbox {id}: {e}")));
-            let parts = o.body["parts"].as_array().cloned().unwrap_or_default();
-            let attrs = parts.iter().find(|p| p["type"] == "mail:Mailbox").map(|p| p["attributes"].clone()).unwrap_or_else(|| die(&format!("{id} is no mail:Mailbox")));
-            if fetch_switched_off(&attrs) {
-                // switched off by the mailbox's administrator: no IMAP login, no state touched
-                eprintln!("i3cm-imap: mailbox {id}: fetch is switched off (fetch: false); nothing fetched");
-                std::process::exit(0);
+    // The target mailbox in the core: the source of the connection without a
+    // --mailboxes file, and of the switch `fetch` in either case.
+    let from_file = !a.mailboxes.as_os_str().is_empty();
+    let target = match (&a.target, &core) {
+        (Some(Target::Mailbox(id)), Some(c)) => {
+            let read = c.get(&format!("/v1/objects/{id}")).map_err(|e| format!("mailbox {id}: {e}")).and_then(|o| {
+                let parts = o.body["parts"].as_array().cloned().unwrap_or_default();
+                parts.iter().find(|p| p["type"] == "mail:Mailbox").map(|p| p["attributes"].clone()).ok_or_else(|| format!("{id} is no mail:Mailbox"))
+            });
+            match read {
+                Ok(attrs) => Some((id.clone(), attrs)),
+                Err(e) if !from_file => die(&e),
+                Err(e) => {
+                    eprintln!("i3cm-imap: {e}; its switch fetch is not known, the connection comes from the mailboxes file");
+                    None
+                }
             }
-            mailbox_def_of(id, &attrs).unwrap_or_else(|e| die(&e))
         }
+        _ => None,
+    };
+    if let Some((id, attrs)) = &target {
+        if fetch_switched_off(attrs) {
+            // switched off by the mailbox's administrator: no IMAP login, no state touched
+            eprintln!("i3cm-imap: mailbox {id}: fetch is switched off (fetch: false); nothing fetched");
+            println!("{}", json!({"mailbox": id, "fetch": false, "handled_now": 0}));
+            std::process::exit(0);
+        }
+    }
+    let def = match &target {
+        Some((id, attrs)) if !from_file => mailbox_def_of(id, attrs).unwrap_or_else(|e| die(&e)),
         _ => {
             let defs: Vec<MailboxDef> = serde_json::from_slice(&std::fs::read(&a.mailboxes).unwrap_or_else(|e| die(&format!("mailboxes: {e}"))))
                 .unwrap_or_else(|e| die(&format!("mailboxes: {e}")));

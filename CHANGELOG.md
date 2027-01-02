@@ -10,8 +10,9 @@ All notable changes to this project are documented here. The format follows
 
 - **`i3cm-imap` honours the mailbox's switch `fetch`** (mail 0.24). When the `mail:Mailbox`
   named by `--target-mailbox` has `fetch: false`, the run ends at once without an IMAP login
-  and with exit code 0, and the state file stays untouched. A missing switch or `true` means
-  fetch, as before.
+  and with exit code 0, and the state file stays untouched; the summary line says
+  `"fetch": false`. The switch is read from the core also when a `--mailboxes` file gives the
+  connection. A missing switch or `true` means fetch, as before.
 
 ### Changed
 

@@ -316,7 +316,7 @@ i3cm-imap --secrets FILE --state FILE --server URL --token-file FILE
 | `--secrets FILE` | required | credential reference → password; mode 600 or stricter |
 | `--state FILE` | required | the state file (a lock file next to it) |
 | `--server URL`, `--token-file F` | required unless `--dry-run` | the core and the drone's token |
-| `--target-mailbox ID` | — | import into this `mail:Mailbox`; also the source of the IMAP connection. When the mailbox's switch `fetch` is `false` (mail 0.24), the run ends at once without an IMAP login, exit code 0; a missing switch or `true` means fetch |
+| `--target-mailbox ID` | — | import into this `mail:Mailbox`; also the source of the IMAP connection. When the mailbox's switch `fetch` is `false` (mail 0.24), the run ends at once without an IMAP login, exit code 0, a dry run too; a missing switch or `true` means fetch. The switch is read from the core also with a `--mailboxes` file |
 | `--room ID` | — | import into a room (older mail contract: base64 up to 25 MiB) |
 | `--mailboxes FILE`, `--mailbox NAME` | — | a local connection definition, needed without `--target-mailbox` in the core |
 | `--folder F` | `INBOX` (repeatable) | folders to import |

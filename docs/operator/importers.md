@@ -150,6 +150,13 @@ from that `mail:Mailbox` in the core:
 Only the password stays local. The state file and the keys of imported messages follow the
 mailbox's id, so a rename in the core changes nothing.
 
+The mailbox's switch `fetch` (mail 0.24) is read at the start of every run, also when a
+`--mailboxes` file gives the connection: `false` ends the run at once, before any IMAP login,
+with exit code 0, the state file untouched, and the summary line
+`{"mailbox": …, "fetch": false, "handled_now": 0}`. A missing switch or `true` means fetch. A
+run already logged in when the switch changes fetches to its end. With a `--mailboxes` file a
+mailbox the core cannot give is logged and fetched as before.
+
 Without a target mailbox in the core (`--room`, or a dry run without `--server` and
 `--token-file`), or to keep a state file written under another name,
 `--mailboxes mailboxes.json --mailbox <name>` names it instead:
